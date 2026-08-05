@@ -1,0 +1,133 @@
+<script setup lang="ts">
+// In-page find bar, toggled with Ctrl+F. Highlights matches in the active tab's
+// webview via the injected bridge and steps through them.
+
+import { ref, watch } from "vue";
+import { useTabsStore } from "../stores/tabs";
+import * as api from "../lib/tauri";
+import type { FindResult } from "../lib/tauri";
+
+defineProps<{ visible: boolean }>();
+const emit = defineEmits<{ (e: "close"): void }>();
+
+const tabs = useTabsStore();
+const query = ref("");
+const status = ref("");
+// Monotonic token so a slow findInPage reply can't overwrite the status of a
+// newer query (fast typing fired several searches in flight).
+let seq = 0;
+
+async function run(forward: boolean) {
+  const id = tabs.activeId;
+  if (!id) return;
+  const q = query.value;
+  const my = ++seq;
+  if (!q.trim()) {
+    status.value = "";
+    await api.clearFind(id);
+    return;
+  }
+  try {
+    const res: FindResult = await api.findInPage(id, q, forward);
+    if (seq !== my) return; // a newer query already took over
+    status.value = res.count ? `${res.index}/${res.count}` : "无结果";
+  } catch (e) {
+    if (seq !== my) return;
+    status.value = String(e);
+  }
+}
+
+async function next(forward: boolean) {
+  const id = tabs.activeId;
+  if (!id) return;
+  try {
+    const res = await api.findNext(id, forward);
+    status.value = res.count ? `${res.index}/${res.count}` : "无结果";
+  } catch (e) {
+    status.value = String(e);
+  }
+}
+
+async function close() {
+  const id = tabs.activeId;
+  if (id) await api.clearFind(id).catch(() => {});
+  query.value = "";
+  status.value = "";
+  emit("close");
+}
+
+defineExpose({ close });
+
+// Re-run search as the user types.
+watch(query, () => run(true));
+</script>
+
+<template>
+  <div v-if="visible" class="findbar">
+    <button class="btn" title="上一个" @click="next(false)">↑</button>
+    <button class="btn" title="下一个" @click="next(true)">↓</button>
+    <input
+      v-model="query"
+      type="text"
+      placeholder="页内搜索…"
+      spellcheck="false"
+      @keydown.enter.prevent="next(!$event.shiftKey)"
+      @keydown.esc.prevent="close"
+    />
+    <span class="status">{{ status }}</span>
+    <button class="btn close" title="关闭 (Esc)" @click="close">×</button>
+  </div>
+</template>
+
+<style scoped>
+.findbar {
+  position: absolute;
+  top: var(--space-2);
+  right: var(--space-3);
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--chrome-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 4px 6px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+}
+.btn {
+  width: 22px;
+  height: 22px;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  border-radius: var(--radius);
+  cursor: pointer;
+  font-size: 13px;
+}
+.btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+input {
+  width: 160px;
+  background: var(--chrome-bg-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: var(--radius);
+  padding: 3px 7px;
+  font-size: 12px;
+  outline: none;
+}
+input:focus {
+  border-color: var(--accent);
+}
+.status {
+  font-size: 11px;
+  color: var(--text-faint);
+  min-width: 38px;
+  text-align: center;
+}
+.close {
+  font-size: 16px;
+}
+</style>

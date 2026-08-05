@@ -1,0 +1,734 @@
+//! Tab screenshot capture.
+//!
+//! Captures the rendered content of the active tab's webview as a PNG. Used for
+//! AI test visual regression and security evidence capture.
+//!
+//! Approach by platform:
+//! - **Windows**: capture the main window's HWND (the active tab's webview fills
+//!   its client area) via `PrintWindow` with `PW_RENDERFULLCONTENT` (0x2) — the
+//!   documented workaround for hardware-accelerated WebView2 surfaces, which
+//!   plain `BitBlt` renders as black. The target DC is a GDI+ bitmap's HDC:
+//!   WebView2's WM_PRINT rendering silently fails (PrintWindow returns FALSE and
+//!   nothing is drawn) on plain `CreateDIBSection` DCs in RDP/remote sessions,
+//!   while the same call into a GDI+ HDC renders correctly. When PrintWindow
+//!   still comes back all-black, fall back to a screen-DC grab of the window's
+//!   rect (the DWM-composited desktop captures fine). The caller must activate
+//!   the tab first.
+//! - **macOS / Linux**: not yet supported — returns an error the UI surfaces.
+//!
+//! The result is written to a temp PNG file and its path returned; the frontend
+//! renders it via Tauri's asset protocol (convertFileSrc).
+//!
+//! The capture is CROPPED to the webview's effective rect (the content area —
+//! or the letterboxed viewport when `resize_viewport` is active): the window
+//! client area also contains the sidebar/address-bar chrome, which must not
+//! appear in the image — the vision model grounds element coordinates against
+//! this screenshot.
+//!
+//! Visual grounding: callers pass `ElementAnno` boxes (viewport CSS px) and the
+//! cropped bitmap gets numbered frames drawn over each element (bright-green
+//! border + badge with the element's id), so a vision model can match the
+//! numbers it sees against the `id`s in the element list. Everything is scaled
+//! by the window's DPI so physical pixels ↔ CSS px stay aligned.
+
+use tauri::{AppHandle, State};
+
+use crate::webview_manager::{ContentRect, WebviewManager};
+
+/// One element box to overlay on the screenshot, in viewport CSS px.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ElementAnno {
+    pub id: u32,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+/// Maximum number of numbered boxes drawn per screenshot (keeps the image
+/// readable on dense pages).
+const MAX_ANNOS: usize = 40;
+
+/// Extract viewport-visible element boxes from a `get_state()` JSON string
+/// (its `elements` array with id/vx/vy/width/height). Off-viewport boxes are
+/// dropped — the screenshot only shows the viewport.
+pub(crate) fn annotations_from_state(state_json: &str) -> Vec<ElementAnno> {
+    let mut out = Vec::new();
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(state_json) else {
+        return out;
+    };
+    let Some(elems) = v.get("elements").and_then(|e| e.as_array()) else {
+        return out;
+    };
+    for el in elems {
+        let Some(id) = el
+            .get("id")
+            .and_then(|x| x.as_str())
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let (Some(vx), Some(vy)) = (
+            el.get("vx").and_then(|x| x.as_f64()),
+            el.get("vy").and_then(|x| x.as_f64()),
+        ) else {
+            continue;
+        };
+        let w = el.get("width").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        let h = el.get("height").and_then(|x| x.as_f64()).unwrap_or(0.0);
+        if vx < -0.5 || vy < -0.5 || w <= 0.0 || h <= 0.0 {
+            continue;
+        }
+        out.push(ElementAnno { id, x: vx, y: vy, w, h });
+        if out.len() >= MAX_ANNOS {
+            break;
+        }
+    }
+    out
+}
+
+/// Capture `tab_id`'s webview to a PNG file. Returns the file path.
+#[tauri::command]
+pub async fn screenshot_tab(
+    _app: AppHandle,
+    state: State<'_, WebviewManager>,
+    tab_id: String,
+) -> Result<String, String> {
+    let webview = state.tab_webview(&tab_id)?;
+    // Crop to the tab's effective webview rect (content rect, or the
+    // letterboxed viewport when resize_viewport is active).
+    let rect = state
+        .webview_rect(&tab_id)
+        .unwrap_or_else(|_| state.content_rect());
+    capture(&webview, &rect, &[]).await
+}
+
+pub(crate) async fn capture(
+    webview: &tauri::Webview,
+    rect: &ContentRect,
+    annos: &[ElementAnno],
+) -> Result<String, String> {
+    // The active tab's webview fills the content area of the main window, so we
+    // capture the webview's window. We resolve its HWND via the Tauri Window
+    // (stable API) rather than the version-coupled WebView2 controller.
+    let window = webview.window();
+    let dpr = window.scale_factor().unwrap_or(1.0);
+    capture_window(&window, rect, annos, dpr).await
+}
+
+/// Capture the webview's window and return raw PNG bytes (for feeding to a
+/// multimodal model as base64). Used by the agent's screenshot tool.
+pub(crate) async fn capture_bytes(
+    webview: &tauri::Webview,
+    rect: &ContentRect,
+    annos: &[ElementAnno],
+) -> Result<Vec<u8>, String> {
+    let window = webview.window();
+    let dpr = window.scale_factor().unwrap_or(1.0);
+    capture_window_bytes(&window, rect, annos, dpr).await
+}
+
+/// Crop the BGRA bottom-up pixel buffer to the content rect (logical px,
+/// scaled by `dpr` into physical pixels — the buffer is device pixels).
+/// Returns (cw, ch, cropped) clamped to bounds.
+fn crop_bgra(
+    bits: &[u8],
+    w: u32,
+    h: u32,
+    rect: &ContentRect,
+    dpr: f64,
+) -> (u32, u32, Vec<u8>) {
+    let cx = (rect.x * dpr).max(0.0) as u32;
+    let cy = (rect.y * dpr).max(0.0) as u32;
+    let cw = (rect.width.max(1.0) * dpr) as u32;
+    let ch = (rect.height.max(1.0) * dpr) as u32;
+    let cw = cw.min(w.saturating_sub(cx));
+    let ch = ch.min(h.saturating_sub(cy));
+    let row_size = (w as usize * 4 + 3) & !3;
+    let mut out = vec![0u8; cw as usize * ch as usize * 4];
+    for y in 0..ch as usize {
+        let src = (y + cy as usize) * row_size + cx as usize * 4;
+        let dst = y * cw as usize * 4;
+        out[dst..dst + cw as usize * 4].copy_from_slice(&bits[src..src + cw as usize * 4]);
+    }
+    (cw, ch, out)
+}
+
+// --- annotation drawing (numbered element frames) ---------------------------
+
+// 5x7 bitmap digits for the badge numbers (one u8 per column, low 5 bits).
+const FONT_5X7: [[u8; 5]; 10] = [
+    [0x0E, 0x11, 0x13, 0x15, 0x0E], // 0
+    [0x04, 0x0C, 0x04, 0x04, 0x0E], // 1
+    [0x0E, 0x01, 0x0E, 0x10, 0x1F], // 2
+    [0x1E, 0x01, 0x0E, 0x01, 0x1E], // 3
+    [0x02, 0x06, 0x0A, 0x1F, 0x02], // 4
+    [0x1F, 0x10, 0x1E, 0x01, 0x1E], // 5
+    [0x0E, 0x10, 0x1E, 0x11, 0x0E], // 6
+    [0x1F, 0x01, 0x02, 0x04, 0x04], // 7
+    [0x0E, 0x11, 0x0E, 0x11, 0x0E], // 8
+    [0x0E, 0x11, 0x0F, 0x01, 0x0E], // 9
+];
+
+/// Set one pixel (BGRA) on a bottom-up buffer, clamping to bounds.
+fn set_px(buf: &mut [u8], row_size: usize, w: u32, h: u32, x: i32, y: i32, b: u8, g: u8, r: u8) {
+    if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+        return;
+    }
+    let idx = (h as usize - 1 - y as usize) * row_size + x as usize * 4;
+    buf[idx] = b;
+    buf[idx + 1] = g;
+    buf[idx + 2] = r;
+    buf[idx + 3] = 255;
+}
+
+/// Draw one 5x7 digit scaled by `scale` (white) at (x0, y0).
+fn draw_digit(
+    buf: &mut [u8],
+    row_size: usize,
+    w: u32,
+    h: u32,
+    x0: i32,
+    y0: i32,
+    d: usize,
+    scale: i32,
+) {
+    for col in 0..5usize {
+        let bits = FONT_5X7[d][col];
+        for row in 0..7usize {
+            if bits & (1 << row) == 0 {
+                continue;
+            }
+            for sy in 0..scale {
+                for sx in 0..scale {
+                    set_px(
+                        buf,
+                        row_size,
+                        w,
+                        h,
+                        x0 + col as i32 * scale + sx,
+                        y0 + row as i32 * scale + sy,
+                        255,
+                        255,
+                        255,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Draw numbered element frames onto a cropped bottom-up BGRA buffer.
+/// Coordinates are viewport CSS px × dpr = physical px (same space as the
+/// cropped buffer, whose origin is the viewport's top-left).
+fn draw_annotations(buf: &mut [u8], w: u32, h: u32, annos: &[ElementAnno], dpr: f64) {
+    let row_size = (w as usize * 4 + 3) & !3;
+    let scale = (dpr.round().max(1.0) as i32).min(3);
+    // Bright green frame (#00E676) + dark badge (#212134) with a white number.
+    let (fr, fg, fb) = (0u8, 230u8, 118u8);
+    let (br, bg, bb) = (33u8, 33u8, 52u8);
+    for a in annos {
+        let x = (a.x * dpr).round() as i32;
+        let y = (a.y * dpr).round() as i32;
+        let xw = ((a.x + a.w) * dpr).round() as i32;
+        let yh = ((a.y + a.h) * dpr).round() as i32;
+        if xw <= x || yh <= y {
+            continue;
+        }
+        // 2px frame around the element box.
+        for b in 0..2 {
+            for px in x..xw {
+                set_px(buf, row_size, w, h, px, y + b, fb, fg, fr);
+                set_px(buf, row_size, w, h, px, yh - 1 - b, fb, fg, fr);
+            }
+            for py in y..yh {
+                set_px(buf, row_size, w, h, x + b, py, fb, fg, fr);
+                set_px(buf, row_size, w, h, xw - 1 - b, py, fb, fg, fr);
+            }
+        }
+        // Badge background (top-left corner; wide enough for 3 digits).
+        let bw = (20 * scale).min(xw - x);
+        let bh = (10 * scale).min(yh - y);
+        for py in y..y + bh {
+            for px in x..x + bw {
+                set_px(buf, row_size, w, h, px, py, bb, bg, br);
+            }
+        }
+        // The element's id number.
+        let mut dx = x + scale;
+        for ch in a.id.to_string().chars() {
+            let d = ch.to_digit(10).unwrap_or(0) as usize;
+            draw_digit(buf, row_size, w, h, dx, y + scale, d, scale);
+            dx += 6 * scale;
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn capture_window(
+    window: &tauri::Window,
+    rect: &ContentRect,
+    annos: &[ElementAnno],
+    dpr: f64,
+) -> Result<String, String> {
+    use windows_sys::Win32::Foundation::HWND;
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    let (w, h, bits) = window_pixels(hwnd.0 as HWND, rect, dpr)?;
+    let (cw, ch, mut cropped) = crop_bgra(&bits, w, h, rect, dpr);
+    draw_annotations(&mut cropped, cw, ch, annos, dpr);
+    let path = std::env::temp_dir().join(format!("xbr-shot-{}.png", uuid::Uuid::new_v4()));
+    // Shot files were never cleaned up, so long agent runs grew the temp dir
+    // unboundedly. Sweep stale ones opportunistically while writing a new one.
+    cleanup_stale_shots();
+    write_png(&path, cw, ch, &cropped)?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// Delete `xbr-shot-*.png` files in the temp dir older than 24h. Cheap (only
+/// runs right before a new screenshot is written) and keeps long-running
+/// test/security/agent sessions from accumulating gigabytes of evidence PNGs.
+fn cleanup_stale_shots() {
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let cutoff =
+        std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("xbr-shot-") || !name.ends_with(".png") {
+            continue;
+        }
+        if let Ok(meta) = e.metadata() {
+            if let Ok(modified) = meta.modified() {
+                if modified < cutoff {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+async fn capture_window(
+    _window: &tauri::Window,
+    _rect: &ContentRect,
+    _annos: &[ElementAnno],
+    _dpr: f64,
+) -> Result<String, String> {
+    Err("screenshots are only supported on Windows in this build".into())
+}
+
+#[cfg(windows)]
+async fn capture_window_bytes(
+    window: &tauri::Window,
+    rect: &ContentRect,
+    annos: &[ElementAnno],
+    dpr: f64,
+) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::HWND;
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    let (w, h, bits) = window_pixels(hwnd.0 as HWND, rect, dpr)?;
+    let (cw, ch, mut cropped) = crop_bgra(&bits, w, h, rect, dpr);
+    draw_annotations(&mut cropped, cw, ch, annos, dpr);
+    encode_png_bytes(cw, ch, &cropped)
+}
+
+#[cfg(not(windows))]
+async fn capture_window_bytes(
+    _window: &tauri::Window,
+    _rect: &ContentRect,
+    _annos: &[ElementAnno],
+    _dpr: f64,
+) -> Result<Vec<u8>, String> {
+    Err("screenshots are only supported on Windows in this build".into())
+}
+
+/// Client-area pixels for the window, preferring `PrintWindow` (captures
+/// correctly even when the window is occluded) and falling back to a screen
+/// grab when PrintWindow returns a near-black buffer — WebView2's compositor
+/// surface doesn't render into GDI DCs in RDP/remote sessions, but the
+/// DWM-composited desktop still captures fine.
+#[cfg(windows)]
+fn window_pixels(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    rect: &ContentRect,
+    dpr: f64,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let (w, h, bits) = printwindow_pixels(hwnd)?;
+    if non_black_ratio(&bits, w, h) < 0.03 {
+        if let Some(screen) = screen_pixels(hwnd, rect, dpr) {
+            log::warn!("PrintWindow capture came back black — using screen grab instead");
+            return Ok(screen);
+        }
+    }
+    Ok((w, h, bits))
+}
+
+/// Capture the window's client area via `PrintWindow` + `PW_RENDERFULLCONTENT`
+/// into a GDI+ bitmap's HDC. The window is brought to the top of the z-order
+/// and activated first: WebView2's accelerated surface renders (and captures)
+/// black in remote/RDP sessions while the window is occluded or inactive — and
+/// a background process cannot take the foreground on its own, so we force the
+/// z-order with `HWND_TOPMOST` and claim foreground rights with a fake ALT
+/// keypress.
+///
+/// Why GDI+ instead of a plain `CreateDIBSection` DC? WebView2's WM_PRINT
+/// handler refuses to render into a raw GDI memory DC in RDP sessions
+/// (PrintWindow returns FALSE and the DIB stays untouched), while the same call
+/// into the HDC of a GDI+ 32bpp bitmap renders correctly — empirically verified
+/// side-by-side. GDI+ scanlines are top-down, so rows are flipped on copy to
+/// keep the shared bottom-up BGRA pipeline unchanged.
+/// Returns (w, h, BGRA bottom-up).
+#[cfg(windows)]
+fn printwindow_pixels(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<(u32, u32, Vec<u8>), String> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MENU};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE,
+    };
+
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        // Push to the top of the z-order (works from a background process,
+        // unlike SetForegroundWindow), then drop the TOPMOST flag again.
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        // Fake an ALT press so the OS grants us foreground rights, then
+        // activate: WebView2 only repaints/captures while visible + active.
+        keybd_event(VK_MENU as u8, 0, 0, 0);
+        keybd_event(VK_MENU as u8, 0, KEYEVENTF_KEYUP, 0);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(400));
+
+    let mut rect2 = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rect2);
+    }
+    let w = (rect2.right - rect2.left).max(1);
+    let h = (rect2.bottom - rect2.top).max(1);
+
+    let Some(_token) = gdiplus_token() else {
+        return Err("GDI+ failed to initialize".into());
+    };
+
+    // DPI context: the app process is DPI-aware, but WebView2's WM_PRINT
+    // rendering (via DWM) is verified to work from a DPI-unaware caller in
+    // RDP sessions — wrap the capture so the GDI+ HDC inherits the unaware
+    // context, then restore. `DPI_AWARENESS_CONTEXT_UNAWARE` == -1.
+    unsafe {
+        let _dpi = windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(-1isize as _);
+        let result = capture_into_gdiplus(hwnd, w, h);
+        let _ = windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(_dpi);
+        result
+    }
+}
+
+/// The actual GDI+ PrintWindow capture (kept in its own fn so the DPI-context
+/// wrapper above stays obvious). Returns (w, h, BGRA bottom-up).
+#[cfg(windows)]
+unsafe fn capture_into_gdiplus(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    w: i32,
+    h: i32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    use windows_sys::Win32::Graphics::GdiPlus::{
+        BitmapData, GdipBitmapLockBits, GdipBitmapUnlockBits, GdipCreateBitmapFromScan0,
+        GdipDeleteGraphics, GdipDisposeImage, GdipGetDC, GdipGetImageGraphicsContext, GdipReleaseDC,
+        GpBitmap, GpGraphics, GpImage, ImageLockModeRead, Rect,
+    };
+    use windows_sys::Win32::Storage::Xps::PrintWindow;
+    unsafe {
+        let mut bitmap: *mut GpBitmap = std::ptr::null_mut();
+        let status = GdipCreateBitmapFromScan0(
+            w,
+            h,
+            0, // stride 0 → GDI+ picks a 4-byte-aligned stride
+            GDI_PLUS_PF_32BPP_ARGB,
+            std::ptr::null(),
+            &mut bitmap,
+        );
+        if status != 0 || bitmap.is_null() {
+            return Err("GdipCreateBitmapFromScan0 failed".into());
+        }
+        let mut graphics: *mut GpGraphics = std::ptr::null_mut();
+        let status = GdipGetImageGraphicsContext(bitmap as *mut GpImage, &mut graphics);
+        if status != 0 || graphics.is_null() {
+            let _ = GdipDisposeImage(bitmap as *mut GpImage);
+            return Err("GdipGetImageGraphicsContext failed".into());
+        }
+        let mut hdc: windows_sys::Win32::Graphics::Gdi::HDC = std::ptr::null_mut();
+        let status = GdipGetDC(graphics, &mut hdc);
+        if status != 0 || hdc.is_null() {
+            let _ = GdipDisposeImage(bitmap as *mut GpImage);
+            let _ = GdipDeleteGraphics(graphics);
+            return Err("GdipGetDC failed".into());
+        }
+
+            // PW_RENDERFULLCONTENT (0x2) forces full composition for the
+            // hardware-accelerated WebView2 surface (plain BitBlt yields black).
+            let pw_rc = PrintWindow(hwnd, hdc, 0x2);
+            let _ = GdipReleaseDC(graphics, hdc);
+            eprintln!(
+                "[cap] pw_rc={} w={} h={} dpi_aware={:?}",
+                pw_rc,
+                w,
+                h,
+                std::env::var("TEST")
+            );
+
+        // Copy the locked scanlines (top-down) into a bottom-up BGRA buffer so
+        // the shared crop/annotate/encode pipeline stays unchanged.
+        let mut data = BitmapData {
+            Width: 0,
+            Height: 0,
+            Stride: 0,
+            PixelFormat: 0,
+            Scan0: std::ptr::null_mut(),
+            Reserved: 0,
+        };
+        let status = GdipBitmapLockBits(
+            bitmap,
+            &Rect { X: 0, Y: 0, Width: w, Height: h },
+            ImageLockModeRead as u32,
+            GDI_PLUS_PF_32BPP_ARGB,
+            &mut data,
+        );
+        if status != 0 || data.Scan0.is_null() {
+            let _ = GdipDisposeImage(bitmap as *mut GpImage);
+            let _ = GdipDeleteGraphics(graphics);
+            return Err("GdipBitmapLockBits failed".into());
+        }
+        let stride = data.Stride as usize;
+        let src = data.Scan0 as *const u8;
+        let row_size = (w as usize * 4 + 3) & !3;
+        let mut bits = vec![0u8; (w as usize * h as usize * 4) + 3];
+        for y in 0..h as usize {
+            let srow = y * stride;
+            let drow = (h as usize - 1 - y) * row_size;
+            let row = std::slice::from_raw_parts(src.add(srow), w as usize * 4);
+            bits[drow..drow + w as usize * 4].copy_from_slice(row);
+        }
+        let _ = GdipBitmapUnlockBits(bitmap, &mut data);
+        let _ = GdipDisposeImage(bitmap as *mut GpImage);
+        let _ = GdipDeleteGraphics(graphics);
+        let non_black = non_black_ratio(&bits, w as u32, h as u32);
+        let first = (0..32)
+            .map(|i| format!("{:02x}", bits[i]))
+            .collect::<Vec<_>>()
+            .join("");
+        eprintln!("[cap] lock_ok stride={} non_black={:.3} head={}", stride, non_black, first);
+        Ok((w as u32, h as u32, bits))
+    }
+}
+
+/// GDI+ must be initialized once per process before any gdiplus.dll call.
+/// The startup token is intentionally never shut down (app-lifetime use).
+static GDI_PLUS: std::sync::OnceLock<Result<usize, ()>> = std::sync::OnceLock::new();
+fn gdiplus_token() -> Option<usize> {
+    use windows_sys::Win32::Graphics::GdiPlus::{GdiplusStartup, GdiplusStartupInput};
+    GDI_PLUS
+        .get_or_init(|| {
+            let input = GdiplusStartupInput {
+                GdiplusVersion: 1,
+                DebugEventCallback: 0,
+                SuppressBackgroundThread: 0,
+                SuppressExternalCodecs: 0,
+            };
+            let mut token: usize = 0;
+            // SAFETY: valid pointers, one-time init guarded by OnceLock.
+            let status = unsafe { GdiplusStartup(&mut token, &input, std::ptr::null_mut()) };
+            if status == 0 {
+                // GdiplusStartup's Status::Ok == 0
+                Ok(token)
+            } else {
+                Err(())
+            }
+        })
+        .ok()
+}
+
+/// GDI+ `PixelFormat32bppARGB` (premultiplied ARGB; BGRA in memory,
+/// scanlines top-down). Not exposed as a constant by windows-sys.
+const GDI_PLUS_PF_32BPP_ARGB: i32 = 0x0026_200A;
+
+/// BitBlt the window's client rect straight from the screen DC (a live grab of
+/// the DWM-composited desktop). Used when PrintWindow returns black — the
+/// composited frame buffer captures fine in RDP sessions. Returns None when
+/// the window is minimized, off-screen, or the BitBlt fails. The buffer is the
+/// full client area (same coordinate space as `printwindow_pixels`), so the
+/// shared crop pipeline applies unchanged.
+#[cfg(windows)]
+fn screen_pixels(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    rect: &ContentRect,
+    dpr: f64,
+) -> Option<(u32, u32, Vec<u8>)> {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetSystemMetrics, GetWindowRect, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+
+    unsafe {
+        let mut wr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if GetWindowRect(hwnd, &mut wr) == 0 {
+            return None;
+        }
+        let win_w = wr.right - wr.left;
+        let win_h = wr.bottom - wr.top;
+        // Minimized windows report -32000; nothing visible to grab then.
+        if win_w <= 0 || win_h <= 0 || wr.left <= -30000 || wr.top <= -30000 {
+            return None;
+        }
+        let mut origin = POINT { x: 0, y: 0 };
+        if ClientToScreen(hwnd, &mut origin) == 0 {
+            return None;
+        }
+        let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let _ = GetClientRect(hwnd, &mut cr);
+        let cw = (cr.right - cr.left).max(1);
+        let ch = (cr.bottom - cr.top).max(1);
+        let sx = origin.x;
+        let sy = origin.y;
+        // BitBlt cannot read off the virtual screen; bail if the client rect
+        // sticks out (fall back to keeping the PrintWindow result).
+        let vsx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vsy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vsw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vsh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if sx < vsx || sy < vsy || sx + cw > vsx + vsw || sy + ch > vsy + vsh {
+            return None;
+        }
+
+        let screen_dc = GetDC(std::ptr::null_mut());
+        if screen_dc.is_null() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        // 32bpp bottom-up DIB section — BitBlt writes straight into its memory
+        // (GetDIBits on a compatible bitmap fails in RDP sessions).
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: cw,
+                biHeight: ch,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: 0, // BI_RGB
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [RGBQUAD { rgbRed: 0, rgbGreen: 0, rgbBlue: 0, rgbReserved: 0 }; 1],
+        };
+        let mut dib_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let bmp = CreateDIBSection(
+            screen_dc,
+            &bi,
+            DIB_RGB_COLORS,
+            &mut dib_ptr,
+            std::ptr::null_mut(),
+            0,
+        );
+        if bmp.is_null() || dib_ptr.is_null() {
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return None;
+        }
+        let old = SelectObject(mem_dc, bmp as _);
+        let ok = BitBlt(mem_dc, 0, 0, cw, ch, screen_dc, sx, sy, SRCCOPY);
+        // Copy the DIB memory NOW — DeleteObject below frees it.
+        let bits = std::slice::from_raw_parts(dib_ptr as *const u8, (cw * ch * 4) as usize).to_vec();
+        SelectObject(mem_dc, old);
+        let _ = DeleteObject(bmp as _);
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
+        if ok == 0 {
+            return None;
+        }
+        // The `rect`/`dpr` args are unused in the grab itself (the caller crops
+        // afterwards with the same values) — kept for symmetry with the other
+        // capture paths.
+        let _ = (rect, dpr);
+        Some((cw as u32, ch as u32, bits))
+    }
+}
+
+/// Fraction of sampled pixels with luma above 24 (i.e. not near-black).
+/// PrintWindow returns an all-black buffer in RDP/remote sessions; a cheap
+/// sample over the buffer detects that so we can switch to a screen grab.
+#[cfg(windows)]
+fn non_black_ratio(bits: &[u8], w: u32, h: u32) -> f64 {
+    if w == 0 || h == 0 {
+        return 0.0;
+    }
+    let row_size = (w as usize * 4 + 3) & !3;
+    let step = 7usize; // sample every 7th pixel each direction (~1/49)
+    let mut lit = 0usize;
+    let mut total = 0usize;
+    let mut y = 0usize;
+    while y < h as usize {
+        let row = (h as usize - 1 - y) * row_size; // bottom-up rows
+        let mut x = 0usize;
+        while x < w as usize {
+            let i = row + x * 4;
+            let luma = (bits[i] as u32 * 11 + bits[i + 1] as u32 * 59 + bits[i + 2] as u32 * 30)
+                / 100;
+            if luma > 24 {
+                lit += 1;
+            }
+            total += 1;
+            x += step;
+        }
+        y += step;
+    }
+    if total == 0 {
+        0.0
+    } else {
+        lit as f64 / total as f64
+    }
+}
+
+/// Encode BGRA bottom-up pixels into a PNG byte vector (RGBA, top-down).
+fn encode_png_bytes(w: u32, h: u32, bgra_bottom_up: &[u8]) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let wtr = std::io::BufWriter::new(&mut buf);
+    let mut enc = png::Encoder::new(wtr, w, h);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let mut writer = enc.write_header().map_err(|e| e.to_string())?;
+    let rgba = flip_bgra_to_rgba(w, h, bgra_bottom_up);
+    writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
+    drop(writer);
+    Ok(buf)
+}
+
+/// Flip bottom-up BGRA rows to top-down RGBA (vertical flip + B/R swap).
+fn flip_bgra_to_rgba(w: u32, h: u32, bgra_bottom_up: &[u8]) -> Vec<u8> {
+    let row_size = (w as usize * 4 + 3) & !3;
+    let mut rgba = vec![0u8; w as usize * h as usize * 4];
+    for y in 0..h as usize {
+        let src_row = (h as usize - 1 - y) * row_size;
+        let dst_row = y * w as usize * 4;
+        for x in 0..w as usize {
+            let s = src_row + x * 4;
+            let d = dst_row + x * 4;
+            rgba[d] = bgra_bottom_up[s + 2]; // R
+            rgba[d + 1] = bgra_bottom_up[s + 1]; // G
+            rgba[d + 2] = bgra_bottom_up[s]; // B
+            rgba[d + 3] = 255; // A
+        }
+    }
+    rgba
+}
+
+#[cfg(windows)]
+fn write_png(path: &std::path::Path, w: u32, h: u32, bgra_bottom_up: &[u8]) -> Result<std::path::PathBuf, String> {
+    let bytes = encode_png_bytes(w, h, bgra_bottom_up)?;
+    std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
+    Ok(path.to_path_buf())
+}

@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/vite.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>x-browser</title>
+    <script>
+      // Paint the chrome background immediately (before the bundle loads) so a
+      // slow/failed boot shows dark, not a white flash. Doubles as a diagnostic:
+      // if the window stays white, the HTML itself never loaded.
+      document.documentElement.style.background = "#1b1d1f";
+    </script>
+  </head>
+
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

@@ -1,0 +1,87 @@
+[package]
+name = "x-browser"
+version = "0.1.0"
+description = "AI Browser built with Tauri"
+authors = ["you"]
+edition = "2021"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "x_browser_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["unstable", "protocol-asset", "devtools"] }
+tauri-plugin-opener = "2"
+tauri-plugin-store = "2"
+# Update mechanism (About dialog → check → download → install) + relaunch
+# after an update is installed.
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Async runtime + HTTP client for LLM calls
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
+futures-util = "0.3"
+# Error handling
+anyhow = "1"
+thiserror = "2"
+# Logging
+log = "0.4"
+# Unique id generation for tabs
+uuid = { version = "1", features = ["v4", "serde"] }
+# URL parsing
+url = "2"
+# PNG encoding for screenshots (smaller + standard vs raw BMP).
+png = "0.17"
+# Base64 encoding for multimodal image content (data URIs to LLMs).
+base64 = "0.22"
+# MCP (Model Context Protocol) — serves browser control to external AI clients
+# AND can act as a client to external MCP servers (web search, etc.) whose tools
+# the agent merges into its own tool set (agent/mcp_client.rs).
+rmcp = { version = "3.1", features = [
+    "server",
+    "macros",
+    "transport-streamable-http-server",
+    "schemars",
+    "client",
+    "transport-streamable-http-client-reqwest",
+] }
+# rmcp 3.1's client transport links reqwest 0.13 (the app's LLM layer uses
+# 0.12) — aliased so the MCP client shares the same 0.13 crate instance the
+# transport's `StreamableHttpClient` impl is defined for. TLS uses the ring
+# provider (aws-lc-rs fails to link on MSVC), enabled via rustls below.
+reqwest-mcp = { package = "reqwest", version = "0.13", default-features = false, features = [
+    "json",
+    "stream",
+    "rustls-no-provider",
+] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+axum = "0.8"
+schemars = "1.0"
+
+# Platform-specific: screenshot capture (Windows GDI) + human-like native input
+# (SendInput mouse/keyboard, clipboard fallback for CJK typing).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Ole",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+    "Win32_Storage_Xps",
+] }
+
