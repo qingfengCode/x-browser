@@ -9,6 +9,10 @@ export interface DropdownOption {
   value: string;
   label: string;
   icon?: string;
+  /** Greyed out and not clickable. */
+  disabled?: boolean;
+  /** Hover tooltip — mainly to explain why an option is disabled. */
+  title?: string;
 }
 
 const props = withDefaults(
@@ -18,10 +22,15 @@ const props = withDefaults(
     placeholder?: string;
     /** Smaller padding for compact toolbar slots. */
     compact?: boolean;
+    /** Transparent trigger border — for pickers embedded in another surface
+     *  (e.g. the chat input box). */
+    borderless?: boolean;
     /** Optional title attribute for the trigger button. */
     title?: string;
+    /** Disable the trigger (the menu won't open). */
+    disabled?: boolean;
   }>(),
-  { compact: false }
+  { compact: false, borderless: false, disabled: false }
 );
 
 const emit = defineEmits<{ (e: "update:modelValue", value: string): void }>();
@@ -32,6 +41,7 @@ const root = ref<HTMLElement | null>(null);
 const selected = () => props.options.find((o) => o.value === props.modelValue);
 
 async function toggle() {
+  if (props.disabled) return;
   open.value = !open.value;
   if (!open.value) return;
   // Flip the menu upward when it would overflow the window bottom (e.g. the
@@ -58,10 +68,11 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
 </script>
 
 <template>
-  <div class="dropdown" :class="{ compact }" ref="root">
+  <div class="dropdown" :class="{ compact, borderless }" ref="root">
     <button
       class="trigger"
       :class="{ on: open }"
+      :disabled="disabled"
       :title="title || selected()?.label"
       @click="toggle"
     >
@@ -75,6 +86,8 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
         :key="o.value"
         class="item"
         :class="{ active: o.value === modelValue }"
+        :disabled="o.disabled"
+        :title="o.title"
         @click="choose(o)"
       >
         <span v-if="o.icon" class="ic">{{ o.icon }}</span>
@@ -113,9 +126,24 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
   border-color: var(--accent);
   background: var(--accent-dim);
 }
+.trigger:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
 .compact .trigger {
   padding: 3px 6px;
   font-size: 11.5px;
+}
+/* Borderless: transparent border in every state (hover/open keep the
+   background feedback only). */
+.borderless .trigger {
+  border-color: transparent;
+}
+.borderless .trigger:hover {
+  border-color: transparent;
+}
+.borderless .trigger.on {
+  border-color: transparent;
 }
 .ic {
   flex-shrink: 0;
@@ -171,9 +199,13 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
   white-space: nowrap;
   transition: background 0.1s, color 0.1s;
 }
-.item:hover {
+.item:hover:not(:disabled) {
   background: var(--hover);
   color: var(--text);
+}
+.item:disabled {
+  opacity: 0.4;
+  cursor: default;
 }
 .item.active {
   background: var(--accent-dim);

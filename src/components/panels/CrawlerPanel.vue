@@ -3,36 +3,21 @@
 // 1) Agent mode: natural-language task, AI infers selectors & paginates.
 // 2) Direct mode: list URLs + explicit schema, runs batch_crawl, previews + exports.
 
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, ref } from "vue";
+import { errorMessage } from "../../lib/errors";
 import SceneRunner from "../SceneRunner.vue";
+import InputBox from "../InputBox.vue";
 import * as api from "../../lib/tauri";
 import type { BatchCrawlOutput } from "../../lib/tauri";
+import { useSceneRun } from "../../composables/useSceneRun";
 
 const props = defineProps<{ tabId: string | null }>();
 const mode = ref<"agent" | "direct">("agent");
 
 // --- agent mode ---
-const task = ref("");
-const runTask = ref("");
-// Re-keying the runner remounts it, so re-running the SAME task string still
-// fires SceneRunner's immediate watch (a plain prop change wouldn't).
-const runCount = ref(0);
-function runAgent() {
-  if (!task.value.trim() || !props.tabId) return;
-  runTask.value = task.value.trim();
-  runCount.value++;
-}
-
-// Rerun from the JobsView history (relayed by AiSidebar).
-function onRerunTask(e: Event) {
-  const detail = (e as CustomEvent).detail;
-  if (detail && detail.scene === "crawler" && detail.task) {
-    task.value = detail.task;
-    runAgent();
-  }
-}
-onMounted(() => window.addEventListener("xbr:rerun-task", onRerunTask));
-onBeforeUnmount(() => window.removeEventListener("xbr:rerun-task", onRerunTask));
+const { task, runTask, runCount, run: runAgent } = useSceneRun("crawler", {
+  canRun: () => !!props.tabId,
+});
 
 // --- direct mode ---
 interface FieldDef { name: string; selector: string; attr: string; }
@@ -80,10 +65,21 @@ async function runBatch() {
       concurrency: 3,
       delayMs: 500,
     });
+    if (batchResult.value?.cancelled) {
+      batchErr.value = "已取消：以下仅包含已完成部分的结果";
+    }
   } catch (e) {
-    batchErr.value = String(e);
+    batchErr.value = errorMessage(e);
   } finally {
     batchBusy.value = false;
+  }
+}
+
+async function cancelBatch() {
+  try {
+    await api.cancelBatchCrawl();
+  } catch (e) {
+    batchErr.value = errorMessage(e);
   }
 }
 
@@ -97,7 +93,13 @@ function exportData(fmt: "json" | "csv") {
     mime = "application/json";
   } else {
     const cols = Object.keys(rows[0] || { a: 1 });
-    const esc = (s: string) => `"${(s || "").replace(/"/g, '""')}"`;
+    // CSV formula injection: a scraped cell starting with =, +, -, @, tab or
+    // CR would be executed as a formula/macro by Excel/Sheets when the file
+    // is opened. Prefix a single quote to neutralize it.
+    const esc = (s: string) => {
+      const v = (s || "").replace(/"/g, '""');
+      return /^[=+\-@\t\r]/.test(v) ? `"'${v}"` : `"${v}"`;
+    };
     content = [cols.join(","), ...rows.map((r) => cols.map((c) => esc(r[c] || "")).join(","))].join("\n");
     mime = "text/csv";
   }
@@ -124,23 +126,27 @@ function exportData(fmt: "json" | "csv") {
       <SceneRunner v-if="runTask" :key="runCount" scene="crawler" :task="runTask" :tab-id="props.tabId" />
       <p v-else-if="!props.tabId" class="warn">请先打开要抓取的列表页。</p>
 
-      <!-- Mode/model pickers (sidebar slot) + crawl form, pinned to the bottom -->
+      <!-- Crawl input (unified input box): picker + crawl docked bottom-right -->
       <div class="form-zone">
-        <slot name="picker" />
-        <div class="form">
+        <InputBox>
           <textarea
             v-model="task"
             placeholder="描述要抓取的内容，例如：抓取本页所有新闻标题和链接，翻到下一页继续，最多 3 页"
             rows="2"
           ></textarea>
-          <button class="primary" :disabled="!task.trim() || !props.tabId" @click="runAgent">🕷 抓取</button>
-        </div>
+          <template #left>
+            <slot name="picker" />
+          </template>
+          <template #right>
+            <ModelPicker borderless />
+            <button class="run" :disabled="!task.trim() || !props.tabId" title="抓取" @click="runAgent">🕷</button>
+          </template>
+        </InputBox>
       </div>
     </template>
 
     <!-- Direct mode -->
     <template v-else>
-      <slot name="picker" />
       <div class="direct">
         <label class="blk">URL 列表（每行一个）
           <textarea v-model="urlsText" rows="3" placeholder="https://example.com/page1&#10;https://example.com/page2"></textarea>
@@ -154,9 +160,15 @@ function exportData(fmt: "json" | "csv") {
             <button class="link danger" @click="removeField(i)">✕</button>
           </div>
         </div>
-        <button class="primary" :disabled="batchBusy" @click="runBatch">
-          {{ batchBusy ? "抓取中…" : "🕷 批量抓取" }}
-        </button>
+        <!-- Picker docks bottom-left of the run button — same composer
+             position as every other mode. -->
+        <div class="run-row">
+          <slot name="picker" />
+          <button v-if="batchBusy" class="link danger" @click="cancelBatch">停止</button>
+          <button class="primary" :disabled="batchBusy" @click="runBatch">
+            {{ batchBusy ? "抓取中…" : "🕷 批量抓取" }}
+          </button>
+        </div>
         <p v-if="batchErr" class="warn">{{ batchErr }}</p>
 
         <div v-if="batchResult" class="result">
@@ -192,27 +204,25 @@ function exportData(fmt: "json" | "csv") {
   border: none; background: transparent; color: var(--text-dim); padding: 4px 10px;
   border-radius: var(--radius); cursor: pointer; font-size: 12px;
 }
+.mode-tabs button:hover:not(.on) { background: var(--hover); color: var(--text); }
 .mode-tabs button.on { background: var(--active); color: var(--text); }
-/* Bottom zone: pickers above the crawl form, pinned to the panel bottom */
+/* Bottom zone: the crawl input box, pinned to the panel bottom */
 .form-zone {
   margin-top: auto;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
 }
-.form { display: flex; gap: var(--space-2); }
-.form textarea {
-  flex: 1; resize: none; background: var(--chrome-bg-2); border: 1px solid var(--border);
-  color: var(--text); border-radius: var(--radius-lg); padding: var(--space-2); font-size: 12.5px;
-  font-family: inherit; outline: none;
-}
-.form textarea:focus { border-color: var(--accent); }
 .primary {
   background: var(--accent); border: none; color: #14161a; font-weight: 600;
-  border-radius: var(--radius-lg); padding: 0 16px; cursor: pointer; font-size: 12px; white-space: nowrap;
+  border-radius: var(--radius-lg); padding: 7px 16px; cursor: pointer; font-size: 12px; white-space: nowrap;
 }
 .primary:disabled { opacity: 0.4; }
 .direct { display: flex; flex-direction: column; gap: var(--space-2); }
+/* Picker bottom-left, run button bottom-right (composer position). */
+.run-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.run-row .primary { margin-left: auto; }
 .blk { display: flex; flex-direction: column; gap: var(--space-1); font-size: 11px; color: var(--text-faint); }
 .blk textarea, .blk input {
   background: var(--chrome-bg-2); border: 1px solid var(--border); color: var(--text);
@@ -220,7 +230,7 @@ function exportData(fmt: "json" | "csv") {
 }
 .blk-head { display: flex; justify-content: space-between; align-items: center; }
 .field-row { display: flex; gap: var(--space-1); }
-.field-row input { flex: 1; }
+.field-row input { flex: 1; min-width: 0; }
 .link { background: transparent; border: none; color: var(--accent); cursor: pointer; font-size: 11px; padding: 0; }
 .link.danger { color: var(--danger); }
 .result { display: flex; flex-direction: column; gap: var(--space-1); flex: 1 1 auto; min-height: 0; }

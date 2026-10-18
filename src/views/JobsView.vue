@@ -6,16 +6,17 @@ import { inject, onMounted, ref } from "vue";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { useJobsStore } from "../stores/jobs";
 import type { JobScene } from "../lib/tauri";
+import { RerunJobKey } from "../lib/injection-keys";
 
 const emit = defineEmits<{ (e: "close"): void }>();
 const jobs = useJobsStore();
-const rerunJob = inject<(scene: string, task: string) => void>("rerunJob", () => {});
+const rerunJob = inject(RerunJobKey, () => {});
 
 const filter = ref<JobScene | "">("");
 const openId = ref<string | null>(null);
 
 const sceneLabel = (s: JobScene) =>
-  ({ test: "测试", security: "安全", crawler: "爬虫", analytics: "分析", generic: "任务" } as Record<string, string>)[s] || s;
+  ({ test: "测试", security: "安全", crawler: "爬虫", analytics: "分析", generic: "任务", agent: "自主" } as Record<string, string>)[s] || s;
 
 async function refresh() {
   await jobs.load(filter.value || undefined);
@@ -37,7 +38,7 @@ onMounted(refresh);
   <div class="jobs-overlay" @click.self="emit('close')">
     <div class="jobs-modal">
       <header>
-        <h2>历史结果</h2>
+        <h2>任务结果</h2>
         <div class="filters">
           <button :class="{ on: filter === '' }" @click="(filter = ''), refresh()">全部</button>
           <button v-for="s in (['test','security','crawler','analytics'] as JobScene[])" :key="s"
@@ -47,7 +48,7 @@ onMounted(refresh);
       </header>
 
       <div class="list">
-        <div v-if="!jobs.jobs.length" class="empty">暂无历史结果</div>
+        <div v-if="!jobs.jobs.length" class="empty">暂无任务结果</div>
         <div
           v-for="j in jobs.jobs"
           :key="j.id"
@@ -65,8 +66,8 @@ onMounted(refresh);
           <div v-if="openId === j.id" class="item-body">
             <pre>{{ j.summary }}</pre>
             <!-- Step replay: the agent stored each step's action/thought/result. -->
-            <div v-if="(j.data as any)?.steps?.length" class="steps">
-              <div v-for="s in (j.data as any).steps" :key="s.index" class="step">
+            <div v-if="j.data?.steps?.length" class="steps">
+              <div v-for="s in j.data.steps" :key="s.index" class="step">
                 <div class="step-head">
                   <span class="idx">#{{ s.index }}</span>
                   <span v-if="s.action" class="action">{{ s.action }}<span v-if="s.args" class="args"> {{ JSON.stringify(s.args) }}</span></span>
@@ -98,6 +99,7 @@ header { display: flex; align-items: center; gap: var(--space-2); padding: var(-
 h2 { margin: 0; font-size: 13px; font-weight: 600; }
 .filters { display: flex; gap: 2px; flex: 1; }
 .filters button { border: none; background: transparent; color: var(--text-dim); padding: 4px 8px; border-radius: var(--radius); cursor: pointer; font-size: 11.5px; }
+.filters button:hover:not(.on) { background: var(--hover); color: var(--text); }
 .filters button.on { background: var(--active); color: var(--text); }
 .close { border: none; background: transparent; color: var(--text-dim); font-size: 18px; cursor: pointer; width: 24px; height: 24px; border-radius: var(--radius); }
 .close:hover { background: var(--hover); color: var(--text); }
@@ -108,16 +110,16 @@ h2 { margin: 0; font-size: 13px; font-weight: 600; }
 .item.open { background: var(--hover); }
 .item-head { display: flex; align-items: center; gap: var(--space-2); }
 .tag { font-size: 10px; padding: 1px 6px; border-radius: var(--radius); background: var(--chrome-bg-2); color: var(--text-dim); flex-shrink: 0; }
-.tag.test { color: #8bd88b; }
+.tag.test { color: var(--success); }
 .tag.security { color: var(--warn); }
 .tag.crawler { color: var(--accent); }
 .tag.analytics { color: #c9a0ff; }
 .task { flex: 1; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .time { font-size: 10.5px; color: var(--text-faint); flex-shrink: 0; }
-.del { background: transparent; border: none; color: var(--text-faint); cursor: pointer; font-size: 12px; }
-.rerun { background: transparent; border: none; color: var(--accent); cursor: pointer; font-size: 13px; }
-.rerun:hover { color: var(--text); }
-.del:hover { color: var(--danger); }
+.del { background: transparent; border: none; color: var(--text-faint); cursor: pointer; font-size: 12px; padding: 2px 6px; border-radius: var(--radius); }
+.rerun { background: transparent; border: none; color: var(--accent); cursor: pointer; font-size: 13px; padding: 2px 6px; border-radius: var(--radius); }
+.rerun:hover { background: var(--accent-dim); }
+.del:hover { color: var(--danger); background: rgba(229, 104, 111, 0.14); }
 .item-body { margin-top: var(--space-2); }
 .item-body pre { margin: 0; font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; color: var(--text-dim); font-family: inherit; }
 .shots { display: flex; gap: var(--space-1); margin-top: var(--space-2); flex-wrap: wrap; }
@@ -130,6 +132,6 @@ h2 { margin: 0; font-size: 13px; font-weight: 600; }
 .args { color: var(--text-faint); font-family: ui-monospace, monospace; font-size: 11px; }
 .thought { font-size: 12px; color: var(--text); line-height: 1.5; margin-top: 2px; white-space: pre-wrap; }
 .result { font-size: 11px; color: var(--text-dim); margin-top: 2px; font-family: ui-monospace, monospace; white-space: pre-wrap; word-break: break-word; }
-.result.pass { color: #8bd88b; }
+.result.pass { color: var(--success); }
 .result.fail { color: var(--danger); }
 </style>

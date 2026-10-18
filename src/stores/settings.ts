@@ -1,6 +1,8 @@
 // LLM provider settings store. Mirrors the Rust SettingsState and is edited by
 // the SettingsView. API keys are scrubbed server-side, so an unchanged key
 // shows as "••••••" — we pass that sentinel back unchanged to preserve it.
+// Exception: the local MCP server token is returned in plaintext (it is shown
+// in the UI for copying into client config templates).
 
 import { defineStore } from "pinia";
 import * as api from "../lib/tauri";
@@ -9,7 +11,7 @@ import type {
   McpServerSettings,
   ProviderConfig,
   ProxySettings,
-  SettingsView,
+  Settings,
 } from "../lib/tauri";
 
 interface State {
@@ -21,6 +23,8 @@ interface State {
   mcpServer: McpServerSettings;
   /** Proxy for browser tabs (applies to new tabs). */
   proxy: ProxySettings;
+  /** Agent execution-mode defaults (default mode + whitelist). */
+  agentExec: { mode?: api.ExecutionMode; autoApprove?: string[] };
   loaded: boolean;
 }
 
@@ -31,26 +35,49 @@ const DEFAULT_PROXY: ProxySettings = {
   port: 7890,
 };
 
+const DEFAULT_AGENT_EXEC = { mode: "auto" as api.ExecutionMode, autoApprove: [] as string[] };
+
+/** Sensible default provider entry for a new id — single source shared by the
+ *  store's addProvider and the settings dialog's add-modal (three hand-written
+ *  copies used to drift). */
+export function defaultProvider(id: string): ProviderConfig {
+  return {
+    name: id,
+    format: "openai",
+    baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+    apiKey: "",
+    model: "glm-4-plus",
+    maxRounds: 0,
+    maxOutputTokens: 0,
+    contextLength: 0,
+    requestTimeout: 0,
+    multimodal: false,
+    thinking: "auto",
+  };
+}
+
 export const useSettingsStore = defineStore("settings", {
   state: (): State => ({
     active: null,
     providers: {},
     searchEngineUrl: "",
     mcpServers: {},
-    mcpServer: { enabled: false, host: "127.0.0.1", port: 16699, apiKey: "" },
+    mcpServer: { enabled: false, host: "127.0.0.1", port: 16699, apiKey: "", exposedTools: [] },
     proxy: { ...DEFAULT_PROXY },
+    agentExec: { ...DEFAULT_AGENT_EXEC },
     loaded: false,
   }),
 
   actions: {
     async load() {
-      const s: SettingsView = await api.getSettings();
+      const s: Settings = await api.getSettings();
       this.active = s.active;
       this.providers = s.providers;
       this.searchEngineUrl = s.searchEngineUrl ?? "";
       this.mcpServers = s.mcpServers ?? {};
-      this.mcpServer = s.mcpServer ?? { enabled: false, host: "127.0.0.1", port: 16699, apiKey: "" };
+      this.mcpServer = s.mcpServer ?? { enabled: false, host: "127.0.0.1", port: 16699, apiKey: "", exposedTools: [] };
       this.proxy = s.proxy ?? { ...DEFAULT_PROXY };
+      this.agentExec = s.agentExec ?? { ...DEFAULT_AGENT_EXEC };
       this.loaded = true;
     },
 
@@ -63,23 +90,14 @@ export const useSettingsStore = defineStore("settings", {
         mcpServers: this.mcpServers,
         mcpServer: this.mcpServer,
         proxy: this.proxy,
+        agentExec: this.agentExec,
       });
     },
 
     /** Seed a sensible default provider entry for a new id. */
     addProvider(id: string) {
       if (this.providers[id]) return;
-      this.providers[id] = {
-        name: id,
-        format: "openai",
-        baseUrl: "https://open.bigmodel.cn/api/paas/v4",
-        apiKey: "",
-        model: "glm-4-plus",
-        maxRounds: 0,
-        maxOutputTokens: 0,
-        contextLength: 0,
-        multimodal: false,
-      };
+      this.providers[id] = defaultProvider(id);
       if (!this.active) this.active = id;
     },
 
@@ -94,8 +112,15 @@ export const useSettingsStore = defineStore("settings", {
      *  persist it, so chat/agent calls use the newly chosen model. */
     async setActive(id: string) {
       if (!this.providers[id] || this.active === id) return;
+      const prev = this.active;
       this.active = id;
-      await this.save();
+      try {
+        await this.save();
+      } catch (e) {
+        // Don't leave the UI pointing at a model the backend never persisted.
+        this.active = prev;
+        throw e;
+      }
     },
   },
 });

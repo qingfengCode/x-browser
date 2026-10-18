@@ -46,8 +46,9 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .webview-area {
-  /* Fills the space the flex layout gives it; background is transparent so the
-     underlying webview (positioned above by the backend) shows through. */
+  /* Fills the space the flex layout gives it. White (not transparent): most
+     pages paint light, so a white placeholder avoids a dark flash between the
+     backend positioning the webview and its first paint. */
   flex: 1 1 auto;
   min-width: 0;
   min-height: 0;

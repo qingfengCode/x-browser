@@ -1,0 +1,93 @@
+// Skill library persisted to localStorage. A "skill" is a reusable prompt
+// distilled from a past conversation (the sidebar's ✨ 总结技能 button); the
+// library lists them in the "+" menus. Storage + tolerant parsing live here;
+// the summarize orchestration (model call + live conversation access) stays in
+// AiSidebar.
+
+import { ref } from "vue";
+
+const SKILLS_KEY = "xbr-skills";
+const MAX_SKILLS = 50;
+
+export interface SavedSkill {
+  id: string;
+  name: string;
+  description: string;
+  content: string;
+  source: string;
+  ts: number;
+}
+
+function loadSkills(): SavedSkill[] {
+  try {
+    const raw = localStorage.getItem(SKILLS_KEY);
+    return raw ? (JSON.parse(raw) as SavedSkill[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+/** Tolerantly parse the model's skill summary: prefer a JSON object (possibly
+ *  inside a markdown fence); fall back to the raw text as the skill body. */
+export function parseSkill(
+  raw: string,
+  fallbackName: string,
+): { name: string; description: string; content: string } {
+  const fence = raw.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/);
+  const loose = raw.match(/\{[\s\S]*\}/);
+  const candidate = fence ? fence[1] : loose ? loose[0] : null;
+  if (candidate) {
+    try {
+      const o = JSON.parse(candidate);
+      if (o && typeof o.name === "string" && o.name.trim() && typeof o.content === "string") {
+        return {
+          name: o.name.trim().slice(0, 40),
+          description: String(o.description ?? "").slice(0, 200),
+          content: o.content.trim(),
+        };
+      }
+    } catch {
+      /* fall through to the raw-text fallback */
+    }
+  }
+  return {
+    name: fallbackName.slice(0, 40) || "未命名技能",
+    description: "",
+    content: raw.trim().slice(0, 8000),
+  };
+}
+
+export function useSkills() {
+  const skills = ref<SavedSkill[]>(loadSkills());
+
+  function persist() {
+    try {
+      localStorage.setItem(SKILLS_KEY, JSON.stringify(skills.value.slice(0, MAX_SKILLS)));
+    } catch {
+      /* quota exceeded — keep what we have in memory */
+    }
+  }
+
+  /** Prepend a parsed skill (newest first), tagged with its source session. */
+  function addSkill(
+    parsed: { name: string; description: string; content: string },
+    source: string,
+  ) {
+    skills.value.unshift({
+      id: "skill-" + Date.now(),
+      name: parsed.name,
+      description: parsed.description,
+      content: parsed.content,
+      source,
+      ts: Date.now(),
+    });
+    persist();
+  }
+
+  function removeSkill(id: string) {
+    skills.value = skills.value.filter((s) => s.id !== id);
+    persist();
+  }
+
+  return { skills, addSkill, removeSkill };
+}

@@ -27,6 +27,24 @@ pub fn webview_args(proxy: &ProxySettings) -> Option<String> {
                 // breaking browsing with a malformed proxy switch.
                 return None;
             }
+            // The host is interpolated into a Chromium command-line switch:
+            // it must be a real host (IP / domain). Anything else (paths,
+            // spaces, stray flags) would corrupt the browser argument list or
+            // silently misroute traffic.
+            let host = match url::Host::parse(host) {
+                // `Host::parse` accepts both "::1" and "[::1]" for Ipv6 while
+                // the original string may already carry brackets — wrap the
+                // BARE address, or the switch becomes
+                // --proxy-server=http://[[::1]]:port which Chromium can't parse.
+                Ok(url::Host::Ipv6(_)) => {
+                    format!("[{}]", host.trim_matches(|c| c == '[' || c == ']'))
+                }
+                Ok(_) => host.to_string(),
+                Err(_) => {
+                    log::warn!("invalid manual proxy host {:?} — ignoring proxy config", host);
+                    return None;
+                }
+            };
             // Only http / https / socks5 are meaningful to Chromium; anything
             // else (empty, typo'd) degrades to http.
             let scheme = if proxy.scheme.eq_ignore_ascii_case("socks5") {

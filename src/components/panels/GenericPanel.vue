@@ -4,27 +4,26 @@
 
 import { onMounted, onBeforeUnmount, ref } from "vue";
 import SceneRunner from "../SceneRunner.vue";
+import InputBox from "../InputBox.vue";
 import * as api from "../../lib/tauri";
 import type { TaskTemplate } from "../../lib/tauri";
+import { useSceneRun } from "../../composables/useSceneRun";
 
 const props = defineProps<{ tabId: string | null }>();
-const task = ref("");
-const runTask = ref("");
-// Re-keying the runner remounts it, so re-running the SAME task string still
-// fires SceneRunner's immediate watch (a plain prop change wouldn't).
-const runCount = ref(0);
+const { task, runTask, runCount, run } = useSceneRun("generic", {
+  canRun: () => !!props.tabId,
+});
 const templates = ref<TaskTemplate[]>([]);
 const showSaveDialog = ref(false);
 const templateName = ref("");
 
 async function loadTemplates() {
-  templates.value = await api.listTemplates("generic");
-}
-
-function run() {
-  if (!task.value.trim() || !props.tabId) return;
-  runTask.value = task.value.trim();
-  runCount.value++;
+  try {
+    templates.value = await api.listTemplates("generic");
+  } catch (e) {
+    // An unhandled rejection left the template list silently empty.
+    console.error("[generic] listTemplates failed:", e);
+  }
 }
 
 async function saveAsTemplate() {
@@ -35,14 +34,18 @@ async function saveAsTemplate() {
 
 async function confirmSave() {
   const name = templateName.value.trim() || "未命名";
-  await api.saveTemplate({
-    id: "tpl-" + Date.now(),
-    name,
-    task: task.value.trim(),
-    scene: "generic",
-  });
-  showSaveDialog.value = false;
-  await loadTemplates();
+  try {
+    await api.saveTemplate({
+      id: "tpl-" + Date.now(),
+      name,
+      task: task.value.trim(),
+      scene: "generic",
+    });
+    showSaveDialog.value = false;
+    await loadTemplates();
+  } catch (e) {
+    console.error("[generic] saveTemplate failed:", e);
+  }
 }
 
 function loadTemplate(t: TaskTemplate) {
@@ -50,22 +53,22 @@ function loadTemplate(t: TaskTemplate) {
 }
 
 async function removeTemplate(id: string) {
-  await api.deleteTemplate(id);
-  await loadTemplates();
-}
-
-function onRerunTask(e: Event) {
-  const detail = (e as CustomEvent).detail;
-  if (detail && detail.scene === "generic" && detail.task) {
-    task.value = detail.task;
-    run();
+  try {
+    await api.deleteTemplate(id);
+    await loadTemplates();
+  } catch (e) {
+    console.error("[generic] deleteTemplate failed:", e);
   }
 }
+
 onMounted(() => {
   loadTemplates();
-  window.addEventListener("xbr:rerun-task", onRerunTask);
+  // Header 💾 (AiSidebar) opens this panel's save-as-template dialog.
+  window.addEventListener("xbr:save-template", saveAsTemplate);
 });
-onBeforeUnmount(() => window.removeEventListener("xbr:rerun-task", onRerunTask));
+onBeforeUnmount(() => {
+  window.removeEventListener("xbr:save-template", saveAsTemplate);
+});
 </script>
 
 <template>
@@ -89,41 +92,32 @@ onBeforeUnmount(() => window.removeEventListener("xbr:rerun-task", onRerunTask))
     <SceneRunner v-if="runTask" :key="runCount" scene="generic" :task="runTask" :tab-id="props.tabId" />
     <p v-else-if="!props.tabId" class="warn">请先打开一个标签页。</p>
 
-    <!-- Mode/model pickers (sidebar slot) + task form, pinned to the bottom -->
+    <!-- Task input (unified input box): picker + run docked bottom-right -->
     <div class="form-zone">
-      <slot name="picker" />
-      <div class="form">
+      <InputBox>
         <textarea
           v-model="task"
           placeholder="描述要自动完成的任务，例如：打开 GitHub 搜索 tauri，打开第一个结果的仓库页面，告诉我它的 star 数"
           rows="3"
         ></textarea>
-        <div class="btn-row">
-          <button class="primary" :disabled="!task.trim() || !props.tabId" @click="run">▶ 运行</button>
-          <button class="ghost" :disabled="!task.trim()" @click="saveAsTemplate">💾 存为模板</button>
-        </div>
-      </div>
+        <template #left>
+          <slot name="picker" />
+        </template>
+        <template #right>
+          <ModelPicker borderless />
+          <button class="run" :disabled="!task.trim() || !props.tabId" title="运行" @click="run">▶</button>
+        </template>
+      </InputBox>
     </div>
   </div>
 </template>
 
 <style scoped>
 .panel { display: flex; flex-direction: column; gap: var(--space-2); flex: 1 1 auto; min-height: 0; overflow: hidden; }
-/* Bottom zone: pickers above the task form, pinned to the panel bottom */
+/* Bottom zone: the task input box, pinned to the panel bottom */
 .form-zone {
   margin-top: auto;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
 }
-.form { display: flex; flex-direction: column; gap: var(--space-2); }
-.form textarea {
-  resize: none; background: var(--chrome-bg-2); border: 1px solid var(--border);
-  color: var(--text); border-radius: var(--radius-lg); padding: var(--space-2); font-size: 12.5px;
-  font-family: inherit; outline: none;
-}
-.form textarea:focus { border-color: var(--accent); }
-.btn-row { display: flex; gap: var(--space-2); }
 .primary {
   background: var(--accent); border: none; color: #14161a; font-weight: 600;
   border-radius: var(--radius-lg); padding: 7px 16px; cursor: pointer; font-size: 12px; white-space: nowrap;

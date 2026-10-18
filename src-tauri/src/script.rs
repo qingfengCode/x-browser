@@ -62,7 +62,9 @@ pub async fn script_action(
         "getState" => {
             let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
             let expr = "window.__xbr && window.__xbr.getState ? JSON.stringify(window.__xbr.getState()) : JSON.stringify({error:'bridge not ready'})";
-            Ok(crate::webview_manager::eval_webview(&wv, expr).await?)
+            Ok(crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(&wv, expr).await?,
+            ))
         }
         "click" => {
             // as_number_or_string renders string ids as quoted JS literals —
@@ -70,8 +72,9 @@ pub async fn script_action(
             let eid = crate::webview_manager::as_number_or_string(
                 get(&params, "elementId").ok_or("缺少参数 elementId")?,
             );
-            let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
-            Ok(crate::webview_manager::click_with_probe(&wv, &eid).await?)
+            let id = resolve_tab(&state, &tab_id)?;
+            let wv = state.tab_webview(&id)?;
+            Ok(crate::webview_manager::click_with_probe(&state, &wv, &id, &eid).await?)
         }
         "fill" => {
             let eid = crate::webview_manager::as_number_or_string(
@@ -80,25 +83,31 @@ pub async fn script_action(
             let value = get_str(&params, "value").ok_or("缺少参数 value")?;
             let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
             let expr = format!(
-                "JSON.stringify(window.__xbr.fill({}, {}))",
+                "JSON.stringify(window.__xbr && window.__xbr.fill ? window.__xbr.fill({}, {}) : {{error:'bridge not ready'}})",
                 eid,
                 serde_json::to_string(&value).map_err(|e| e.to_string())?
             );
-            Ok(crate::webview_manager::eval_webview(&wv, &expr).await?)
+            Ok(crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(&wv, &expr).await?,
+            ))
         }
         "scroll" => {
             let direction = get_str(&params, "direction").unwrap_or_else(|| "down".into());
             let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
             let expr = format!(
-                "JSON.stringify(window.__xbr.scroll({}))",
+                "JSON.stringify(window.__xbr && window.__xbr.scroll ? window.__xbr.scroll({}) : {{error:'bridge not ready'}})",
                 serde_json::to_string(&direction).map_err(|e| e.to_string())?
             );
-            Ok(crate::webview_manager::eval_webview(&wv, &expr).await?)
+            Ok(crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(&wv, &expr).await?,
+            ))
         }
         "extract" => {
             let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
             let expr = "JSON.stringify(window.__xbr && window.__xbr.extract ? window.__xbr.extract() : {error:'bridge not ready'})";
-            Ok(crate::webview_manager::eval_webview(&wv, expr).await?)
+            Ok(crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(&wv, expr).await?,
+            ))
         }
         "extractAll" => {
             let id = resolve_tab(&state, &tab_id)?;
@@ -114,8 +123,13 @@ pub async fn script_action(
                 Some(s) => json!({ "selector": s }).to_string(),
                 None => "{}".into(),
             };
-            let expr = format!("JSON.stringify(window.__xbr.extractTable({}))", o);
-            Ok(crate::webview_manager::eval_webview(&wv, &expr).await?)
+            let expr = format!(
+                "JSON.stringify(window.__xbr && window.__xbr.extractTable ? window.__xbr.extractTable({}) : {{error:'bridge not ready'}})",
+                o
+            );
+            Ok(crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(&wv, &expr).await?,
+            ))
         }
         "extractLinks" => {
             let id = resolve_tab(&state, &tab_id)?;
@@ -133,17 +147,55 @@ pub async fn script_action(
             )
             .await?)
         }
+        "waitForText" => {
+            let text = get_str(&params, "text").ok_or("缺少参数 text")?;
+            let id = resolve_tab(&state, &tab_id)?;
+            Ok(crate::webview_manager::wait_for_text(
+                state,
+                id,
+                text,
+                get_u64(&params, "timeout"),
+            )
+            .await?)
+        }
+        "waitForNetworkIdle" => {
+            let id = resolve_tab(&state, &tab_id)?;
+            Ok(crate::webview_manager::wait_for_network_idle(
+                state,
+                id,
+                get_u64(&params, "timeout"),
+                get_u64(&params, "quietMs"),
+            )
+            .await?)
+        }
+        "locateElement" => {
+            let query = get_str(&params, "query").ok_or("缺少参数 query")?;
+            let id = resolve_tab(&state, &tab_id)?;
+            Ok(crate::webview_manager::locate_element(
+                state,
+                id,
+                query,
+                get_str(&params, "by"),
+                get_u64(&params, "limit"),
+            )
+            .await?)
+        }
         "waitForLoad" => {
             let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
             let to = get_u64(&params, "timeout").unwrap_or(15000);
-            let setup = format!(
-                "window.__xbr.waitForLoad({}).then(function(r){{window.__xbr._waitSlot = JSON.stringify(r);}})",
-                to
-            );
-            Ok(crate::webview_manager::eval_promise_poll(&wv, &setup, to).await?)
+            // Promise polled by eval_promise_poll (ExecuteScript doesn't
+            // await promises; the helper stashes in its own per-call slot).
+            let promise = format!("window.__xbr.waitForLoad({})", to);
+            Ok(crate::webview_manager::eval_promise_poll(&wv, &promise, to).await?)
         }
         "screenshot" => {
             let id = resolve_tab(&state, &tab_id)?;
+            // Only the ACTIVE tab captures reliably — a background tab's
+            // webview is parked off-screen and the capture would silently be
+            // the active tab's pixels under this tab's label.
+            if state.active_id().as_deref() != Some(id.as_str()) {
+                return Err("只能截取当前活动标签页的画面（后台标签页无法可靠捕获）".into());
+            }
             let wv = state.tab_webview(&id)?;
             let annos = crate::agent::screenshot::annotations_from_state(
                 &crate::webview_manager::eval_webview(
@@ -203,7 +255,11 @@ pub async fn script_action(
                 "JSON.stringify((function(){{try{{return eval({})}}catch(e){{return {{error:e.message}}}}}})())",
                 serde_json::to_string(&expression).map_err(|e| e.to_string())?
             );
-            Ok(crate::webview_manager::eval_webview(&wv, &js).await?)
+            let v = crate::webview_manager::eval_webview(&wv, &js).await?;
+            // Unwrap the JSON.stringify'd string like every sibling action —
+            // scripts used to receive doubly-encoded `"{\"a\":1}"` for object
+            // results and had to parse twice.
+            Ok(crate::webview_manager::unwrap_json_string(v))
         }
         "setZoom" => {
             let factor = get_f64(&params, "factor").ok_or("缺少参数 factor")?;
@@ -221,15 +277,29 @@ pub async fn script_action(
         "typeText" => {
             let text = get_str(&params, "text").ok_or("缺少参数 text")?;
             let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
-            crate::agent::input::ensure_foreground(&wv);
-            crate::agent::input::type_text(&text)?;
-            Ok(json!({ "ok": true, "chars": text.chars().count() }))
+            crate::agent::input::ensure_foreground(&wv)?;
+            // Real keystrokes must be bounded: script stop flags are only
+            // checked BETWEEN actions, so an unbounded typeText kept injecting
+            // keys for minutes after a stop request.
+            let chars = text.chars().count();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                crate::agent::input::type_text_async(text.clone()),
+            )
+            .await
+            .map_err(|_| "typeText 超时（30s），已放弃等待（部分按键可能已注入）".to_string())??;
+            Ok(json!({ "ok": true, "chars": chars }))
         }
         "pressKey" => {
             let key = get_str(&params, "key").ok_or("缺少参数 key")?;
             let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
-            crate::agent::input::ensure_foreground(&wv);
-            crate::agent::input::press_key(&key)?;
+            crate::agent::input::ensure_foreground(&wv)?;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                crate::agent::input::press_key_async(key.clone()),
+            )
+            .await
+            .map_err(|_| "pressKey 超时".to_string())??;
             Ok(json!({ "ok": true, "key": key }))
         }
         "setAutomation" => {
@@ -284,8 +354,9 @@ pub async fn script_action(
                 task,
                 scene,
                 job_id: Some(format!("script-{}", uuid::Uuid::new_v4())),
+                exec_mode: None,
             };
-            let summary = if scene == crate::agent::scenes::Scene::Agent {
+            let run_result = if scene == crate::agent::scenes::Scene::Agent {
                 crate::agent::autonomous::run_autonomous_agent_inner(
                     &app,
                     &state,
@@ -303,7 +374,13 @@ pub async fn script_action(
                 .await
             }
             .map_err(|e| e.to_string())?;
-            Ok(json!({ "summary": summary }))
+            // Factual outcome (completed/cancelled/error) + full result content
+            // — scripts judge success themselves from the summary.
+            Ok(json!({
+                "summary": run_result.summary,
+                "outcome": run_result.outcome,
+                "steps": run_result.steps,
+            }))
         }
         other => Err(format!("未知的脚本动作: {}", other)),
     }

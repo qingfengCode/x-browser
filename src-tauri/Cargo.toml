@@ -1,6 +1,6 @@
 [package]
 name = "x-browser"
-version = "0.1.0"
+version = "0.1.12"
 description = "AI Browser built with Tauri"
 authors = ["you"]
 edition = "2021"
@@ -19,6 +19,9 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["unstable", "protocol-asset", "devtools"] }
+# Direct dep only to name ResizeDirection for sidebar::start_divider_drag
+# (already in the tree via tauri; no extra compilation).
+tauri-runtime = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-store = "2"
 # Update mechanism (About dialog → check → download → install) + relaunch
@@ -32,18 +35,27 @@ tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", features = ["json", "stream"] }
 futures-util = "0.3"
 # Error handling
-anyhow = "1"
+parking_lot = "0.12"
 thiserror = "2"
+# SQLite (bundled — no system dependency) for the append-heavy, queryable
+# collections (browsing history + scene jobs); small config-like collections
+# stay in the JSON store.
+rusqlite = { version = "0.37", features = ["bundled"] }
 # Logging
 log = "0.4"
 # Unique id generation for tabs
 uuid = { version = "1", features = ["v4", "serde"] }
+# Retry backoff jitter for LLM calls (already in the tree via transitive deps)
+rand = "0.10"
 # URL parsing
 url = "2"
 # PNG encoding for screenshots (smaller + standard vs raw BMP).
 png = "0.17"
 # Base64 encoding for multimodal image content (data URIs to LLMs).
 base64 = "0.22"
+# OS credential vault (Windows Credential Manager / macOS Keychain /
+# secret-service) for fill_secret — secrets never enter model context.
+keyring = { version = "3", features = ["windows-native", "apple-native", "linux-native"] }
 # MCP (Model Context Protocol) — serves browser control to external AI clients
 # AND can act as a client to external MCP servers (web search, etc.) whose tools
 # the agent merges into its own tool set (agent/mcp_client.rs).
@@ -67,6 +79,7 @@ reqwest-mcp = { package = "reqwest", version = "0.13", default-features = false,
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 axum = "0.8"
 schemars = "1.0"
+specta = "2.0.0-rc.25"
 
 # Platform-specific: screenshot capture (Windows GDI) + human-like native input
 # (SendInput mouse/keyboard, clipboard fallback for CJK typing).
@@ -84,4 +97,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemServices",
     "Win32_Storage_Xps",
 ] }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+specta-typescript = "0.0.12"
 

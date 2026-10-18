@@ -8,8 +8,30 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 const md = new MarkdownIt({ html: false, linkify: true, breaks: true });
 md.linkify.set({ fuzzyLink: false, fuzzyEmail: false });
 
-const props = defineProps<{ text: string }>();
-const html = computed(() => md.render(props.text || ""));
+// Model output is untrusted: a remote `![](http://…)` image would load
+// automatically, turning the answer into a tracking beacon (IP/time/referrer
+// leak — a prompt-injected page can make the model echo one). Render a text
+// placeholder instead; inline data: images still pass through.
+const defaultImage = md.renderer.rules.image;
+md.renderer.rules.image = (tokens, idx, options, env, self) => {
+  const src = String(tokens[idx].attrGet("src") || "");
+  if (!/^data:image\//i.test(src)) {
+    const alt = String(tokens[idx].content || "image");
+    return `<span class="md-img-blocked">[图片已阻止加载：${md.utils.escapeHtml(alt)}]</span>`;
+  }
+  return defaultImage
+    ? defaultImage(tokens, idx, options, env, self)
+    : self.renderToken(tokens, idx, options);
+};
+
+// `streaming` renders plain text (whitespace preserved) and skips markdown
+// parsing entirely. The full markdown is rendered once when the stream ends —
+// re-parsing + rebuilding v-html on every flush is what made long replies
+// stutter even after deltas were coalesced.
+const props = withDefaults(defineProps<{ text: string; streaming?: boolean }>(), {
+  streaming: false,
+});
+const html = computed(() => (props.streaming ? "" : md.render(props.text || "")));
 
 // Chat views must not navigate themselves — open links externally.
 function onClick(e: MouseEvent) {
@@ -21,7 +43,10 @@ function onClick(e: MouseEvent) {
 </script>
 
 <template>
-  <div class="md" v-html="html" @click="onClick"></div>
+  <div class="md" @click="onClick">
+    <span v-if="streaming" class="md-streaming">{{ text }}</span>
+    <div v-else v-html="html"></div>
+  </div>
 </template>
 
 <style scoped>
@@ -77,10 +102,28 @@ function onClick(e: MouseEvent) {
 }
 .md :deep(a) { color: var(--accent); text-decoration: none; }
 .md :deep(a:hover) { text-decoration: underline; }
-.md :deep(table) { border-collapse: collapse; margin: 0 0 6px; font-size: 12px; }
+/* Block + overflow so a wide table scrolls inside the bubble instead of
+   stretching it past the message list's width. */
+.md :deep(table) {
+  display: block;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 0 0 6px;
+  font-size: 12px;
+  max-width: 100%;
+}
 .md :deep(th),
 .md :deep(td) { border: 1px solid var(--border-light); padding: 3px 8px; }
 .md :deep(th) { background: rgba(255, 255, 255, 0.05); font-weight: 600; }
 .md :deep(hr) { border: none; border-top: 1px solid var(--border-light); margin: 8px 0; }
 .md :deep(img) { max-width: 100%; border-radius: var(--radius); }
+.md .md-streaming { white-space: pre-wrap; }
+.md :deep(.md-img-blocked) {
+  display: inline-block;
+  padding: 1px 6px;
+  border: 1px dashed var(--border-light);
+  border-radius: 3px;
+  color: var(--text-dim);
+  font-size: 11px;
+}
 </style>

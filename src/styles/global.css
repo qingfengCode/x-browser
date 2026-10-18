@@ -7,36 +7,48 @@
   box-sizing: border-box;
 }
 
-/* Compact-minimal theme. Smaller chrome, tighter spacing, restrained radii,
-   and a calm cool-grey dark palette. Tokens are shared by every component. */
+/* Refined dark theme: deep graphite chrome with a cool blue undertone, soft
+   elevation through layering + shadows, and an indigo-violet AI accent.
+   Tokens are shared by every component. */
 :root {
-  /* Chrome (surfaces) */
-  --chrome-bg: #1b1d1f;
-  --chrome-bg-2: #232628;
+  /* Chrome (surfaces, darkest -> highest elevation) */
+  --chrome-bg: #15171c;
+  --chrome-bg-2: #1e2127;
+  --chrome-bg-3: #262a31;
   --content-bg: #ffffff;
-  --overlay: rgba(0, 0, 0, 0.55);
+  --overlay: rgba(6, 8, 12, 0.6);
 
   /* Lines & states */
-  --border: #33373b;
-  --border-light: #3a3f44;
+  --border: #2a2e35;
+  --border-light: #363b44;
   --hover: rgba(255, 255, 255, 0.06);
   --hover-strong: rgba(255, 255, 255, 0.1);
   --active: rgba(255, 255, 255, 0.09);
 
   /* Text */
-  --text: #dcdfe3;
-  --text-dim: #8b9197;
-  --text-faint: #6b7178;
+  --text: #e6e9ee;
+  --text-dim: #9aa2ad;
+  --text-faint: #6d7480;
 
-  /* Accent */
-  --accent: #7c9cff;
-  --accent-dim: rgba(124, 156, 255, 0.22);
-  --danger: #e57373;
-  --warn: #e0b341;
+  /* Accent (AI indigo -> violet) */
+  --accent: #6a8dff;
+  --accent-strong: #4d7bff;
+  --accent-dim: rgba(106, 141, 255, 0.18);
+  --accent-grad: linear-gradient(135deg, #5b8cff 0%, #8f6dff 100%);
+  --danger: #e5686f;
+  --warn: #e6b455;
+  --success: #34d399;
 
-  /* Geometry scale (small, uniform) */
-  --radius: 4px;
-  --radius-lg: 6px;
+  /* Elevation */
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --shadow-2: 0 4px 16px rgba(0, 0, 0, 0.35);
+  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
+
+  /* Geometry scale */
+  --radius: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 12px;
+  --radius-full: 999px;
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
@@ -45,6 +57,12 @@
     Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
   font-size: 13px;
   color: var(--text);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  /* Dark-native controls: without this, <select> popups render with the OS
+     light theme (white) while option text inherits the app's light --text —
+     white-on-white. */
+  color-scheme: dark;
 }
 
 html,
@@ -58,18 +76,309 @@ body,
   background: var(--chrome-bg);
 }
 
-/* Shared scrollbars (thin, minimal). */
+/* Shared scrollbars (thin, unobtrusive). */
 ::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+  width: 9px;
+  height: 9px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.12);
-  border-radius: 6px;
-  border: 3px solid transparent;
+  background: rgba(255, 255, 255, 0.1);
+  border-radius: 999px;
+  border: 2.5px solid transparent;
   background-clip: padding-box;
 }
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.2);
   background-clip: padding-box;
+}
+
+/* Selection + keyboard focus ring, app-wide. */
+::selection {
+  background: rgba(106, 141, 255, 0.32);
+}
+
+/* Native <select> popup fallback: color-scheme: dark above already renders
+   them dark in WebView2/Chromium, but engines that ignore it still paint the
+   popup white — force the option colors so the text stays readable there
+   too (agent 操作方法, script file picker, settings selects, …). */
+option {
+  background-color: var(--chrome-bg-2);
+  color: var(--text);
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* --- Shared chat composer + message styles ----------------------------------
+   One definition of the input shell used by the ask-mode composer
+   (AiSidebar), the agent task composer (AgentPanel) and the scene panels'
+   InputBox — three drifting copies used to disagree on focus rings and
+   heights. Components keep only their layout deltas in scoped styles
+   (e.g. AgentPanel's taller textarea cap). */
+.input-box {
+  position: relative;
+  background: var(--chrome-bg-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  transition: border-color 0.12s, box-shadow 0.12s;
+}
+.input-box:hover {
+  border-color: var(--border-light);
+}
+.input-box:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-dim);
+}
+.input-box textarea {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  resize: none;
+  background: transparent;
+  border: none;
+  color: var(--text);
+  padding: 7px 9px 2px;
+  font-size: 12.5px;
+  font-family: inherit;
+  line-height: 1.5;
+  outline: none;
+  /* Auto-grow with content; 64px ≈ 3 rows default, drag the grip for more.
+     (Engines without field-sizing fall back to the rows attribute.) */
+  field-sizing: content;
+  min-height: 64px;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.input-box textarea::placeholder {
+  color: var(--text-faint);
+}
+.input-box textarea:disabled {
+  opacity: 0.5;
+}
+/* Top-edge grip: drag up/down to fix the textarea height. */
+.resize-grip {
+  position: absolute;
+  top: -5px;
+  left: 0;
+  right: 0;
+  height: 10px;
+  cursor: ns-resize;
+  z-index: 5;
+}
+.resize-grip::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 26px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--border-light);
+  transform: translate(-50%, -50%);
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.resize-grip:hover::after {
+  opacity: 1;
+}
+/* Tools dock the box's bottom corners; send first left of the right edge. */
+.input-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4px 4px;
+}
+.left-tools,
+.right-tools {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+/* Round send/run button docked in the box's bottom-right corner. */
+.send {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  background: var(--accent-grad);
+  color: #fff;
+  border-radius: 50%;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: filter 0.12s, transform 0.12s, box-shadow 0.12s, background 0.12s;
+}
+.send:hover:not(:disabled) {
+  filter: brightness(1.12);
+  box-shadow: 0 2px 10px rgba(106, 141, 255, 0.4);
+}
+.send:active:not(:disabled) {
+  transform: scale(0.92);
+}
+/* Inactive: neutral chip, faint icon — reads as off, not as a faded accent */
+.send:disabled {
+  background: var(--chrome-bg-3);
+  color: var(--text-faint);
+  cursor: default;
+}
+/* Stop button — replaces the send button while a reply is streaming. */
+.send.stop {
+  background: var(--danger);
+  color: #fff;
+}
+.send.stop:hover:not(:disabled) {
+  box-shadow: 0 2px 10px rgba(229, 104, 111, 0.4);
+}
+/* Streaming placeholder: bouncing typing dots. */
+.dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 0;
+}
+.dots i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  animation: typing-bounce 1.2s infinite ease-in-out;
+}
+.dots i:nth-child(2) { animation-delay: 0.15s; }
+.dots i:nth-child(3) { animation-delay: 0.3s; }
+@keyframes typing-bounce {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.4; }
+  30% { transform: translateY(-3px); opacity: 1; }
+}
+/* Chat message rows: user bubbles right on the accent gradient. */
+.msg {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+}
+.msg.user {
+  justify-content: flex-end;
+}
+.bubble {
+  max-width: 86%;
+  padding: 7px 10px;
+  border-radius: var(--radius-lg);
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.msg.user .bubble {
+  background: var(--accent-grad);
+  color: #14161a;
+  border-bottom-right-radius: 2px;
+  box-shadow: 0 2px 10px rgba(106, 141, 255, 0.25);
+}
+
+/* --- Shared agent confirmation / question dialogs ----------------------------
+   The dangerous-action confirm card and the ask_user_question card are
+   rendered by both the agent loop panel (AgentPanel) and the scene runner
+   (SceneRunner) — one definition here instead of two drifting copies. */
+.confirm {
+  background: rgba(230, 180, 85, 0.08);
+  border: 1px solid rgba(230, 180, 85, 0.4);
+  border-radius: var(--radius-lg);
+  padding: var(--space-2);
+  font-size: 12px;
+}
+.confirm-title {
+  font-weight: 600;
+  margin-bottom: var(--space-1);
+}
+.confirm-reason {
+  margin-top: var(--space-1);
+  color: var(--warn);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.confirm-actions {
+  display: flex;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.confirm-actions button {
+  flex: 1;
+  border-radius: var(--radius);
+  padding: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  border: none;
+}
+.confirm-actions .danger {
+  background: var(--danger);
+  color: #14161a;
+  font-weight: 600;
+}
+.confirm-actions .ghost {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+.confirm-actions .primary {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+/* ask_user_question variant */
+.confirm.ask {
+  border-color: rgba(106, 141, 255, 0.4);
+  background: rgba(106, 141, 255, 0.07);
+}
+.ask-item { margin-top: var(--space-2); }
+.ask-question {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-weight: 500;
+}
+.ask-header {
+  flex: 0 0 auto;
+  background: var(--accent-dim);
+  color: var(--accent);
+  border-radius: var(--radius);
+  padding: 0 5px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.ask-options {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 4px;
+}
+.ask-option {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  cursor: pointer;
+}
+.ask-option input {
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.ask-option-label { font-weight: 500; }
+.ask-option-desc { color: var(--text-dim); }
+.ask-custom {
+  margin-top: 4px;
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--chrome-bg-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text);
+  padding: 5px 7px;
+  font-size: 12px;
 }

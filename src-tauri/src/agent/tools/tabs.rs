@@ -1,0 +1,247 @@
+//! Navigation and tab-management tools. These are the ONLY tools allowed to
+//! rebind the run's working tab (`current_tab` / `agent_tabs`) — the dispatch
+//! hands them the mutable references.
+
+use tauri::{Emitter, Manager};
+
+use super::util::{arg, confirm_reason, confirm_wait, is_dangerous_url, ConfirmOutcome};
+use super::ToolCtx;
+use crate::llm::ToolCall;
+
+/// Wait for a history navigation (back/forward) to actually settle.
+/// history.go() is fire-and-forget in the page, and the old fixed 500ms
+/// sleep either cut short slow SPA transitions or wasted time on instant
+/// ones. Bounded at 5s via the bridge's load-waiter; a timeout degrades to
+/// the old "give it a beat" behavior instead of failing the tool.
+async fn wait_history_nav(state: &crate::webview_manager::WebviewManager, tab_id: &str) {
+    if let Ok(wv) = state.tab_webview(tab_id) {
+        let _ = crate::webview_manager::eval_promise_poll(
+            &wv,
+            "window.__xbr.waitForLoad(5000)",
+            5000,
+        )
+        .await;
+    }
+    // Small grace for late JS after load (same as navigate's).
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+}
+
+pub(super) async fn run(
+    ctx: &ToolCtx<'_>,
+    current_tab: &mut String,
+    tc: &ToolCall,
+    args: &serde_json::Value,
+    agent_tabs: &mut std::collections::HashSet<String>,
+) -> Result<String, String> {
+    let ToolCtx { app, state, controller, task_id, step, tc_index, cfg, .. } = ctx;
+    // Collapse the double references from the ctx destructure: app.clone()
+    // must yield an owned AppHandle, and step/tc_index feed typed fn params.
+    let app = *app;
+    let (step, tc_index) = (*step, *tc_index);
+    let tab_id: &str = current_tab;
+    let arg = |k: &str| arg(args, k);
+
+    match tc.function.name.as_str() {
+        "navigate" => {
+            let input = arg("input");
+            let target = crate::webview_manager::resolve_input(&input, &crate::storage::search_template(app));
+            // Safety: navigating to payment/transfer/destructive endpoints asks
+            // for confirmation, just like a dangerous click.
+            if is_dangerous_url(&target) || cfg.gate_required("navigate") {
+                // Include tc_index like the click branch: parallel tool calls
+                // in one turn must never collide on the same dialog id.
+                let req_id = format!("{}-{}-{}-nav-{}", task_id, tab_id, step, tc_index);
+                let rx = controller.register(&req_id);
+                let (reason, dangerous) = confirm_reason(&target, "", cfg.gate_required("navigate"));
+                let _ = app.emit(
+                    "xbr://agent-confirm",
+                    serde_json::json!({
+                        "requestId": req_id,
+                        "taskId": task_id,
+                        "elementId": "",
+                        "label": target,
+                        "action": "navigate",
+                        "reason": reason,
+                        "dangerous": dangerous,
+                    }),
+                );
+                match confirm_wait(controller, task_id, &req_id, rx, 120).await {
+                    ConfirmOutcome::Allowed => { /* user allowed — proceed */ }
+                    ConfirmOutcome::Declined => {
+                        return Ok("User declined this navigation. Choose a different one.".into());
+                    }
+                    ConfirmOutcome::Cancelled => return Ok("用户已停止任务。".into()),
+                    ConfirmOutcome::TimedOut => {
+                        return Ok("Confirmation timed out; navigation skipped.".into());
+                    }
+                }
+            }
+            // Delegate to the real navigate *command* so all tab bookkeeping runs:
+            // clearing is_newtab, setting title/url, and — critically — re-placing
+            // the webview back into the content rect. A raw wv.navigate() here left
+            // a newtab flagged is_newtab and parked off-screen, so the user never
+            // saw the page change even though the webview had loaded the target.
+            let wvm = app.state::<crate::webview_manager::WebviewManager>();
+            crate::webview_manager::navigate(app.clone(), wvm, tab_id.to_string(), input)
+                .await
+                .map_err(|e| e.to_string())?;
+            // Wait for the navigation to settle (load event + a short grace
+            // period for late JS) instead of a fixed sleep. Async result is
+            // polled (ExecuteScript doesn't await promises).
+            let wv = state.tab_webview(tab_id)?;
+            let r = crate::webview_manager::eval_promise_poll(
+                &wv,
+                "window.__xbr.waitForLoad(10000)",
+                10000,
+            )
+            .await?;
+            // A navigation that never reached `load` used to still report
+            // "navigating to X" as if the page were ready — surface it.
+            // eval_promise_poll also returns an `error` envelope on poll
+            // timeout; only checking `ready` treated that as success.
+            if let Some(err) = r.get("error").and_then(|v| v.as_str()) {
+                return Err(format!("页面加载未完成：{}", err));
+            }
+            if r.get("ready").and_then(|v| v.as_bool()) == Some(false) {
+                return Err("页面加载超时（10s 未触发 load）".to_string());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            Ok(format!("navigating to {}", target))
+        }
+        "go_back" => {
+            let wvm = app.state::<crate::webview_manager::WebviewManager>();
+            crate::webview_manager::go_back(app.clone(), wvm, tab_id.to_string()).await?;
+            wait_history_nav(state, tab_id).await;
+            Ok("navigated back in history".into())
+        }
+        "go_forward" => {
+            let wvm = app.state::<crate::webview_manager::WebviewManager>();
+            crate::webview_manager::go_forward(app.clone(), wvm, tab_id.to_string()).await?;
+            wait_history_nav(state, tab_id).await;
+            Ok("navigated forward in history".into())
+        }
+        "set_zoom" => {
+            let f = args.get("factor").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            let wvm = app.state::<crate::webview_manager::WebviewManager>();
+            crate::webview_manager::set_zoom(wvm, tab_id.to_string(), f)?;
+            Ok(format!("zoom set to {}", f.clamp(0.25, 3.0)))
+        }
+        "resize_viewport" => {
+            let w = args.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let h = args.get("height").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let wvm = app.state::<crate::webview_manager::WebviewManager>();
+            crate::webview_manager::set_viewport(wvm, tab_id.to_string(), w, h)?;
+            if w > 0.0 && h > 0.0 {
+                Ok(format!("viewport emulated at {}×{}", w, h))
+            } else {
+                Ok("viewport reset to full window size".into())
+            }
+        }
+        "switch_tab" => {
+            let tid = arg("tab_id");
+            let wvm = app.state::<crate::webview_manager::WebviewManager>();
+            // Resolve the reference (id / index "0" = first / title prefix) so
+            // a model guessing "0" still lands on a real tab; on failure tell
+            // it the available tabs instead of leaving an invalid active id.
+            match crate::webview_manager::resolve_tab_ref(&wvm, &tid) {
+                Ok(real) => {
+                    // Switching tabs redirects the run onto a page the user
+                    // may be actively using — honor the confirmation contract.
+                    if cfg.gate_required("switch_tab") {
+                        if let Err(msg) = super::util::maybe_confirm(app, controller, task_id, tab_id, step, tc_index, "switch_tab", &format!("切换到标签页 {}", real), "场景/执行模式要求所有操作需确认").await {
+                            return Ok(msg);
+                        }
+                    }
+                    crate::webview_manager::activate_tab_inner(&wvm, &real);
+                    wvm.set_active_id(real.clone());
+                    let _ = app.emit("xbr://active-changed", &real);
+                    // Rebind the loop's working tab so subsequent get_state/
+                    // click/etc. target the tab we just switched to. Record it
+                    // as an agent-owned tab too: follow_active_tab only follows
+                    // active tabs inside this set, and leaving the target out
+                    // made a user click back on the START tab silently rebind
+                    // the run away from the page the agent chose.
+                    *current_tab = real.clone();
+                    agent_tabs.insert(real.clone());
+                    Ok(format!("switched to tab {}", real))
+                }
+                Err(e) => Ok(format!("error: {}", e)),
+            }
+        }
+        "new_tab" => {
+            let url_val = arg("url");
+            let wvm = app.state::<crate::webview_manager::WebviewManager>();
+            if cfg.gate_required("new_tab") {
+                if let Err(msg) = super::util::maybe_confirm(app, controller, task_id, tab_id, step, tc_index, "new_tab", &format!("打开新标签页 {}", if url_val.is_empty() { "(空白)" } else { &url_val }), "场景/执行模式要求所有操作需确认").await {
+                    return Ok(msg);
+                }
+            }
+            // Use the inner fn (not the async command): the agent loop already
+            // runs on a worker thread, so add_child's main-thread dispatch is safe.
+            match crate::webview_manager::create_tab_inner(
+                app,
+                &wvm,
+                if url_val.is_empty() { None } else { Some(url_val.clone()) },
+                Some(true),
+            ) {
+                Ok(res) => {
+                    // The new tab is now active; operate on it from here on.
+                    // Track it as agent-owned (same follow_active_tab contract
+                    // as switch_tab).
+                    *current_tab = res.id.clone();
+                    agent_tabs.insert(res.id.clone());
+                    Ok(format!("opened new tab {} (id: {})", url_val, res.id))
+                }
+                Err(e) => Ok(format!("failed to open tab: {}", e)),
+            }
+        }
+        "close_tab" => {
+            let tid = arg("tab_id");
+            let wvm = app.state::<crate::webview_manager::WebviewManager>();
+            // Resolve the reference (id / index / title prefix) like switch_tab.
+            let real = match crate::webview_manager::resolve_tab_ref(&wvm, &tid) {
+                Ok(r) => r,
+                Err(e) => return Ok(format!("error: {}", e)),
+            };
+            // Closing a tab destroys the page (and could target a tab the user
+            // is working in) — honor the confirmation contract.
+            if cfg.gate_required("close_tab") {
+                if let Err(msg) = super::util::maybe_confirm(app, controller, task_id, tab_id, step, tc_index, "close_tab", &format!("关闭标签页 {}", real), "场景/执行模式要求所有操作需确认").await {
+                    return Ok(msg);
+                }
+            }
+            match crate::webview_manager::close_tab_inner(app, &wvm, &real).await {
+                Ok(()) => {
+                    // Closing the tab we were on: rebind to the new active tab
+                    // so the next get_state/click targets a live page.
+                    if real == *current_tab {
+                        if let Some(active) = state.active_id() {
+                            *current_tab = active.clone();
+                            agent_tabs.insert(active);
+                        }
+                    }
+                    Ok(format!("closed tab {}", real))
+                }
+                Err(e) => Ok(format!("failed to close tab: {}", e)),
+            }
+        }
+        "list_tabs" => {
+            let tabs = state.list_info();
+            if tabs.is_empty() {
+                Ok("no tabs".into())
+            } else {
+                let lines: Vec<String> = tabs
+                    .iter()
+                    .map(|t| {
+                        let name = if t.title.is_empty() { t.url.clone() } else { t.title.clone() };
+                        // Include the URL so the model can pick a tab by target
+                        // site and switch_tab by URL prefix.
+                        format!("{} | {} | {}", t.id, name, t.url)
+                    })
+                    .collect();
+                Ok(lines.join("\n"))
+            }
+        }
+        other => Err(format!("tabs: unknown tool {}", other)),
+    }
+}

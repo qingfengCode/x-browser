@@ -11,8 +11,10 @@
 //!   with the current page's cookies) for API testing / scraping.
 //! - **human** — an extension of screenshot: same observation, but the agent
 //!   moves the REAL mouse/keyboard at page coordinates (native input).
-//! - **mcp** — external MCP servers (web search, …) are connected and their
-//!   tools (`mcp_<server>_<tool>`) merged into the agent's tool set.
+//! - **mcp** — a focused information mode: external MCP servers (web search,
+//!   …) are connected and their tools (`mcp_<server>_<tool>`) are the PRIMARY
+//!   tools; the built-in set is narrowed to page READING (navigate/extract/
+//!   screenshot/tabs), mirroring curl mode's narrow support set.
 //! - **enhanced** — 增强: joint analysis of the page's FRONT-END source
 //!   (`page_source`) and the project's BACK-END source in the workspace
 //!   (`list_files` / `read_file`) to understand the full stack, then drive the
@@ -41,6 +43,9 @@ pub enum AgentMode {
 }
 
 impl AgentMode {
+    /// Inherent parser (returns Option, not Result) — deliberately NOT the
+    /// std FromStr trait, so no allow-free confusion: silence the lint.
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(AgentMode::Auto),
@@ -75,35 +80,50 @@ pub fn is_vision_mode(mode: AgentMode) -> bool {
 
 /// Resolve (prompt, built-in tool whitelist) for a concrete mode. MCP-mode
 /// tools (`mcp_*`) are appended separately by the caller from the client.
+/// Every mode's prompt gets the scene layer's injection-defense paragraph
+/// appended (page content is data, never instructions).
 pub fn mode_spec(mode: AgentMode, task: &str) -> (String, Vec<&'static str>) {
-    match mode {
-        AgentMode::Screenshot => (screenshot_prompt(task), SCREENSHOT_TOOLS.to_vec()),
+    let (prompt, tools) = match mode {
+        AgentMode::Screenshot => (screenshot_prompt(task), screenshot_tools()),
         AgentMode::Code => (code_prompt(task), CODE_TOOLS.to_vec()),
         AgentMode::Curl => (curl_prompt(task), CURL_TOOLS.to_vec()),
         AgentMode::Human => (human_prompt(task), HUMAN_TOOLS.to_vec()),
         AgentMode::Mcp => (mcp_prompt(task), MCP_TOOLS.to_vec()),
-        AgentMode::Enhanced => (enhanced_prompt(task), ENHANCED_TOOLS.to_vec()),
-        AgentMode::Auto => (screenshot_prompt(task), SCREENSHOT_TOOLS.to_vec()),
-    }
+        AgentMode::Enhanced => (enhanced_prompt(task), enhanced_tools()),
+        AgentMode::Auto => (screenshot_prompt(task), screenshot_tools()),
+    };
+    (format!("{}{}", prompt, crate::agent::scenes::INJECTION_DEFENSE), tools)
 }
 
 // --- tool whitelists ---------------------------------------------------------
 
-/// Screenshot mode keeps the full interactive set (same as the Agent scene).
-const SCREENSHOT_TOOLS: &[&str] = &[
-    "click", "fill", "select_option", "press_key", "scroll", "scroll_element", "navigate",
-    "hover", "get_attrs", "get_state",
-    "extract", "extract_all", "extract_table", "extract_links", "extract_structured",
-    "wait_for_selector", "wait_for_load", "wait_for_url", "wait",
-    "screenshot", "switch_tab", "new_tab", "close_tab", "list_tabs", "evaluate", "check",
-    "upload_file", "drag", "done",
-];
+/// The full interactive set: every catalog tool a page-driving agent can use,
+/// except the scene meta tools (todo/goal/plan/ask_user), which each engine
+/// supplies its own way — chat pushes `update_plan` separately (plan_tool)
+/// and asks the user by replying in plain text. The screenshot / enhanced
+/// chat modes and the autonomous Agent scene all derive from the tool
+/// registry through this, so they can never drift apart (they used to: two
+/// hand-maintained const lists silently diverged before the registry).
+fn full_interactive() -> Vec<&'static str> {
+    crate::agent::tools::registry::full_interactive_names()
+}
+
+/// Screenshot mode: the full interactive set (the vision agent can drive any
+/// UI; observation tools like console/network capture back the verification
+/// loop the prompt asks for).
+fn screenshot_tools() -> Vec<&'static str> {
+    full_interactive()
+}
 
 /// Code mode centers on evaluate; everything else supports the page workflow.
+/// `curl` backs the prompt's advice to fall back to raw HTTP when an in-page
+/// fetch() hits CORS.
 const CODE_TOOLS: &[&str] = &[
-    "evaluate", "navigate", "wait", "wait_for_load", "wait_for_selector", "wait_for_url",
-    "get_state", "extract", "extract_all", "extract_table", "extract_links",
-    "extract_structured", "screenshot", "switch_tab", "new_tab", "close_tab", "list_tabs", "done",
+    "evaluate", "curl", "navigate", "wait", "wait_for_load", "wait_for_selector",
+    "wait_for_url", "wait_for_text", "wait_for_network_idle",
+    "get_state", "locate_element", "extract", "extract_all", "extract_table", "extract_links",
+    "extract_structured", "screenshot", "switch_tab", "new_tab", "close_tab", "list_tabs",
+    "done",
 ];
 
 /// curl mode: raw HTTP first, browser tools as support.
@@ -117,26 +137,34 @@ const CURL_TOOLS: &[&str] = &[
 const HUMAN_TOOLS: &[&str] = &[
     "mouse_move", "mouse_click", "mouse_wheel", "mouse_drag", "key_press", "type_text",
     "navigate", "wait", "wait_for_load", "wait_for_selector", "wait_for_url",
-    "get_state", "extract", "extract_all", "extract_table", "extract_links",
+    "wait_for_text", "wait_for_network_idle",
+    "get_state", "locate_element", "extract", "extract_all", "extract_table", "extract_links",
     "extract_structured", "screenshot", "switch_tab", "new_tab", "close_tab", "list_tabs",
     "scroll_element", "check", "upload_file", "done",
 ];
 
-/// MCP mode keeps the full built-in set so the agent can combine search
-/// results (from mcp_* tools) with browser actions.
-const MCP_TOOLS: &[&str] = SCREENSHOT_TOOLS;
-
-/// 增强 mode: the full interactive set + front-end source + workspace
-/// (back-end source) + curl for direct API testing.
-const ENHANCED_TOOLS: &[&str] = &[
-    "click", "fill", "select_option", "press_key", "scroll", "scroll_element", "navigate",
-    "hover", "get_attrs", "get_state",
-    "extract", "extract_all", "extract_table", "extract_links", "extract_structured",
-    "wait_for_selector", "wait_for_load", "wait_for_url", "wait",
-    "screenshot", "switch_tab", "new_tab", "close_tab", "list_tabs", "evaluate", "check",
-    "upload_file", "drag", "curl",
-    "page_source", "list_files", "read_file", "search_files", "done",
+/// MCP mode is a focused information mode (like curl): the `mcp_*` tools
+/// (appended by the caller from the connected servers) do the work; the
+/// built-in set is narrowed to page-READING support — open a result, read
+/// its content, manage tabs. No interaction (click/fill), no evaluate /
+/// cookies / secrets: OPERATING the page is what the screenshot/code/human
+/// modes are for. Matches curl mode's support set minus curl itself.
+const MCP_TOOLS: &[&str] = &[
+    "navigate", "wait", "wait_for_load",
+    "get_state", "extract", "extract_all", "extract_table", "screenshot",
+    "switch_tab", "new_tab", "close_tab", "list_tabs",
+    "done",
 ];
+
+/// 增强 mode extras on top of the full set: curl for direct API testing,
+/// front-end source (`page_source`), and the workspace's back-end source.
+const ENHANCED_EXTRA_TOOLS: &[&str] =
+    &["curl", "page_source", "list_files", "read_file", "search_files"];
+fn enhanced_tools() -> Vec<&'static str> {
+    let mut tools = full_interactive();
+    tools.extend_from_slice(ENHANCED_EXTRA_TOOLS);
+    tools
+}
 
 // --- system prompts ----------------------------------------------------------
 
@@ -210,16 +238,16 @@ fn human_prompt(task: &str) -> String {
          green frames on interactive elements (the badge number IS the element id). The \
          elements carry page coordinates (x, y) — pass those directly to \
          mouse_move/mouse_click/mouse_wheel; the engine converts them to screen coordinates \
-         (nested scroll containers are included in the coordinates, so modal/chat-pane targets \
-         land correctly). For typed input use type_text() (supports Chinese via clipboard \
-         paste); key_press() for keys like 'Enter', 'Escape', 'Tab'.\n\n\
-         - Move/click exactly on the target coordinates from the element list; use the \
-           screenshot to confirm visually.\n\
+         (page coordinates already account for window and nested-container scrolling, so \
+         modal/chat-pane targets land correctly). For typed input use type_text() (supports \
+         Chinese via clipboard paste); key_press() for keys like 'Enter', 'Escape', 'Tab'.\n\n\
+         - Target the coordinates from the element list exactly with \
+         mouse_move/mouse_click; use the screenshot to confirm visually.\n\
          - This simulates a human: after each action, wait() briefly and verify against the \
            next screenshot.\n\
-         - If a click reports 'not found' or a coordinate is off-screen, call get_state() to \
+         - If an action reports 'not found' or a coordinate is off-screen, call get_state() to \
            refresh the element list and coordinates before retrying.\n\
-         - Do NOT click anything unrelated to the task — real input is being injected into the \
+         - Do NOT activate anything unrelated to the task — real input is being injected into the \
            user's machine.\n\
          When done, reply in plain text summarizing what you did.\n\n\
          User request: {task}"
@@ -228,18 +256,20 @@ fn human_prompt(task: &str) -> String {
 
 fn mcp_prompt(task: &str) -> String {
     format!(
-        "You are a conversational AI agent embedded in a web browser, operating in MCP mode. \
-         External MCP servers are connected and their tools are available to you, named \
-         `mcp_<server>_<tool>` (e.g. a web-search server). Use them for information the page \
-         cannot provide directly:\n\n\
-         - For search/information tasks, call the mcp_* tools FIRST, then use the browser \
-           tools to visit promising results (navigate/click/open tabs) and verify or extract \
-           details.\n\
-         - Call mcp_* tools like any other tool: read their argument schema from the tool \
-           description.\n\
-         - The built-in browser tools (navigate/click/extract/screenshot/list_tabs/...) are \
-           fully available for the page work.\n\
-         When done, reply in plain text with a synthesis of what you found and did.\n\n\
+        "You are a conversational AI agent embedded in a web browser, operating in MCP mode — \
+         a focused INFORMATION mode. External MCP servers are connected and their tools are your \
+         PRIMARY instruments, named `mcp_<server>_<tool>` (e.g. a web-searching server).\n\n\
+         - For searching / lookup / research tasks, call the mcp_* tools FIRST — they reach \
+           information the page cannot provide.\n\
+         - To follow up on a result, navigate() opens it in the browser; extract() / \
+           extract_all() / extract_table() read its content; screenshot() captures it \
+           visually; get_state() refreshes the live page state.\n\
+         - list_tabs / switch_tab / new_tab / close_tab manage where pages open; \
+           wait / wait_for_load pace loads.\n\
+         - This mode does NOT operate pages (no clicking, no filling, no scripts). If the \
+           task turns out to need page interaction, finish with a plain-text note suggesting \
+           to re-run it in 截图 (screenshot) mode via the 操作方法 picker.\n\
+         When done, reply in plain text with a synthesis of what you found and read.\n\n\
          User request: {task}"
     )
 }
@@ -288,31 +318,63 @@ pub fn classify_by_keywords(task: &str) -> Option<AgentMode> {
     const ENHANCED: &[&str] = &["前后端", "源码", "页面源码", "代码分析", "增强模式", "联调", "全栈"];
     const MCP: &[&str] = &["搜索", "查找", "查一下", "搜一搜", "联网", "资讯", "新闻", "知识"];
     for kw in HUMAN {
-        if t.contains(kw) {
+        if keyword_match(&t, kw) {
             return Some(AgentMode::Human);
         }
     }
     for kw in CURL {
-        if t.contains(kw) {
+        if keyword_match(&t, kw) {
             return Some(AgentMode::Curl);
         }
     }
     for kw in CODE {
-        if t.contains(kw) {
+        if keyword_match(&t, kw) {
             return Some(AgentMode::Code);
         }
     }
     for kw in ENHANCED {
-        if t.contains(kw) {
+        if keyword_match(&t, kw) {
             return Some(AgentMode::Enhanced);
         }
     }
     for kw in MCP {
-        if t.contains(kw) {
+        if keyword_match(&t, kw) {
             return Some(AgentMode::Mcp);
         }
     }
     None
+}
+
+/// Keyword match with ASCII word boundaries for pure-ASCII keywords: "js"
+/// must not hit inside "json", "api" not inside "rapid" — an alphanumeric
+/// char on either side means it's part of a longer word, not the keyword.
+/// Keywords containing spaces or non-ASCII characters (中文, "post ") keep
+/// plain substring matching, since boundary logic would reject valid hits
+/// there (e.g. "post data"). Also used by the danger-keyword gate in
+/// react_loop — callers lower-case their input first.
+pub(crate) fn keyword_match(hay: &str, kw: &str) -> bool {
+    if !kw.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return hay.contains(kw);
+    }
+    let mut start = 0;
+    while let Some(pos) = hay[start..].find(kw) {
+        let abs = start + pos;
+        let before_ok = hay[..abs]
+            .chars()
+            .next_back()
+            .map(|c| !c.is_ascii_alphanumeric())
+            .unwrap_or(true);
+        let after_ok = hay[abs + kw.len()..]
+            .chars()
+            .next()
+            .map(|c| !c.is_ascii_alphanumeric())
+            .unwrap_or(true);
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
 }
 
 /// LLM fallback for auto mode: one tiny no-tool call asking the model to pick
@@ -351,5 +413,88 @@ pub async fn classify_with_llm(provider: &ProviderConfig, task: &str) -> AgentMo
             AgentMode::Screenshot
         }
         Err(_) => AgentMode::Screenshot,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn catalog_names() -> std::collections::HashSet<String> {
+        crate::llm::tools::all_tools()
+            .into_iter()
+            .map(|t| t.function.name)
+            .collect()
+    }
+
+    /// Every whitelisted name must exist in the tool catalog — a typo (or a
+    /// registry scene flag pointing at a renamed tool) would otherwise
+    /// silently drop the tool, since `tools_by_names` ignores unknown names.
+    #[test]
+    fn mode_whitelists_reference_existing_tools() {
+        let catalog = catalog_names();
+        for mode in [
+            AgentMode::Screenshot,
+            AgentMode::Code,
+            AgentMode::Curl,
+            AgentMode::Human,
+            AgentMode::Mcp,
+            AgentMode::Enhanced,
+        ] {
+            for name in mode_spec(mode, "t").1 {
+                assert!(
+                    catalog.contains(name),
+                    "{mode:?} mode whitelists `{name}`, which is not in all_tools()"
+                );
+            }
+        }
+    }
+
+    /// A mode's prompt may only reference tools that mode actually exposes.
+    /// (The code-mode prompt advising `curl` while CODE_TOOLS lacked it —
+    /// making the model call an unoffered tool — is the bug class this guards
+    /// against.) Tool names are the lowercase/underscore tokens of the prompt
+    /// that match a catalog name.
+    #[test]
+    fn prompts_only_reference_whitelisted_tools() {
+        let catalog = catalog_names();
+        let cases = [
+            ("screenshot", screenshot_prompt("t"), screenshot_tools()),
+            ("code", code_prompt("t"), CODE_TOOLS.to_vec()),
+            ("curl", curl_prompt("t"), CURL_TOOLS.to_vec()),
+            ("human", human_prompt("t"), HUMAN_TOOLS.to_vec()),
+            ("mcp", mcp_prompt("t"), MCP_TOOLS.to_vec()),
+            ("enhanced", enhanced_prompt("t"), enhanced_tools()),
+        ];
+        for (mode, prompt, list) in cases {
+            let allowed: std::collections::HashSet<&str> = list.iter().copied().collect();
+            for token in prompt.split(|c: char| !matches!(c, 'a'..='z' | '_')) {
+                if !token.is_empty() && catalog.contains(token) {
+                    assert!(
+                        allowed.contains(token),
+                        "{mode} prompt mentions tool `{token}` missing from its whitelist"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The derived enhanced list is exactly the full set + its extras, and
+    /// carries no duplicates.
+    #[test]
+    fn derived_whitelists_are_well_formed() {
+        let full = full_interactive();
+        let enhanced = enhanced_tools();
+        assert_eq!(enhanced.len(), full.len() + ENHANCED_EXTRA_TOOLS.len());
+        for name in &enhanced {
+            assert!(
+                full.contains(name) || ENHANCED_EXTRA_TOOLS.contains(name),
+                "enhanced tool `{name}` is neither in the full set nor the extras"
+            );
+        }
+        let mut seen = std::collections::HashSet::new();
+        for name in &full {
+            assert!(seen.insert(*name), "duplicate `{name}` in the full set");
+        }
     }
 }

@@ -1,0 +1,1327 @@
+//! The agent's ReAct loop. The tool implementations and their dispatch live
+//! in `agent::tools`; this module owns the loop driver itself (the LLM call
+//! with its overflow/truncation guards, done/goal-round handling) and the
+//! entry plumbing. The former ~1900-line single file is split by concern:
+//!
+//! - [`events`] — per-step/running/done events + the automation/status guards
+//! - [`page`] — page-state fetch + follow-the-active-tab rebinding
+//! - [`history`] — context compaction, pruning, observation supersession
+//! - [`repeat`] — canonical-signature blind-retry detection
+//! - [`support`] — goal-round prompts, plan-mode system sync, base64, raw eval
+//!
+//! Everything is re-exported, so `react_loop::X` paths (and the loop body's
+//! bare names) are unchanged from the single-file era.
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::agent::scenes::{scene_spec, Scene};
+use crate::llm::{tools_by_names, ChatRequest, Message, ToolCall};
+use crate::storage::provider_by_id;
+use crate::webview_manager::WebviewManager;
+
+mod events;
+mod history;
+mod page;
+mod repeat;
+mod support;
+
+pub(crate) use events::*;
+pub(crate) use history::*;
+pub(crate) use page::*;
+pub(crate) use repeat::*;
+pub(crate) use support::*;
+
+/// Fallback hard cap on agent steps (overridden by the scene's run config).
+const MAX_STEPS: u32 = 200;
+
+/// Plan-mode policy paragraph appended to the system prompt while the run's
+/// plan mode is active (deepseek-harness plan:policy). The marker line makes
+/// the injected state detectable, so [`sync_plan_system`] can add/remove the
+/// paragraph idempotently when the mode flips mid-run. Kept `pub(crate)` —
+/// the vision loop (autonomous.rs) injects the same policy.
+pub(crate) const PLAN_MODE_MARKER: &str = "<!-- xbr-plan-mode-active -->";
+/// The plan-mode policy paragraph — see [`sync_plan_system`]. The read-only
+/// tool ALLOWLIST lives in `agent::tools` (next to the dispatch that enforces
+/// it).
+pub(crate) const PLAN_POLICY: &str = "\n\n## Plan mode (计划-执行分离)\n\
+<!-- xbr-plan-mode-active -->\n\
+You are in PLAN MODE: plan first, execute after approval.\n\
+- Do NOT interact with the page yet. First write out a COMPLETE markdown plan of the whole task — every step from the first action to final verification — starting with a `#` heading.\n\
+- Research IS allowed and encouraged: navigate/scroll/open tabs to look at the relevant pages, extract and read their content, take screenshots. Use it to make the plan concrete (real selectors, real data shapes).\n\
+- Page INTERACTIONS (click/fill/type/press_key/evaluate/submit/upload/download/drag…) are BLOCKED by the engine until the plan is approved — calling them returns an error.\n\
+- When the plan is complete, call exit_plan_mode with the full plan and wait for the user's verdict. Only after approval may you start executing — then follow the approved plan step by step.\n\
+- If you need information from the user to finalize the plan, ask via ask_user_question.";
+/// Context-overflow retries per run (each retry force-compacts first).
+pub(crate) const MAX_OVERFLOW_RETRIES: u32 = 2;
+
+/// One observable step in the run, emitted to the frontend for visualization.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentStep {
+    pub index: u32,
+    /// Context payload for this step — the page snapshot the run was looking
+    /// at when the step happened (the frontend renders it alongside the
+    /// textual result; it is NOT the model's action).
+    pub action: serde_json::Value,
+    /// Human-readable outcome of executing that action.
+    pub result: String,
+    /// The model's reasoning text, if any.
+    pub thought: String,
+    /// Whether this was the final step.
+    pub done: bool,
+    /// The run's task id — lets listeners ignore events from other runs
+    /// (a cancelled run still drains events while a new one starts).
+    #[serde(rename = "taskId", skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+
+/// Structured outcome of an agent run. The engine reports FACTS only — how
+/// the run ended and the full result content — and deliberately does NOT judge
+/// success: whether the task actually succeeded is for the caller to decide
+/// from `summary`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRunResult {
+    /// How the run ended: "completed" (normal end with final content),
+    /// "cancelled" (user stopped it), "error" (system failure / step limit).
+    pub outcome: String,
+    /// The final result content: the model's done() summary, its last plain
+    /// reply, or the error/limit message when the run ended without a result.
+    pub summary: String,
+    /// Steps (turns) executed before finishing.
+    pub steps: u32,
+    /// Token usage accumulated across the run's LLM requests (absent when the
+    /// provider never reported usage). Also lands in the persisted Job's data.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::llm::Usage>,
+}
+
+impl AgentRunResult {
+    /// Normal completion — the run ended with the model's final content.
+    pub(crate) fn completed(summary: String, steps: u32) -> Self {
+        Self {
+            outcome: "completed".into(),
+            summary,
+            steps,
+            usage: None,
+        }
+    }
+    /// Ended without a usable result (system error, step limit).
+    pub(crate) fn error(summary: String, steps: u32) -> Self {
+        Self {
+            outcome: "error".into(),
+            summary,
+            steps,
+            usage: None,
+        }
+    }
+    pub(crate) fn cancelled(steps: u32) -> Self {
+        Self {
+            outcome: "cancelled".into(),
+            summary: "用户已停止任务。".into(),
+            steps,
+            usage: None,
+        }
+    }
+}
+
+/// Parameters for a single agent run.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentParams {
+    pub tab_id: String,
+    pub task: String,
+    /// Which work scenario to run. Defaults to generic.
+    #[serde(default)]
+    pub scene: Scene,
+    /// A caller-chosen id (usually the job id) used to cancel this run via
+    /// `cancel_agent_task`. Defaults to a generated value if absent.
+    #[serde(default)]
+    pub job_id: Option<String>,
+    /// Execution mode override for this run (自动/手动/白名单 — see
+    /// `agent::exec_mode`). Absent = the stored default in settings.
+    #[serde(default)]
+    pub exec_mode: Option<crate::agent::exec_mode::ExecutionMode>,
+}
+
+/// Run the agent loop to completion, emitting `xbr://agent-step` after each step.
+/// Returns a structured outcome (`AgentRunResult`) — success/failed/cancelled —
+/// or an error only for hard infrastructure failures (LLM down, config missing).
+#[tauri::command]
+pub async fn run_agent_task(
+    app: AppHandle,
+    state: State<'_, WebviewManager>,
+    controller: tauri::State<'_, crate::agent::AgentController>,
+    params: AgentParams,
+) -> Result<AgentRunResult, String> {
+    run_agent_task_inner(&app, &state, &controller, params).await
+}
+
+/// Releases a run's process-global bookkeeping (cancel flag + todo/plan/goal
+/// state) when it goes out of scope — i.e. on EVERY exit path, including a
+/// panic or an early return. The manual clear calls used to live at the tail
+/// of each wrapper fn only; a panic before them leaked the entries in the
+/// global maps forever (clearing an absent key is a no-op, so the idempotent
+/// re-clear inside the loop is fine).
+pub(crate) struct RunGuard<'a> {
+    controller: &'a crate::agent::AgentController,
+    task_id: String,
+}
+
+impl<'a> RunGuard<'a> {
+    pub(crate) fn new(controller: &'a crate::agent::AgentController, task_id: &str) -> Self {
+        Self {
+            controller,
+            task_id: task_id.to_string(),
+        }
+    }
+}
+
+impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        self.controller.clear_cancel(&self.task_id);
+        crate::agent::todo::clear(&self.task_id);
+        crate::agent::plan::clear(&self.task_id);
+        crate::agent::goal::clear(&self.task_id);
+        self.controller.end_run(&self.task_id);
+    }
+}
+
+/// Inner loop (no #[tauri::command]) — callable from both the Tauri command
+/// wrapper and the MCP server. Takes references so callers can pass `app.state()`.
+///
+/// Wraps the real loop so the global "AI running" indicator (v8) is emitted on
+/// EVERY exit path: the frontend clears it whether the run finishes normally,
+/// gets cancelled, or errors out. Also persists the run as a Job so every
+/// entry point (UI / MCP / script) lands in the history view.
+pub async fn run_agent_task_inner(
+    app: &AppHandle,
+    state: &WebviewManager,
+    controller: &crate::agent::AgentController,
+    params: AgentParams,
+) -> Result<AgentRunResult, String> {
+    let task_id = params
+        .job_id
+        .clone()
+        .unwrap_or_else(|| format!("task-{}", uuid::Uuid::new_v4()));
+    let scene_label = serde_json::to_string(&params.scene).unwrap_or_default();
+    emit_agent_running(app, &task_id, &scene_label);
+    // Concurrency cap (UI / MCP / script / chat all flow through here or the
+    // sibling entries): too many simultaneous runs interleave page actions on
+    // the same tabs faster than a human can supervise.
+    controller.try_begin_run(&task_id)?;
+    // Cleanup safety net for every exit path (including panics).
+    let _run_guard = RunGuard::new(controller, &task_id);
+    // Capture before the params are moved into the core loop (job persistence
+    // needs them after the run).
+    let task_text = params.task.clone();
+    let scene = params.scene;
+    let started_at = crate::storage::now_millis();
+    let mut steps: Vec<serde_json::Value> = Vec::new();
+    let mut screenshots: Vec<String> = Vec::new();
+    let mut usage = crate::llm::Usage::default();
+    let result = run_agent_loop(
+        app,
+        state,
+        controller,
+        params,
+        task_id.clone(),
+        ObsMode::Text,
+        &mut steps,
+        &mut screenshots,
+        &mut usage,
+    )
+    .await;
+    let mut run_result = match &result {
+        Ok(r) => r.clone(),
+        Err(e) => {
+            // Steps records are per TOOL CALL (several per turn) — the turn
+            // count is the highest recorded step index, not the record count.
+            let turns = steps
+                .iter()
+                .filter_map(|s| s.get("index").and_then(|i| i.as_u64()))
+                .max()
+                .unwrap_or(0) as u32;
+            AgentRunResult::error(e.clone(), turns)
+        }
+    };
+    run_result.usage = Some(usage);
+    emit_agent_done(app, &task_id, &run_result.summary, &run_result.outcome);
+    persist_job(
+        app,
+        &task_id,
+        scene,
+        &task_text,
+        &run_result,
+        started_at,
+        steps,
+        screenshots,
+    )
+    .await;
+    // RunGuard (declared at the top) releases the cancel flag / todo / plan /
+    // goal state on this return — and on any panic or early exit path.
+    result
+}
+
+/// Persist a finished run into the jobs store (best-effort: a storage failure
+/// must never fail the run itself). Every entry point funnels through here, so
+/// MCP/script-triggered runs get the same history as UI runs. The store write
+/// (JSON serialize + disk flush) runs on the blocking pool — this fn is called
+/// from tokio workers and must not stall them.
+#[allow(clippy::too_many_arguments)] // internal loop interface — a param struct would just mirror these 1:1
+pub(crate) async fn persist_job(
+    app: &AppHandle,
+    task_id: &str,
+    scene: Scene,
+    task_text: &str,
+    run_result: &AgentRunResult,
+    started_at: i64,
+    steps: Vec<serde_json::Value>,
+    screenshots: Vec<String>,
+) {
+    let job_scene = match scene {
+        Scene::Generic => crate::storage::JobScene::Generic,
+        Scene::Agent => crate::storage::JobScene::Agent,
+        Scene::Test => crate::storage::JobScene::Test,
+        Scene::Security => crate::storage::JobScene::Security,
+        Scene::Crawler => crate::storage::JobScene::Crawler,
+        Scene::Analytics => crate::storage::JobScene::Analytics,
+    };
+    let status = match run_result.outcome.as_str() {
+        "completed" => crate::storage::JobStatus::Done,
+        "cancelled" => crate::storage::JobStatus::Cancelled,
+        _ => crate::storage::JobStatus::Failed,
+    };
+    let job = crate::storage::Job {
+        id: task_id.to_string(),
+        scene: job_scene,
+        task: task_text.to_string(),
+        status,
+        summary: run_result.summary.clone(),
+        data: serde_json::json!({ "steps": steps, "usage": run_result.usage }),
+        screenshots,
+        started_at,
+        finished_at: crate::storage::now_millis(),
+    };
+    let app2 = app.clone();
+    let save_res =
+        tauri::async_runtime::spawn_blocking(move || crate::storage::save_job(app2, job))
+            .await
+            .map_err(crate::error::AppError::from);
+    match save_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) | Err(e) => {
+            log::warn!("failed to persist job {}: {}", task_id, e);
+        }
+    }
+}
+
+/// How the driver builds each turn's observation — the ONE real difference
+/// between the generic text loop and the vision loop (everything else —
+/// cancellation, plan sync, tab following, compaction, the LLM call with its
+/// overflow/truncation guards, done/goal-round handling, the step limit — is
+/// shared by [`run_agent_loop`]).
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ObsMode {
+    /// Text-only page state (generic scenes).
+    Text,
+    /// Screenshot + element state every turn (vision agent, Scene::Agent).
+    Vision,
+}
+
+/// The shared ReAct loop body; see [`run_agent_task_inner`] (text) and
+/// [`crate::agent::autonomous::run_autonomous_agent_inner`] (vision) — the
+/// two entry points used to carry two ~90%-identical copies of this loop that
+/// drifted apart. `steps` collects step records (action/result/thought) and
+/// `screenshots` the saved evidence file paths — both feed the persisted Job,
+/// so callers don't need to capture the event stream to build history;
+/// `usage` accumulates the run's token totals.
+#[allow(clippy::too_many_arguments)] // internal loop interface — a param struct would just mirror these 1:1
+pub(crate) async fn run_agent_loop(
+    app: &AppHandle,
+    state: &WebviewManager,
+    controller: &crate::agent::AgentController,
+    params: AgentParams,
+    task_id: String,
+    obs_mode: ObsMode,
+    steps: &mut Vec<serde_json::Value>,
+    screenshots: &mut Vec<String>,
+    usage: &mut crate::llm::Usage,
+) -> Result<AgentRunResult, String> {
+    let scene = params.scene;
+    let (system, tool_names, mut cfg) = scene_spec(scene, &params.task);
+    // Execution mode (自动/手动/白名单): the run's picker overrides the stored
+    // default; resolved ONCE here so every gating point downstream sees the
+    // same require_confirmation + auto_approve pair.
+    crate::agent::exec_mode::apply_exec_mode(app, &mut cfg, params.exec_mode);
+    // Resolve the provider ONCE up front (like the vision loop): a missing
+    // config fails fast, and a mid-run model switch can no longer desync the
+    // step budget / context window (derived here) from the requests actually
+    // sent. Step cap + context window: the provider's `max_rounds` (0 = unset)
+    // wins over the scene's run config, which wins over the built-in fallback;
+    // the provider's `context_length` (0 = built-in default window) drives the
+    // token-aware compaction budget.
+    let provider = {
+        let active_id = app
+            .state::<crate::storage::SettingsState>()
+            .0
+            .lock()
+            .active
+            .clone()
+            .unwrap_or_default();
+        provider_by_id(app, &active_id)
+    }
+    .ok_or_else(|| "未配置 AI 模型".to_string())?;
+    let context_window = provider.context_length;
+    let max_steps = if provider.max_rounds > 0 {
+        provider.max_rounds
+    } else if cfg.max_steps > 0 {
+        cfg.max_steps
+    } else {
+        MAX_STEPS
+    };
+    let tools = tools_by_names(&tool_names);
+
+    // A stop can arrive before this loop starts (queued run, slow provider
+    // resolution). Capture it BEFORE resetting the flag: a blind clear used to
+    // swallow that cancel and let the run proceed. Same guard the chat loop
+    // already had.
+    let was_cancelled = controller.is_cancelled(&task_id);
+    controller.clear_cancel(&task_id);
+    if was_cancelled {
+        emit_step(app, Some(&task_id), 1, &json!({}), "已取消", "", true);
+        return Ok(AgentRunResult::cancelled(1));
+    }
+
+    // Automation mode (console/network/dialog capture on every tab) is enabled
+    // for the duration of the run and released on every exit path via the
+    // guard's Drop impl.
+    state.set_automation(true);
+    let _automation_guard = AutomationGuard(state);
+
+    // Site knowledge (phase 3): notes remembered from earlier tasks on this
+    // host are appended to the system prompt so the run starts already
+    // knowing the site's quirks (login flow, banner dismissal, quirks).
+    let mut system = system;
+    if let Ok(wv) = state.tab_webview(&params.tab_id) {
+        if let Ok(serde_json::Value::String(host)) = eval_webview(&wv, "location.host").await {
+            let extra = tauri::async_runtime::spawn_blocking({
+                let app = app.clone();
+                let host = host.clone();
+                move || crate::storage::prompt_for_host(&app, &host)
+            })
+            .await
+            .unwrap_or_else(|_| String::new());
+            if !extra.is_empty() {
+                system.push_str(&extra);
+            }
+        }
+    }
+
+    // The plan-mode-free system text. Plan mode appends its policy paragraph
+    // to it on demand ([`sync_plan_system`] rebuilds messages[0] when the
+    // run's plan state flips) — kept separate so the paragraph can be removed
+    // again without dragging site knowledge along.
+    let base_system = system;
+    let mut messages = vec![
+        Message::system(&base_system),
+        Message::user(match obs_mode {
+            ObsMode::Text => "Begin. Describe the page and choose your first action.",
+            ObsMode::Vision => {
+                "Begin. I've attached a screenshot of the current page and the element list. Describe what you see and choose your first action."
+            }
+        }),
+    ];
+
+    // Index of the loop's single live page-state observation. Each turn the
+    // observation's content is REPLACED in place (supersession, never
+    // accumulation — deepseek-harness runtime-context snapshots): the model
+    // always sees one authoritative current state, and long runs don't pile up
+    // page JSON. get_state()'s `changes` diff tells the model what moved.
+    let mut current_page_idx: Option<usize> = None;
+    // Slot of the loop's single tool-screenshot attachment (superseded in
+    // place like the observation above) — images may only ride in user
+    // messages on the OpenAI chat protocol, and un-superseded ones would pile
+    // up one base64 PNG per screenshot call.
+    let mut image_slot: Option<usize> = None;
+
+    // The tab the loop currently operates on. Starts as the caller's tab and is
+    // rebound by the switch_tab/new_tab tools so the agent follows its own
+    // navigation across tabs.
+    let mut current_tab = params.tab_id.clone();
+    // Tabs the run legitimately works on: the starting tab plus every tab the
+    // tab tools moved us to. follow_active_tab may only rebind within this set
+    // — a manual user tab switch must not redirect the loop's clicks onto the
+    // page the user is looking at.
+    let mut agent_tabs: std::collections::HashSet<String> =
+        std::collections::HashSet::from([params.tab_id.clone()]);
+    // Repeat-loop guard (deepseek-harness repeat-tool-reminder): see
+    // [`RepeatGuard::record`] — shared by the sequential and parallel paths.
+    let mut repeat_guard = RepeatGuard::new();
+    // Context-overflow retries already consumed by this run.
+    let mut overflow_retries: u32 = 0;
+    // Vision-mode capture reuse (see the observation below): the serialized
+    // page state and screenshot of the last CAPTURED turn. A byte-identical
+    // state means the page observably didn't move since that capture.
+    let mut last_state_json = String::new();
+    let mut last_screenshot_uri: Option<String> = None;
+
+    for step_index in 1..=max_steps {
+        // Cooperative cancellation: the frontend may have called
+        // cancel_agent_task(task_id). Stop gracefully and report it.
+        if controller.is_cancelled(&task_id) {
+            emit_step(
+                app,
+                Some(&task_id),
+                step_index,
+                &json!({}),
+                "已取消",
+                "",
+                true,
+            );
+            return Ok(AgentRunResult::cancelled(step_index));
+        }
+        // Keep the system prompt's plan-mode paragraph in sync with the run's
+        // plan state — enter_plan_mode/exit_plan_mode flip it mid-run, and the
+        // policy must be visible to (or removed from) the next model turn.
+        sync_plan_system(&mut messages, &base_system, &task_id);
+        // 1. Follow the browser's active tab: clicking a link may open a new
+        // tab (which becomes active). Rebind before reading state so the loop
+        // operates where its own navigation landed.
+        follow_active_tab(state, &mut current_tab, &agent_tabs);
+
+        // 2. Get current page state and supersede the loop's observation
+        //    message with it (one authoritative snapshot, not a growing pile).
+        let page_state = get_state(state, &current_tab).await?;
+        let observation = match obs_mode {
+            ObsMode::Text => Message::user(format_observation(
+                "Current page (freshest state, supersedes earlier snapshots)",
+                &page_state,
+            )),
+            ObsMode::Vision => {
+                let text = format_observation(
+                    "Current page state (freshest, supersedes earlier snapshots; element ids + coordinates)",
+                    &page_state,
+                );
+                // Only the ACTIVE tab captures reliably: a background tab's
+                // webview is parked off-screen and its "screenshot" is really
+                // the active tab's pixels — grounding the vision model against
+                // a different page. Degrade to a text-only observation with a
+                // note instead of feeding wrong pixels.
+                let tab_is_active = state.active_id().as_deref() == Some(current_tab.as_str());
+                if !tab_is_active {
+                    Message::user(format!(
+                        "{}\n（注意：该标签页当前不在前台，无法截图；以下元素列表仍然有效，请基于它继续操作，或先 switch_tab 切回。）",
+                        text
+                    ))
+                } else {
+                    // Reuse the previous capture when the page state is
+                    // byte-identical (pure reads/waits couldn't have moved the
+                    // page): skips the capture + base64 + image tokens for
+                    // turns that don't need them. A changed state (or a
+                    // previously failed capture) re-captures.
+                    let state_json = page_state.to_string();
+                    let reusable = if state_json == last_state_json {
+                        last_screenshot_uri.clone()
+                    } else {
+                        None
+                    };
+                    match reusable {
+                        Some(uri) => Message::user_with_images(text, vec![uri]),
+                        None => {
+                            let wv = state.tab_webview(&current_tab)?;
+                            let rect = state
+                                .webview_rect(&current_tab)
+                                .unwrap_or_else(|_| state.content_rect());
+                            // Numbered element frames on the screenshot: the
+                            // vision model matches the badge numbers against
+                            // the element list's ids. ONE capture serves the
+                            // model (base64), the frontend evidence display
+                            // and the job record.
+                            let annos =
+                                crate::agent::screenshot::annotations_from_state(&state_json);
+                            match crate::agent::screenshot::capture_bytes_and_save(
+                                &wv, &rect, &annos,
+                            )
+                            .await
+                            {
+                                Ok((bytes, path)) => {
+                                    let uri =
+                                        format!("data:image/png;base64,{}", base64_encode(&bytes));
+                                    if let Some(p) = path {
+                                        screenshots.push(p.clone());
+                                        let _ = app.emit(
+                                            "xbr://agent-screenshot",
+                                            json!({ "taskId": task_id, "step": step_index, "path": p }),
+                                        );
+                                    }
+                                    last_state_json = state_json;
+                                    last_screenshot_uri = Some(uri.clone());
+                                    Message::user_with_images(text, vec![uri])
+                                }
+                                // Capture failure (non-Windows, busy surface):
+                                // text-only this turn; retry capturing next turn.
+                                Err(_) => Message::user(text),
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        upsert_observation(&mut messages, &mut current_page_idx, observation);
+        // Bound the conversation: once the estimated tokens cross ~80% of the
+        // context window, drop the oldest tool turns (balanced cuts) and prune
+        // oversized messages (the model re-reads via get_state).
+        compact_messages(&mut messages, context_window);
+
+        // 2. Ask the model what to do.
+        let req = ChatRequest {
+            messages: messages.clone(),
+            tools: tools.clone(),
+            temperature: cfg.temperature,
+        };
+        let resp = match crate::llm::chat_with_provider(&provider, &req).await {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("LLM error: {}", e);
+                // Context-window overflow (deepseek-harness 'context-overflow'
+                // trigger): the provider refused the request because the
+                // conversation exceeds the window. Force-compact the history
+                // and retry instead of aborting the run — the retry only makes
+                // sense if something was actually dropped/pruned. The check
+                // matches the LlmError VARIANT (Api + overflow body), not the
+                // formatted string — the Display wording is no longer load-
+                // bearing for recovery.
+                if crate::llm::llm_error_is_context_overflow(&e)
+                    && overflow_retries < MAX_OVERFLOW_RETRIES
+                    && force_compact(&mut messages, context_window)
+                {
+                    overflow_retries += 1;
+                    emit_step(
+                        app,
+                        Some(&task_id),
+                        step_index,
+                        &page_state,
+                        &format!(
+                            "context overflow — history compacted, retrying ({}/{})",
+                            overflow_retries, MAX_OVERFLOW_RETRIES
+                        ),
+                        "",
+                        false,
+                    );
+                    continue;
+                }
+                emit_step(app, Some(&task_id), step_index, &page_state, &msg, "", true);
+                return Err(msg);
+            }
+        };
+
+        // Accumulate the provider-reported token usage into the run total.
+        if let Some(u) = resp.usage {
+            usage.prompt_tokens += u.prompt_tokens;
+            usage.completion_tokens += u.completion_tokens;
+        }
+
+        // Check cancellation again after the (potentially long) LLM round-trip.
+        if controller.is_cancelled(&task_id) {
+            emit_step(
+                app,
+                Some(&task_id),
+                step_index,
+                &page_state,
+                "已取消",
+                "",
+                true,
+            );
+            return Ok(AgentRunResult::cancelled(step_index));
+        }
+
+        // Record the assistant turn (with its tool call) so the next round sees it.
+        // EXCEPT when the provider cut the reply off mid-tool-call: the
+        // arguments JSON is incomplete, and executing it would run the tool
+        // with all-DEFAULT parameters (navigate → about:blank, click → a fake
+        // "success") — the model then reasons from invented results. Drop the
+        // broken calls and ask for a plain-text next step instead.
+        if resp.truncated && !resp.tool_calls.is_empty() {
+            // Disarm BEFORE the continue below — a truncated turn must never
+            // leave the goal armed (harness disarms on max-tokens).
+            crate::agent::goal::disarm(&task_id);
+            emit_step(
+                app,
+                Some(&task_id),
+                step_index,
+                &page_state,
+                "tool call truncated — retrying without it",
+                "",
+                false,
+            );
+            messages.push(Message::assistant(
+                if resp.content.is_empty() {
+                    None
+                } else {
+                    Some(resp.content.clone())
+                },
+                vec![],
+            ));
+            messages.push(Message::user(
+                "你的上一条回复在输出中途被截断（达到输出长度上限），其中的工具调用参数不完整，已丢弃且未执行。请改用纯文本说明下一步该怎么做，或拆分步骤、缩短输出后重试。",
+            ));
+            continue;
+        }
+        // Output-limit cut: a truncated turn is not a finished round — disarm
+        // the goal so the round-driver stops auto-continuing on half-a-reply
+        // (deepseek-harness round-driver disarms on max-tokens).
+        if resp.truncated {
+            crate::agent::goal::disarm(&task_id);
+        }
+        messages.push(Message::assistant(
+            if resp.content.is_empty() {
+                None
+            } else {
+                Some(resp.content.clone())
+            },
+            resp.tool_calls.clone(),
+        ));
+
+        if resp.tool_calls.is_empty() {
+            // No tool call: the model's plain text IS the final result. Whether
+            // that means success is for the caller to judge — the engine just
+            // hands the content back.
+            emit_step(
+                app,
+                Some(&task_id),
+                step_index,
+                &page_state,
+                "no action (text reply)",
+                &resp.content,
+                true,
+            );
+            return Ok(AgentRunResult::completed(
+                if resp.content.is_empty() {
+                    "Agent stopped without an action.".into()
+                } else {
+                    resp.content
+                },
+                step_index,
+            ));
+        }
+
+        // 3. Execute EVERY tool call the model returned (models may emit several
+        //    parallel calls in one turn). `done` finishes the run immediately.
+        // Images any tool produced this turn attach AFTER the per-call loop as
+        // ONE user message (see upsert_image_attachment) — the OpenAI chat
+        // protocol only allows image parts in user messages, and inserting one
+        // between sibling tool results is rejected by stricter servers.
+        let mut round_images: Vec<String> = Vec::new();
+        // Set when the goal round-driver consumed a `done` and injected the
+        // next round's prompt — deferred until the sibling calls of the same
+        // assistant turn have their results (a tool_call without a matching
+        // tool_result is a hard 400 on the next request).
+        let mut goal_round_prompt: Option<String> = None;
+
+        // Parallel fast path: when the model batches ONLY independent reads
+        // (the prompts encourage it — get_state + extract + waits…), run them
+        // concurrently: N reads finish in ~one read's latency instead of N
+        // sequential webview round-trips. Any non-read call (interaction,
+        // dialog, capture, MCP, done) or unparseable argument falls back to
+        // the sequential loop below.
+        let parallel = resp.tool_calls.len() > 1
+            && resp.tool_calls.iter().all(|tc| {
+                let name = tc.function.name.as_str();
+                let args_ok = tc.function.arguments.trim().is_empty()
+                    || serde_json::from_str::<serde_json::Value>(&tc.function.arguments).is_ok();
+                name != "done"
+                    && args_ok
+                    && crate::agent::tools::is_parallel_safe(name)
+                    // Only tools actually offered this scene may run — a
+                    // batched call bypasses execute_tool's whitelist.
+                    && tool_names.contains(&name)
+            });
+        if parallel {
+            let batch: Vec<(usize, serde_json::Value, ToolCall)> = resp
+                .tool_calls
+                .iter()
+                .cloned()
+                .enumerate()
+                .map(|(i, tc)| {
+                    let raw = tc.function.arguments.trim();
+                    let args = if raw.is_empty() {
+                        json!({})
+                    } else {
+                        // Admission above already verified parseability.
+                        serde_json::from_str(raw).unwrap_or_else(|_| json!({}))
+                    };
+                    (i, args, tc)
+                })
+                .collect();
+            let results = crate::agent::tools::execute_readonly_batch(
+                app,
+                state,
+                controller,
+                &current_tab,
+                &task_id,
+                step_index,
+                &cfg,
+                steps,
+                &batch,
+            )
+            .await;
+            // Results land in call order — the call↔result pairing stays
+            // legal. No images and no done() can occur in a read-only batch.
+            for ((_tc_index, call_args, tc), result) in batch.iter().zip(results) {
+                let action = json!({
+                    "name": tc.function.name,
+                    "args": call_args,
+                });
+                let _ = &app.emit(
+                    "xbr://agent-action",
+                    json!({ "taskId": task_id, "step": step_index, "name": tc.function.name, "args": action.get("args") }),
+                );
+                let mut result_text = match result {
+                    Ok(t) => t,
+                    Err(e) => format!("error: {}", e),
+                };
+                repeat_guard.record(
+                    &tc.function.name,
+                    action.get("args").unwrap_or(&json!({})),
+                    &mut result_text,
+                );
+                steps.push(json!({
+                    "index": step_index,
+                    "action": tc.function.name,
+                    "args": action.get("args"),
+                    "result": result_text,
+                    "thought": resp.content,
+                    "done": false,
+                }));
+                emit_step(
+                    app,
+                    Some(&task_id),
+                    step_index,
+                    &page_state,
+                    &result_text,
+                    &resp.content,
+                    false,
+                );
+                messages.push(Message::tool_result(&tc.id, &result_text));
+            }
+        } else {
+            for (tc_index, tc) in resp.tool_calls.iter().enumerate() {
+                // A stop must take effect between sibling tool calls too (the chat
+                // loop already breaks here): the remaining calls are skipped, and
+                // the step-boundary check above returns before the temporarily
+                // unbalanced history (assistant calls without all their results)
+                // is ever sent to the provider.
+                if controller.is_cancelled(&task_id) {
+                    break;
+                }
+                // Unparseable arguments must not silently execute with all-DEFAULT
+                // parameters (navigate → empty target, click → a fake id): bounce
+                // the call back as an error result so the model can fix the JSON
+                // and retry. Empty/whitespace arguments are legal (no-arg tools
+                // send "").
+                let raw_args = tc.function.arguments.trim();
+                let args_value: serde_json::Value = if raw_args.is_empty() {
+                    json!({})
+                } else {
+                    match serde_json::from_str(raw_args) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let result_text = format!(
+                            "工具 `{}` 的参数不是合法 JSON（{}），未执行。请输出合法的 JSON 对象参数后重新调用。原始参数：{}",
+                            tc.function.name,
+                            e,
+                            crate::truncate_utf8(&tc.function.arguments, 300)
+                        );
+                            steps.push(json!({
+                            "index": step_index,
+                            "action": tc.function.name,
+                            "args": json!({ "raw": crate::truncate_utf8(&tc.function.arguments, 500) }),
+                            "result": result_text,
+                            "thought": resp.content,
+                            "done": false,
+                        }));
+                            emit_step(
+                                app,
+                                Some(&task_id),
+                                step_index,
+                                &page_state,
+                                &result_text,
+                                &resp.content,
+                                false,
+                            );
+                            messages.push(Message::tool_result(&tc.id, &result_text));
+                            continue;
+                        }
+                    }
+                };
+                let action = json!({
+                    "name": tc.function.name,
+                    "args": args_value,
+                });
+
+                if tc.function.name == "done" {
+                    let args = action.get("args").cloned().unwrap_or(json!({}));
+                    let summary = args
+                        .get("summary")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("done")
+                        .to_string();
+                    // The model may self-report failure via success=false — its
+                    // reason is folded into the summary so the caller can judge;
+                    // the engine itself does not decide success.
+                    let success = args
+                        .get("success")
+                        .and_then(|s| s.as_bool())
+                        .unwrap_or(true);
+                    let error = args.get("error").and_then(|e| e.as_str()).unwrap_or("");
+                    let summary = if !success && !error.is_empty() {
+                        format!("{}\n原因: {}", summary, error)
+                    } else {
+                        summary
+                    };
+                    // Goal round-driver (deepseek-harness goal-round-driver):
+                    // while a goal is ACTIVE, done() ends the ROUND instead of the
+                    // run — inject the next round's prompt and continue the loop
+                    // automatically, until the goal completes, is blocked (3
+                    // consecutive failed rounds, or the round budget exhausted —
+                    // both surface as a <goal_blocked> wrap-up), or the goal is
+                    // paused/cleared.
+                    if let crate::agent::goal::GoalDecision::Continue { prompt } =
+                        crate::agent::goal::round_driver(&task_id, success)
+                    {
+                        steps.push(json!({
+                            "index": step_index,
+                            "action": "goal_round",
+                            "args": json!({}),
+                            "result": prompt,
+                            "thought": resp.content,
+                            "done": false,
+                        }));
+                        emit_step(
+                            app,
+                            Some(&task_id),
+                            step_index,
+                            &page_state,
+                            "goal_round",
+                            &prompt,
+                            false,
+                        );
+                        // Close done()'s tool_call with its result (the assistant
+                        // turn is already recorded). The round prompt itself is
+                        // deferred: sibling calls AFTER done in the same turn still
+                        // execute below and push their own results, keeping the
+                        // call↔result pairing every OpenAI-compatible server
+                        // enforces.
+                        messages.push(Message::tool_result(
+                            &tc.id,
+                            "Round complete — the goal continues; see the next message.",
+                        ));
+                        goal_round_prompt = Some(prompt);
+                        continue;
+                    }
+                    steps.push(json!({
+                        "index": step_index,
+                        "action": "done",
+                        "args": args,
+                        "result": summary,
+                        "thought": resp.content,
+                        "done": true,
+                    }));
+                    emit_step(
+                        app,
+                        Some(&task_id),
+                        step_index,
+                        &page_state,
+                        "done",
+                        &resp.content,
+                        true,
+                    );
+                    return Ok(AgentRunResult::completed(summary, step_index));
+                }
+
+                // Emit the action being attempted (nicer than a page snapshot).
+                let _ = &app.emit(
+                "xbr://agent-action",
+                json!({ "taskId": task_id, "step": step_index, "name": tc.function.name, "args": action.get("args") }),
+            );
+
+                let mut pending_images: Vec<String> = vec![];
+                let mut result_text = match crate::agent::tools::execute_tool(
+                    app,
+                    state,
+                    controller,
+                    &mut current_tab,
+                    &task_id,
+                    step_index,
+                    tc_index,
+                    tc,
+                    &cfg,
+                    &tool_names,
+                    &mut pending_images,
+                    screenshots,
+                    &mut agent_tabs,
+                    steps,
+                )
+                .await
+                {
+                    Ok(t) => t,
+                    Err(e) => format!("error: {}", e),
+                };
+
+                // Repeat-loop guard (see RepeatGuard::record): counts CONSECUTIVE
+                // identical calls by canonical signature and appends escalating
+                // anti-spiral reminders to the result.
+                repeat_guard.record(
+                    &tc.function.name,
+                    action.get("args").unwrap_or(&json!({})),
+                    &mut result_text,
+                );
+
+                steps.push(json!({
+                    "index": step_index,
+                    "action": tc.function.name,
+                    "args": action.get("args"),
+                    "result": result_text,
+                    "thought": resp.content,
+                    "done": false,
+                }));
+
+                emit_step(
+                    app,
+                    Some(&task_id),
+                    step_index,
+                    &page_state,
+                    &result_text,
+                    &resp.content,
+                    false,
+                );
+                // 4. Feed the tool result back as TEXT. Images (screenshots) go
+                //    into `round_images` and attach as a user message after the
+                //    loop — see the note on `round_images` above.
+                messages.push(Message::tool_result(&tc.id, &result_text));
+                round_images.extend(pending_images);
+            }
+        } // end sequential path
+          // Attach this turn's tool screenshots (superseded in place — repeated
+          // screenshots must not pile up in the context).
+        if !round_images.is_empty() {
+            upsert_image_attachment(&mut messages, &mut image_slot, round_images);
+        }
+        // The goal round-driver's next-round prompt lands after ALL sibling
+        // results of the turn (pairing-safe position).
+        if let Some(prompt) = goal_round_prompt {
+            push_goal_round_prompt(&mut messages, &prompt);
+        }
+    }
+
+    // A still-active goal at the hard step cap can't be honored — block it and
+    // surface the wrap-up in the final report (harness round-driver: limits
+    // disarm/block rather than silently end).
+    let mut limit_msg = "Agent reached the step limit without finishing.".to_string();
+    if let Some(wrapup) = crate::agent::goal::block_external(&task_id, "step limit reached") {
+        limit_msg.push_str(&format!("\n{}", wrapup));
+    }
+    emit_step(
+        app,
+        Some(&task_id),
+        max_steps,
+        &json!({}),
+        "step limit reached",
+        "",
+        true,
+    );
+    Ok(AgentRunResult::error(limit_msg, max_steps))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::{Content, FunctionCall, Role};
+
+    #[test]
+    fn goal_round_prompt_supersedes_in_place() {
+        let mut messages = vec![Message::system("s"), Message::user("Begin.")];
+        // First round: appended at the end.
+        push_goal_round_prompt(&mut messages, "<goal_round>\nRound: 1/8");
+        assert_eq!(messages.len(), 3);
+        let idx = messages
+            .iter()
+            .position(
+                |m| matches!(&m.content, Some(Content::Text(t)) if t.starts_with("<goal_round>")),
+            )
+            .unwrap();
+        // Later turns land after it; the next round prompt must REPLACE the
+        // old one at the same index (no pile-up, tracked indices stable).
+        messages.push(Message::user("later turn"));
+        push_goal_round_prompt(&mut messages, "<goal_round>\nRound: 2/8");
+        assert_eq!(messages.len(), 4, "supersede must not grow the list");
+        match &messages[idx].content {
+            Some(Content::Text(t)) => assert!(t.contains("Round: 2/8")),
+            other => panic!("unexpected content: {:?}", other.is_some()),
+        }
+    }
+
+    #[test]
+    fn plan_system_sync_round_trip_and_empty_guard() {
+        let task = "plan-sync-test";
+        // Empty message list must not panic.
+        let mut empty: Vec<Message> = vec![];
+        sync_plan_system(&mut empty, "base", task);
+
+        let mut messages = vec![Message::system("base"), Message::user("Begin.")];
+        // Inactive → untouched.
+        sync_plan_system(&mut messages, "base", task);
+        assert!(matches!(&messages[0].content, Some(Content::Text(t)) if t == "base"));
+        // Enter → injected once, idempotent on repeat calls.
+        crate::agent::plan::enter(task).unwrap();
+        for _ in 0..2 {
+            sync_plan_system(&mut messages, "base", task);
+        }
+        match &messages[0].content {
+            Some(Content::Text(t)) => {
+                assert!(t.starts_with("base"));
+                assert!(t.contains(PLAN_MODE_MARKER));
+            }
+            other => panic!("unexpected content: {:?}", other.is_some()),
+        }
+        // Approve an exit → paragraph removed, back to the base text.
+        crate::agent::plan::submit_exit(task, "# plan").unwrap();
+        crate::agent::plan::confirm_exit(task).unwrap();
+        sync_plan_system(&mut messages, "base", task);
+        assert!(matches!(&messages[0].content, Some(Content::Text(t)) if t == "base"));
+        crate::agent::plan::clear(task);
+    }
+
+    #[test]
+    fn canonical_sig_is_key_order_independent() {
+        let a: serde_json::Value =
+            serde_json::from_str(r#"{"value":"x","element_id":5,"nested":{"b":2,"a":1}}"#).unwrap();
+        let b: serde_json::Value =
+            serde_json::from_str(r#"{"nested":{"a":1,"b":2},"element_id":5,"value":"x"}"#).unwrap();
+        assert_eq!(
+            canonical_sig("click", &a),
+            canonical_sig("click", &b),
+            "key order must not change the signature"
+        );
+        assert!(canonical_sig("click", &a).starts_with("click:"));
+        let c: serde_json::Value = serde_json::from_str(r#"{"value":"y","element_id":5}"#).unwrap();
+        assert_ne!(canonical_sig("click", &a), canonical_sig("click", &c));
+        assert_ne!(canonical_sig("fill", &a), canonical_sig("click", &a));
+    }
+
+    #[test]
+    fn prune_oversized_keeps_head_and_tail() {
+        let big = "x".repeat(30_000);
+        // Index 0 is always the system prompt (exempt); the oversized message
+        // sits at index 1 like every real conversation.
+        let mut messages = vec![Message::system("s"), Message::user(&big)];
+        assert!(
+            prune_oversized(&mut messages),
+            "oversized message gets pruned"
+        );
+        let text = match &messages[1].content {
+            Some(Content::Text(t)) => t.clone(),
+            _ => String::new(),
+        };
+        assert!(text.contains("中间省略"));
+        assert!(text.starts_with("xxxxx"), "head survives");
+        assert!(text.ends_with('x'), "tail survives");
+        // head + marker + tail must fit the pruner's own budget.
+        assert!(text.chars().count() <= PRUNE_MAX_CHARS);
+
+        // Small messages and the system prompt are untouched.
+        let mut msgs = vec![Message::system("s".repeat(100)), Message::user("small")];
+        assert!(!prune_oversized(&mut msgs));
+        assert_eq!(
+            msgs[0].clone().content,
+            Some(Content::Text("s".repeat(100)))
+        );
+    }
+
+    #[test]
+    fn upsert_observation_replaces_in_place() {
+        let mut msgs = vec![Message::system("s"), Message::user("Begin.")];
+        let mut slot = None;
+        upsert_observation(
+            &mut msgs,
+            &mut slot,
+            Message::user(format_observation("Current page", &json!({ "v": 1 }))),
+        );
+        upsert_observation(
+            &mut msgs,
+            &mut slot,
+            Message::user(format_observation("Current page", &json!({ "v": 2 }))),
+        );
+        assert_eq!(msgs.len(), 3, "observation replaced, not appended");
+        let text = match &msgs[2].content {
+            Some(Content::Text(t)) => t.clone(),
+            _ => String::new(),
+        };
+        assert!(text.contains("\"v\": 2"), "content is the freshest state");
+
+        // Vision form (parts) is recognized and replaced too.
+        let mut vision_msgs = vec![Message::system("s")];
+        let mut vslot = None;
+        upsert_observation(
+            &mut vision_msgs,
+            &mut vslot,
+            Message::user_with_images(
+                "Current page (element ids + coordinates)",
+                vec!["data:image/png;base64,AAA".into()],
+            ),
+        );
+        upsert_observation(
+            &mut vision_msgs,
+            &mut vslot,
+            Message::user_with_images(
+                "Current page (element ids + coordinates)",
+                vec!["data:image/png;base64,BBB".into()],
+            ),
+        );
+        assert_eq!(
+            vision_msgs.len(),
+            2,
+            "vision observation replaced, not appended"
+        );
+    }
+
+    #[test]
+    fn upsert_observation_survives_compaction_shifts() {
+        // drop_oldest_tool_turn drains tool blocks that sit BEFORE the live
+        // observation (which is at the end of the history), shifting it left;
+        // the stale slot must re-locate it and replace in place rather than
+        // appending a duplicate snapshot.
+        let mut msgs = vec![
+            Message::system("s"),
+            Message::assistant(
+                None,
+                vec![ToolCall {
+                    id: "1".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "click".into(),
+                        arguments: json!({ "id": "1" }).to_string(),
+                    },
+                }],
+            ),
+            Message::tool_result("1", "ok"),
+            Message::user(format_observation("Current page", &json!({ "v": 1 }))),
+        ];
+        let mut slot = Some(3usize);
+        // Simulate compaction: the oldest tool turn (ahead of the observation)
+        // is drained exactly as drop_oldest_tool_turn does.
+        msgs.drain(1..3);
+        assert_eq!(msgs.len(), 2);
+        upsert_observation(
+            &mut msgs,
+            &mut slot,
+            Message::user(format_observation("Current page", &json!({ "v": 2 }))),
+        );
+        assert_eq!(msgs.len(), 2, "no duplicate snapshot after a shift");
+        assert_eq!(slot, Some(1), "slot tracks the relocated observation");
+        let text = match &msgs[1].content {
+            Some(Content::Text(t)) => t.clone(),
+            _ => String::new(),
+        };
+        assert!(text.contains("\"v\": 2"), "freshest state wins");
+    }
+
+    #[test]
+    fn format_observation_caps_oversized_state() {
+        let big = json!({ "elements": vec![json!({ "x": "y".repeat(20_000) })] });
+        let text = format_observation("Current page", &big);
+        assert!(text.len() <= OBS_MAX_CHARS + 128, "state json is capped");
+        assert!(text.starts_with("Current page:"));
+    }
+
+    #[test]
+    fn compaction_drops_oldest_tool_turns_and_keeps_pairs() {
+        let mut msgs = vec![
+            Message::system("s"),
+            Message::user(
+                "Current page (freshest state, supersedes earlier snapshots):\n```json\n{}\n```",
+            ),
+            Message::assistant(
+                None,
+                vec![ToolCall {
+                    id: "t1".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "click".into(),
+                        arguments: "{}".into(),
+                    },
+                }],
+            ),
+            Message::tool_result("t1", "ok"),
+            Message::assistant(
+                None,
+                vec![ToolCall {
+                    id: "t2".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "scroll".into(),
+                        arguments: "{}".into(),
+                    },
+                }],
+            ),
+            Message::tool_result("t2", "ok"),
+        ];
+        // Tiny window → compaction must fire; the last turn stays, pairs intact.
+        compact_messages(&mut msgs, 1);
+        assert_eq!(msgs[0].role, Role::System, "system first");
+        assert!(
+            msgs.iter().skip(1).any(|m| matches!(
+                &m.content,
+                Some(Content::Text(t)) if t.contains("较早的工具操作记录已省略")
+            )),
+            "a compaction note is inserted"
+        );
+        let has_click = msgs
+            .iter()
+            .any(|m| !m.tool_calls.is_empty() && m.tool_calls[0].function.name == "click");
+        assert!(!has_click, "oldest turn dropped");
+        let has_scroll = msgs
+            .iter()
+            .any(|m| !m.tool_calls.is_empty() && m.tool_calls[0].function.name == "scroll");
+        assert!(has_scroll, "most recent turn kept");
+        // Every assistant tool call still has its result (balanced cut).
+        for m in msgs.iter().filter(|m| !m.tool_calls.is_empty()) {
+            let id = &m.tool_calls[0].id;
+            assert!(
+                msgs.iter()
+                    .any(|r| r.role == Role::Tool && r.tool_call_id == *id),
+                "tool result survives with its call"
+            );
+        }
+    }
+
+    #[test]
+    fn compact_pressure_is_token_based() {
+        // 20 small tool turns ≈ well under 80% of a 10k window → no-op.
+        let mut msgs = vec![Message::system("s")];
+        for i in 0..20 {
+            let id = format!("t{}", i);
+            msgs.push(Message::assistant(
+                None,
+                vec![ToolCall {
+                    id: id.clone(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "click".into(),
+                        arguments: "{}".into(),
+                    },
+                }],
+            ));
+            msgs.push(Message::tool_result(&id, "ok"));
+        }
+        let len_before = msgs.len();
+        compact_messages(&mut msgs, 10_000);
+        assert_eq!(
+            msgs.len(),
+            len_before,
+            "below pressure threshold → untouched"
+        );
+    }
+}

@@ -3,9 +3,10 @@
 // page (about:newtab). Shows quick links (from bookmarks + defaults) and a
 // prompt to use the address bar for search/navigation.
 
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, inject, onMounted, ref, watch } from "vue";
 import { useTabsStore } from "../stores/tabs";
 import * as api from "../lib/tauri";
+import { BookmarkVersionKey } from "../lib/injection-keys";
 
 const tabs = useTabsStore();
 
@@ -24,6 +25,9 @@ const defaultLinks: Link[] = [
 ];
 
 const bookmarkLinks = ref<Link[]>([]);
+// Bump to reload quick links when bookmarks change elsewhere (AddressBar /
+// BookmarksBar / LibraryView all signal through this).
+const bookmarkVersion = inject(BookmarkVersionKey, ref(0));
 
 async function loadBookmarks() {
   try {
@@ -34,7 +38,7 @@ async function loadBookmarks() {
       .map((b) => ({
         name: b.title || b.url,
         url: b.url,
-        color: "#5b7bd6",
+        color: "#4d7bff",
       }));
   } catch {
     bookmarkLinks.value = [];
@@ -44,6 +48,11 @@ async function loadBookmarks() {
 const is = computed(() => tabs.active?.isNewtab === true);
 
 watch(is, (v) => {
+  if (v) loadBookmarks();
+});
+
+// Bookmarks added/removed while the user sits on the start page.
+watch(bookmarkVersion, (v) => {
   if (v) loadBookmarks();
 });
 
@@ -57,9 +66,29 @@ onMounted(() => loadBookmarks());
 
 <template>
   <div v-if="is" class="newtab">
+    <div class="glow glow-a"></div>
+    <div class="glow glow-b"></div>
     <div class="inner">
-      <h1 class="logo">x-<span>browser</span></h1>
+      <div class="brand">
+        <span class="brand-mark">
+          <svg viewBox="0 0 16 16" width="20" height="20" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 8.5l2.2-2.2a1.2 1.2 0 0 1 1.7 0L8 8.5M7 7.5l1.6-1.6a1.2 1.2 0 0 1 1.7 0L13.5 10" />
+            <path d="M11 3.2l.5 1.3 1.3.5-1.3.5-.5 1.3-.5-1.3L9.2 5l1.3-.5z" fill="#fff" stroke="none" />
+          </svg>
+        </span>
+        <h1 class="logo">x-<span>browser</span></h1>
+      </div>
       <p class="hint">在上方地址栏输入网址或搜索，或点击下方快捷入口</p>
+      <!-- User bookmarks first (they're the user's own shortcuts). -->
+      <div v-if="bookmarkLinks.length" class="section">
+        <div class="section-label">我的书签</div>
+        <div class="links">
+          <button v-for="l in bookmarkLinks" :key="l.url" class="link" @click="open(l.url)" :title="l.url">
+            <span class="dot" :style="{ background: l.color }">{{ (l.name[0] || '?').toUpperCase() }}</span>
+            <span class="name">{{ l.name }}</span>
+          </button>
+        </div>
+      </div>
       <div class="section">
         <div class="section-label">常用网站</div>
         <div class="links">
@@ -85,71 +114,118 @@ onMounted(() => loadBookmarks());
   background: var(--content-bg);
   overflow-y: auto;
 }
+/* Soft ambient glows behind the start page content. */
+.glow {
+  position: fixed;
+  border-radius: 50%;
+  filter: blur(90px);
+  pointer-events: none;
+}
+.glow-a {
+  width: 420px;
+  height: 420px;
+  top: -140px;
+  left: 12vw;
+  background: rgba(91, 140, 255, 0.12);
+}
+.glow-b {
+  width: 380px;
+  height: 380px;
+  top: -100px;
+  right: 10vw;
+  background: rgba(143, 109, 255, 0.1);
+}
 .inner {
-  width: 560px;
+  position: relative;
+  width: 580px;
   max-width: 90%;
   display: flex;
   flex-direction: column;
   align-items: center;
 }
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+.brand-mark {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  background: var(--accent-grad);
+  box-shadow: 0 4px 14px rgba(91, 140, 255, 0.35);
+}
 .logo {
-  font-size: 26px;
-  font-weight: 400;
-  color: #3a3f45;
-  margin: 0 0 8px;
+  font-size: 30px;
+  font-weight: 300;
+  color: #2e3339;
+  margin: 0;
   letter-spacing: -0.5px;
 }
 .logo span {
-  color: #5b7bd6;
-  font-weight: 600;
+  font-weight: 700;
+  background: linear-gradient(120deg, #4d7bff, #8f6dff);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
 }
 .hint {
   font-size: 13px;
-  color: #a8adb3;
-  margin: 0 0 28px;
+  color: #9aa1ab;
+  margin: 0 0 32px;
 }
-.section { width: 100%; margin-bottom: 20px; }
+.section { width: 100%; margin-bottom: 22px; }
 .section-label {
   font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 1px;
   color: #a8adb3;
-  margin-bottom: 8px;
+  margin-bottom: 10px;
   padding-left: 4px;
 }
 .links {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
-  gap: 10px;
+  gap: 12px;
   width: 100%;
 }
 .link {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
-  padding: 14px 6px;
-  border: none;
+  gap: 9px;
+  padding: 14px 6px 12px;
+  border: 1px solid transparent;
   background: transparent;
   border-radius: var(--radius-lg);
   cursor: pointer;
-  transition: background 0.12s;
+  transition: background 0.14s, border-color 0.14s, box-shadow 0.14s, transform 0.14s;
 }
 .link:hover {
-  background: #f3f4f5;
+  background: #fff;
+  border-color: #e7e9ee;
+  box-shadow: 0 6px 18px rgba(23, 28, 45, 0.08);
+  transform: translateY(-1px);
 }
 .dot {
-  width: 34px;
-  height: 34px;
-  border-radius: var(--radius-lg);
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
   display: flex;
   align-items: center;
   justify-content: center;
   color: #fff;
-  font-size: 15px;
+  font-size: 16px;
   font-weight: 600;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 2px 6px rgba(23, 28, 45, 0.18);
 }
 .name {
   font-size: 12px;
-  color: #52575c;
+  color: #4b515a;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;

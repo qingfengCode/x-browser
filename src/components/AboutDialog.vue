@@ -1,14 +1,15 @@
 <script setup lang="ts">
 // About dialog: app info + update management. The update flow uses the official
-// Tauri updater (GitHub Releases as the source — see tauri.conf.json
-// `plugins.updater`); the endpoint serves a JSON manifest that names the
-// installer bundle + its signature. See README "发布更新" for the release
-// checklist.
+// Tauri updater (see tauri.conf.json `plugins.updater`); the endpoint serves a
+// JSON manifest that names the installer bundle + its signature. The repo link
+// below opens in the system browser via the opener plugin.
 
 import { ref } from "vue";
+import { errorMessage } from "../lib/errors";
 import { getVersion } from "@tauri-apps/api/app";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { onMounted } from "vue";
 
 const emit = defineEmits<{ (e: "close"): void }>();
@@ -37,6 +38,12 @@ onMounted(async () => {
   }
 });
 
+// Open the project repo in the system browser (opener plugin; Tauri's
+// click-handler injection is disabled in lib.rs, so call it explicitly).
+function openRepo() {
+  openUrl("https://github.com/qingfengCode/x-browser.git").catch(() => {});
+}
+
 async function checkForUpdates() {
   status.value = "checking";
   errorMsg.value = "";
@@ -50,7 +57,7 @@ async function checkForUpdates() {
     status.value = "available";
   } catch (e) {
     status.value = "error";
-    errorMsg.value = String(e);
+    errorMsg.value = errorMessage(e);
   }
 }
 
@@ -76,7 +83,7 @@ async function downloadAndInstall() {
     await relaunch();
   } catch (e) {
     status.value = "error";
-    errorMsg.value = String(e);
+    errorMsg.value = errorMessage(e);
   }
 }
 </script>
@@ -85,9 +92,12 @@ async function downloadAndInstall() {
   <div class="modal-overlay about-overlay" @click.self="emit('close')">
     <div class="modal-card about-card">
       <div class="about-head">
-        <!-- CSS-drawn logo: dark rounded square + accent X, matching the app icon. -->
+        <!-- Brand tile: gradient rounded square + spark mark (TitleBar/NewTab). -->
         <div class="about-logo" aria-hidden="true">
-          <span class="logo-x"></span>
+          <svg viewBox="0 0 16 16" width="26" height="26" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 8.5l2.2-2.2a1.2 1.2 0 0 1 1.7 0L8 8.5M7 7.5l1.6-1.6a1.2 1.2 0 0 1 1.7 0L13.5 10" />
+            <path d="M11 3.2l.5 1.3 1.3.5-1.3.5-.5 1.3-.5-1.3L9.2 5l1.3-.5z" fill="#fff" stroke="none" />
+          </svg>
         </div>
         <div class="about-info">
           <div class="about-name">x-browser</div>
@@ -95,7 +105,9 @@ async function downloadAndInstall() {
         </div>
       </div>
 
-      <div class="about-repo">https://github.com/qingfengCode/x-browser</div>
+      <div class="about-repo">
+        <a class="repo-link" href="https://github.com/qingfengCode/x-browser.git" @click.prevent="openRepo">https://github.com/qingfengCode/x-browser.git</a>
+      </div>
 
       <div class="about-update">
         <template v-if="status === 'idle' || status === 'uptodate'">
@@ -167,39 +179,12 @@ async function downloadAndInstall() {
   width: 56px;
   height: 56px;
   flex: 0 0 auto;
-  border-radius: 12px;
-  background: linear-gradient(180deg, #232628 0%, #16181a 100%);
-  border: 1px solid var(--border-light);
+  border-radius: 14px;
+  background: var(--accent-grad);
+  box-shadow: 0 4px 14px rgba(91, 140, 255, 0.35);
   display: flex;
   align-items: center;
   justify-content: center;
-}
-
-.logo-x {
-  position: relative;
-  width: 34px;
-  height: 34px;
-}
-
-/* Two crossing rounded bars form the X. */
-.logo-x::before,
-.logo-x::after {
-  content: "";
-  position: absolute;
-  left: 50%;
-  top: 50%;
-  width: 34px;
-  height: 9px;
-  border-radius: 5px;
-  background: var(--accent);
-}
-
-.logo-x::before {
-  transform: translate(-50%, -50%) rotate(45deg);
-}
-
-.logo-x::after {
-  transform: translate(-50%, -50%) rotate(-45deg);
 }
 
 .about-name {
@@ -221,6 +206,16 @@ async function downloadAndInstall() {
   word-break: break-all;
 }
 
+.repo-link {
+  color: var(--accent);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.repo-link:hover {
+  text-decoration: underline;
+}
+
 .about-update {
   margin-top: var(--space-3);
   padding-top: var(--space-3);
@@ -234,7 +229,7 @@ async function downloadAndInstall() {
 }
 
 .update-note.ok {
-  color: var(--accent);
+  color: var(--success);
 }
 
 .update-note.err {
@@ -250,7 +245,7 @@ async function downloadAndInstall() {
 .progress {
   height: 4px;
   border-radius: 2px;
-  background: var(--hover);
+  background: var(--chrome-bg-3);
   overflow: hidden;
 }
 
@@ -280,13 +275,15 @@ async function downloadAndInstall() {
   background: var(--hover-strong);
 }
 
+/* Solid accent primary, same shape as the settings dialog's primary. */
 .btn.primary {
-  background: var(--accent-dim);
+  background: var(--accent);
   border-color: var(--accent);
+  color: #14161a;
+  font-weight: 600;
 }
 
 .btn.primary:hover {
-  background: var(--accent);
-  color: #fff;
+  filter: brightness(1.1);
 }
 </style>

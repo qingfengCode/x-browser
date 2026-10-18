@@ -8,6 +8,11 @@
 
 import { defineStore } from "pinia";
 import { onAgentStatus, onAgentDone, cancelAgentTask } from "../lib/tauri";
+import type { UnlistenFn } from "@tauri-apps/api/event";
+
+/** Unlisten handles from init(); held at module level for the app's lifetime
+ *  (the store outlives every component, so nothing ever detaches them). */
+let unlisteners: UnlistenFn[] = [];
 
 export const useAgentStore = defineStore("agent", {
   state: () => ({
@@ -23,16 +28,30 @@ export const useAgentStore = defineStore("agent", {
     init() {
       if (this.listenersReady) return;
       this.listenersReady = true;
+      // Keep the unlisten handles: dropping them used to rely on the promise
+      // resolving before anything could go wrong — with them held, detach()
+      // can actually clean up (e.g. in tests or an app teardown).
       onAgentStatus((s) => {
         this.running = s.running;
         this.taskId = s.taskId;
         this.mode = s.mode;
-      });
+      }).then((u) => unlisteners.push(u));
       onAgentDone((d) => {
+        // A cancelled run still drains events after a new run has started —
+        // a stale done must not clear the NEW run's state (the tab bar's stop
+        // button would die and scene panels would lose their taskId match).
+        if (d.taskId && this.taskId && d.taskId !== this.taskId) return;
         this.running = false;
         this.taskId = "";
         this.lastSummary = d.summary;
-      });
+      }).then((u) => unlisteners.push(u));
+    },
+
+    /** Detach the listeners registered by init() (app teardown / tests). */
+    detach() {
+      unlisteners.forEach((u) => u());
+      unlisteners = [];
+      this.listenersReady = false;
     },
 
     async stop() {

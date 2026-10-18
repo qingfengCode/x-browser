@@ -14,12 +14,17 @@ pub mod autonomous;
 pub mod batch;
 pub mod chat;
 pub mod control;
+pub mod exec_mode;
+pub mod goal;
 pub mod input;
 pub mod mcp_client;
 pub mod modes;
+pub mod plan;
 pub mod react_loop;
 pub mod scenes;
 pub mod screenshot;
+pub mod todo;
+pub mod tools;
 
 pub use autonomous::run_autonomous_agent;
 pub use batch::batch_crawl;

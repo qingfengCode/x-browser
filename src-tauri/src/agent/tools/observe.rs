@@ -1,0 +1,463 @@
+//! Read-only observation tools: page state, extraction (text/tables/links/
+//! structured records), element location, waits, console/network/ARIA/a11y
+//! reads, cookies, and the screenshot tool (which produces an image for the
+//! model plus an evidence file).
+
+use serde_json::json;
+use tauri::{AppHandle, Emitter};
+
+use super::util::{arg, arg_u64, compact, truncate_json};
+use super::ToolCtx;
+use crate::webview_manager::WebviewManager;
+
+/// Hard cap on the wait tools' timeout (ms). The model may pass an unbounded
+/// `timeout` argument; without a clamp a single wait_for_selector call could
+/// stall the run for hours with no cancellation check in between.
+const MAX_WAIT_TIMEOUT_MS: u64 = 120_000;
+
+pub(super) async fn run(
+    ctx: &ToolCtx<'_>,
+    tab_id: &str,
+    tc: &crate::llm::ToolCall,
+    args: &serde_json::Value,
+    pending_images: &mut Vec<String>,
+    screenshots: &mut Vec<String>,
+) -> Result<String, String> {
+    let ToolCtx { app, state, task_id, step, controller, .. } = ctx;
+    let step = *step;
+    let arg = |k: &str| arg(args, k);
+
+    match tc.function.name.as_str() {
+        "extract" => {
+            let wv = state.tab_webview(tab_id)?;
+            let r = crate::webview_manager::eval_webview(&wv, "JSON.stringify(window.__xbr.extract())").await?;
+            // WebView2 returns the JSON.stringify'd payload as a JSON-encoded
+            // STRING; unwrap one layer before reading `text`. Without this the
+            // tool returned "" for every page.
+            let r = crate::webview_manager::unwrap_json_string(r);
+            Ok(r.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string())
+        }
+        "extract_all" | "extract_table" | "extract_links" | "extract_structured" => {
+            // Pass the model's args object straight through to the bridge fn.
+            // Tool names are snake_case here but the bridge exports camelCase
+            // (extractAll/extractStructured/extractTable/extractLinks) — map
+            // explicitly or every call would hit an undefined function.
+            let wv = state.tab_webview(tab_id)?;
+            let fn_name: &str = match tc.function.name.as_str() {
+                "extract_all" => "extractAll",
+                "extract_table" => "extractTable",
+                "extract_links" => "extractLinks",
+                "extract_structured" => "extractStructured",
+                _ => tc.function.name.as_str(),
+            };
+            let a = serde_json::to_string(&args).unwrap_or_else(|_| "{}".into());
+            let r = crate::webview_manager::eval_webview(&wv, &format!("JSON.stringify(window.__xbr.{}({}))", fn_name, a)).await?;
+            // Unwrap the JSON-string layer (see extract) so the model sees
+            // real JSON instead of a double-encoded string.
+            let r = crate::webview_manager::unwrap_json_string(r);
+            // Return a compact JSON summary; trim large payloads to protect the prompt.
+            let s = serde_json::to_string(&r).unwrap_or_default();
+            Ok(truncate_json(&s, 6000))
+        }
+        "get_state" => {
+            // Re-read the page state (fresh element tree).
+            Ok(serde_json::to_string(&crate::agent::react_loop::get_state(state, tab_id).await?).unwrap_or_default())
+        }
+        "wait_for_selector" => {
+            let sel = arg("selector");
+            let to = arg_u64(args, "timeout")
+                .unwrap_or(8000)
+                .min(MAX_WAIT_TIMEOUT_MS);
+            // Element state to wait for: attached/visible (default)/hidden/detached.
+            let st = arg("state");
+            let st = if st.is_empty() { "visible".to_string() } else { st };
+            let wv = state.tab_webview(tab_id)?;
+            let r = crate::webview_manager::eval_promise_poll(
+                &wv,
+                &format!(
+                    "window.__xbr.waitForSelector({}, {}, {})",
+                    serde_json::to_string(&sel).unwrap_or_else(|_| "''".into()), to,
+                    serde_json::to_string(&st).unwrap_or_else(|_| "\"visible\"".into())
+                ),
+                to,
+            )
+            .await?;
+            Ok(format!("wait_for_selector {} ({}): {}", sel, st, compact(&r)))
+        }
+        "wait_for_load" => {
+            let to = arg_u64(args, "timeout")
+                .unwrap_or(15000)
+                .min(MAX_WAIT_TIMEOUT_MS);
+            let wv = state.tab_webview(tab_id)?;
+            let r = crate::webview_manager::eval_promise_poll(
+                &wv,
+                &format!("window.__xbr.waitForLoad({})", to),
+                to,
+            )
+            .await?;
+            // Two distinct timeout shapes: the poll deadline expiring yields
+            // `{"error": ...}`, while the bridge resolving `{ready: false}`
+            // (load never fired — infinite spinners, slow resources, error
+            // pages) used to flow through as "load settled". Both are
+            // failures: telling the model the page is ready when it isn't
+            // makes it assert/extract against a half-loaded page.
+            if let Some(err) = r.get("error").and_then(|e| e.as_str()) {
+                return Err(format!("wait_for_load 超时: {}", err));
+            }
+            if r.get("ready").and_then(|v| v.as_bool()) == Some(false) {
+                return Err(format!("wait_for_load 超时（{}ms）：页面未触发 load 事件", to));
+            }
+            Ok("load settled".into())
+        }
+        "wait_for_url" => {
+            let sub = arg("url_substring");
+            let to = arg_u64(args, "timeout")
+                .unwrap_or(10000)
+                .min(MAX_WAIT_TIMEOUT_MS);
+            let wv = state.tab_webview(tab_id)?;
+            let r = crate::webview_manager::eval_promise_poll(
+                &wv,
+                &format!(
+                    "window.__xbr.waitForUrl({}, {})",
+                    serde_json::to_string(&sub).unwrap_or_else(|_| "''".into()), to
+                ),
+                to,
+            )
+            .await?;
+            Ok(format!("wait_for_url {}: {}", sub, compact(&r)))
+        }
+        "locate_element" => {
+            // Resolve targets from a description instead of a stale element
+            // list: search the LIVE index by text/role/selector and get back
+            // candidates with CURRENT ids (the bridge re-indexes first).
+            let query = arg("query");
+            let by = arg("by");
+            let wv = state.tab_webview(tab_id)?;
+            let q = serde_json::to_string(&query).unwrap_or_else(|_| "''".into());
+            let b = serde_json::to_string(&by).unwrap_or_else(|_| "\"text\"".into());
+            let r = crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(
+                    &wv,
+                    &format!(
+                        "JSON.stringify(window.__xbr.locateElement({}, {{by: {}}}))",
+                        q, b
+                    ),
+                )
+                .await?,
+            );
+            Ok(truncate_json(
+                &serde_json::to_string(&r).unwrap_or_default(),
+                4000,
+            ))
+        }
+        "wait_for_text" => {
+            let text = arg("text");
+            let to = arg_u64(args, "timeout")
+                .unwrap_or(10000)
+                .min(MAX_WAIT_TIMEOUT_MS);
+            let wv = state.tab_webview(tab_id)?;
+            let r = crate::webview_manager::eval_promise_poll(
+                &wv,
+                &format!(
+                    "window.__xbr.waitForText({}, {})",
+                    serde_json::to_string(&text).unwrap_or_else(|_| "''".into()),
+                    to
+                ),
+                to,
+            )
+            .await?;
+            Ok(format!("wait_for_text {}: {}", text, compact(&r)))
+        }
+        "wait_for_network_idle" => {
+            let to = arg_u64(args, "timeout")
+                .unwrap_or(15000)
+                .min(MAX_WAIT_TIMEOUT_MS);
+            let quiet = arg_u64(args, "quiet_ms")
+                .unwrap_or(800)
+                .min(5000);
+            let wv = state.tab_webview(tab_id)?;
+            let r = crate::webview_manager::eval_promise_poll(
+                &wv,
+                &format!("window.__xbr.waitForNetworkIdle({}, {})", to, quiet),
+                to,
+            )
+            .await?;
+            Ok(format!("wait_for_network_idle: {}", compact(&r)))
+        }
+        "assert" => {
+            // Record an assertion. We can't fully evaluate natural-language
+            // conditions, so we capture them for the report and do a best-effort
+            // check when `actual`/`expected` are both present.
+            let cond = arg("condition");
+            let expected = arg("expected");
+            let actual = arg("actual");
+            let passed = if !expected.is_empty() && !actual.is_empty() {
+                actual.contains(&expected)
+            } else {
+                true // can't auto-evaluate; assume the agent verified it
+            };
+            Ok(format!(
+                "ASSERT [{}] {}: expected={:?} actual={:?}",
+                if passed { "PASS" } else { "FAIL" },
+                cond,
+                expected,
+                actual
+            ))
+        }
+        "check" => {
+            // Real in-page assertion: evaluate a JS expression and report
+            // {passed, value} so test scenes verify the actual page state.
+            let expr = arg("expression");
+            let wv = state.tab_webview(tab_id)?;
+            let js = format!(
+                "JSON.stringify((function(){{try{{var r=({});return {{passed:!!r,value:(typeof r==='string'?r:JSON.stringify(r))}}}}catch(e){{return {{passed:false,error:e.message}}}}}})())",
+                expr
+            );
+            let r = crate::webview_manager::unwrap_json_string(crate::webview_manager::eval_webview(&wv, &js).await?);
+            let passed = r.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok(format!("CHECK [{}]: {}", if passed { "PASS" } else { "FAIL" }, compact(&r)))
+        }
+        "screenshot" => {
+            screenshot_tool(app, state, tab_id, task_id, step, pending_images, screenshots).await
+        }
+        "find_element" => {
+            // Auto-scrolling scan of the whole page (index → look → scroll →
+            // look…) for targets below the fold or lazy-rendered — locate_
+            // element only sees the current viewport-biased index.
+            let query = arg("query");
+            let by = arg("by");
+            let to = arg_u64(args, "timeout")
+                .unwrap_or(10000)
+                .min(MAX_WAIT_TIMEOUT_MS);
+            let wv = state.tab_webview(tab_id)?;
+            let r = crate::webview_manager::eval_promise_poll(
+                &wv,
+                &format!(
+                    "window.__xbr.findElement({}, {{by: {}, timeout: {}}})",
+                    serde_json::to_string(&query).unwrap_or_else(|_| "''".into()),
+                    serde_json::to_string(&by).unwrap_or_else(|_| "\"text\"".into()),
+                    to
+                ),
+                to,
+            )
+            .await?;
+            Ok(truncate_json(
+                &serde_json::to_string(&r).unwrap_or_default(),
+                4000,
+            ))
+        }
+        "zoom_region" => {
+            let rid = arg("region_id");
+            let wv = state.tab_webview(tab_id)?;
+            let r = crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(
+                    &wv,
+                    &format!(
+                        "JSON.stringify(window.__xbr.zoomRegion({}))",
+                        serde_json::to_string(&rid).unwrap_or_else(|_| "\"\"".into())
+                    ),
+                )
+                .await?,
+            );
+            Ok(truncate_json(
+                &serde_json::to_string(&r).unwrap_or_default(),
+                9000,
+            ))
+        }
+        "get_attrs" => {
+            let eid = args.get("element_id").map(|v| v.to_string()).unwrap_or_default();
+            let attrs = args.get("attrs").cloned().unwrap_or(json!([]));
+            let wv = state.tab_webview(tab_id)?;
+            let r = crate::webview_manager::unwrap_json_string(crate::webview_manager::eval_webview(&wv, &format!("JSON.stringify(window.__xbr.getAttrs({}, {}))", eid, attrs)).await?);
+            Ok(truncate_json(&serde_json::to_string(&r).unwrap_or_default(), 4000))
+        }
+        // --- observability (automation mode) ---
+        "get_console_messages" => {
+            let lv = arg("level");
+            let lim = arg_u64(args, "limit").unwrap_or(50);
+            let wv = state.tab_webview(tab_id)?;
+            let r = crate::webview_manager::unwrap_json_string(crate::webview_manager::eval_webview(&wv, &format!(
+                "JSON.stringify(window.__xbr.getConsoleMessages({{level:{}, limit:{}}}))",
+                serde_json::to_string(&lv).unwrap_or_else(|_| "\"\"".into()), lim
+            )).await?);
+            Ok(truncate_json(&serde_json::to_string(&r).unwrap_or_default(), 6000))
+        }
+        "get_network_requests" => {
+            let u = arg("url");
+            let s = arg_u64(args, "status").unwrap_or(0);
+            let lim = arg_u64(args, "limit").unwrap_or(50);
+            let wv = state.tab_webview(tab_id)?;
+            let r = crate::webview_manager::unwrap_json_string(crate::webview_manager::eval_webview(&wv, &format!(
+                "JSON.stringify(window.__xbr.getNetworkRequests({{url:{}, status:{}, limit:{}}}))",
+                serde_json::to_string(&u).unwrap_or_else(|_| "\"\"".into()), s, lim
+            )).await?);
+            Ok(truncate_json(&serde_json::to_string(&r).unwrap_or_default(), 6000))
+        }
+        "get_aria_snapshot" => {
+            let n = arg_u64(args, "max_nodes").unwrap_or(400);
+            let wv = state.tab_webview(tab_id)?;
+            let r = crate::webview_manager::unwrap_json_string(crate::webview_manager::eval_webview(&wv, &format!(
+                "JSON.stringify(window.__xbr.getAriaSnapshot({{maxNodes:{}}}))", n
+            )).await?);
+            Ok(truncate_json(&serde_json::to_string(&r).unwrap_or_default(), 6000))
+        }
+        "check_accessibility" => {
+            let wv = state.tab_webview(tab_id)?;
+            let r = crate::webview_manager::eval_webview(&wv, "JSON.stringify(window.__xbr.checkAccessibility())").await?;
+            let r = crate::webview_manager::unwrap_json_string(r);
+            Ok(truncate_json(&serde_json::to_string(&r).unwrap_or_default(), 6000))
+        }
+        "get_dialogs" => {
+            let wv = state.tab_webview(tab_id)?;
+            let r = crate::webview_manager::eval_webview(&wv, "JSON.stringify(window.__xbr.getDialogs())").await?;
+            let r = crate::webview_manager::unwrap_json_string(r);
+            Ok(truncate_json(&serde_json::to_string(&r).unwrap_or_default(), 4000))
+        }
+        "get_request_detail" => {
+            // Full network record incl. captured request/response bodies.
+            let rid = arg("request_id");
+            let wv = state.tab_webview(tab_id)?;
+            let r = crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(
+                    &wv,
+                    &format!(
+                        "JSON.stringify(window.__xbr.getRequestDetail({}))",
+                        serde_json::to_string(&rid).unwrap_or_else(|_| "\"\"".into())
+                    ),
+                )
+                .await?,
+            );
+            Ok(truncate_json(
+                &serde_json::to_string(&r).unwrap_or_default(),
+                12000,
+            ))
+        }
+        "get_cookies" => {
+            // Read the WebView2 cookie jar (HttpOnly/Secure included —
+            // stronger than document.cookie) for the tab's URL or a given url.
+            let url = arg("url");
+            let wv = state.tab_webview(tab_id)?;
+            let target = if url.trim().is_empty() {
+                // The tab's current URL: read from the live page.
+                match crate::webview_manager::eval_webview(&wv, "location.href").await? {
+                    serde_json::Value::String(u) => u,
+                    other => other.to_string().trim_matches('"').to_string(),
+                }
+            } else {
+                url
+            };
+            let parsed = url::Url::parse(&target)
+                .map_err(|e| format!("invalid url: {}", e))?;
+            let cookies = wv
+                .cookies_for_url(parsed)
+                .map_err(|e| e.to_string())?;
+            let list: Vec<serde_json::Value> = cookies
+                .iter()
+                .map(|c| {
+                    json!({
+                        "name": c.name(),
+                        // Never hand raw cookie values to the model: a
+                        // prompt-injected page would otherwise read every
+                        // site's HttpOnly session and exfiltrate it via curl.
+                        // Presence + flags + domain are what diagnosing a
+                        // login state needs; requests that must carry the
+                        // real value use curl's use_cookies (user-confirmed).
+                        "value": redacted_cookie_value(c.value()),
+                        "domain": c.domain().unwrap_or(""),
+                        "path": c.path().unwrap_or("/"),
+                        "secure": c.secure().unwrap_or(false),
+                        "httpOnly": c.http_only().unwrap_or(false),
+                    })
+                })
+                .collect();
+            Ok(format!(
+                "cookies for {} ({}): {}",
+                target,
+                list.len(),
+                truncate_json(&serde_json::to_string(&list).unwrap_or_default(), 6000)
+            ))
+        }
+        "wait" => {
+            // Cap the wait so a runaway model can't stall the run for hours,
+            // and poll cancellation so "stop" stays responsive mid-wait.
+            let ms = arg_u64(args, "duration_ms")
+                .unwrap_or(1000)
+                .min(60_000);
+            let mut elapsed = 0u64;
+            while elapsed < ms {
+                if controller.is_cancelled(task_id) {
+                    return Ok(format!(
+                        "wait interrupted after {}ms (task cancelled)",
+                        elapsed
+                    ));
+                }
+                let chunk = (ms - elapsed).min(200);
+                tokio::time::sleep(std::time::Duration::from_millis(chunk)).await;
+                elapsed += chunk;
+            }
+            Ok(format!("waited {}ms", ms))
+        }
+        other => Err(format!("observe: unknown tool {}", other)),
+    }
+}
+
+/// The screenshot tool body (separate fn so the dispatch arm stays readable).
+async fn screenshot_tool(
+    app: &AppHandle,
+    state: &WebviewManager,
+    tab_id: &str,
+    task_id: &str,
+    step: u32,
+    pending_images: &mut Vec<String>,
+    screenshots: &mut Vec<String>,
+) -> Result<String, String> {
+    // Only the ACTIVE tab is reliably capturable: a background tab's
+    // webview is parked off-screen, so a capture of it silently
+    // returns the ACTIVE tab's pixels under this tab's label — the
+    // vision model would then ground element ids against a different
+    // page's image. Fail with a clear message instead (the model can
+    // still use get_state / switch_tab).
+    if state.active_id().as_deref() != Some(tab_id) {
+        return Ok(
+            "screenshot unavailable: 标签页不在前台（后台标签页无法可靠截图，坐标会错位）。请先 switch_tab 到该标签页，或改用 get_state 读取页面状态。"
+                .into(),
+        );
+    }
+    let wv = state.tab_webview(tab_id)?;
+    let rect = state
+        .webview_rect(tab_id)
+        .unwrap_or_else(|_| state.content_rect());
+    // Numbered element frames on the screenshot: the vision model
+    // matches the badge numbers against the element list's ids.
+    let annos = crate::agent::screenshot::annotations_from_state(
+        &crate::agent::react_loop::get_state(state, tab_id)
+            .await
+            .unwrap_or_default()
+            .to_string(),
+    );
+    // ONE capture serves both the model (base64) and the frontend
+    // evidence file — capturing twice cost double and the two images
+    // could differ (the second was taken later).
+    match crate::agent::screenshot::capture_bytes_and_save(&wv, &rect, &annos).await {
+        Ok((bytes, path)) => {
+            if let Some(p) = path {
+                screenshots.push(p.clone());
+                let _ = app.emit(
+                    "xbr://agent-screenshot",
+                    json!({ "taskId": task_id, "step": step, "path": p }),
+                );
+            }
+            let data_uri = format!("data:image/png;base64,{}", crate::agent::react_loop::base64_encode(&bytes));
+            pending_images.push(data_uri);
+            Ok("Screenshot captured and attached for your analysis.".into())
+        }
+        Err(e) => Ok(format!("screenshot unavailable: {}", e)),
+    }
+}
+
+/// Cookie values are credentials; the model only needs to know they exist.
+/// Keeping the length lets it distinguish an empty/anomalous cookie from a
+/// normal one without exposing the secret itself.
+fn redacted_cookie_value(value: &str) -> String {
+    format!("<redacted:{} chars>", value.chars().count())
+}

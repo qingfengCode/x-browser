@@ -10,7 +10,15 @@ export interface MenuItem {
   separator?: boolean;
 }
 
-defineProps<{ x: number; y: number; items: MenuItem[] }>();
+defineProps<{
+  x: number;
+  y: number;
+  items: MenuItem[];
+  /** Tighter padding/typography for compact menus (e.g. the sidebar header's
+   *  ⋯ menu) — matches the Dropdown popup sizing. Default keeps the original
+   *  context-menu sizing used by tab/bookmark right-clicks. */
+  compact?: boolean;
+}>();
 const emit = defineEmits<{ (e: "close"): void }>();
 
 function onDocClick() {
@@ -19,18 +27,26 @@ function onDocClick() {
 function onKey(e: KeyboardEvent) {
   if (e.key === "Escape") emit("close");
 }
+// Defer the close-on-outside-click listener to a macrotask: this menu can be
+// opened by a LEFT click (e.g. the sidebar header's ⋯ button), and a listener
+// registered in the mount microtask already sees that same click while it is
+// still bubbling to document — instantly closing the just-opened menu.
+let registerTimer: number | undefined;
 onMounted(() => {
-  document.addEventListener("click", onDocClick);
+  registerTimer = window.setTimeout(() => {
+    document.addEventListener("click", onDocClick);
+  }, 0);
   document.addEventListener("keydown", onKey);
 });
 onBeforeUnmount(() => {
+  window.clearTimeout(registerTimer);
   document.removeEventListener("click", onDocClick);
   document.removeEventListener("keydown", onKey);
 });
 </script>
 
 <template>
-  <div class="ctx-menu" :style="{ left: x + 'px', top: y + 'px' }" @click.stop>
+  <div class="ctx-menu" :class="{ compact }" :style="{ left: x + 'px', top: y + 'px' }" @click.stop>
     <template v-for="(it, i) in items" :key="i">
       <div v-if="it.separator" class="sep"></div>
       <button v-else :class="{ danger: it.danger }" @click="it.action(); emit('close')">
@@ -44,15 +60,20 @@ onBeforeUnmount(() => {
 .ctx-menu {
   position: fixed;
   z-index: 1000;
-  min-width: 150px;
-  background: var(--chrome-bg-2);
+  min-width: 160px;
+  background: var(--chrome-bg-3);
   border: 1px solid var(--border-light);
   border-radius: var(--radius-lg);
-  padding: 4px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  padding: 5px;
+  box-shadow: var(--shadow-pop);
   display: flex;
   flex-direction: column;
   gap: 1px;
+  animation: ctx-in 0.1s ease-out;
+}
+@keyframes ctx-in {
+  from { opacity: 0; transform: translateY(-2px) scale(0.98); }
+  to { opacity: 1; transform: none; }
 }
 button {
   text-align: left;
@@ -64,9 +85,10 @@ button {
   cursor: pointer;
   font-size: 12.5px;
   font-family: inherit;
+  transition: background 0.1s;
 }
 button:hover {
-  background: var(--hover);
+  background: var(--hover-strong);
 }
 button.danger {
   color: var(--danger);
@@ -74,6 +96,19 @@ button.danger {
 .sep {
   height: 1px;
   background: var(--border);
-  margin: 3px 0;
+  margin: 4px 6px;
+}
+/* Compact variant: Dropdown-popup sizing (sidebar header ⋯ menu). Width
+   hugs the longest item — no reserved minimum. */
+.compact {
+  min-width: 0;
+  padding: 3px;
+}
+.compact button {
+  padding: 4px 8px;
+  font-size: 11.5px;
+}
+.compact .sep {
+  margin: 3px 5px;
 }
 </style>

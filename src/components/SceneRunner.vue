@@ -1,12 +1,18 @@
 <script setup lang="ts">
 // Shared runner that drives the scene-aware agent and visualizes its progress.
 // Each scene panel emits a task; this component runs runAgentTask(scene) and
-// shows steps/actions/screenshots, then persists the result as a Job.
+// shows steps/actions/screenshots. The result is persisted as a Job by the
+// backend engine on every exit path, so UI / MCP / script runs all land in
+// the history view. While another entry point (MCP, script) is running, this
+// panel also shows that run's live steps ("外部任务").
 
 import { computed, inject, onBeforeUnmount, ref, watch } from "vue";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import * as api from "../lib/tauri";
-import { useJobsStore } from "../stores/jobs";
+import { errorMessage, friendlyError } from "../lib/errors";
+import { OpenSettingsKey } from "../lib/injection-keys";
+import { useAgentDialogs } from "../composables/useAgentDialogs";
+import { useAgentStore } from "../stores/agent";
 import { useSettingsStore } from "../stores/settings";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
@@ -17,9 +23,9 @@ const props = defineProps<{
   tabId: string | null;
 }>();
 
-const jobs = useJobsStore();
+const agentStore = useAgentStore();
 const settings = useSettingsStore();
-const openSettings = inject<() => void>("openSettings", () => {});
+const openSettings = inject(OpenSettingsKey, () => {});
 const configured = computed(() => settings.loaded && !!settings.active);
 const needConfig = ref(false);
 
@@ -35,10 +41,77 @@ const steps = ref<StepView[]>([]);
 const running = ref(false);
 const result = ref("");
 const error = ref("");
-const pendingConfirm = ref<api.AgentConfirm | null>(null);
+/** Execution mode (执行模式) for this panel's runs: auto = scene default,
+ *  manual = every state-changing action confirms, whitelist = whitelisted
+ *  tools run free (danger keywords still confirm). Remembered per window. */
+const execMode = ref<api.ExecutionMode>(
+  (localStorage.getItem("xbr-exec-mode") as api.ExecutionMode) || "auto",
+);
+function setExecMode(m: api.ExecutionMode) {
+  execMode.value = m;
+  localStorage.setItem("xbr-exec-mode", m);
+}
+/** How the last finished run ended (factual: completed/cancelled/error). */
+const outcome = ref<api.AgentRunResult["outcome"] | null>(null);
 const shots = ref<Record<number, string>>({});
 const jobId = ref<string>("");
+/** Task id of the most recent FOREIGN run (MCP/script) we started displaying.
+ *  Captured locally because the agent store clears its taskId on the done
+ *  event, which races our own done listener. */
+let foreignTaskId = "";
 let unlisten: UnlistenFn[] = [];
+
+/** A run triggered elsewhere (MCP / script / another panel) is live right now. */
+const foreignActive = computed(
+  () => agentStore.running && agentStore.taskId !== jobId.value
+);
+
+const outcomeLabel = computed(() => {
+  switch (outcome.value) {
+    case "completed": return "✓ 已完成";
+    case "cancelled": return "已取消";
+    case "error": return "✗ 执行出错";
+    default: return "";
+  }
+});
+
+/** Whether a step/action/screenshot event belongs to the run being shown:
+ *  ours, or the task currently running globally (the backend emits the same
+ *  events for MCP/script-triggered runs, and their taskId is the agent
+ *  store's active task while they run). */
+function showRun(taskId?: string) {
+  if (!taskId) return true; // legacy backend without task ids
+  return taskId === jobId.value || taskId === agentStore.taskId;
+}
+
+// Mid-run dialogs (confirm / ask) — shared logic with AgentPanel lives in the
+// composable; the task filter is the same showRun predicate as the events.
+const {
+  pendingConfirm,
+  pendingAsk,
+  askState,
+  answerConfirm,
+  skipAsk,
+  toggleAsk,
+  pickAsk,
+  submitAsk,
+} = useAgentDialogs({ isCurrent: (taskId) => showRun(taskId) });
+
+// A foreign run starting (agent store picks up a new active task that isn't
+// ours) clears the panel so its steps don't merge into a previous run's log.
+watch(
+  () => agentStore.taskId,
+  (id) => {
+    if (id && id !== jobId.value && !running.value) {
+      foreignTaskId = id;
+      steps.value = [];
+      result.value = "";
+      outcome.value = null;
+      error.value = "";
+      shots.value = {};
+    }
+  }
+);
 
 const sceneLabel = computed(() => {
   switch (props.scene) {
@@ -50,24 +123,11 @@ const sceneLabel = computed(() => {
   }
 });
 
-/** Turn a raw Rust/backend error string into a friendlier Chinese hint. */
-function friendlyError(raw: string): string {
-  const s = (raw || "").toLowerCase();
-  if (/401|unauthor|forbidden|api[ _-]?key|invalid.*key|key.*invalid|未授权|无权/.test(s)) {
-    return "API Key 无效或未授权";
-  }
-  if (/network|fetch failed|timeout|timed out|econnrefused|econnreset|dns|failed to fetch|connect/.test(s)) {
-    return "网络连接失败";
-  }
-  if (/no active provider|未配置|not configured|no provider|missing.*provider/.test(s)) {
-    return "未配置 AI 模型";
-  }
-  return raw;
-}
-
 async function ensureList() {
   unlisten.push(
     await api.onAgentStep((s) => {
+      // Ignore events from other runs. `taskId` may be absent on old builds.
+      if (!showRun(s.taskId)) return;
       const ex = steps.value.find((x) => x.index === s.index);
       if (ex) {
         ex.result = s.result;
@@ -80,8 +140,7 @@ async function ensureList() {
   );
   unlisten.push(
     await api.onAgentAction((a) => {
-      // Ignore events from other runs (a cancelled run may still be draining).
-      if (a.taskId && jobId.value && a.taskId !== jobId.value) return;
+      if (!showRun(a.taskId)) return;
       const ex = steps.value.find((x) => x.index === a.step);
       if (ex) {
         ex.action = a.name;
@@ -93,18 +152,29 @@ async function ensureList() {
   );
   unlisten.push(
     await api.onAgentScreenshot((s) => {
-      if (s.taskId && jobId.value && s.taskId !== jobId.value) return;
+      if (!showRun(s.taskId)) return;
       shots.value[s.step] = s.path;
     })
   );
+  // confirm / ask dialogs are handled by useAgentDialogs (shared takeover
+  // logic with AgentPanel — a newer request resolves the old one).
+  // A displayed run ended without us starting it (MCP/script): the backend
+  // already persisted the job — just surface the final summary + outcome.
+  // Our own runs are handled by the run() return value.
   unlisten.push(
-    await api.onAgentConfirm((c) => {
-      if (c.taskId && jobId.value && c.taskId !== jobId.value) return;
-      pendingConfirm.value = c;
+    await api.onAgentDone((d) => {
+      if (d.taskId && d.taskId !== jobId.value && d.taskId === foreignTaskId) {
+        result.value = d.summary;
+        outcome.value = d.outcome;
+        foreignTaskId = "";
+      }
     })
   );
 }
-ensureList();
+// Keep the setup promise: `listen()` resolves on an IPC round-trip, and a
+// listener resolving AFTER this component unmounted used to leak forever
+// (pushed into an array nothing ever drains). The unmount hook awaits it.
+const setupPromise = ensureList().catch(() => {});
 
 async function run() {
   if (!props.tabId || !props.task || running.value) return;
@@ -115,46 +185,28 @@ async function run() {
   }
   steps.value = [];
   result.value = "";
+  outcome.value = null;
   error.value = "";
   shots.value = {};
   running.value = true;
   jobId.value = "job-" + Date.now();
-  const startedAt = Date.now();
+  foreignTaskId = ""; // our own run takes over the panel
 
   try {
     // The autonomous vision agent has its own backend command (per-step
     // screenshot + element coordinates); every other scene uses runAgentTask.
-    const summary =
+    // Both return a structured AgentRunResult — factual outcome
+    // (completed/cancelled/error) + the full result content — and the backend
+    // persists the Job itself, so nothing to sniff here.
+    const r =
       props.scene === "agent"
-        ? await api.runAutonomousAgent(props.tabId, props.task, jobId.value)
-        : await api.runAgentTask(props.tabId, props.task, props.scene, jobId.value);
-    result.value = summary;
-    // Detect cancellation: backend returns Ok("用户已停止任务。") for cancel.
-    const wasCancelled = summary.includes("已停止") || summary.includes("已取消");
-    await jobs.save({
-      id: jobId.value,
-      scene: props.scene,
-      task: props.task,
-      status: wasCancelled ? "failed" : "done",
-      summary,
-      data: { steps: steps.value },
-      screenshots: Object.values(shots.value),
-      startedAt,
-      finishedAt: Date.now(),
-    });
+        ? await api.runAutonomousAgent(props.tabId, props.task, jobId.value, execMode.value)
+        : await api.runAgentTask(props.tabId, props.task, props.scene, jobId.value, execMode.value);
+    result.value = r.summary;
+    outcome.value = r.outcome;
   } catch (e) {
-    error.value = "任务执行失败：" + friendlyError(String(e));
-    await jobs.save({
-      id: jobId.value,
-      scene: props.scene,
-      task: props.task,
-      status: "failed",
-      summary: String(e),
-      data: { steps: steps.value },
-      screenshots: Object.values(shots.value),
-      startedAt,
-      finishedAt: Date.now(),
-    });
+    error.value = "任务执行失败：" + friendlyError(errorMessage(e));
+    outcome.value = "error";
   } finally {
     running.value = false;
     stopping.value = false;
@@ -169,6 +221,7 @@ async function stop() {
   // The old confirm dialog (if any) belongs to the run we're stopping — its
   // backend entry is dismissed by the loop, so drop it from the UI too.
   pendingConfirm.value = null;
+  pendingAsk.value = null;
   await api.cancelAgentTask(jobId.value).catch(() => {});
 }
 
@@ -185,15 +238,20 @@ watch(
   { immediate: true }
 );
 
-async function answerConfirm(allow: boolean) {
-  const c = pendingConfirm.value;
-  pendingConfirm.value = null;
-  if (c) await api.resolveAgentAction(c.requestId, allow).catch(() => {});
-}
-
 onBeforeUnmount(() => {
-  unlisten.forEach((u) => u());
-  unlisten = [];
+  // The panel unmounts when the sidebar switches mode/scene — the backend run
+  // it started keeps driving the REAL browser, and its confirmation dialogs
+  // would have no listener left to answer them. Stop our own run; dialogs are
+  // resolved by useAgentDialogs' own unmount hook (dismissAll).
+  if (running.value && !stopping.value) {
+    void api.cancelAgentTask(jobId.value).catch(() => {});
+  }
+  // Wait for any still-pending listener registration before draining the
+  // array — a listen() resolving after unmount used to leak its unlisten fn.
+  void setupPromise.then(() => {
+    unlisten.forEach((u) => u());
+    unlisten = [];
+  });
 });
 
 defineExpose({ run });
@@ -203,14 +261,27 @@ defineExpose({ run });
   <div class="runner">
     <div class="head">
       <span class="scene">{{ sceneLabel }}</span>
-      <span class="status" :class="{ on: running }">
-        {{ stopping ? "正在停止…" : running ? "运行中…" : result ? "已完成" : "待运行" }}
+      <span class="status" :class="{ on: running || foreignActive }">
+        {{ foreignActive ? "外部任务运行中…" : stopping ? "正在停止…" : running ? "运行中…" : result ? "已完成" : "待运行" }}
       </span>
+      <span v-if="outcome" class="outcome" :class="outcome">{{ outcomeLabel }}</span>
       <span v-if="steps.length" class="progress">已完成 {{ steps.length }} 步</span>
-      <span v-else-if="running" class="spacer"></span>
+      <span v-else-if="running || foreignActive" class="spacer"></span>
       <button v-if="running" class="stop-btn" :disabled="stopping" @click="stop" title="停止任务">
         {{ stopping ? "⏳" : "⏹" }} 停止
       </button>
+      <select
+        v-else
+        class="exec-mode"
+        :value="execMode"
+        :disabled="foreignActive"
+        title="执行模式：自动 = 场景默认（危险操作仍确认）；手动 = 所有改动操作逐个确认；白名单 = 白名单内工具直接执行，其余确认"
+        @change="setExecMode(($event.target as HTMLSelectElement).value as api.ExecutionMode)"
+      >
+        <option value="auto">⚙ 自动</option>
+        <option value="manual">✋ 手动</option>
+        <option value="whitelist">📋 白名单</option>
+      </select>
     </div>
 
     <div class="task" v-if="props.task">{{ props.task }}</div>
@@ -230,7 +301,7 @@ defineExpose({ run });
         <div v-if="s.result" class="result" :class="{ pass: /^PASS/i.test(s.result), fail: /^FAIL/i.test(s.result) }">{{ s.result }}</div>
         <img v-if="shots[s.index]" :src="convertFileSrc(shots[s.index])" class="shot" />
       </div>
-      <div v-if="!steps.length && running" class="muted">正在分析页面…</div>
+      <div v-if="!steps.length && (running || foreignActive)" class="muted">正在分析页面…</div>
     </div>
 
     <div v-if="result" class="summary">
@@ -246,6 +317,40 @@ defineExpose({ run });
       <div class="confirm-actions">
         <button class="danger" @click="answerConfirm(true)">允许</button>
         <button class="ghost" @click="answerConfirm(false)">拒绝</button>
+      </div>
+    </div>
+
+    <!-- ask_user_question dialog: the model asks the user (answers go back) -->
+    <div v-if="pendingAsk" class="confirm ask">
+      <div class="confirm-title">❓ 智能体提问</div>
+      <div v-for="(q, qi) in pendingAsk.questions" :key="qi" class="ask-item">
+        <div class="ask-question">
+          <span v-if="q.header" class="ask-header">{{ q.header }}</span>{{ q.question }}
+        </div>
+        <div v-if="q.options && q.options.length" class="ask-options">
+          <label v-for="(opt, oi) in q.options" :key="oi" class="ask-option">
+            <input
+              v-if="q.multi_select"
+              type="checkbox"
+              :checked="askState[qi] && askState[qi].selected.includes(opt.label)"
+              @change="toggleAsk(qi, opt.label)"
+            />
+            <input
+              v-else
+              type="radio"
+              :name="'ask-' + qi"
+              :checked="askState[qi] && askState[qi].selected[0] === opt.label"
+              @change="pickAsk(qi, opt.label)"
+            />
+            <span class="ask-option-label">{{ opt.label }}</span>
+            <span v-if="opt.description" class="ask-option-desc">{{ opt.description }}</span>
+          </label>
+        </div>
+        <input v-model="askState[qi].custom" class="ask-custom" placeholder="或直接输入答案…" />
+      </div>
+      <div class="confirm-actions">
+        <button class="primary" @click="submitAsk">提交</button>
+        <button class="ghost" @click="skipAsk">跳过</button>
       </div>
     </div>
   </div>
@@ -277,6 +382,14 @@ defineExpose({ run });
   background: var(--hover);
 }
 .status.on { color: var(--accent); }
+.outcome {
+  font-size: 11px;
+  padding: 1px 8px;
+  border-radius: var(--radius);
+}
+.outcome.completed { color: var(--success); background: rgba(52, 211, 153, 0.12); }
+.outcome.error { color: var(--danger); background: rgba(229, 104, 111, 0.12); }
+.outcome.cancelled { color: var(--text-dim); background: var(--hover); }
 .progress {
   font-size: 11px;
   color: var(--text-faint);
@@ -285,7 +398,6 @@ defineExpose({ run });
   background: var(--hover);
   margin-left: auto;
 }
-.stop-btn { margin-left: var(--space-1); }
 .stop-btn {
   margin-left: var(--space-1);
   background: var(--danger);
@@ -332,7 +444,7 @@ defineExpose({ run });
   font-size: 11px; color: var(--text-dim); margin-top: 2px;
   font-family: ui-monospace, monospace; white-space: pre-wrap; word-break: break-word;
 }
-.result.pass { color: #8bd88b; }
+.result.pass { color: var(--success); }
 .result.fail { color: var(--danger); }
 .shot { max-width: 100%; margin-top: 6px; border-radius: var(--radius); border: 1px solid var(--border); }
 .muted { color: var(--text-faint); font-size: 12px; }
@@ -343,26 +455,9 @@ defineExpose({ run });
   padding: var(--space-2);
   font-size: 12px;
 }
-.summary pre { margin: var(--space-1) 0 0; white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
-.err { color: var(--danger); font-size: 12px; }
-.confirm {
-  background: rgba(224, 179, 65, 0.08);
-  border: 1px solid rgba(224, 179, 65, 0.4);
-  border-radius: var(--radius-lg);
-  padding: var(--space-2);
-  font-size: 12px;
-}
-.confirm-title { font-weight: 600; margin-bottom: var(--space-1); }
-.confirm-reason {
-  margin-top: var(--space-1);
-  color: #e0b341;
-}
-.confirm-actions { display: flex; gap: var(--space-2); margin-top: var(--space-2); }
-.confirm-actions button { flex: 1; border-radius: var(--radius); padding: 6px; cursor: pointer; font-size: 12px; border: none; }
-.confirm-actions .danger { background: var(--danger); color: #14161a; font-weight: 600; }
-.confirm-actions .ghost { background: transparent; border: 1px solid var(--border); color: var(--text); }
+/* Confirm / ask dialogs live in global.css (shared with AgentPanel). */
 .need-config {
-  background: rgba(224, 179, 65, 0.08); border: 1px solid rgba(224, 179, 65, 0.4);
+  background: rgba(230, 180, 85, 0.08); border: 1px solid rgba(230, 180, 85, 0.4);
   border-radius: var(--radius-lg); padding: var(--space-2); font-size: 12px; color: var(--text);
   display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap;
 }

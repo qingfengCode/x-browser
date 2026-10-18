@@ -1,16 +1,14 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main window, sidebar window, and child tab webviews. Tab webviews navigate to arbitrary remote URLs, so remote access is broadly enabled here.",
-  "windows": ["main", "sidebar", "tab-*"],
-  "remote": {
-    "urls": ["http://**", "https://**"]
-  },
+  "description": "Capability for the main window and sidebar window (the browser chrome). Tab webviews must NEVER carry IPC: they render arbitrary remote pages and talk to the backend only through the xbr-internal injection bridge, so they are intentionally excluded here (no remote grants).",
+  "windows": ["main", "sidebar"],
   "permissions": [
     "core:default",
     "core:window:allow-set-size",
     "core:window:allow-set-position",
     "core:window:allow-start-dragging",
+    "core:window:allow-start-resize-dragging",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
     "core:window:allow-close",
@@ -20,7 +18,6 @@
     "core:event:default",
     "opener:allow-open-url",
     "opener:allow-default-urls",
-    "store:default",
     "updater:default",
     "process:default"
   ]

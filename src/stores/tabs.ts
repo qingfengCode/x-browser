@@ -31,8 +31,14 @@ export const useTabsStore = defineStore("tabs", {
   actions: {
     /** Pull the authoritative tab list + active id from the backend. */
     async sync() {
-      this.tabs = await api.listTabs();
-      this.activeId = await api.activeTab();
+      try {
+        this.tabs = await api.listTabs();
+        this.activeId = await api.activeTab();
+      } catch (e) {
+        // Keep the previous mirror. sync() is called from catch blocks, so an
+        // uncaught failure here would itself become an unhandled rejection.
+        console.error("[tabs] sync failed:", e);
+      }
     },
 
     async newTab(url: string | null = null) {
@@ -46,29 +52,68 @@ export const useTabsStore = defineStore("tabs", {
     },
 
     async select(id: string) {
-      await api.activateTab(id);
-      this.activeId = id;
+      // On failure the backend returns Err BEFORE emitting active-changed —
+      // setting activeId anyway left the mirror pointing at a tab that never
+      // activated, and the `active` getter returned undefined until an
+      // unrelated sync. Only move the mirror on success; the backend's
+      // active-changed event still resyncs it on the happy path.
+      try {
+        await api.activateTab(id);
+        this.activeId = id;
+      } catch (e) {
+        console.error("[tabs] select failed:", e);
+        await this.sync();
+      }
     },
 
     async close(id: string) {
-      await api.closeTab(id);
+      try {
+        await api.closeTab(id);
+      } catch (e) {
+        console.error("[tabs] close failed:", e);
+      }
+      // Sync even on failure: closing the last tab is rejected by the
+      // backend, and the mirror must still reflect the truth.
       await this.sync();
     },
 
     async navigate(id: string, input: string) {
-      await api.navigate(id, input);
+      try {
+        await api.navigate(id, input);
+      } catch (e) {
+        // A rejected navigation (tab closed in a race, bad URL) must not
+        // become an unhandled rejection; resync so the address bar/tab list
+        // show the backend's actual state.
+        console.error("[tabs] navigate failed:", e);
+        await this.sync();
+      }
     },
 
     async reload(id: string) {
-      await api.reloadTab(id);
+      try {
+        await api.reloadTab(id);
+      } catch (e) {
+        console.error("[tabs] reload failed:", e);
+        await this.sync();
+      }
     },
 
     async back(id: string) {
-      await api.goBack(id);
+      try {
+        await api.goBack(id);
+      } catch (e) {
+        console.error("[tabs] back failed:", e);
+        await this.sync();
+      }
     },
 
     async forward(id: string) {
-      await api.goForward(id);
+      try {
+        await api.goForward(id);
+      } catch (e) {
+        console.error("[tabs] forward failed:", e);
+        await this.sync();
+      }
     },
 
     // --- event handlers (called from App.vue listeners) ---
@@ -89,7 +134,13 @@ export const useTabsStore = defineStore("tabs", {
     async closeOthers(id: string) {
       const others = this.tabs.filter((t) => t.id !== id && !t.pinned).map((t) => t.id);
       for (const oid of others) {
-        await api.closeTab(oid);
+        try {
+          await api.closeTab(oid);
+        } catch (e) {
+          // One failing close (e.g. the tab already vanished) must not abort
+          // the rest, and must not skip the final sync.
+          console.error("[tabs] closeOthers failed for", oid, e);
+        }
       }
       await this.sync();
     },

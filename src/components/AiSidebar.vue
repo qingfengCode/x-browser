@@ -4,16 +4,24 @@
 // scene (generic/test/security/crawler/analytics); "agent" is the autonomous
 // vision agent.
 
-import { computed, inject, nextTick, reactive, ref, watch } from "vue";
-import type { Ref } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { useTabsStore } from "../stores/tabs";
 import { useSettingsStore } from "../stores/settings";
+import { useInputHistory } from "../composables/useInputHistory";
+import { useDragResize } from "../composables/useDragResize";
+import { newId, useSessionHistory, type SavedSession } from "../composables/useSessionHistory";
+import { parseSkill, useSkills } from "../composables/useSkills";
+import { fmtTime } from "../lib/format";
 import * as api from "../lib/tauri";
+import { errorMessage, friendlyError } from "../lib/errors";
+import { PendingRerunKey, PendingPageAskKey } from "../lib/injection-keys";
 import type { DropdownOption } from "./Dropdown.vue";
-import Dropdown from "./Dropdown.vue";
 import ModeModelPicker from "./ModeModelPicker.vue";
+import ModelPicker from "./ModelPicker.vue";
+import PlusMenu from "./PlusMenu.vue";
 import PickerRow from "./PickerRow.vue";
 import ThinkingBlock from "./ThinkingBlock.vue";
+import ContextMenu, { type MenuItem } from "./ContextMenu.vue";
 import MarkdownText from "./MarkdownText.vue";
 import TestPanel from "./panels/TestPanel.vue";
 import SecurityPanel from "./panels/SecurityPanel.vue";
@@ -22,15 +30,22 @@ import AnalyticsPanel from "./panels/AnalyticsPanel.vue";
 import GenericPanel from "./panels/GenericPanel.vue";
 import AgentPanel from "./panels/AgentPanel.vue";
 import ScriptPanel from "./panels/ScriptPanel.vue";
-import type { ScriptRunSnapshot } from "./panels/ScriptPanel.vue";
-import type { Turn } from "./panels/AgentPanel.vue";
 
-const emit = defineEmits<{ (e: "openSettings"): void }>();
+const emit = defineEmits<{
+  (e: "openSettings"): void;
+  /** Open the jobs (batch results) overlay — handled by SidebarApp. */
+  (e: "openJobs"): void;
+  /** Close (hide) the sidebar window — handled by SidebarApp. */
+  (e: "closeSidebar"): void;
+}>();
 
 const tabs = useTabsStore();
 const settings = useSettingsStore();
 
 interface UIMsg {
+  /** Stable identity for the render loop key (index-based keys rebuilt every
+   *  delete; object keys aren't valid vnode keys). */
+  id: string;
   role: "user" | "assistant";
   content: string;
   /** Chain-of-thought text (accumulated from "thinking" stream events). */
@@ -43,6 +58,18 @@ interface UIMsg {
 
 const messages = ref<UIMsg[]>([]);
 const input = ref("");
+/** Chat textarea — refocused after send / when switching (back) to ask mode. */
+const composerEl = ref<HTMLTextAreaElement | null>(null);
+function focusComposer() {
+  void nextTick(() => composerEl.value?.focus());
+}
+/** Drag the grip above the input box to fix its height (up = taller). */
+const { height: composerH, onDown: onComposerResize } = useDragResize(composerEl, {
+  min: 64,
+  max: 360,
+});
+/** Sent-message recall: empty input + ↑ browses history, ↓ goes forward. */
+const { push: pushHistory, recall: recallHistory } = useInputHistory(input);
 const listEl = ref<HTMLElement | null>(null);
 const attachedImages = ref<string[]>([]); // pending image data URIs
 const fileInput = ref<HTMLInputElement | null>(null);
@@ -60,65 +87,81 @@ function toggleReasoning(i: number) {
   reasoningOpen.value[i] = !reasoningOpen.value[i];
 }
 
-// --- Session history (localStorage) -----------------------------------------
+// --- Session history ----------------------------------------------------------
 // Conversations (ask + agent) are snapshotted here so the user can start a new
-// session and revisit old ones from the 🕘 history popup.
-const SESSIONS_KEY = "xbr-sidebar-sessions";
-const MAX_SESSIONS = 50;
-
-interface SavedSession {
-  id: string;
-  mode: "ask" | "agent" | "script";
-  title: string;
-  ts: number;
-  messages?: { role: "user" | "assistant"; content: string; reasoning?: string }[];
-  turns?: Turn[];
-  agentTitle?: string;
-  /** One archived script run (code + output replay). */
-  script?: ScriptRunSnapshot;
-}
-
-function loadSessions(): SavedSession[] {
-  try {
-    const raw = localStorage.getItem(SESSIONS_KEY);
-    return raw ? (JSON.parse(raw) as SavedSession[]) : [];
-  } catch {
-    return [];
-  }
-}
-const sessions = ref<SavedSession[]>(loadSessions());
-const currentId = ref(newId());
+// session and revisit old ones from the 🕘 history popup. Persistence (cap /
+// upsert / drop) lives in the useSessionHistory composable; this component
+// owns the snapshot builders, which orchestrate live refs + panel handles.
+const { sessions, currentId, upsertSession, removeSession, archiveScriptRun } =
+  useSessionHistory();
 const showHistory = ref(false);
-const historyBtn = ref<HTMLElement | null>(null);
 const histEl = ref<HTMLElement | null>(null);
+// "More" menu anchored under the header's ⋯ button (ContextMenu instance).
+const moreMenu = ref<{ x: number; y: number } | null>(null);
 
-function newId(): string {
-  return "conv-" + (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2));
+/** Open the header's ⋯ menu below its button. */
+function openMoreMenu(e: MouseEvent) {
+  const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+  moreMenu.value = { x: r.left, y: r.bottom + 4 };
 }
-function persistSessions() {
-  try {
-    localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions.value.slice(0, MAX_SESSIONS)));
-  } catch {
-    /* quota exceeded — keep what we have in memory */
+
+/** Session actions that used to be bare icon buttons in the header — as
+ *  labeled menu items they are self-describing again. 设置 is ALWAYS present:
+ *  the welcome screen's ⚙ CTA only renders before a model is configured, so
+ *  without this entry a configured user has no way to open settings from the
+ *  sidebar at all. */
+function moreItems(): MenuItem[] {
+  const items: MenuItem[] = [
+    { label: "会话记录", action: () => (showHistory.value = true) },
+    { label: "打开设置", action: () => emit("openSettings") },
+  ];
+  if (mode.value !== "auto" && configured.value && !skillBusy.value) {
+    items.push({
+      label: skillSaved.value ? "已总结 ✓" : "总结技能",
+      action: saveCurrentAsSkill,
+    });
   }
+  if (mode.value === "auto" && scene.value === "generic") {
+    items.push({ label: "把当前任务存为模板", action: saveTaskTemplate });
+  }
+  return items;
 }
 
-/** Snapshot the current conversation into history (upsert by id). */
-function saveCurrent() {
+/** Snapshot the current conversation into history (upsert by id).
+ *  `m` lets callers archive a conversation under the mode being LEFT — the
+ *  mode watcher fires after `mode.value` already switched, so it must tell
+ *  this function which mode's content to read. */
+function saveCurrent(m?: Mode) {
+  const cm = m ?? mode.value;
   let snap: SavedSession | null = null;
-  if (mode.value === "ask") {
-    const msgs = messages.value.filter((m) => m.content || m.images?.length);
+  if (cm === "ask") {
+    // Exclude in-flight/cancelled placeholders: a snapshot taken mid-stream
+    // (mode switch / new conversation) used to archive the half-received
+    // placeholder as a "complete" message.
+    const msgs = messages.value.filter(
+      (m) => (m.content || m.images?.length) && !m.pending && !m.cancelled
+    );
     if (!msgs.length) return;
     snap = {
       id: currentId.value,
       mode: "ask",
       title: convTitle.value,
       ts: Date.now(),
-      messages: msgs.map((m) => ({ role: m.role, content: m.content, reasoning: m.reasoning })),
+      messages: msgs.map((m) => ({
+        role: m.role,
+        content: m.content,
+        reasoning: m.reasoning,
+        images: m.images,
+      })),
     };
-  } else if (mode.value === "agent") {
+  } else if (cm === "agent") {
     const turns = agentRef.value?.getTurns() || [];
-    if (!turns.length) return;
+    if (!turns.length) {
+      // Conversation emptied by deletions — drop the archived session too
+      // instead of keeping a stale copy (mirrors the ask-mode behavior).
+      removeSession(currentId.value);
+      return;
+    }
     snap = {
       id: currentId.value,
       mode: "agent",
@@ -130,14 +173,55 @@ function saveCurrent() {
   } else {
     return; // scene panels are task runners, not conversations
   }
-  const idx = sessions.value.findIndex((s) => s.id === snap!.id);
-  if (idx >= 0) sessions.value[idx] = snap!;
-  else sessions.value.unshift(snap!);
-  persistSessions();
+  upsertSession(snap);
+}
+
+/** Cancels a pending debounced save (new conversation / session switch must
+ *  snapshot synchronously, not via a stale timer). */
+let saveTimer = 0;
+function clearScheduledSave() {
+  if (saveTimer) {
+    clearTimeout(saveTimer);
+    saveTimer = 0;
+  }
+}
+/** Debounced auto-archive: streaming turns snapshot after a short quiet beat
+ *  instead of synchronously serializing the whole session history (up to 50
+ *  sessions × every message) to localStorage on each finished turn — that
+ *  write used to block the UI thread on large conversations. */
+function scheduleSave() {
+  if (saveTimer) clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(() => {
+    saveTimer = 0;
+    saveCurrent();
+  }, 1200);
+}
+
+/** Stop whatever runs in the given mode: an ask stream, an agent turn or a
+ *  script run. Callers archive/leave/replace conversations — without this, a
+ *  backend run keeps driving the real browser while its confirmation dialogs
+ *  have no listener left to answer them (each waits out the full 120s
+ *  timeout) and a stream keeps mutating a detached message list. */
+function stopModeRun(m: Mode) {
+  if (m === "ask") {
+    if (busy.value) cancelTask();
+  } else if (m === "agent" || m === "auto") {
+    // Auto mode renders the SAME AgentPanel (the v-else branch). Leaving it
+    // out let "new conversation" abandon a live run that kept driving the
+    // browser with nobody watching its confirmation dialogs.
+    agentRef.value?.cancel();
+  } else if (m === "script") {
+    scriptRef.value?.stop();
+  }
 }
 
 /** Start a fresh conversation (previous one is archived first). */
 function newConversation() {
+  // Cancel whatever is still running FIRST — a live stream/turn must not keep
+  // mutating a detached message list (stuck `busy`) or keep driving the
+  // browser with nobody watching its confirmation dialogs.
+  stopModeRun(mode.value);
+  clearScheduledSave();
   saveCurrent();
   if (mode.value === "ask") messages.value = [];
   else agentRef.value?.clearConversation();
@@ -152,6 +236,10 @@ let openingSession = false;
 
 /** Load a saved session as the current conversation. */
 function openSession(s: SavedSession) {
+  // Stop whatever is running in the mode being left before replacing its
+  // content (same rationale as newConversation).
+  stopModeRun(mode.value);
+  clearScheduledSave();
   saveCurrent();
   currentId.value = s.id;
   openingSession = true;
@@ -159,7 +247,12 @@ function openSession(s: SavedSession) {
     if (s.mode === "agent") {
       mode.value = "agent";
       agentTitle.value = s.agentTitle || s.title || "";
-      if (s.turns) agentRef.value?.loadTurns(s.turns);
+      // AgentPanel mounts on the next render — loadTurns would be a no-op
+      // while agentRef is still null in this tick (mirror the script branch).
+      if (s.turns) {
+        const turns = s.turns;
+        void nextTick(() => agentRef.value?.loadTurns(turns));
+      }
     } else if (s.mode === "script") {
       mode.value = "script";
       // Wait for the script panel to mount (mode switch re-renders) first.
@@ -168,75 +261,28 @@ function openSession(s: SavedSession) {
       }
     } else {
       mode.value = "ask";
-      if (s.messages) messages.value = s.messages.map((m) => ({ ...m }));
+      if (s.messages) messages.value = s.messages.map((m) => ({ ...m, id: newId() }));
     }
   } finally {
     openingSession = false;
   }
   showHistory.value = false;
   scrollToBottom();
+  if (s.mode !== "agent" && s.mode !== "script") focusComposer();
 }
 
 function deleteSession(id: string) {
-  sessions.value = sessions.value.filter((s) => s.id !== id);
-  persistSessions();
-}
-
-/** Archive a finished script run as its own history entry (each run = one
- *  session; restoring replays the code + output into the script panel). */
-function onScriptRunFinished(snap: ScriptRunSnapshot & { ts: number }) {
-  sessions.value.unshift({
-    id: newId(),
-    mode: "script",
-    title: snap.file || "未命名脚本",
-    ts: snap.ts,
-    script: { file: snap.file, code: snap.code, output: snap.output },
-  });
-  persistSessions();
+  removeSession(id);
 }
 
 // --- Skills (summarize a session, load it back into the input) ---------------
 // The ✨ button in the header summarizes the CURRENT session (ask / agent /
 // script) into a reusable skill via the model; the skill-bar above the agent
 // task input lists saved skills so the user can load one into the composer.
-
-const SKILLS_KEY = "xbr-skills";
-const MAX_SKILLS = 50;
-
-interface SavedSkill {
-  id: string;
-  name: string;
-  description: string;
-  content: string;
-  source: string;
-  ts: number;
-}
-
-function loadSkills(): SavedSkill[] {
-  try {
-    const raw = localStorage.getItem(SKILLS_KEY);
-    return raw ? (JSON.parse(raw) as SavedSkill[]) : [];
-  } catch {
-    return [];
-  }
-}
-const skills = ref<SavedSkill[]>(loadSkills());
+// Storage + parsing live in the useSkills composable.
+const { skills, addSkill, removeSkill } = useSkills();
 const skillBusy = ref(false);
 const skillSaved = ref(false);
-const skillToast = ref("");
-const selectedSkill = ref<string | null>(null);
-
-function persistSkills() {
-  try {
-    localStorage.setItem(SKILLS_KEY, JSON.stringify(skills.value.slice(0, MAX_SKILLS)));
-  } catch {
-    /* quota exceeded — keep what we have in memory */
-  }
-}
-
-const skillOptions = computed<DropdownOption[]>(() =>
-  skills.value.map((s) => ({ value: s.id, label: s.name, icon: "✨" }))
-);
 
 /** Plain-text snapshot of the current session (null when nothing to save). */
 function currentSessionText(): string | null {
@@ -269,43 +315,12 @@ function currentSessionText(): string | null {
   return null; // scene panels are task runners, not conversations
 }
 
-/** Tolerantly parse the model's skill summary: prefer a JSON object (possibly
- *  inside a markdown fence); fall back to the raw text as the skill body. */
-function parseSkill(raw: string, fallbackName: string): { name: string; description: string; content: string } {
-  const fence = raw.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/);
-  const loose = raw.match(/\{[\s\S]*\}/);
-  const candidate = fence ? fence[1] : loose ? loose[0] : null;
-  if (candidate) {
-    try {
-      const o = JSON.parse(candidate);
-      if (o && typeof o.name === "string" && o.name.trim() && typeof o.content === "string") {
-        return {
-          name: o.name.trim().slice(0, 40),
-          description: String(o.description ?? "").slice(0, 200),
-          content: o.content.trim(),
-        };
-      }
-    } catch {
-      /* fall through to the raw-text fallback */
-    }
-  }
-  return {
-    name: fallbackName.slice(0, 40) || "未命名技能",
-    description: "",
-    content: raw.trim().slice(0, 8000),
-  };
-}
-
 /** Summarize the current session into a skill (header ✨ button). */
 async function saveCurrentAsSkill() {
   if (skillBusy.value || !configured.value) return;
   const text = currentSessionText();
-  if (!text) {
-    skillToast.value = "当前会话没有可总结的内容";
-    return;
-  }
+  if (!text) return;
   skillBusy.value = true;
-  skillToast.value = "";
   try {
     const prompt = `你是技能提炼助手。请把下面的浏览器会话内容总结为一条可复用的「技能」（skill），供之后直接作为提示词让 AI 执行类似任务。
 输出严格 JSON（不要多余文字）：
@@ -316,64 +331,48 @@ async function saveCurrentAsSkill() {
 ${text.slice(0, 12000)}
 =====`;
     const resp = await api.chat([{ role: "user", content: prompt }]);
-    const parsed = parseSkill(resp, convTitle.value);
-    skills.value.unshift({
-      id: "skill-" + Date.now(),
-      name: parsed.name,
-      description: parsed.description,
-      content: parsed.content,
-      source: convTitle.value,
-      ts: Date.now(),
-    });
-    persistSkills();
+    addSkill(parseSkill(resp, convTitle.value), convTitle.value);
     skillSaved.value = true;
     setTimeout(() => (skillSaved.value = false), 2000);
   } catch (e) {
-    skillToast.value = "总结失败：" + String(e);
+    console.error("[skill] 总结失败:", e);
   } finally {
     skillBusy.value = false;
   }
 }
 
-/** Insert the selected skill's content into the agent task input. */
-function loadSkillIntoInput() {
-  if (!selectedSkill.value) return;
-  const sk = skills.value.find((s) => s.id === selectedSkill.value);
+/** Ask mode's "+" menu: load a skill's content into the chat input text. */
+function loadSkillIntoInput(id: string) {
+  const sk = skills.value.find((s) => s.id === id);
   if (!sk) return;
   const block = `【技能：${sk.name}】\n${sk.content}`;
-  agentRef.value?.setInput(block);
-  skillToast.value = "";
+  input.value = input.value ? input.value + "\n\n" + block : block;
 }
 
-function deleteSkill(id: string) {
-  skills.value = skills.value.filter((s) => s.id !== id);
-  if (selectedSkill.value === id) selectedSkill.value = null;
-  persistSkills();
-  skillToast.value = "已删除技能";
+/** Agent mode's "+" menu: the skill becomes a chip above the task input
+ *  (AgentPanel owns the selection state; content merges on send). */
+function selectAgentSkill(id: string) {
+  const sk = skills.value.find((s) => s.id === id);
+  if (!sk) return;
+  agentRef.value?.selectSkill(sk.id, sk.name, sk.content);
 }
 
-/** Compact timestamp for the history list (今天 HH:MM / 昨天 / MM-DD). */
-function fmtTime(ts: number): string {
-  const d = new Date(ts);
-  const now = new Date();
-  if (d.toDateString() === now.toDateString()) {
-    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-  }
-  const y = new Date(now);
-  y.setDate(now.getDate() - 1);
-  if (d.toDateString() === y.toDateString()) return "昨天";
-  return `${d.getMonth() + 1}-${d.getDate()}`;
+/** Header 💾 (task mode): ping the active GenericPanel to open its
+ *  save-as-template dialog (it owns the current task text). */
+function saveTaskTemplate() {
+  window.dispatchEvent(new CustomEvent("xbr:save-template"));
 }
 
 function onDocDown(e: MouseEvent) {
   const t = e.target as Node;
-  if (histEl.value && !histEl.value.contains(t) && historyBtn.value && !historyBtn.value.contains(t)) {
+  // The history popup closes on any press outside itself (its old toggle
+  // button is gone — it now opens from the ⋯ menu).
+  if (histEl.value && !histEl.value.contains(t)) {
     showHistory.value = false;
   }
 }
 document.addEventListener("mousedown", onDocDown);
 
-import { onBeforeUnmount } from "vue";
 onBeforeUnmount(() => {
   document.removeEventListener("mousedown", onDocDown);
 });
@@ -386,6 +385,17 @@ const mode = ref<Mode>("ask");
 // Within "auto" mode, which scene panel is shown.
 type Scene = "generic" | "test" | "security" | "crawler" | "analytics";
 const scene = ref<Scene>("generic");
+
+/** Scene panels (auto mode) — one dynamic component instead of five
+ *  copy-pasted template branches that differed only in the panel type. */
+const scenePanels = {
+  generic: GenericPanel,
+  test: TestPanel,
+  security: SecurityPanel,
+  crawler: CrawlerPanel,
+  analytics: AnalyticsPanel,
+} as const;
+const scenePanel = computed(() => scenePanels[scene.value]);
 
 /** Agent panel handle (session history calls its expose()d methods). */
 const agentRef = ref<InstanceType<typeof AgentPanel> | null>(null);
@@ -429,13 +439,26 @@ const convTitle = computed(() => {
   const label = sceneOptions.find((o) => o.value === scene.value)?.label || "通用";
   // Strip the leading emoji from scene labels (🧪 测试 → 测试).
   const plain = label.replace(/^\s*\p{Extended_Pictographic}\s*/u, "");
-  return "自动 · " + plain;
+  return "任务 · " + plain;
 });
 
 const configured = computed(() => settings.loaded && !!settings.active);
 
+/** Welcome-screen example prompts: click fills the composer and focuses it. */
+const examples = ["总结当前页面的要点", "把页面中的表格整理成列表", "翻译页面里的外文内容"];
+function useExample(t: string) {
+  input.value = t;
+  focusComposer();
+}
+
+/** Image attachments need a multimodal model — the "+" menu's 插入图片 (and
+ *  image paste) is gated on the active provider being able to see images. */
+const multimodal = computed(
+  () => (settings.active ? settings.providers[settings.active] : undefined)?.multimodal !== false
+);
+
 // --- rerun from JobsView ---
-const pendingRerun = inject<Ref<{ scene: string; task: string } | null>>("pendingRerun", ref(null));
+const pendingRerun = inject(PendingRerunKey, ref(null));
 watch(pendingRerun, async (v) => {
   if (!v) return;
   if (v.scene === "agent") {
@@ -460,17 +483,8 @@ watch(pendingRerun, async (v) => {
   pendingRerun.value = null;
 });
 
-// --- Page↔AI linkage mode ---
-const linkageOn = ref(false);
-const pendingPageAsk = inject<Ref<api.PageAskPayload | null>>("pendingPageAsk", ref(null));
-
-async function toggleLinkage() {
-  linkageOn.value = !linkageOn.value;
-  await api.setLinkageMode(linkageOn.value);
-}
-
-// Restore linkage state on mount.
-api.getLinkageMode().then((v) => { linkageOn.value = v; }).catch(() => {});
+// --- Page↔AI linkage (selection bubble → pre-filled ask) ---
+const pendingPageAsk = inject(PendingPageAskKey, ref(null));
 
 watch(pendingPageAsk, (v) => {
   if (!v) return;
@@ -493,11 +507,11 @@ async function insertMsgToPage(text: string) {
   try {
     const res = await api.insertToPage(id, text);
     if (!res.ok) {
-      messages.value.push({ role: "assistant", content: "⚠ 无法填入页面：" + (res.error || "请先点击页面上的输入框") });
+      messages.value.push({ id: newId(), role: "assistant", content: "⚠ 无法填入页面：" + (res.error || "请先点击页面上的输入框") });
       scrollToBottom();
     }
   } catch (e) {
-    messages.value.push({ role: "assistant", content: "⚠ 填入失败：" + String(e) });
+    messages.value.push({ id: newId(), role: "assistant", content: "⚠ 填入失败：" + errorMessage(e) });
     scrollToBottom();
   }
 }
@@ -507,6 +521,71 @@ function searchMsg(text: string) {
   if (!id) return;
   const query = text.length > 100 ? text.slice(0, 100) : text;
   api.navigate(id, query);
+}
+
+// --- message deletion (paired user request + assistant reply) ----------------
+// Ask-mode conversation lives entirely in `messages` and the next request's
+// context is rebuilt from it on send, so removing messages here is enough to
+// keep them out of the LLM context permanently.
+
+/** Remove one message and shift the per-index reasoning collapse state. */
+function removeMsgAt(i: number) {
+  messages.value.splice(i, 1);
+  const next: Record<number, boolean> = {};
+  for (const [k, v] of Object.entries(reasoningOpen.value)) {
+    const idx = Number(k);
+    if (idx === i) continue;
+    next[idx > i ? idx - 1 : idx] = v;
+  }
+  reasoningOpen.value = next;
+}
+
+/** Index of the message paired with i (an adjacent message of the opposite
+ *  role), or null when no pairing exists (e.g. a standalone hint bubble). */
+function pairIndex(i: number): number | null {
+  const m = messages.value[i];
+  if (!m) return null;
+  const want = m.role === "user" ? "assistant" : "user";
+  for (const j of [i + 1, i - 1]) {
+    if (j >= 0 && j < messages.value.length && messages.value[j].role === want) return j;
+  }
+  return null;
+}
+
+/** Regenerate the LAST assistant reply: drop it together with its request,
+ *  then resend through the normal send() path so history, attachments and
+ *  page context are rebuilt exactly like a fresh send. */
+async function regenerate(i: number) {
+  if (busy.value || sending.value || mode.value !== "ask") return;
+  const m = messages.value[i];
+  if (!m || m.role !== "assistant") return;
+  const u = messages.value[i - 1];
+  if (!u || u.role !== "user") return;
+  messages.value.splice(i - 1, 2);
+  input.value = u.content === "(图片)" ? "" : u.content;
+  attachedImages.value = u.images ? [...u.images] : [];
+  await nextTick();
+  void send();
+}
+
+/** Delete a turn (user question + its assistant reply). Deleted messages are
+ *  removed from the list, so they never reappear in the request context. */
+function deleteTurn(i: number) {
+  const m = messages.value[i];
+  if (!m || m.pending) return;
+  const pair = pairIndex(i);
+  // Never delete a reply that is still streaming — cancel it first.
+  if (pair !== null && messages.value[pair].pending) return;
+  if (pair !== null && pair > i) removeMsgAt(pair);
+  removeMsgAt(i);
+  if (pair !== null && pair < i) removeMsgAt(pair);
+  // Keep the archived session in sync: an emptied conversation is dropped
+  // from history, otherwise the snapshot is refreshed without the deleted msgs.
+  if (!messages.value.length) {
+    removeSession(currentId.value);
+  } else {
+    saveCurrent();
+  }
 }
 
 // --- image attachment (paste / pick) ---
@@ -520,17 +599,31 @@ function readFileAsDataURL(file: File): Promise<string> {
   });
 }
 
+/** In-flight FileReader decodes. send() waits for these before snapshotting
+ *  attachments — picking a large image and hitting Enter instantly used to
+ *  send WITHOUT the image (it attaches right after the message went out). */
+let pendingReads: Promise<unknown>[] = [];
+
 async function addFiles(files: FileList | File[]) {
   const arr = Array.from(files).filter((f) => f.type.startsWith("image/"));
   for (const f of arr) {
-    const uri = await readFileAsDataURL(f);
-    attachedImages.value.push(uri);
+    const p = readFileAsDataURL(f).then((uri) => {
+      attachedImages.value.push(uri);
+    });
+    pendingReads.push(p);
+    try {
+      await p;
+    } finally {
+      pendingReads = pendingReads.filter((x) => x !== p);
+    }
   }
 }
 
 function onPaste(e: ClipboardEvent) {
+  // Image paste is gated like the "+" menu's 插入图片 — text-only models
+  // can't see images, so the paste falls through untouched instead.
   const files = e.clipboardData?.files;
-  if (files && files.length) {
+  if (files && files.length && multimodal.value) {
     e.preventDefault();
     addFiles(files);
   }
@@ -571,44 +664,43 @@ function scheduleScroll() {
   }
 }
 
-/** Turn a raw backend/Rust error string into a friendlier Chinese hint. */
-function friendlyError(raw: string): string {
-  const s = (raw || "").toLowerCase();
-  if (/401|unauthor|forbidden|api[ _-]?key|invalid.*key|key.*invalid|未授权|无权/.test(s)) {
-    return "API Key 无效或未授权";
-  }
-  if (/network|fetch failed|timeout|timed out|econnrefused|econnreset|dns|failed to fetch|connect/.test(s)) {
-    return "网络连接失败";
-  }
-  if (/no active provider|未配置|not configured|no provider|missing.*provider/.test(s)) {
-    return "未配置 AI 模型";
-  }
-  return raw;
-}
-
 async function send() {
-  const text = input.value.trim();
-  const imgs = [...attachedImages.value];
   // `sending` is a SYNCHRONOUS re-entry lock: `busy` only turns on after the
   // (slow) page-context extraction below, so a double Enter / double click
   // used to slip through and start two streams. Set it before any await.
-  if ((!text && !imgs.length) || busy.value || sending.value) return;
-  if (mode.value !== "ask") return;
-
+  if (mode.value !== "ask" || busy.value || sending.value) return;
+  if (!input.value.trim() && !attachedImages.value.length) return;
   sending.value = true;
   try {
+    // Wait for in-flight image decodes so the snapshot below includes images
+    // the user attached a moment ago (see `pendingReads`).
+    if (pendingReads.length) await Promise.allSettled(pendingReads);
+    const text = input.value.trim();
+    const imgs = [...attachedImages.value];
+    if (!text && !imgs.length) return;
+
     if (!configured.value) {
       messages.value.push({
+        id: newId(),
         role: "assistant",
-        content: "尚未配置 AI 模型。请点击右上角设置按钮配置模型服务。",
+        content: "尚未配置 AI 模型。请打开浏览器窗口右上角的设置（⚙）配置模型服务。",
       });
       return;
     }
 
-    messages.value.push({ role: "user", content: text || "(图片)", images: imgs.length ? imgs : undefined });
+    messages.value.push({ id: newId(), role: "user", content: text || "(图片)", images: imgs.length ? imgs : undefined });
+    if (text) pushHistory(text);
     input.value = "";
     attachedImages.value = [];
     scrollToBottom();
+
+    // Generate the task id up front and mark the turn running BEFORE the slow
+    // page-context extraction: a mode switch or stop arriving during
+    // `extractTab` must be able to cancel this turn (busy is what makes the
+    // button a stop button), and this send must verify it's still valid
+    // afterwards instead of streaming into a detached message list.
+    const jobId = "chat-" + (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2));
+    currentJob.value = jobId;
 
     let pageContext = "";
     const id = tabs.activeId;
@@ -619,6 +711,13 @@ async function send() {
       } catch {
         /* ignore — chat without context */
       }
+    }
+
+    // Cancelled or superseded while extracting context → abandon this send
+    // (and release the busy lock — it would otherwise stick forever).
+    if (mode.value !== "ask" || currentJob.value !== jobId) {
+      if (currentJob.value === jobId) currentJob.value = null;
+      return;
     }
 
     const history = messages.value
@@ -633,41 +732,77 @@ async function send() {
         return { role: m.role, content: m.content };
       });
 
-    // Reactive so stream deltas/thinking update the bubble live (a plain object
-    // pushed into the array would mutate without triggering re-render).
-    const placeholder = reactive<UIMsg>({ role: "assistant", content: "", pending: true });
+    // Streaming coalescing: deltas/thinking accumulate into a buffer flushed
+    // once per ~16ms frame instead of re-rendering the bubble on EVERY token.
+    // Long replies used to re-run markdown parsing + v-html DOM rebuild + scroll
+    // layout on each delta, which froze the UI thread.
+    const placeholder = reactive<UIMsg>({ id: newId(), role: "assistant", content: "", pending: true });
     messages.value.push(placeholder);
     scrollToBottom();
 
-    // Generate the task id up front so stop works before the backend replies.
-    const jobId = "chat-" + (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2));
+    let deltaBuf = "";
+    let thinkingBuf = "";
+    let flushTimer = 0;
+    const flushStream = () => {
+      flushTimer = 0;
+      if (placeholder.cancelled) return;
+      if (thinkingBuf) {
+        placeholder.reasoning = (placeholder.reasoning || "") + thinkingBuf;
+        thinkingBuf = "";
+      }
+      if (deltaBuf) {
+        placeholder.content += deltaBuf;
+        deltaBuf = "";
+      }
+      scheduleScroll();
+    };
+    const queueFlush = () => {
+      if (flushTimer) return;
+      flushTimer = window.setTimeout(flushStream, 16);
+    };
+    const flushNow = () => {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushStream();
+      }
+    };
+
     try {
-      currentJob.value = jobId;
       await api.chatStream(history, pageContext, (e) => {
         // Ignore everything after the user hit stop.
         if (placeholder.cancelled) return;
         if (e.kind === "thinking") {
-          placeholder.reasoning = (placeholder.reasoning || "") + e.text;
-          scheduleScroll();
+          thinkingBuf += e.text;
+          queueFlush();
         } else if (e.kind === "delta") {
-          placeholder.content += e.text;
-          scheduleScroll();
+          deltaBuf += e.text;
+          queueFlush();
         } else if (e.kind === "done") {
+          // Land any buffered deltas first, then the canonical full text.
+          flushNow();
           placeholder.content = e.full || placeholder.content || "(空回复)";
+          if (e.truncated) {
+            placeholder.content += "\n\n⚠️ 回复因达到输出长度上限被截断，可能不完整。";
+          }
         } else if (e.kind === "error") {
+          flushNow();
           placeholder.content = "出错了：" + friendlyError(e.message || "");
         }
       }, jobId);
       if (!placeholder.content) placeholder.content = "(空回复)";
     } catch (e) {
-      placeholder.content = "出错了：" + friendlyError(String(e));
+      flushNow();
+      placeholder.content = "出错了：" + friendlyError(errorMessage(e));
     } finally {
+      // Apply trailing buffered deltas BEFORE the final (markdown) render.
+      flushNow();
       placeholder.pending = false;
       // Only clear the job if this stream still owns it (a stop may have already
       // cleared it, or a newer send may have taken over).
       if (currentJob.value === jobId) currentJob.value = null;
       scrollToBottom();
-      saveCurrent(); // auto-archive the finished turn
+      focusComposer();
+      scheduleSave(); // auto-archive the finished turn (debounced)
     }
   } finally {
     sending.value = false;
@@ -678,9 +813,18 @@ async function send() {
 function cancelTask() {
   const id = currentJob.value;
   if (!busy.value || !id) return;
-  const last = messages.value[messages.value.length - 1];
-  if (last && last.role === "assistant" && last.pending) last.cancelled = true;
-  if (last && !last.content) last.content = "⏹ 已终止";
+  // Find the actual streaming placeholder — the LAST message may be a
+  // "fill into page" hint pushed after the placeholder (insertMsgToPage), so
+  // taking messages[length-1] could mark the wrong message and leave the
+  // placeholder uncancelled (the terminal Error("已取消") would then render
+  // as an error instead of a clean stop).
+  const last = [...messages.value]
+    .reverse()
+    .find((m) => m.role === "assistant" && m.pending);
+  if (last) {
+    last.cancelled = true;
+    if (!last.content) last.content = "⏹ 已终止";
+  }
   api.cancelAgentTask(id).catch(() => {});
   currentJob.value = null; // release the input immediately; backend drains in background
 }
@@ -692,46 +836,66 @@ function onKeydown(e: KeyboardEvent) {
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
     send();
+    return;
   }
+  // ↑/↓ recall sent messages (readline semantics: caret on the first/last
+  // line; ↓ past the newest restores the draft).
+  if (recallHistory(e)) e.preventDefault();
 }
 
 // Switching modes archives the current conversation and starts a fresh one.
-watch(mode, () => {
-  // Skip the reset while openSession() is driving the mode change — it just
-  // set currentId to the session being opened; resetting here would silently
-  // duplicate it in history instead of loading it.
-  if (openingSession) return;
-  // A stream running under the mode being left keeps mutating the old
-  // message list otherwise — cancel it before archiving/swapping.
-  if (busy.value) cancelTask();
-  saveCurrent();
-  currentId.value = newId();
-});
+// Note: inside this watcher `mode.value` is ALREADY the new mode, so the
+// archive must read the OLD mode's content (`saveCurrent(oldMode)`) — the old
+// code dispatched on the new mode and silently dropped the ask conversation.
+watch(
+  mode,
+  (newMode, oldMode) => {
+    // Skip the reset while openSession() is driving the mode change — it just
+    // set currentId to the session being opened; resetting here would silently
+    // duplicate it in history instead of loading it.
+    if (openingSession) return;
+    // Cancel whatever ran under the mode being LEFT: ask streams via the chat
+    // job, the agent/script panels via their own stop entry points, and scene
+    // panels (auto mode) via their SceneRunner's unmount hook.
+    stopModeRun(oldMode);
+    // A stream running under the mode being left keeps mutating the old
+    // message list otherwise — cancel it before archiving/swapping.
+    clearScheduledSave();
+    saveCurrent(oldMode);
+    currentId.value = newId();
+    // Start the new mode's conversation fresh: the old ask messages would
+    // otherwise linger under a new session id and duplicate in history on the
+    // next send.
+    if (newMode === "ask") {
+      messages.value = [];
+      focusComposer();
+    } else if (newMode === "agent") {
+      agentRef.value?.clearConversation();
+      agentTitle.value = "";
+    }
+  },
+  // flush: "sync" so the callback runs WHILE openSession()'s synchronous
+  // body still holds `openingSession = true`. With the default "pre" flush
+  // the watcher fires in a microtask after openSession() returns — the guard
+  // was always false and session restores got overwritten by this reset.
+  { flush: "sync" }
+);
 </script>
 
 <template>
   <aside class="sidebar">
-    <!-- Auto-generated conversation title + session controls (history / new). -->
-    <div class="conv-head">
-      <span class="conv-icon">{{ convIcon }}</span>
-      <span class="conv-title">{{ convTitle }}</span>
-      <button
-        ref="historyBtn"
-        class="head-btn"
-        :class="{ on: showHistory }"
-        title="历史会话"
-        @click="showHistory = !showHistory"
-      >🕘</button>
-      <button
-        class="head-btn"
-        :class="{ on: skillSaved }"
-        :disabled="skillBusy || !configured"
-        :title="skillBusy ? '总结中…' : '把当前会话总结为技能'"
-        @click="saveCurrentAsSkill"
-      >{{ skillBusy ? "…" : "✨" }}</button>
-      <button class="head-btn" title="新建会话" @click="newConversation">✚</button>
+    <!-- Conversation header — also the window's drag region (frameless
+         window): the icon/title carry data-tauri-drag-region, buttons don't,
+         so they stay clickable. Session actions live in the ⋯ menu (labeled
+         items beat bare icons for recognizability); only window-level
+         actions (jobs / close) dock at the far right behind a divider. -->
+    <div class="conv-head" data-tauri-drag-region>
+      <span class="conv-icon" data-tauri-drag-region>{{ convIcon }}</span>
+      <span class="conv-title" data-tauri-drag-region>{{ convTitle }}</span>
       <!-- Tab picker (agent mode): toggles the floating tab list rendered
-           inside AgentPanel; state lives in the panel via its expose. -->
+           inside AgentPanel; state lives in the panel via its expose. Kept
+           out of the ⋯ menu — its live count badge and toggle state make it
+           self-explanatory. -->
       <button
         v-if="mode === 'agent' && agentRef"
         class="head-btn"
@@ -739,38 +903,100 @@ watch(mode, () => {
         :title="agentRef?.tabLabel"
         @mousedown.stop
         @click="agentRef?.toggleTabs()"
-      >🗂 {{ agentRef?.tabCount ?? 0 }}</button>
+      >
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">
+          <rect x="2.5" y="5" width="8" height="8" rx="1" />
+          <path d="M5.5 5V3.5a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H11" />
+        </svg>
+        <span class="tab-count">{{ agentRef?.tabCount ?? 0 }}</span>
+      </button>
+      <!-- New conversation: high-frequency action, kept as a direct button
+           left of the ⋯ menu. -->
+      <button class="head-btn" title="新建会话" @click="newConversation">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+          <path d="M8 3.5v9M3.5 8h9" />
+        </svg>
+      </button>
+      <!-- More: session actions (history / skill / template). -->
+      <button
+        class="head-btn"
+        :class="{ on: !!moreMenu }"
+        title="更多"
+        @click="openMoreMenu"
+      >
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor">
+          <circle cx="3.5" cy="8" r="1.3" />
+          <circle cx="8" cy="8" r="1.3" />
+          <circle cx="12.5" cy="8" r="1.3" />
+        </svg>
+      </button>
+      <!-- Window-level actions (used to live in SidebarApp's drag strip):
+           jobs left of the close control, close at the very edge. -->
+      <button class="head-btn" title="任务结果" @click="emit('openJobs')">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+          <path d="M5.5 4.2h8M5.5 8h8M5.5 11.8h8" />
+          <path d="M2.6 4.2h.01M2.6 8h.01M2.6 11.8h.01" />
+        </svg>
+      </button>
+      <span class="head-sep"></span>
+      <button class="head-btn win-close" title="关闭 AI 助手" @click="emit('closeSidebar')">
+        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+          <path d="M4 4l8 8M12 4l-8 8" />
+        </svg>
+      </button>
     </div>
+
+    <!-- Header ⋯ menu (compact popover, matching the Dropdown popups). -->
+    <ContextMenu
+      v-if="moreMenu"
+      compact
+      :x="moreMenu.x"
+      :y="moreMenu.y"
+      :items="moreItems()"
+      @close="moreMenu = null"
+    />
 
     <!-- Saved conversations popup (top-left, under the header). -->
     <div v-if="showHistory" ref="histEl" class="history-pop">
-      <div class="pop-title">历史会话 — 点击恢复</div>
+      <div class="pop-title">会话记录 — 点击恢复</div>
       <template v-if="sessions.length">
         <button v-for="s in sessions" :key="s.id" class="hist-item" @click="openSession(s)">
           <span class="hist-icon">{{ s.mode === "agent" ? "🧠" : s.mode === "script" ? "📜" : "💬" }}</span>
           <span class="hist-text">{{ s.title || "未命名会话" }}</span>
           <span class="hist-time">{{ fmtTime(s.ts) }}</span>
-          <span class="hist-del" title="删除" @click.stop="deleteSession(s.id)">🗑</span>
+          <span class="hist-del" title="删除" @click.stop="deleteSession(s.id)">
+            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 4.5h10M6.5 4.5V3.2c0-.4.3-.7.7-.7h1.6c.4 0 .7.3.7.7v1.3M5 4.5l.5 8c0 .55.45 1 1 1h3c.55 0 1-.45 1-1l.5-8" />
+            </svg>
+          </span>
         </button>
       </template>
-      <div v-else class="pop-empty">暂无历史会话 — 对话结束后会自动保存</div>
+      <div v-else class="pop-empty">暂无会话记录 — 对话结束后会自动保存</div>
     </div>
 
     <!-- Ask mode: chat -->
     <template v-if="mode === 'ask'">
       <div class="messages" ref="listEl">
         <div v-if="!messages.length" class="empty">
-          <template v-if="!configured">
-            <strong>欢迎使用 AI 浏览器</strong><br /><br />
-            点击 <button class="link-btn" @click="emit('openSettings')">⚙ 配置 AI 模型</button> 开始使用。<br />
-            支持 OpenAI / 智谱 GLM / Ollama / Claude。
-          </template>
-          <template v-else>
-            向 AI 提问关于当前页面的问题，<br />或让它总结、翻译网页内容。<br /><br />
-            💡 在下方切换到「自动」或「智能体」可让 AI 自动操作网页。
-          </template>
+          <div class="welcome">
+            <div class="welcome-orb" aria-hidden="true">✦</div>
+            <div class="welcome-title">AI 助手</div>
+            <template v-if="!configured">
+              <div class="welcome-sub">欢迎使用 AI 浏览器<br />支持 OpenAI / 智谱 GLM / DeepSeek / Ollama 等兼容接口</div>
+              <button class="welcome-cta" @click="emit('openSettings')">⚙ 配置 AI 模型</button>
+            </template>
+            <template v-else>
+              <div class="welcome-sub">向 AI 提问关于当前页面的问题，<br />或让它总结、翻译网页内容。</div>
+              <div class="welcome-chips">
+                <button v-for="ex in examples" :key="ex" @click="useExample(ex)">{{ ex }}</button>
+              </div>
+              <div class="welcome-note">💡 在输入框左下角可切换「任务 / 智能体 / 脚本」，让 AI 自动操作网页</div>
+            </template>
+          </div>
         </div>
-        <div v-for="(m, i) in messages" :key="i" class="msg" :class="m.role">
+        <div v-for="(m, i) in messages" :key="m.id" class="msg" :class="m.role">
+          <!-- Assistant avatar: gradient orb so the two roles read at a glance. -->
+          <div v-if="m.role === 'assistant'" class="avatar" aria-hidden="true">✦</div>
           <div class="msg-main">
             <ThinkingBlock
               v-if="m.role === 'assistant' && m.reasoning"
@@ -783,14 +1009,50 @@ watch(mode, () => {
               <div v-if="m.images?.length" class="msg-images">
                 <img v-for="(img, j) in m.images" :key="j" :src="img" class="msg-img" />
               </div>
-              <MarkdownText v-if="m.role === 'assistant'" :text="m.content" />
+              <!-- Streaming with nothing to show yet: animated typing dots -->
+              <span v-if="m.pending && !m.content && !m.reasoning" class="dots"><i></i><i></i><i></i></span>
+              <MarkdownText v-else-if="m.role === 'assistant' && !m.pending" :text="m.content" />
+              <!-- Streaming bubbles render as a plain text node (zero markdown
+                   parse / DOM rebuild per token); markdown kicks in on landing. -->
               <template v-else>{{ m.content }}</template>
             </div>
           </div>
-          <div v-if="m.role === 'assistant' && !m.pending && m.content" class="msg-actions">
-            <button title="复制" @click="copyMsg(m.content)">📋</button>
-            <button title="填入页面输入框" @click="insertMsgToPage(m.content)">📝</button>
-            <button title="搜索此内容" @click="searchMsg(m.content)">🔍</button>
+          <!-- Hover toolbar (SVG icons, pill-shaped) beside the bubble. -->
+          <div v-if="!m.pending && m.content" class="msg-actions">
+            <template v-if="m.role === 'assistant'">
+              <button
+                v-if="i === messages.length - 1 && !busy"
+                title="重新生成这条回复"
+                @click="regenerate(i)"
+              >
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M13.2 8a5.2 5.2 0 1 1-1.6-3.75" />
+                  <path d="M13.2 3.4v3h-3" />
+                </svg>
+              </button>
+              <button title="复制" @click="copyMsg(m.content)">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="5.5" y="5.5" width="8" height="8" rx="1.4" />
+                  <path d="M10.5 3.5h-6a1.4 1.4 0 0 0-1.4 1.4v6" />
+                </svg>
+              </button>
+              <button title="填入页面输入框" @click="insertMsgToPage(m.content)">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M11.3 2.9a1.15 1.15 0 0 1 1.63 0l.17.17a1.15 1.15 0 0 1 0 1.63L5.8 12 3.2 12.8 4 10.2z" />
+                </svg>
+              </button>
+              <button title="搜索此内容" @click="searchMsg(m.content)">
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+                  <circle cx="7" cy="7" r="4.2" />
+                  <path d="M10.2 10.2 13.4 13.4" />
+                </svg>
+              </button>
+            </template>
+            <button class="del" title="删除这条对话（连同对应的提问/回答）" @click="deleteTurn(i)">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 4.5h10M6.5 4.5V3.2c0-.4.3-.7.7-.7h1.6c.4 0 .7.3.7.7v1.3M5 4.5l.5 8c0 .55.45 1 1 1h3c.55 0 1-.45 1-1l.5-8" />
+              </svg>
+            </button>
           </div>
         </div>
       </div>
@@ -801,79 +1063,28 @@ watch(mode, () => {
          the panel) via the "picker" slot — the same spot the agent mode's
          操作方法 bar sits. -->
     <div v-else-if="mode === 'auto'" class="scene-area">
-      <GenericPanel v-if="scene === 'generic'" :tab-id="tabs.activeId">
+      <component :is="scenePanel" :key="scene" :tab-id="tabs.activeId">
         <template #picker>
           <PickerRow
             :model-value="mode"
-            :linkage-on="linkageOn"
+            no-model
+            borderless
             :scene="scene"
             :scene-options="sceneOptions"
             @update:model-value="(v) => (mode = v as Mode)"
             @update:scene="(v) => (scene = v as Scene)"
-            @toggle-linkage="toggleLinkage"
           />
         </template>
-      </GenericPanel>
-      <TestPanel v-else-if="scene === 'test'" :tab-id="tabs.activeId">
-        <template #picker>
-          <PickerRow
-            :model-value="mode"
-            :linkage-on="linkageOn"
-            :scene="scene"
-            :scene-options="sceneOptions"
-            @update:model-value="(v) => (mode = v as Mode)"
-            @update:scene="(v) => (scene = v as Scene)"
-            @toggle-linkage="toggleLinkage"
-          />
-        </template>
-      </TestPanel>
-      <SecurityPanel v-else-if="scene === 'security'" :tab-id="tabs.activeId">
-        <template #picker>
-          <PickerRow
-            :model-value="mode"
-            :linkage-on="linkageOn"
-            :scene="scene"
-            :scene-options="sceneOptions"
-            @update:model-value="(v) => (mode = v as Mode)"
-            @update:scene="(v) => (scene = v as Scene)"
-            @toggle-linkage="toggleLinkage"
-          />
-        </template>
-      </SecurityPanel>
-      <CrawlerPanel v-else-if="scene === 'crawler'" :tab-id="tabs.activeId">
-        <template #picker>
-          <PickerRow
-            :model-value="mode"
-            :linkage-on="linkageOn"
-            :scene="scene"
-            :scene-options="sceneOptions"
-            @update:model-value="(v) => (mode = v as Mode)"
-            @update:scene="(v) => (scene = v as Scene)"
-            @toggle-linkage="toggleLinkage"
-          />
-        </template>
-      </CrawlerPanel>
-      <AnalyticsPanel v-else-if="scene === 'analytics'" :tab-id="tabs.activeId">
-        <template #picker>
-          <PickerRow
-            :model-value="mode"
-            :linkage-on="linkageOn"
-            :scene="scene"
-            :scene-options="sceneOptions"
-            @update:model-value="(v) => (mode = v as Mode)"
-            @update:scene="(v) => (scene = v as Scene)"
-            @toggle-linkage="toggleLinkage"
-          />
-        </template>
-      </AnalyticsPanel>
+      </component>
     </div>
 
     <!-- Script mode: workspace + JS scripts driving the browser. The mode
-         picker renders in the panel's top bar via the "picker" slot. -->
+         picker renders in the panel's bottom composer bar via the "picker"
+         slot — same bottom-left position as the ask-mode input box. -->
     <div v-else-if="mode === 'script'" class="scene-area">
-      <ScriptPanel ref="scriptRef" @run-finished="onScriptRunFinished">
+      <ScriptPanel ref="scriptRef" @run-finished="archiveScriptRun">
         <template #picker>
-          <ModeModelPicker :model-value="mode" @update:model-value="(v) => (mode = v as Mode)" />
+          <ModeModelPicker :model-value="mode" borderless @update:model-value="(v) => (mode = v as Mode)" />
         </template>
       </ScriptPanel>
     </div>
@@ -888,49 +1099,23 @@ watch(mode, () => {
         @turn-done="saveCurrent"
       >
         <template #picker>
-          <ModeModelPicker :model-value="mode" @update:model-value="(v) => (mode = v as Mode)" />
+          <ModeModelPicker :model-value="mode" no-model borderless @update:model-value="(v) => (mode = v as Mode)" />
         </template>
-        <!-- Skill picker: dropdown only, docked at the right end of the
-             操作方法 bar (where the tab picker button used to sit). -->
+        <!-- Model picker: first left of the send button (all modes). -->
+        <template #send-left>
+          <ModelPicker borderless />
+        </template>
+        <!-- "+" menu (skills only — the agent composer has no image
+             attachments), docked in the input box's bottom-left. Picking a
+             skill toggles the chip above the task input. -->
         <template #skillbar>
-          <Dropdown
-            class="skill-dd"
-            compact
-            placeholder="✨ 技能"
-            :model-value="selectedSkill ?? ''"
-            :options="skillOptions"
-            @update:model-value="(v) => (selectedSkill = v)"
-          />
-        </template>
-        <!-- Skill actions: hidden by default; only shown once a skill is picked. -->
-        <template #skillbar-actions>
-          <div v-if="selectedSkill" class="skill-bar">
-            <button class="skill-btn" title="把技能内容插入任务输入框" @click="loadSkillIntoInput">
-              📥 加载
-            </button>
-            <button class="skill-btn danger" title="删除该技能" @click="deleteSkill(selectedSkill!)">
-              🗑
-            </button>
-            <span v-if="skillSaved" class="skill-tag ok">已存为技能 ✓</span>
-            <span v-else-if="skillToast" class="skill-tag err">{{ skillToast }}</span>
-          </div>
+          <PlusMenu :skills="skills" @skill="selectAgentSkill" @delete="removeSkill" />
         </template>
       </AgentPanel>
     </div>
 
-    <!-- Mode/model picker + linkage toggle, directly above the chat input
-         (ask mode only; auto mode injects it into each panel, agent mode into
-         the 操作方法 bar). -->
-    <div v-if="mode === 'ask'" class="pick-row">
-      <PickerRow
-        :model-value="mode"
-        :linkage-on="linkageOn"
-        @update:model-value="(v) => (mode = v as Mode)"
-        @toggle-linkage="toggleLinkage"
-      />
-    </div>
-
-    <!-- Chat input (ask mode only) -->
+    <!-- Chat input (ask mode only): mode picker + attach dock the box's
+         bottom-left; model picker + send the bottom-right. -->
     <div v-if="mode === 'ask'" class="composer">
       <div v-if="attachedImages.length" class="att-preview">
         <div v-for="(img, i) in attachedImages" :key="i" class="att-thumb">
@@ -938,22 +1123,65 @@ watch(mode, () => {
           <button class="att-rm" @click="removeImage(i)">×</button>
         </div>
       </div>
-      <div class="composer-row">
-        <button class="attach-btn" title="添加图片（可粘贴）" @click="fileInput?.click()">📎</button>
-        <input ref="fileInput" type="file" accept="image/*" multiple class="file-hidden" @change="onFilePick" />
+      <div class="input-box">
+        <div class="resize-grip" title="拖拽调整输入框高度" @mousedown="onComposerResize"></div>
         <textarea
+          ref="composerEl"
           v-model="input"
           placeholder="输入问题… (Enter 发送，可粘贴图片)"
+          :style="composerH ? { height: composerH + 'px', 'max-height': 'none' } : undefined"
           @keydown="onKeydown"
           @paste="onPaste"
-          rows="2"
+          rows="3"
         ></textarea>
-        <button
-          class="send"
-          :class="{ stop: busy }"
-          :disabled="!busy && !input.trim() && !attachedImages.length"
-          @click="busy ? cancelTask() : send()"
-        >{{ busy ? "⏹ 终止" : "发送" }}</button>
+        <div class="input-actions">
+          <div class="left-tools">
+            <!-- Mode picker (对话/任务/智能体/脚本), borderless, bottom-left -->
+            <ModeModelPicker
+              :model-value="mode"
+              no-model
+              borderless
+              @update:model-value="(v) => (mode = v as Mode)"
+            />
+            <!-- "+" menu: image insertion (multimodal models only) + skills -->
+            <PlusMenu
+              :skills="skills"
+              :image="multimodal"
+              @image="fileInput?.click()"
+              @skill="loadSkillIntoInput"
+              @delete="removeSkill"
+            />
+            <input ref="fileInput" type="file" accept="image/*" multiple class="file-hidden" @change="onFilePick" />
+          </div>
+          <div class="right-tools">
+            <!-- Model picker docked left of the send button, borderless so it
+                 blends into the input box. -->
+            <ModelPicker borderless />
+            <button
+              class="send"
+              :class="{ stop: busy }"
+              :disabled="!busy && !input.trim() && !attachedImages.length"
+              :title="busy ? '终止' : '发送'"
+              @click="busy ? cancelTask() : send()"
+            >
+              <!-- Stop square while streaming, arrow-up otherwise (SVG so the
+                   icon renders crisp and centred at the button's small size). -->
+              <svg v-if="busy" class="ic" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+                <rect x="3.5" y="3.5" width="9" height="9" rx="1.5" fill="currentColor" />
+              </svg>
+              <svg v-else class="ic" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
+                <path
+                  d="M8 13V3.8M4 7.2 8 3.2l4 4"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   </aside>
@@ -976,7 +1204,8 @@ watch(mode, () => {
   display: flex;
   align-items: center;
   gap: var(--space-1);
-  padding: 4px var(--space-2);
+  min-height: 32px;
+  padding: 3px var(--space-2);
   border-bottom: 1px solid var(--border);
   background: var(--chrome-bg-2);
 }
@@ -985,67 +1214,16 @@ watch(mode, () => {
   flex-shrink: 0;
 }
 .conv-title {
+  /* Grows to fill the space between the icon and the button group, pushing
+     every header button to the right edge (close last). */
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: 12px;
   font-weight: 600;
   color: var(--text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-/* Mode/model picker + linkage toggle, docked above the input box */
-.pick-row {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: var(--space-1);
-  padding: var(--space-1) var(--space-2);
-  border-top: 1px solid var(--border);
-}
-/* Skill bar: saved skills dropdown + load/delete, above the chat input */
-.skill-bar {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px var(--space-2);
-  border-top: 1px solid var(--border);
-}
-.skill-dd {
-  flex: 1 1 auto;
-  min-width: 0;
-}
-.skill-btn {
-  background: var(--chrome-bg-2);
-  border: 1px solid var(--border);
-  color: var(--text-dim);
-  border-radius: var(--radius);
-  padding: 2px 8px;
-  font-size: 10.5px;
-  cursor: pointer;
-  flex: 0 0 auto;
-}
-.skill-btn:hover:not(:disabled) {
-  color: var(--text);
-  border-color: var(--accent);
-}
-.skill-btn.danger {
-  color: #e06c6c;
-}
-.skill-btn:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-.skill-tag {
-  font-size: 10px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.skill-tag.ok {
-  color: #8bd88b;
-}
-.skill-tag.err {
-  color: #e06c6c;
 }
 .scene-area {
   flex: 1 1 auto;
@@ -1068,114 +1246,129 @@ watch(mode, () => {
   color: var(--text-faint);
   font-size: 12px;
   text-align: center;
-  margin-top: 36px;
   line-height: 1.7;
 }
-.link-btn {
-  background: transparent;
-  border: none;
-  color: var(--accent);
-  cursor: pointer;
-  font-size: 12px;
-  padding: 0;
-  text-decoration: underline;
-}
-.msg {
+/* Welcome screen (empty conversation): gradient orb + examples that fill the
+   composer on click. */
+.welcome {
   display: flex;
-  gap: 4px;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  margin-top: 40px;
+  padding: 0 16px;
 }
-/* Thinking block stacks above the bubble; actions stay beside on the right. */
+.welcome-orb {
+  width: 46px;
+  height: 46px;
+  border-radius: 15px;
+  background: var(--accent-grad);
+  color: #fff;
+  font-size: 21px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 8px 28px rgba(106, 141, 255, 0.4);
+  margin-bottom: 6px;
+  user-select: none;
+}
+.welcome-title {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: 0.3px;
+}
+.welcome-sub { font-size: 11.5px; line-height: 1.7; }
+.welcome-cta {
+  margin-top: 8px;
+  background: var(--accent-grad);
+  border: none;
+  color: #fff;
+  font-size: 12px;
+  font-family: inherit;
+  border-radius: var(--radius-full);
+  padding: 7px 16px;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(106, 141, 255, 0.35);
+  transition: filter 0.12s, transform 0.12s;
+}
+.welcome-cta:hover { filter: brightness(1.1); }
+.welcome-cta:active { transform: scale(0.97); }
+.welcome-chips {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  max-width: 250px;
+  margin-top: 10px;
+}
+.welcome-chips button {
+  background: var(--chrome-bg-2);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  border-radius: var(--radius-lg);
+  padding: 7px 11px;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.12s, background 0.12s, color 0.12s, transform 0.12s;
+}
+.welcome-chips button:hover {
+  border-color: var(--accent);
+  background: var(--accent-dim);
+  color: var(--text);
+}
+.welcome-chips button:active { transform: scale(0.98); }
+.welcome-note { margin-top: 12px; font-size: 11px; }
+/* Gradient orb marking assistant turns (user turns stay avatar-less). */
+.avatar {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--accent-grad);
+  color: #fff;
+  font-size: 11px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 3px;
+  box-shadow: 0 2px 8px rgba(106, 141, 255, 0.35);
+  user-select: none;
+}
+/* Thinking block stacks above the bubble; toolbar docks bottom-right. */
 .msg-main {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 4px;
+  flex: 1 1 auto;
   max-width: 100%;
   min-width: 0;
 }
 .msg.user .msg-main {
   align-items: flex-end;
 }
-.msg.user {
-  justify-content: flex-end;
-}
-.bubble {
-  max-width: 86%;
-  padding: 7px 10px;
-  border-radius: var(--radius-lg);
-  font-size: 12.5px;
-  line-height: 1.5;
-  white-space: pre-wrap;
-  word-break: break-word;
-}
 .msg.assistant .bubble {
   background: var(--chrome-bg-2);
   border: 1px solid var(--border);
   border-bottom-left-radius: 2px;
+  box-shadow: var(--shadow-1);
 }
-.msg.user .bubble {
-  background: var(--accent);
-  color: #14161a;
-  border-bottom-right-radius: 2px;
-}
+/* Typing dots (.dots) and their keyframes live in global.css. */
+/* Input shell, grip, tool rows, send button, typing dots and message-bubble
+   base all live in global.css (shared with AgentPanel + InputBox) — only the
+   ask-mode layout specifics stay here. */
 .composer {
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  gap: var(--space-1);
   padding: var(--space-2);
   border-top: 1px solid var(--border);
 }
-.composer textarea {
-  flex: 1;
-  min-width: 0;
-  resize: none;
-  background: var(--chrome-bg-2);
-  border: 1px solid var(--border);
-  color: var(--text);
-  border-radius: var(--radius-lg);
-  padding: 7px 9px;
-  font-size: 12.5px;
-  font-family: inherit;
-  outline: none;
-  transition: border-color 0.12s;
-}
-.composer textarea:focus {
-  border-color: var(--accent);
-}
-.send {
-  align-self: stretch;
-  background: var(--accent);
-  border: none;
-  color: #14161a;
-  font-weight: 600;
-  border-radius: var(--radius-lg);
-  padding: 0 14px;
-  font-size: 12.5px;
-  cursor: pointer;
-}
-.send:disabled {
-  opacity: 0.45;
-}
-/* Multimodal image attachment */
-.composer-row {
-  display: flex;
-  gap: var(--space-1);
-  align-items: flex-end;
-}
-.attach-btn {
-  border: none;
-  background: transparent;
-  color: var(--text-dim);
-  font-size: 16px;
-  cursor: pointer;
-  padding: 6px;
-  border-radius: var(--radius);
-  flex-shrink: 0;
-}
-.attach-btn:hover {
-  background: var(--hover);
-  color: var(--text);
-}
+/* Hidden file input driven by the "+" menu's 插入图片 action */
 .file-hidden {
   display: none;
 }
@@ -1223,35 +1416,49 @@ watch(mode, () => {
   border-radius: var(--radius);
   border: 1px solid var(--border);
 }
-/* AI→Page action buttons under assistant messages */
+/* AI→Page action toolbar: hover-revealed pill docked at the bubble's foot. */
 .msg-actions {
   display: flex;
-  gap: 2px;
-  margin-top: 3px;
+  align-items: center;
+  gap: 1px;
+  flex: 0 0 auto;
+  align-self: flex-end;
+  margin: 0 0 3px;
+  padding: 2px;
+  background: var(--chrome-bg-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  box-shadow: var(--shadow-1);
   opacity: 0;
-  transition: opacity 0.15s;
+  transition: opacity 0.15s, border-color 0.15s;
 }
-.msg.assistant:hover .msg-actions {
+.msg:hover .msg-actions {
   opacity: 1;
 }
+.msg-actions:hover {
+  border-color: var(--border-light);
+}
 .msg-actions button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
   border: none;
   background: transparent;
   color: var(--text-faint);
-  font-size: 12px;
   cursor: pointer;
-  padding: 2px 5px;
-  border-radius: var(--radius);
+  border-radius: 50%;
+  transition: background 0.12s, color 0.12s;
 }
 .msg-actions button:hover {
   background: var(--hover);
   color: var(--text);
 }
-/* Stop button — replaces the send button while a reply is streaming. */
-.send.stop {
-  background: var(--danger);
-  color: #14161a;
-  flex: 0 0 auto;
+.msg-actions .del:hover {
+  background: rgba(229, 115, 115, 0.18);
+  color: var(--danger);
 }
 /* Session controls in the header + history popup */
 .conv-head .head-btn {
@@ -1277,9 +1484,28 @@ watch(mode, () => {
   background: var(--accent-dim);
   color: var(--accent);
 }
+/* Window-level actions sit behind a hairline divider. */
+.head-sep {
+  flex: 0 0 auto;
+  width: 1px;
+  align-self: stretch;
+  margin: 5px 3px 5px 5px;
+  background: var(--border);
+}
+/* Tab-count badge next to the stacked-tabs icon. */
+.tab-count {
+  font-size: 10px;
+  line-height: 1;
+  color: inherit;
+}
+/* Close gets the classic red hover so it reads as a window control. */
+.conv-head .head-btn.win-close:hover:not(:disabled) {
+  background: var(--hover-strong);
+  color: var(--danger);
+}
 .history-pop {
   position: fixed;
-  top: 30px;
+  top: 33px;
   left: 8px;
   width: 300px;
   max-height: 60%;

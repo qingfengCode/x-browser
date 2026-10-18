@@ -3,13 +3,14 @@
 //
 // The whole bar is a `data-tauri-drag-region` so it drags the window, and the
 // right side carries the window controls (minimize / maximize / close) plus
-// the About button just left of the minimize button. Colors match the app's
-// dark chrome palette so the strip reads as one continuous dark surface.
+// the browser-settings gear and About buttons just left of the minimize
+// button. Colors match the app's dark chrome palette so the strip reads as
+// one continuous dark surface.
 
 import { onBeforeUnmount, onMounted, ref } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
-const emit = defineEmits<{ (e: "open-about"): void }>();
+const emit = defineEmits<{ (e: "open-about"): void; (e: "open-settings"): void }>();
 
 const win = getCurrentWindow();
 const maximized = ref(false);
@@ -23,6 +24,13 @@ function onDblClick(e: MouseEvent) {
   // Window control buttons shouldn't trigger the maximize toggle.
   if ((e.target as HTMLElement).closest("button")) return;
   win.toggleMaximize();
+}
+
+// Left-drag on the top strip resizes from the N edge. Tauri's native
+// undecorated resize hit-testing doesn't reach multiwebview windows
+// (tauri-apps/tauri#9268), and the drag region would swallow it anyway.
+function onResizeStart(e: MouseEvent) {
+  if (e.button === 0 && !maximized.value) win.startResizeDragging("North");
 }
 
 onMounted(() => {
@@ -39,8 +47,24 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="titlebar" data-tauri-drag-region @dblclick="onDblClick">
-    <div class="titlebar-title" data-tauri-drag-region>x-browser</div>
+    <!-- 5px top strip for N-edge resize; deliberately NOT a drag region. -->
+    <div class="resize-strip" @mousedown="onResizeStart"></div>
+    <div class="titlebar-title" data-tauri-drag-region>
+      <span class="brand-mark" data-tauri-drag-region>
+        <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M2 8.5l2.2-2.2a1.2 1.2 0 0 1 1.7 0L8 8.5M7 7.5l1.6-1.6a1.2 1.2 0 0 1 1.7 0L13.5 10" />
+          <path d="M11 3.2l.5 1.3 1.3.5-1.3.5-.5 1.3-.5-1.3L9.2 5l1.3-.5z" fill="#fff" stroke="none" />
+        </svg>
+      </span>
+      <span class="brand-name">x-browser</span>
+    </div>
     <div class="titlebar-controls">
+      <button class="tb-btn" title="设置" @click="emit('open-settings')">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+          <circle cx="12" cy="12" r="3" />
+        </svg>
+      </button>
       <button class="tb-btn about" title="关于 x-browser" @click="emit('open-about')">
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3">
           <circle cx="8" cy="8" r="6.4" />
@@ -73,6 +97,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .titlebar {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -84,11 +109,43 @@ onBeforeUnmount(() => {
   -webkit-user-select: none;
 }
 
+/* Overlays the top 5px of the bar: mousedown here starts a N-resize instead
+   of the drag-region move (the drag region checks e.target, so an un-marked
+   child never triggers window dragging). Double-click bubbles to the bar's
+   maximize toggle, matching native top-edge behavior. */
+.resize-strip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 5px;
+  cursor: ns-resize;
+  z-index: 1;
+}
+
 .titlebar-title {
-  padding-left: 12px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding-left: 10px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.brand-mark {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 5px;
+  background: var(--accent-grad);
+  box-shadow: 0 1px 4px rgba(91, 140, 255, 0.4);
+}
+.brand-name {
   font-size: 12px;
-  color: var(--text-faint);
-  letter-spacing: 0.3px;
+  font-weight: 600;
+  color: var(--text-dim);
+  letter-spacing: 0.2px;
 }
 
 .titlebar-controls {

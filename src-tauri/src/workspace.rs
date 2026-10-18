@@ -11,6 +11,11 @@ use tauri::{AppHandle, Manager};
 
 use crate::storage::config::SettingsState;
 
+/// Recursion cap for listings/searches. A junction/symlink loop inside the
+/// workspace (a → b → a) passes the containment check no matter how often we
+/// canonicalize, so depth alone must terminate the walk.
+const MAX_DEPTH: u32 = 32;
+
 /// A single entry in the workspace file listing.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,36 +28,38 @@ pub struct WorkspaceEntry {
 }
 
 /// The workspace root; all file commands are confined to it.
-fn workspace_root(app: &AppHandle) -> Result<PathBuf, String> {
+fn workspace_root(app: &AppHandle) -> Result<PathBuf, crate::error::AppError> {
     let dir = app
         .try_state::<SettingsState>()
-        .and_then(|s| s.0.lock().unwrap().workspace_dir.clone())
-        .ok_or_else(|| "未设置工作区，请先在脚本面板中配置".to_string())?;
+        .and_then(|s| s.0.lock().workspace_dir.clone())
+        .ok_or_else(|| crate::error::AppError::not_ready("未设置工作区，请先在脚本面板中配置"))?;
     let root = std::fs::canonicalize(&dir)
-        .map_err(|e| format!("工作区目录不可访问 {}: {}", dir, e))?;
+        .map_err(|e| crate::error::AppError::io(format!("工作区目录不可访问 {}: {}", dir, e)))?;
     if !root.is_dir() {
-        return Err("工作区路径不是目录".into());
+        return Err(crate::error::AppError::invalid("工作区路径不是目录"));
     }
     Ok(root)
 }
 
 /// Resolve a user-supplied relative path inside the workspace, rejecting
 /// absolute paths and `..` traversal components.
-fn resolve_rel(root: &Path, rel: &str) -> Result<PathBuf, String> {
+fn resolve_rel(root: &Path, rel: &str) -> Result<PathBuf, crate::error::AppError> {
     if rel.trim().is_empty() {
-        return Err("路径不能为空".into());
+        return Err(crate::error::AppError::invalid("路径不能为空"));
     }
     let rel = rel.replace('\\', "/");
     let p = Path::new(&rel);
     if p.is_absolute() || p.components().any(|c| c == Component::ParentDir) {
-        return Err("非法路径：不允许绝对路径或 ..".into());
+        return Err(crate::error::AppError::permission(
+            "非法路径：不允许绝对路径或 ..",
+        ));
     }
     Ok(root.join(p))
 }
 
 /// Verify `target` (after creating missing parent dirs) really sits inside
 /// `root`: canonicalize the deepest existing ancestor and check containment.
-fn ensure_inside(root: &Path, target: &Path) -> Result<(), String> {
+fn ensure_inside(root: &Path, target: &Path) -> Result<(), crate::error::AppError> {
     let mut anc = target.to_path_buf();
     let mut existing: Option<PathBuf> = None;
     loop {
@@ -64,9 +71,9 @@ fn ensure_inside(root: &Path, target: &Path) -> Result<(), String> {
             break;
         }
     }
-    let base = existing.ok_or_else(|| "路径无效".to_string())?;
+    let base = existing.ok_or_else(|| crate::error::AppError::invalid("路径无效"))?;
     if !base.starts_with(root) {
-        return Err("路径超出工作区".into());
+        return Err(crate::error::AppError::permission("路径超出工作区"));
     }
     Ok(())
 }
@@ -75,26 +82,42 @@ fn ensure_inside(root: &Path, target: &Path) -> Result<(), String> {
 #[tauri::command]
 pub fn get_workspace_dir(app: AppHandle) -> Option<String> {
     app.try_state::<SettingsState>()
-        .and_then(|s| s.0.lock().unwrap().workspace_dir.clone())
+        .and_then(|s| s.0.lock().workspace_dir.clone())
 }
 
 /// Set (and persist) the workspace directory. The path must exist as a dir.
 #[tauri::command]
-pub fn set_workspace_dir(app: AppHandle, path: String) -> Result<(), String> {
+pub fn set_workspace_dir(app: AppHandle, path: String) -> Result<(), crate::error::AppError> {
     let trimmed = path.trim().to_string();
     if trimmed.is_empty() {
-        return Err("工作区路径不能为空".into());
+        return Err(crate::error::AppError::invalid("工作区路径不能为空"));
     }
     let dir = Path::new(&trimmed);
     if !dir.is_dir() {
-        return Err(format!("目录不存在: {}", trimmed));
+        return Err(crate::error::AppError::not_found(format!("目录不存在: {}", trimmed)));
     }
-    crate::storage::set_workspace_dir(&app, trimmed)
+    crate::storage::set_workspace_dir(&app, trimmed).map_err(crate::error::AppError::from)
 }
 
 /// List the workspace recursively (files and dirs, relative paths).
+///
+/// Async + spawn_blocking: the recursive walk used to run on the MAIN thread
+/// (sync commands do), freezing the UI on large trees / slow disks.
 #[tauri::command]
-pub fn workspace_list(app: AppHandle, rel_dir: Option<String>) -> Result<Vec<WorkspaceEntry>, String> {
+pub async fn workspace_list(
+    app: AppHandle,
+    rel_dir: Option<String>,
+) -> Result<Vec<WorkspaceEntry>, crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || workspace_list_sync(app, rel_dir))
+        .await
+        .map_err(crate::error::AppError::from)?
+        .map_err(crate::error::AppError::from)
+}
+
+pub(crate) fn workspace_list_sync(
+    app: AppHandle,
+    rel_dir: Option<String>,
+) -> Result<Vec<WorkspaceEntry>, String> {
     let root = workspace_root(&app)?;
     let dir = match rel_dir {
         Some(d) => resolve_rel(&root, &d)?,
@@ -105,12 +128,20 @@ pub fn workspace_list(app: AppHandle, rel_dir: Option<String>) -> Result<Vec<Wor
         return Err("路径超出工作区".into());
     }
     let mut out = Vec::new();
-    collect(&root, &dir, &mut out)?;
+    collect(&root, &dir, &mut out, 0)?;
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
 }
 
-fn collect(root: &Path, dir: &Path, out: &mut Vec<WorkspaceEntry>) -> Result<(), String> {
+fn collect(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<WorkspaceEntry>,
+    depth: u32,
+) -> Result<(), String> {
+    if depth > MAX_DEPTH {
+        return Ok(());
+    }
     for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let p = entry.path();
@@ -132,29 +163,114 @@ fn collect(root: &Path, dir: &Path, out: &mut Vec<WorkspaceEntry>) -> Result<(),
             },
         });
         if is_dir {
-            collect(root, &p, out)?;
+            // Windows junctions report as directories but may point anywhere:
+            // canonicalize and only descend when the target stays inside the
+            // root (outside → skip silently; self-referential loops are caught
+            // by the depth cap above).
+            match std::fs::canonicalize(&p) {
+                Ok(c) if c.starts_with(root) => collect(root, &c, out, depth + 1)?,
+                _ => {}
+            }
         }
     }
     Ok(())
 }
 
+/// Upper bound for a whole-file read. Larger files must be read as a line
+/// range — `read_to_string` used to buffer any size, so one `read_file` call
+/// on a multi-GB log could exhaust memory.
+const MAX_WORKSPACE_READ_BYTES: u64 = 10 * 1024 * 1024;
+
 /// Read a text file from the workspace.
 #[tauri::command]
-pub fn workspace_read(app: AppHandle, rel_path: String) -> Result<String, String> {
-    let root = workspace_root(&app)?;
+pub async fn workspace_read(
+    app: AppHandle,
+    rel_path: String,
+) -> Result<String, crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || workspace_read_sync(&app, rel_path))
+        .await
+        .map_err(crate::error::AppError::from)?
+        .map_err(crate::error::AppError::from)
+}
+
+pub(crate) fn workspace_read_sync(app: &AppHandle, rel_path: String) -> Result<String, String> {
+    let root = workspace_root(app)?;
     let target = resolve_rel(&root, &rel_path)?;
     let canonical = std::fs::canonicalize(&target)
         .map_err(|e| format!("无法读取 {}: {}", rel_path, e))?;
     if !canonical.starts_with(&root) {
         return Err("路径超出工作区".into());
     }
+    let meta = std::fs::metadata(&canonical).map_err(|e| format!("读取失败: {}", e))?;
+    if meta.len() > MAX_WORKSPACE_READ_BYTES {
+        return Err(format!(
+            "文件过大（{:.1} MB，上限 {} MB）：请改用 read_file 的 start_line/end_line 分段读取。",
+            meta.len() as f64 / (1024.0 * 1024.0),
+            MAX_WORKSPACE_READ_BYTES / (1024 * 1024)
+        ));
+    }
     std::fs::read_to_string(&canonical).map_err(|e| format!("读取失败: {}", e))
+}
+
+/// Read just a 1-based, inclusive line range from a workspace file by
+/// streaming it — the whole-file path above rejects large files, and the
+/// agent's read_file(range) is exactly how those should be inspected.
+/// Output is bounded too, so a `1..1_000_000` request can't blow the prompt
+/// budget (same 40k cap as the tool's whole-file mode).
+pub(crate) fn workspace_read_lines(
+    app: &AppHandle,
+    rel_path: &str,
+    start: usize,
+    end: usize,
+) -> Result<String, String> {
+    use std::io::{BufRead, BufReader};
+    const MAX_RANGE_CHARS: usize = 40_000;
+
+    let root = workspace_root(app)?;
+    let target = resolve_rel(&root, rel_path)?;
+    let canonical = std::fs::canonicalize(&target)
+        .map_err(|e| format!("无法读取 {}: {}", rel_path, e))?;
+    if !canonical.starts_with(&root) {
+        return Err("路径超出工作区".into());
+    }
+    let file = std::fs::File::open(&canonical).map_err(|e| format!("读取失败: {}", e))?;
+    let mut out = String::new();
+    let take = end.saturating_sub(start) + 1;
+    for line in BufReader::new(file)
+        .lines()
+        .skip(start.saturating_sub(1))
+        .take(take)
+    {
+        let line = line.map_err(|e| format!("读取失败: {}", e))?;
+        if out.len() + line.len() + 1 > MAX_RANGE_CHARS {
+            out.push_str("…(range truncated)\n");
+            break;
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    Ok(out)
 }
 
 /// Write a text file into the workspace (parent dirs are created as needed).
 #[tauri::command]
-pub fn workspace_write(app: AppHandle, rel_path: String, content: String) -> Result<(), String> {
-    let root = workspace_root(&app)?;
+pub async fn workspace_write(
+    app: AppHandle,
+    rel_path: String,
+    content: String,
+) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || workspace_write_sync(&app, rel_path, content))
+        .await
+        .map_err(crate::error::AppError::from)?
+        .map_err(crate::error::AppError::from)
+}
+
+pub(crate) fn workspace_write_sync(
+    app: &AppHandle,
+    rel_path: String,
+    content: String,
+) -> Result<(), String> {
+    let root = workspace_root(app)?;
     let target = resolve_rel(&root, &rel_path)?;
     // Validate BEFORE creating anything: create_dir_all used to run first, so
     // a symlink pointing outside the workspace caused mkdir side-effects
@@ -170,8 +286,18 @@ pub fn workspace_write(app: AppHandle, rel_path: String, content: String) -> Res
 
 /// Delete a file or directory from the workspace (never the root itself).
 #[tauri::command]
-pub fn workspace_delete(app: AppHandle, rel_path: String) -> Result<(), String> {
-    let root = workspace_root(&app)?;
+pub async fn workspace_delete(
+    app: AppHandle,
+    rel_path: String,
+) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || workspace_delete_sync(&app, rel_path))
+        .await
+        .map_err(crate::error::AppError::from)?
+        .map_err(crate::error::AppError::from)
+}
+
+pub(crate) fn workspace_delete_sync(app: &AppHandle, rel_path: String) -> Result<(), String> {
+    let root = workspace_root(app)?;
     let target = resolve_rel(&root, &rel_path)?;
     let canonical = std::fs::canonicalize(&target).map_err(|e| e.to_string())?;
     if !canonical.starts_with(&root) {
@@ -197,7 +323,39 @@ pub(crate) fn is_generated_dir(name: &str) -> bool {
         name,
         "node_modules" | ".git" | "dist" | "build" | "out" | "target"
             | "__pycache__" | ".venv" | "venv" | ".idea" | ".vscode" | "coverage" | "logs"
+            | ".xbr-spill"
     )
+}
+
+/// Delete `.xbr-spill/*` files older than 24h from the configured workspace.
+/// Spill files are referenced by at most the CURRENT run's context (older
+/// ones are dead weight), and nothing else ever garbage-collected them — long
+/// agent sessions littered the user's project with hidden files. Called
+/// opportunistically when a new spill is written (same pattern as the temp
+/// screenshot sweep). Best-effort: no workspace / failures are silently fine.
+pub(crate) fn cleanup_stale_spills(app: &AppHandle) {
+    let Ok(root) = workspace_root(app) else {
+        return;
+    };
+    let spill_dir = root.join(".xbr-spill");
+    let Ok(entries) = std::fs::read_dir(&spill_dir) else {
+        return;
+    };
+    let cutoff =
+        std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".txt") {
+            continue;
+        }
+        if let Ok(meta) = e.metadata() {
+            if let Ok(modified) = meta.modified() {
+                if modified < cutoff {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
+    }
 }
 
 /// Case-insensitive text search across the workspace for the agent's
@@ -218,8 +376,15 @@ fn search_root(root: &Path, query: &str, max_matches: usize) -> Result<String, S
     if q.is_empty() {
         return Err("搜索关键词不能为空".into());
     }
+    // Canonicalize the root up front: on Windows canonicalize() yields
+    // `\\?\` verbatim paths, so the child-dir containment check inside
+    // search_dir (`canonicalize(&p).starts_with(root)`) only matches when
+    // root is canonicalized the same way — otherwise every subdirectory is
+    // skipped and the search always reports "no matches". collect() does the
+    // same before its walk.
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let mut out: Vec<String> = Vec::new();
-    search_dir(root, root, &q, max_matches, &mut out)?;
+    search_dir(&root, &root, &q, max_matches, &mut out, 0)?;
     Ok(if out.is_empty() {
         "no matches".into()
     } else {
@@ -233,7 +398,11 @@ fn search_dir(
     q: &str,
     max: usize,
     out: &mut Vec<String>,
+    depth: u32,
 ) -> Result<(), String> {
+    if depth > MAX_DEPTH {
+        return Ok(());
+    }
     for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
         if out.len() >= max {
             return Ok(());
@@ -244,7 +413,13 @@ fn search_dir(
         let ft = entry.file_type().map_err(|e| e.to_string())?;
         if ft.is_dir() {
             if !is_generated_dir(&name) {
-                search_dir(root, &p, q, max, out)?;
+                // Same junction guard as `collect`: only descend when the
+                // canonicalized target stays inside the root (depth cap
+                // terminates residual link loops).
+                match std::fs::canonicalize(&p) {
+                    Ok(c) if c.starts_with(root) => search_dir(root, &c, q, max, out, depth + 1)?,
+                    _ => {}
+                }
             }
         } else if ft.is_file() {
             let meta = entry.metadata().map_err(|e| e.to_string())?;
@@ -286,7 +461,15 @@ mod tests {
     use super::*;
 
     fn tmp_workspace() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("xbr-ws-test-{}", std::process::id()));
+        // Unique per CALL, not just per process: cargo test runs tests in
+        // parallel threads, and two tests sharing one process-keyed dir would
+        // wipe each other's files mid-run (flaky "no matches"/NotFound).
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "xbr-ws-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();

@@ -94,6 +94,14 @@ pub async fn screenshot_tab(
     state: State<'_, WebviewManager>,
     tab_id: String,
 ) -> Result<String, String> {
+    // PrintWindow captures the MAIN window and crops to the content rect. A
+    // background tab's webview is parked off-screen, so capturing "it" would
+    // return the ACTIVE tab's pixels under the background tab's label —
+    // evidence images for the security/test scenes would silently be of the
+    // wrong page. Only the active tab is reliably capturable.
+    if state.active_id().as_deref() != Some(tab_id.as_str()) {
+        return Err("只能截取当前活动标签页的画面（后台标签页无法可靠捕获）".into());
+    }
     let webview = state.tab_webview(&tab_id)?;
     // Crop to the tab's effective webview rect (content rect, or the
     // letterboxed viewport when resize_viewport is active).
@@ -113,7 +121,28 @@ pub(crate) async fn capture(
     // (stable API) rather than the version-coupled WebView2 controller.
     let window = webview.window();
     let dpr = window.scale_factor().unwrap_or(1.0);
-    capture_window(&window, rect, annos, dpr).await
+    let anno_dpr = page_render_dpr(webview, dpr).await;
+    let rect = *rect;
+    let annos = annos.to_vec();
+    // PrintWindow + GDI+ + PNG encoding are synchronous heavy work; agent
+    // loops capture every vision round, so running it inline on the tokio
+    // worker stalls the runtime for the whole app. Offload to a blocking
+    // thread (same pattern as type_text/upload_file).
+    tauri::async_runtime::spawn_blocking(move || capture_window(&window, &rect, &annos, dpr, anno_dpr))
+        .await
+        .map_err(|e| format!("截图任务失败: {}", e))?
+}
+
+/// The DPR page content actually renders at: window scale factor × page zoom.
+/// Element boxes are page CSS px, which the compositor rasterizes at
+/// scale_factor × devicePixelRatio-in-zoom — at zoom ≠ 1 annotating with the
+/// plain scale factor made every numbered frame drift/scale away from its
+/// element. Falls back to the window scale factor when the eval fails.
+async fn page_render_dpr(webview: &tauri::Webview, fallback: f64) -> f64 {
+    match crate::webview_manager::eval_webview(webview, "window.devicePixelRatio || 1").await {
+        Ok(v) => v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).unwrap_or(fallback),
+        Err(_) => fallback,
+    }
 }
 
 /// Capture the webview's window and return raw PNG bytes (for feeding to a
@@ -125,7 +154,35 @@ pub(crate) async fn capture_bytes(
 ) -> Result<Vec<u8>, String> {
     let window = webview.window();
     let dpr = window.scale_factor().unwrap_or(1.0);
-    capture_window_bytes(&window, rect, annos, dpr).await
+    let anno_dpr = page_render_dpr(webview, dpr).await;
+    let rect = *rect;
+    let annos = annos.to_vec();
+    tauri::async_runtime::spawn_blocking(move || capture_window_bytes(&window, &rect, &annos, dpr, anno_dpr))
+        .await
+        .map_err(|e| format!("截图任务失败: {}", e))?
+}
+
+/// Capture ONCE and hand back both the PNG bytes (for the model) and a saved
+/// temp-file path (for the frontend evidence display / job record). The old
+/// pattern of calling `capture` + `capture_bytes` ran the whole
+/// PrintWindow→crop→encode pipeline twice per screenshot, and the two images
+/// could differ (the second was taken later).
+pub(crate) async fn capture_bytes_and_save(
+    webview: &tauri::Webview,
+    rect: &ContentRect,
+    annos: &[ElementAnno],
+) -> Result<(Vec<u8>, Option<String>), String> {
+    let bytes = capture_bytes(webview, rect, annos).await?;
+    let path = std::env::temp_dir().join(format!("xbr-shot-{}.png", uuid::Uuid::new_v4()));
+    cleanup_stale_shots();
+    match write_png_bytes(&path, &bytes) {
+        Ok(()) => Ok((bytes, Some(path.to_string_lossy().into_owned()))),
+        Err(e) => {
+            // The model still gets its image; only the evidence file is lost.
+            log::warn!("failed to save screenshot evidence file: {}", e);
+            Ok((bytes, None))
+        }
+    }
 }
 
 /// Crop the BGRA bottom-up pixel buffer to the content rect (logical px,
@@ -171,6 +228,7 @@ const FONT_5X7: [[u8; 5]; 10] = [
 ];
 
 /// Set one pixel (BGRA) on a bottom-up buffer, clamping to bounds.
+#[allow(clippy::too_many_arguments)] // internal loop interface — a param struct would just mirror these 1:1
 fn set_px(buf: &mut [u8], row_size: usize, w: u32, h: u32, x: i32, y: i32, b: u8, g: u8, r: u8) {
     if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
         return;
@@ -183,6 +241,7 @@ fn set_px(buf: &mut [u8], row_size: usize, w: u32, h: u32, x: i32, y: i32, b: u8
 }
 
 /// Draw one 5x7 digit scaled by `scale` (white) at (x0, y0).
+#[allow(clippy::too_many_arguments)] // internal loop interface — a param struct would just mirror these 1:1
 fn draw_digit(
     buf: &mut [u8],
     row_size: usize,
@@ -193,8 +252,8 @@ fn draw_digit(
     d: usize,
     scale: i32,
 ) {
-    for col in 0..5usize {
-        let bits = FONT_5X7[d][col];
+    for (col, bits) in FONT_5X7[d].iter().enumerate() {
+        let bits = *bits;
         for row in 0..7usize {
             if bits & (1 << row) == 0 {
                 continue;
@@ -265,17 +324,18 @@ fn draw_annotations(buf: &mut [u8], w: u32, h: u32, annos: &[ElementAnno], dpr: 
 }
 
 #[cfg(windows)]
-async fn capture_window(
+fn capture_window(
     window: &tauri::Window,
     rect: &ContentRect,
     annos: &[ElementAnno],
     dpr: f64,
+    anno_dpr: f64,
 ) -> Result<String, String> {
     use windows_sys::Win32::Foundation::HWND;
     let hwnd = window.hwnd().map_err(|e| e.to_string())?;
     let (w, h, bits) = window_pixels(hwnd.0 as HWND, rect, dpr)?;
     let (cw, ch, mut cropped) = crop_bgra(&bits, w, h, rect, dpr);
-    draw_annotations(&mut cropped, cw, ch, annos, dpr);
+    draw_annotations(&mut cropped, cw, ch, annos, anno_dpr);
     let path = std::env::temp_dir().join(format!("xbr-shot-{}.png", uuid::Uuid::new_v4()));
     // Shot files were never cleaned up, so long agent runs grew the temp dir
     // unboundedly. Sweep stale ones opportunistically while writing a new one.
@@ -309,36 +369,39 @@ fn cleanup_stale_shots() {
 }
 
 #[cfg(not(windows))]
-async fn capture_window(
+fn capture_window(
     _window: &tauri::Window,
     _rect: &ContentRect,
     _annos: &[ElementAnno],
     _dpr: f64,
+    _anno_dpr: f64,
 ) -> Result<String, String> {
     Err("screenshots are only supported on Windows in this build".into())
 }
 
 #[cfg(windows)]
-async fn capture_window_bytes(
+fn capture_window_bytes(
     window: &tauri::Window,
     rect: &ContentRect,
     annos: &[ElementAnno],
     dpr: f64,
+    anno_dpr: f64,
 ) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Foundation::HWND;
     let hwnd = window.hwnd().map_err(|e| e.to_string())?;
     let (w, h, bits) = window_pixels(hwnd.0 as HWND, rect, dpr)?;
     let (cw, ch, mut cropped) = crop_bgra(&bits, w, h, rect, dpr);
-    draw_annotations(&mut cropped, cw, ch, annos, dpr);
+    draw_annotations(&mut cropped, cw, ch, annos, anno_dpr);
     encode_png_bytes(cw, ch, &cropped)
 }
 
 #[cfg(not(windows))]
-async fn capture_window_bytes(
+fn capture_window_bytes(
     _window: &tauri::Window,
     _rect: &ContentRect,
     _annos: &[ElementAnno],
     _dpr: f64,
+    _anno_dpr: f64,
 ) -> Result<Vec<u8>, String> {
     Err("screenshots are only supported on Windows in this build".into())
 }
@@ -354,8 +417,32 @@ fn window_pixels(
     rect: &ContentRect,
     dpr: f64,
 ) -> Result<(u32, u32, Vec<u8>), String> {
+    // First try WITHOUT touching window state: PrintWindow captures the
+    // client area even while occluded, and we must not steal focus from
+    // whatever the user is doing just because an agent asked for a screenshot.
+    // WebView2's accelerated surface only renders into a GDI DC while the
+    // window is visible AND active, though — an inactive/occluded window
+    // commonly yields a black buffer in RDP/remote sessions.
+    //
+    // The blackness gate is 0.5%, not the old 3%: dark-theme pages, video
+    // players and terminals easily sit under 3% lit pixels, and every such
+    // capture used to trigger force_foreground — a global ALT keypress plus
+    // z-order flashing injected into the USER's foreground app once per
+    // round. Only a truly all-black buffer is treated as a capture failure,
+    // and only when the window doesn't already hold the foreground.
     let (w, h, bits) = printwindow_pixels(hwnd)?;
-    if non_black_ratio(&bits, w, h) < 0.03 {
+    if non_black_ratio(&bits, w, h) < 0.005 {
+        let fg = unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
+        };
+        if fg != hwnd {
+            force_foreground(hwnd);
+            let (w, h, bits) = printwindow_pixels(hwnd)?;
+            if non_black_ratio(&bits, w, h) >= 0.005 {
+                log::warn!("PrintWindow capture was black until the window was foregrounded");
+                return Ok((w, h, bits));
+            }
+        }
         if let Some(screen) = screen_pixels(hwnd, rect, dpr) {
             log::warn!("PrintWindow capture came back black — using screen grab instead");
             return Ok(screen);
@@ -364,30 +451,19 @@ fn window_pixels(
     Ok((w, h, bits))
 }
 
-/// Capture the window's client area via `PrintWindow` + `PW_RENDERFULLCONTENT`
-/// into a GDI+ bitmap's HDC. The window is brought to the top of the z-order
-/// and activated first: WebView2's accelerated surface renders (and captures)
-/// black in remote/RDP sessions while the window is occluded or inactive — and
-/// a background process cannot take the foreground on its own, so we force the
-/// z-order with `HWND_TOPMOST` and claim foreground rights with a fake ALT
-/// keypress.
-///
-/// Why GDI+ instead of a plain `CreateDIBSection` DC? WebView2's WM_PRINT
-/// handler refuses to render into a raw GDI memory DC in RDP sessions
-/// (PrintWindow returns FALSE and the DIB stays untouched), while the same call
-/// into the HDC of a GDI+ 32bpp bitmap renders correctly — empirically verified
-/// side-by-side. GDI+ scanlines are top-down, so rows are flipped on copy to
-/// keep the shared bottom-up BGRA pipeline unchanged.
-/// Returns (w, h, BGRA bottom-up).
+/// Bring the window to the top of the z-order and activate it — a LAST RESORT
+/// used only when `PrintWindow` returned black (see `window_pixels`), since
+/// it steals foreground focus from the user. A background process cannot take
+/// the foreground on its own, so we force the z-order with `HWND_TOPMOST` and
+/// claim foreground rights with a fake ALT keypress, then wait for the
+/// compositor to settle before retrying the capture.
 #[cfg(windows)]
-fn printwindow_pixels(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<(u32, u32, Vec<u8>), String> {
-    use windows_sys::Win32::Foundation::RECT;
+fn force_foreground(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{keybd_event, KEYEVENTF_KEYUP, VK_MENU};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE,
+        SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE,
     };
-
     unsafe {
         let _ = ShowWindow(hwnd, SW_RESTORE);
         // Push to the top of the z-order (works from a background process,
@@ -401,6 +477,23 @@ fn printwindow_pixels(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<(u32
         let _ = SetForegroundWindow(hwnd);
     }
     std::thread::sleep(std::time::Duration::from_millis(400));
+}
+
+/// Capture the window's client area via `PrintWindow` + `PW_RENDERFULLCONTENT`
+/// into a GDI+ bitmap's HDC — WITHOUT touching window state or focus (see
+/// `window_pixels` for the black-buffer retry chain).
+///
+/// Why GDI+ instead of a plain `CreateDIBSection` DC? WebView2's WM_PRINT
+/// handler refuses to render into a raw GDI memory DC in RDP sessions
+/// (PrintWindow returns FALSE and the DIB stays untouched), while the same call
+/// into the HDC of a GDI+ 32bpp bitmap renders correctly — empirically verified
+/// side-by-side. GDI+ scanlines are top-down, so rows are flipped on copy to
+/// keep the shared bottom-up BGRA pipeline unchanged.
+/// Returns (w, h, BGRA bottom-up).
+#[cfg(windows)]
+fn printwindow_pixels(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<(u32, u32, Vec<u8>), String> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
 
     let mut rect2 = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     unsafe {
@@ -468,15 +561,8 @@ unsafe fn capture_into_gdiplus(
 
             // PW_RENDERFULLCONTENT (0x2) forces full composition for the
             // hardware-accelerated WebView2 surface (plain BitBlt yields black).
-            let pw_rc = PrintWindow(hwnd, hdc, 0x2);
+            let _ = PrintWindow(hwnd, hdc, 0x2);
             let _ = GdipReleaseDC(graphics, hdc);
-            eprintln!(
-                "[cap] pw_rc={} w={} h={} dpi_aware={:?}",
-                pw_rc,
-                w,
-                h,
-                std::env::var("TEST")
-            );
 
         // Copy the locked scanlines (top-down) into a bottom-up BGRA buffer so
         // the shared crop/annotate/encode pipeline stays unchanged.
@@ -513,12 +599,6 @@ unsafe fn capture_into_gdiplus(
         let _ = GdipBitmapUnlockBits(bitmap, &mut data);
         let _ = GdipDisposeImage(bitmap as *mut GpImage);
         let _ = GdipDeleteGraphics(graphics);
-        let non_black = non_black_ratio(&bits, w as u32, h as u32);
-        let first = (0..32)
-            .map(|i| format!("{:02x}", bits[i]))
-            .collect::<Vec<_>>()
-            .join("");
-        eprintln!("[cap] lock_ok stride={} non_black={:.3} head={}", stride, non_black, first);
         Ok((w as u32, h as u32, bits))
     }
 }
@@ -608,6 +688,10 @@ fn screen_pixels(
             return None;
         }
         let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_null() {
+            let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return None;
+        }
         // 32bpp bottom-up DIB section — BitBlt writes straight into its memory
         // (GetDIBits on a compatible bitmap fails in RDP sessions).
         let bi = BITMAPINFO {
@@ -636,7 +720,14 @@ fn screen_pixels(
             0,
         );
         if bmp.is_null() || dib_ptr.is_null() {
-            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            // The failure path used to leak mem_dc (and the DIB section, if it
+            // was created but had a null bit pointer) — GDI handles are a
+            // bounded process resource.
+            if !bmp.is_null() {
+                let _ = DeleteObject(bmp as _);
+            }
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
             return None;
         }
         let old = SelectObject(mem_dc, bmp as _);
@@ -731,4 +822,11 @@ fn write_png(path: &std::path::Path, w: u32, h: u32, bgra_bottom_up: &[u8]) -> R
     let bytes = encode_png_bytes(w, h, bgra_bottom_up)?;
     std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
     Ok(path.to_path_buf())
+}
+
+/// Write already-encoded PNG bytes to a file (evidence copy of a capture the
+/// model is also receiving, so the pixels shown to the user are exactly the
+/// pixels the model saw).
+fn write_png_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|e| e.to_string())
 }

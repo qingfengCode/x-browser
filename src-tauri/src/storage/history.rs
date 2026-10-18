@@ -1,74 +1,80 @@
-//! Browsing history. Stored as a capped list in tauri-plugin-store (lightweight;
-//! a full browser would use SQLite, but this is plenty for the use case).
+//! Browsing history. SQLite-backed (see `sqlite.rs`): every navigation used
+//! to rewrite the whole JSON collection; now it's a single INSERT with a cap
+//! trim. List order is insertion order (newest first) — identical to the old
+//! JSON list semantics, including the same-URL title-refresh rule.
 
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
-use super::config::open_store;
+use super::sqlite;
 
 /// A single history entry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HistoryEntry {
     pub url: String,
     pub title: String,
-    /// Unix-millis timestamp of the visit.
+    /// Unix-millis timestamp of the visit. The alias kept reading entries
+    /// saved by older builds, which used the snake_case key (pre-migration).
+    #[serde(alias = "visited_at")]
     pub visited_at: i64,
 }
 
-const KEY: &str = "history";
+/// Legacy JSON-store key (import target, see sqlite::migrate_from_store).
+pub(super) const KEY: &str = "history";
 /// Keep at most this many entries (most recent first).
 const CAP: usize = 1000;
 
-fn load(app: &AppHandle) -> Vec<HistoryEntry> {
-    open_store(app)
-        .and_then(|s| s.get(KEY))
-        .and_then(|v| serde_json::from_value::<Vec<HistoryEntry>>(v).ok())
-        .unwrap_or_default()
-}
-
-fn save(app: &AppHandle, entries: &[HistoryEntry]) -> Result<(), String> {
-    let store = open_store(app).ok_or("store unavailable")?;
-    store.set(KEY, serde_json::to_value(entries).map_err(|e| e.to_string())?);
-    store.save().map_err(|e| e.to_string())?;
-    Ok(())
-}
-
 /// Record a visit (called when a tab reports a new url/title). Silently caps
 /// the list to the most recent [`CAP`] entries.
+///
+/// Async + spawn_blocking: a sync command runs on the MAIN thread, and every
+/// navigation writes SQLite here (plus a 1000-row cap trim) — enough to hitch
+/// the UI. The blocking pool keeps both the UI thread and the tokio workers
+/// free.
 #[tauri::command]
-pub fn add_history(app: AppHandle, url: String, title: String) -> Result<(), String> {
+pub async fn add_history(app: AppHandle, url: String, title: String) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || add_history_sync(app, url, title))
+        .await
+        .map_err(crate::error::AppError::from)?
+        .map_err(crate::error::AppError::from)
+}
+
+fn add_history_sync(app: AppHandle, url: String, title: String) -> Result<(), String> {
     if url.starts_with("about:") || url.starts_with("xbr-internal") {
         return Ok(());
     }
-    let mut entries = load(&app);
-    // Dedupe consecutive identical entries.
-    if entries.first().map(|e| e.url == url).unwrap_or(false) {
-        entries[0].title = title;
-        entries[0].visited_at = now_millis();
-    } else {
-        entries.insert(0, HistoryEntry {
-            url,
-            title,
-            visited_at: now_millis(),
-        });
-    }
-    if entries.len() > CAP {
-        entries.truncate(CAP);
-    }
-    save(&app, &entries)
+    sqlite::with_conn(&app, |c| {
+        sqlite::add_history(c, &url, &title, now_millis(), CAP)
+    })
 }
 
 /// Return recent history (most recent first), up to `limit` entries.
 #[tauri::command]
-pub fn list_history(app: AppHandle, limit: Option<usize>) -> Vec<HistoryEntry> {
-    let n = limit.unwrap_or(200);
-    load(&app).into_iter().take(n).collect()
+pub async fn list_history(app: AppHandle, limit: Option<usize>) -> Vec<HistoryEntry> {
+    tauri::async_runtime::spawn_blocking(move || list_history_sync(app, limit))
+        .await
+        .unwrap_or_default()
+}
+
+fn list_history_sync(app: AppHandle, limit: Option<usize>) -> Vec<HistoryEntry> {
+    sqlite::with_conn(&app, |c| {
+        sqlite::list_history(c, limit.unwrap_or(200) as i64)
+    })
+    .unwrap_or_default()
 }
 
 /// Clear all history.
 #[tauri::command]
-pub fn clear_history(app: AppHandle) -> Result<(), String> {
-    save(&app, &[])
+pub async fn clear_history(app: AppHandle) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || clear_history_sync(app))
+        .await
+        .map_err(crate::error::AppError::from)?
+        .map_err(crate::error::AppError::from)
+}
+
+fn clear_history_sync(app: AppHandle) -> Result<(), String> {
+    sqlite::with_conn(&app, |c| sqlite::clear_history(c))
 }
 
 fn now_millis() -> i64 {

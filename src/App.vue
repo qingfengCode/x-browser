@@ -18,6 +18,7 @@ import { useTabsStore } from "./stores/tabs";
 import { useSettingsStore } from "./stores/settings";
 import { useAgentStore } from "./stores/agent";
 import * as api from "./lib/tauri";
+import { RefreshBookmarksKey, BookmarkVersionKey } from "./lib/injection-keys";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
 const tabs = useTabsStore();
@@ -25,6 +26,10 @@ const settings = useSettingsStore();
 const agent = useAgentStore();
 
 const showSettings = ref(false);
+// Starting section for the unified settings dialog. The sidebar's relayed
+// requests always land on the agent family; the TitleBar gear reopens the
+// last section (kept for the session).
+const settingsTab = ref("model");
 const showLibrary = ref(false);
 const showFind = ref(false);
 const showAbout = ref(false);
@@ -38,25 +43,65 @@ const bookmarksBar = ref<{ refresh: () => void } | null>(null);
 const bookmarkVersion = ref(0); // bump to signal bookmark changes to AddressBar
 // Standalone AI sidebar window open/closed state (mirrors the real window).
 const assistantOn = ref(false);
+// Chrome-rendered modal overlays (settings / library / about) paint in the
+// main webview, which sits BELOW the tab webviews — while any of them is open
+// every tab is pushed off-screen, or the overlay renders behind the page and
+// neither shows nor receives clicks.
+watch(
+  () => showSettings.value || showLibrary.value || showAbout.value,
+  (overlayOpen) => {
+    api.setContentHidden(overlayOpen).catch((e) =>
+      console.error("[app] set_content_hidden failed:", e)
+    );
+  }
+);
+// Bookmarks bar visibility (toggleable from the toolbar; persisted locally —
+// it's a pure UI preference, not backend settings material).
+const bookmarksBarOn = ref(localStorage.getItem("xbr:bookmarks-bar") !== "0");
+function toggleBookmarksBar() {
+  bookmarksBarOn.value = !bookmarksBarOn.value;
+  localStorage.setItem("xbr:bookmarks-bar", bookmarksBarOn.value ? "1" : "0");
+}
 
 // Let AddressBar refresh the bookmarks bar after adding/removing a bookmark.
-provide("refreshBookmarks", () => {
+provide(RefreshBookmarksKey, () => {
   bookmarksBar.value?.refresh();
   bookmarkVersion.value++; // signal AddressBar to re-check starred state
 });
-provide("bookmarkVersion", bookmarkVersion);
+provide(BookmarkVersionKey, bookmarkVersion);
 
 let unlisten: UnlistenFn[] = [];
 
 onMounted(async () => {
-  unlisten.push(await api.onTabsUpdated((t) => tabs.applyTabs(t)));
-  unlisten.push(await api.onActiveChanged((id) => tabs.applyActive(id)));
+  // One failed listener registration used to reject the whole onMounted
+  // chain, leaving every LATER listener unregistered (and tabs.sync()/
+  // settings.load() never running) — register each independently.
+  try { unlisten.push(await api.onTabsUpdated((t) => tabs.applyTabs(t))); }
+  catch (e) { console.error("[app] onTabsUpdated failed:", e); }
+  try { unlisten.push(await api.onActiveChanged((id) => tabs.applyActive(id))); }
+  catch (e) { console.error("[app] onActiveChanged failed:", e); }
   // Keep the assistant toggle in sync if the sidebar window is closed directly.
-  unlisten.push(await api.onSidebarClosed(() => { assistantOn.value = false; }));
+  try { unlisten.push(await api.onSidebarClosed(() => { assistantOn.value = false; })); }
+  catch (e) { console.error("[app] onSidebarClosed failed:", e); }
+  // ...and when it is (re)opened from elsewhere (page "Ask AI" bubble).
+  try { unlisten.push(await api.onSidebarOpened(() => { assistantOn.value = true; })); }
+  catch (e) { console.error("[app] onSidebarOpened failed:", e); }
+  // Settings saved in the sidebar window (or any other) must reload here too —
+  // each window has its own Pinia store snapshot.
+  try { unlisten.push(await api.onSettingsChanged(() => { settings.load().catch((e) => console.error("[app] settings reload failed:", e)); })); }
+  catch (e) { console.error("[app] onSettingsChanged failed:", e); }
+  // The sidebar window's ⚙ / "前往设置" links can't render this dialog
+  // themselves — they relay an open request through the backend instead.
+  try { unlisten.push(await api.onOpenSettings((tab) => { settingsTab.value = tab ?? "model"; showSettings.value = true; })); }
+  catch (e) { console.error("[app] onOpenSettings failed:", e); }
   // Global "AI running" badge + stop button (v8).
   agent.init();
-  await tabs.sync();
-  await settings.load();
+  try {
+    await tabs.sync();
+    await settings.load();
+  } catch (e) {
+    console.error("[app] initial sync failed:", e);
+  }
   window.addEventListener("keydown", onKeyDown);
 });
 
@@ -93,10 +138,13 @@ function onKeyDown(e: KeyboardEvent) {
     if (tabs.activeId) tabs.forward(tabs.activeId);
     return;
   }
-  // Ctrl+F: toggle find-in-page.
+  // Ctrl+F: toggle find-in-page. Closing must go through FindBar.close()
+  // (which clears the page highlights); a bare showFind=false left stale
+  // highlights with no visible UI to clear them.
   if (ctrl && e.key.toLowerCase() === "f") {
     e.preventDefault();
-    showFind.value = !showFind.value;
+    if (showFind.value) findBar.value?.close();
+    else showFind.value = true;
     return;
   }
   // Ctrl+D: bookmark current page.
@@ -109,7 +157,8 @@ function onKeyDown(e: KeyboardEvent) {
   // F12 / Ctrl+Shift+I: toggle devtools for the active tab.
   if (e.key === "F12" || (ctrl && e.shiftKey && e.key.toLowerCase() === "i")) {
     e.preventDefault();
-    if (tabs.activeId) api.toggleDevtools(tabs.activeId);
+    if (tabs.activeId)
+      api.toggleDevtools(tabs.activeId).catch((err) => console.error("[app] devtools:", err));
     return;
   }
   // Ctrl+L / Alt+D (without Ctrl): focus the address bar.
@@ -123,6 +172,12 @@ function onKeyDown(e: KeyboardEvent) {
   if (ctrl && e.key.toLowerCase() === "h") {
     e.preventDefault();
     showLibrary.value = true;
+    return;
+  }
+  // Ctrl+, (comma): open settings — the standard browser shortcut.
+  if (ctrl && e.key === ",") {
+    e.preventDefault();
+    showSettings.value = true;
     return;
   }
   if (!ctrl) return;
@@ -141,6 +196,10 @@ function onKeyDown(e: KeyboardEvent) {
     e.preventDefault();
     if (tabs.count < 2) return;
     const idx = tabs.tabs.findIndex((t) => t.id === tabs.activeId);
+    // The active tab can be missing from the mirror (just closed, backend
+    // event not yet applied) — findIndex then returns -1 and `next` used to
+    // select a garbage entry. Guard it.
+    if (idx < 0) return;
     const next = e.shiftKey
       ? (idx - 1 + tabs.count) % tabs.count
       : (idx + 1) % tabs.count;
@@ -151,7 +210,7 @@ function onKeyDown(e: KeyboardEvent) {
       const v = Math.min(3.0, Math.round((zoom.value + 0.1) * 100) / 100);
       zoom.value = v;
       zoomMap.set(tabs.activeId, v);
-      api.setZoom(tabs.activeId, v);
+      api.setZoom(tabs.activeId, v).catch((err) => console.error("[app] zoom:", err));
     }
   } else if (key === "-") {
     e.preventDefault();
@@ -159,14 +218,14 @@ function onKeyDown(e: KeyboardEvent) {
       const v = Math.max(0.25, Math.round((zoom.value - 0.1) * 100) / 100);
       zoom.value = v;
       zoomMap.set(tabs.activeId, v);
-      api.setZoom(tabs.activeId, v);
+      api.setZoom(tabs.activeId, v).catch((err) => console.error("[app] zoom:", err));
     }
   } else if (key === "0") {
     e.preventDefault();
     zoom.value = 1.0;
     if (tabs.activeId) {
       zoomMap.set(tabs.activeId, 1.0);
-      api.setZoom(tabs.activeId, 1.0);
+      api.setZoom(tabs.activeId, 1.0).catch((err) => console.error("[app] zoom:", err));
     }
   } else if (key >= "1" && key <= "9") {
     const i = parseInt(key, 10) - 1;
@@ -189,22 +248,26 @@ onBeforeUnmount(() => {
   window.removeEventListener("keydown", onKeyDown);
 });
 
-// Settings and Library overlays stay in the main window; the AI sidebar (with
-// its own Settings/Jobs modals) lives in a standalone window now.
+// The unified Settings dialog and Library live here in the main window; the
+// sidebar window relays its settings requests via onOpenSettings above.
 </script>
 
 <template>
   <div class="app">
-    <TitleBar @open-about="showAbout = true" />
+    <TitleBar
+      @open-about="showAbout = true"
+      @open-settings="showSettings = true"
+    />
     <header class="chrome-top">
       <TabBar />
       <AddressBar
         :assistant-on="assistantOn"
-        @open-settings="showSettings = true"
+        :bookmarks-bar-on="bookmarksBarOn"
         @open-library="showLibrary = true"
         @toggle-sidebar="toggleSidebar"
+        @toggle-bookmarks-bar="toggleBookmarksBar"
       />
-      <BookmarksBar ref="bookmarksBar" />
+      <BookmarksBar v-if="bookmarksBarOn" ref="bookmarksBar" />
     </header>
 
     <main class="content">
@@ -217,7 +280,7 @@ onBeforeUnmount(() => {
       </div>
     </main>
 
-    <SettingsView v-if="showSettings" @close="showSettings = false" />
+    <SettingsView v-if="showSettings" :initial-tab="settingsTab" @close="showSettings = false" />
 
     <LibraryView v-if="showLibrary" @close="showLibrary = false" />
 

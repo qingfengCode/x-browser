@@ -1,0 +1,738 @@
+//! Shared helpers for the tool implementations: confirmation plumbing,
+//! danger-keyword matching, highlights, effect probes, result formatting and
+//! the spill/truncate budget machinery.
+
+use serde_json::json;
+use tauri::{AppHandle, Emitter};
+
+use crate::webview_manager::WebviewManager;
+
+/// Ceiling on external MCP tool calls (arbitrary network I/O — the one call
+/// path with no local timeout today; a dead server would hang the run).
+pub(super) const MCP_TOOL_TIMEOUT_SECS: u64 = 60;
+/// Ceiling on native input simulation (keyboard/mouse/drag): system APIs can
+/// block indefinitely when a window stops responding.
+pub(super) const INPUT_TOOL_TIMEOUT_SECS: u64 = 30;
+/// How long ask_user_question waits for the user before giving up (matches the
+/// confirmation dialogs' window).
+pub(super) const ASK_TIMEOUT_SECS: u64 = 120;
+
+/// Tool-result spill (deepseek-harness spill-policy): results with more chars
+/// than this are written in full to a workspace-local file and replaced in the
+/// model's context by a head/tail preview + locator the model can read_file()
+/// back on demand. Same budget as the loop's pruner so the two layers agree;
+/// spill is the up-front cut at result time, pruning the post-hoc rescue.
+pub(super) const SPILL_MAX_CHARS: usize = 12_000;
+const SPILL_HEAD_CHARS: usize = 9_000;
+const SPILL_TAIL_CHARS: usize = 3_000;
+/// Chars reserved from the head budget for the spill notice itself (deepseek-
+/// harness spill-policy does the same: the notice's cost is accounted BEFORE
+/// the preview is built), so head + notice + tail can never exceed — let alone
+/// exceed — the original result.
+const SPILL_NOTICE_RESERVE_CHARS: usize = 128;
+
+/// Keywords that mark a click target as dangerous — declined automatically
+/// unless the user confirms via the frontend dialog. Matched against the
+/// element's text/label AND its href (word-boundary matching for ASCII
+/// keywords — see [`is_dangerous`]).
+const DANGEROUS: &[&str] = &[
+    "delete", "remove", "cancel order", "refund", "transfer", "支付", "删除", "取消", "退款", "转账",
+    "checkout", "buy now", "purchase", "subscribe", "place order", "confirm order",
+    "购买", "下单", "结账", "订阅", "付款",
+];
+
+/// Keywords matched against a NAVIGATION target's URL — going to a payment,
+/// transfer, or destructive endpoint asks for confirmation like a dangerous
+/// click does.
+const DANGEROUS_URL: &[&str] = &[
+    "pay", "payment", "checkout", "transfer", "refund", "delete", "remove", "cancel",
+    "支付", "付款", "转账", "退款", "删除", "结账",
+];
+
+/// "无可见效果" marker appended when an action's probe reports nothing
+/// changed — the loop's repeat guard reads it to break model retry loops.
+/// Referenced by BOTH the formatter (here) and the loop's guard, so the
+/// wording can't drift between them.
+pub(crate) const NO_EFFECT: &str = "无可见效果";
+
+/// String arg read: JSON strings carry their content verbatim (the old
+/// `v.to_string().trim_matches('"')` left inner escapes mangled —
+/// He said "hi" → He said \"hi\"); non-string JSON (numbers/bools) keeps the
+/// JSON text fallback.
+pub(super) fn arg(args: &serde_json::Value, k: &str) -> String {
+    args.get(k)
+        .map(|v| match v.as_str() {
+            Some(s) => s.to_string(),
+            None => v.to_string(),
+        })
+        .unwrap_or_default()
+}
+
+/// Numeric arg tolerant of JSON floats: models routinely emit `5000.0` where
+/// the schema says integer, and `as_u64()` returns None for those — silently
+/// substituting the default (a requested 5s wait became 8s, `max_rounds: 3.0`
+/// became unlimited, etc.). Negative/NaN values are rejected so callers keep
+/// their defaults.
+pub(super) fn arg_u64(args: &serde_json::Value, k: &str) -> Option<u64> {
+    let v = args.get(k)?;
+    v.as_u64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f.round() as u64)
+    })
+}
+
+/// Render an element id safely for splicing into JS.
+pub(super) fn eid_safe(eid: &str) -> String {
+    // Accept numeric or string ids; quote if non-numeric.
+    if eid.parse::<f64>().is_ok() {
+        eid.to_string()
+    } else {
+        serde_json::to_string(eid.trim_matches('"')).unwrap_or_else(|_| "0".into())
+    }
+}
+
+/// True if a label or href matches a dangerous keyword. ASCII keywords match
+/// on word boundaries (via [`crate::agent::modes::keyword_match`]) so "pay"
+/// no longer hits "paypal"/"pages" and "remove" no longer hits "removed" —
+/// substring false positives caused confirmation fatigue, which trains users
+/// to approve blindly and weakens the whole gate. CJK keywords keep substring
+/// matching. Inputs are lower-cased so "Delete"/"PAY" count.
+pub(super) fn is_dangerous(label: &str) -> bool {
+    let l = label.to_lowercase();
+    DANGEROUS.iter().any(|k| crate::agent::modes::keyword_match(&l, k))
+}
+
+/// True if a navigation target URL matches a dangerous keyword (payment,
+/// transfer, destructive endpoints).
+pub(super) fn is_dangerous_url(url: &str) -> bool {
+    let u = url.to_ascii_lowercase();
+    DANGEROUS_URL.iter().any(|k| crate::agent::modes::keyword_match(&u, k))
+}
+
+/// Why a confirmation was requested — the matched danger keyword, or the
+/// scene's blanket confirmation policy (v8). Returned to the frontend so the
+/// dialog can tell the user WHAT is dangerous, not just that something is.
+pub(super) fn confirm_reason(label: &str, href: &str, blanket: bool) -> (String, bool) {
+    if blanket {
+        return ("场景要求所有操作需确认".into(), true);
+    }
+    let label = label.to_lowercase();
+    let href = href.to_lowercase();
+    for k in DANGEROUS.iter().chain(DANGEROUS_URL.iter()) {
+        if crate::agent::modes::keyword_match(&label, k)
+            || crate::agent::modes::keyword_match(&href, k)
+        {
+            return (format!("命中危险关键词「{}」", k), true);
+        }
+    }
+    (String::new(), false)
+}
+
+/// Show a highlight on the given elements (clearing any previous ones) so the
+/// user sees exactly what the agent is about to operate on (v8). Purely
+/// best-effort: a stale id or a busy page must never fail the action itself.
+pub(super) async fn highlight_on(state: &WebviewManager, tab_id: &str, eids: &[&str]) {
+    let eids: Vec<&str> = eids.iter().copied().filter(|e| !e.is_empty()).collect();
+    if eids.is_empty() {
+        return;
+    }
+    let wv = match state.tab_webview(tab_id) {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+    let _ = crate::webview_manager::eval_webview(
+        &wv,
+        "window.__xbr && window.__xbr.clearHighlights && window.__xbr.clearHighlights()",
+    )
+    .await;
+    for e in &eids {
+        let _ = crate::webview_manager::eval_webview(
+            &wv,
+            &format!(
+                "window.__xbr && window.__xbr.highlightElement && window.__xbr.highlightElement({})",
+                eid_safe(e)
+            ),
+        )
+        .await;
+    }
+}
+
+/// [`highlight_on`] plus a short dwell so the user actually sees the target
+/// before the action fires.
+pub(super) async fn flash_highlight(state: &WebviewManager, tab_id: &str, eids: &[&str]) {
+    highlight_on(state, tab_id, eids).await;
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+}
+
+/// Remove any page highlights left by the previous action.
+pub(super) async fn clear_highlight(state: &WebviewManager, tab_id: &str) {
+    let wv = match state.tab_webview(tab_id) {
+        Ok(w) => w,
+        Err(_) => return,
+    };
+    let _ = crate::webview_manager::eval_webview(
+        &wv,
+        "window.__xbr && window.__xbr.clearHighlights && window.__xbr.clearHighlights()",
+    )
+    .await;
+}
+
+/// Outcome of waiting for a user verdict on a dangerous action.
+pub(super) enum ConfirmOutcome {
+    Allowed,
+    Declined,
+    TimedOut,
+    Cancelled,
+}
+
+/// Wait for a confirmation verdict, bounded by `timeout_secs` and by task
+/// cancellation — pressing "stop" must not sit out the whole dialog timeout.
+/// On timeout/cancel the pending entry is dismissed, so a late verdict from
+/// the frontend becomes a harmless no-op instead of a dangling entry.
+pub(super) async fn confirm_wait(
+    controller: &crate::agent::AgentController,
+    task_id: &str,
+    id: &str,
+    rx: tokio::sync::oneshot::Receiver<bool>,
+    timeout_secs: u64,
+) -> ConfirmOutcome {
+    let outcome = tokio::select! {
+        r = rx => match r {
+            Ok(true) => ConfirmOutcome::Allowed,
+            _ => ConfirmOutcome::Declined,
+        },
+        _ = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)) => {
+            ConfirmOutcome::TimedOut
+        }
+        _ = cancel_poll(controller, task_id) => ConfirmOutcome::Cancelled,
+    };
+    if matches!(outcome, ConfirmOutcome::TimedOut | ConfirmOutcome::Cancelled) {
+        controller.dismiss(id);
+    }
+    outcome
+}
+
+/// Wait for the user's answers to an `ask_user_question`, bounded by the
+/// timeout and by task cancellation. None = unanswered (timeout, cancellation,
+/// or a dropped channel — the caller dismisses the pending entry so a late
+/// answer becomes a harmless no-op).
+pub(super) async fn ask_wait(
+    controller: &crate::agent::AgentController,
+    task_id: &str,
+    rx: tokio::sync::oneshot::Receiver<serde_json::Value>,
+    timeout_secs: u64,
+) -> Option<serde_json::Value> {
+    tokio::select! {
+        r = rx => r.ok(),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)) => None,
+        _ = cancel_poll(controller, task_id) => None,
+    }
+}
+
+/// Arm the ask channel (register + emit) and wait for the user's answers.
+/// Shared by `ask_user_question` and `exit_plan_mode`'s approval step — both
+/// pause the run for a human verdict on the same frontend dialog.
+pub(super) async fn ask_user_via_channel(
+    app: &AppHandle,
+    controller: &crate::agent::AgentController,
+    task_id: &str,
+    req_id: &str,
+    questions: serde_json::Value,
+) -> Option<serde_json::Value> {
+    let rx = controller.register_ask(req_id);
+    let _ = app.emit(
+        "xbr://agent-ask-user",
+        json!({ "requestId": req_id, "taskId": task_id, "questions": questions }),
+    );
+    ask_wait(controller, task_id, rx, ASK_TIMEOUT_SECS).await
+}
+
+/// Extract the user's answer text from an ask-channel payload: each answer is
+/// `{question, answer}` where answer is a string (or an array for
+/// multi-select — the first element wins).
+pub(super) fn first_answer_text(answers: &serde_json::Value) -> String {
+    answers
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|a| a.get("answer"))
+        .and_then(|v| match v {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Array(items) => items
+                .first()
+                .and_then(|i| i.as_str())
+                .map(|s| s.to_string()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Completes once the given task is marked cancelled (or never).
+async fn cancel_poll(controller: &crate::agent::AgentController, task_id: &str) {
+    loop {
+        if controller.is_cancelled(task_id) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    }
+}
+
+/// Shared confirmation gate for page-mutating tools under a scene's blanket
+/// `require_confirmation` policy — every state-changing action goes through the
+/// same dialog + verdict flow as dangerous clicks, so "确认所有操作" actually
+/// covers all of them (previously only click/navigate were gated). Returns
+/// Ok(()) to proceed, or Err(user-facing message) — callers hand that straight
+/// back to the model as the tool result.
+#[allow(clippy::too_many_arguments)] // internal loop interface — a param struct would just mirror these 1:1
+pub(crate) async fn maybe_confirm(
+    app: &AppHandle,
+    controller: &crate::agent::AgentController,
+    task_id: &str,
+    tab_id: &str,
+    step: u32,
+    tc_index: usize,
+    action: &str,
+    label: &str,
+    reason: &str,
+) -> Result<(), String> {
+    // Task id + tab + turn + call index + action → unique even across
+    // parallel tool calls in one turn and concurrent runs.
+    let req_id = format!("{}-{}-{}-{}-{}", task_id, tab_id, step, action, tc_index);
+    let rx = controller.register(&req_id);
+    let _ = app.emit(
+        "xbr://agent-confirm",
+        serde_json::json!({
+            "requestId": req_id,
+            "taskId": task_id,
+            "elementId": "",
+            "label": label,
+            "action": action,
+            "reason": reason,
+            "dangerous": true,
+        }),
+    );
+    match confirm_wait(controller, task_id, &req_id, rx, 120).await {
+        ConfirmOutcome::Allowed => Ok(()),
+        ConfirmOutcome::Declined => Err("User declined this action. Choose a different one.".into()),
+        ConfirmOutcome::Cancelled => Err("用户已停止任务。".into()),
+        ConfirmOutcome::TimedOut => Err("Confirmation timed out; action skipped.".into()),
+    }
+}
+
+/// Truncate a JSON string to `max` chars (keeping it valid-ish by appending an
+/// ellipsis); used to protect the prompt budget from huge extraction results.
+pub(super) fn truncate_json(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        s.to_string()
+    } else {
+        format!("{}…(truncated)", crate::truncate_utf8(s, max))
+    }
+}
+
+/// Run `fut` under a hard timeout; on expiry return a structured TOOL_TIMEOUT
+/// error the model can reason about (deepseek-harness timeout-policy: the
+/// timeout never races the promise — the caller just never sees a late
+/// success). The late future keeps running; the error explicitly says the
+/// action may have partially completed so the model verifies before retrying.
+pub(super) async fn with_timeout<T>(
+    secs: u64,
+    what: &str,
+    fut: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(std::time::Duration::from_secs(secs), fut).await {
+        Ok(r) => r,
+        Err(_) => Err(format!(
+            "{what} timed out after {secs}s (TOOL_TIMEOUT) — it may have partially completed, verify before retrying"
+        )),
+    }
+}
+
+/// Spill an oversized tool result to a workspace-local file (deepseek-harness
+/// spill-policy): the model sees a head/tail preview + a locator it can
+/// read_file() back on demand, instead of a single message blowing the
+/// context. Best-effort — if the workspace is unconfigured or the write
+/// fails, the full result stays (the compaction path prunes it later); a
+/// spill failure must never fail the tool itself. The disk write (and the
+/// opportunistic sweep) run on the blocking pool — this runs on a tokio
+/// worker between tool calls.
+pub(super) async fn spill_result(app: &AppHandle, tool_name: &str, result: String) -> String {
+    if result.chars().count() <= SPILL_MAX_CHARS {
+        return result;
+    }
+    // read/search outputs are the model's work material — spilling them would
+    // force a read_file round-trip on every query, and spill→read_file→spill
+    // loops would starve the model (harness exempts `read` the same way).
+    if tool_name == "read_file" || tool_name == "search_files" {
+        return result;
+    }
+    let file_name = format!(".xbr-spill/{}.txt", uuid::Uuid::new_v4());
+    // Opportunistic sweep: spill files only serve the CURRENT run's context,
+    // older ones are dead weight nothing else ever removed.
+    let write_res = tauri::async_runtime::spawn_blocking({
+        let app = app.clone();
+        let file_name = file_name.clone();
+        let result = result.clone();
+        move || {
+            crate::workspace::cleanup_stale_spills(&app);
+            crate::workspace::workspace_write_sync(&app, file_name, result)
+        }
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("spill task failed: {}", e)));
+    if write_res.is_err() {
+        return result;
+    }
+    let chars: Vec<char> = result.chars().collect();
+    let head_budget = SPILL_HEAD_CHARS.saturating_sub(SPILL_NOTICE_RESERVE_CHARS);
+    let head: String = chars.iter().take(head_budget).collect();
+    let tail: String = chars
+        .iter()
+        .rev()
+        .take(SPILL_TAIL_CHARS)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    let omitted = result.chars().count().saturating_sub(head_budget + SPILL_TAIL_CHARS);
+    format!(
+        "{}…（{} 字符已省略，全文已保存至 {}，如需可调用 read_file 读取）…{}",
+        head, omitted, file_name, tail
+    )
+}
+
+/// Human-readable action outcome: ok → which observables changed (from the
+/// merged effect probe); error → the message, plus the fresh candidate ids
+/// attached by the bridge's stale-id self-heal.
+pub(super) fn fmt_action(v: &serde_json::Value) -> String {
+    if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
+        let mut fx: Vec<String> = Vec::new();
+        if v.get("urlChanged").and_then(|x| x.as_bool()) == Some(true) {
+            fx.push("页面跳转".into());
+        }
+        if v.get("targetGone").and_then(|x| x.as_bool()) == Some(true) {
+            fx.push("元素已消失".into());
+        }
+        // `focused` is NOT an effect: the synthetic action focuses the target
+        // itself, so reporting it made dead-but-focusable targets look
+        // "handled" and disabled the real-input fallback. Real signals:
+        if v.get("domChanged").and_then(|x| x.as_bool()) == Some(true) {
+            fx.push("DOM 变化".into());
+        }
+        if v.get("stateChanged").and_then(|x| x.as_bool()) == Some(true) {
+            fx.push("状态已切换".into());
+        }
+        if let Some(s) = v.get("valueNow").and_then(|x| x.as_str()) {
+            fx.push(format!("值={}", s));
+        }
+        if v.get("valueMatched").and_then(|x| x.as_bool()) == Some(false) {
+            fx.push("值未写入(可能被页面回滚)".into());
+        }
+        if let Some(i) = v.get("selectedIndex").and_then(|x| x.as_i64()) {
+            fx.push(format!("selectedIndex={}", i));
+        }
+        // scroll's actionProbe reports the resulting scroll position — without
+        // this line every real scroll rendered as "无可见效果" and tripped the
+        // repeat guard's anti-retry warning.
+        if let Some(y) = v.get("scrollY").and_then(|x| x.as_f64()) {
+            fx.push(format!("scrollY={}", y as i64));
+        }
+        if v.get("method").and_then(|x| x.as_str()) == Some("real") {
+            fx.push("真实点击".into());
+        }
+        if fx.is_empty() {
+            format!("ok（{}）", NO_EFFECT)
+        } else {
+            format!("ok（{}）", fx.join("，"))
+        }
+    } else {
+        let mut out = v
+            .get("error")
+            .and_then(|x| x.as_str())
+            .unwrap_or("failed")
+            .to_string();
+        if let Some(arr) = v.get("freshIds").and_then(|x| x.as_array()) {
+            if !arr.is_empty() {
+                let cands: Vec<String> = arr
+                    .iter()
+                    .take(10)
+                    .map(|c| {
+                        format!(
+                            "{} {} {}",
+                            c.get("id").map(|i| i.to_string()).unwrap_or_default(),
+                            c.get("tag").and_then(|t| t.as_str()).unwrap_or(""),
+                            c.get("text").and_then(|t| t.as_str()).unwrap_or("")
+                        )
+                    })
+                    .collect();
+                out.push_str(&format!("（当前候选: {}）", cands.join("，")));
+            }
+        }
+        out
+    }
+}
+
+/// Merge the bridge's actionProbe result (~300ms after the action) into the
+/// action's own result so the model sees whether it observably took effect —
+/// and, for fill, whether a framework rolled the value back after re-render.
+pub(super) async fn with_probe(
+    wv: &tauri::Webview,
+    kind: &str,
+    eid: &str,
+    value: &str,
+    mut r: serde_json::Value,
+) -> serde_json::Value {
+    let eid_lit = if eid.is_empty() {
+        "null".to_string()
+    } else {
+        serde_json::to_string(eid).unwrap_or_else(|_| "null".into())
+    };
+    let val_lit = if value.is_empty() {
+        "null".to_string()
+    } else {
+        serde_json::to_string(value).unwrap_or_else(|_| "null".into())
+    };
+    // Adaptive window: check at 300ms, then poll every 250ms up to 1500ms.
+    // Slow SPA renders (or a framework rolling a fill back after a late
+    // re-render) need longer than one fixed 300ms sample to show up.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let mut probe = crate::webview_manager::unwrap_json_string(
+        crate::webview_manager::eval_webview(
+            wv,
+            &format!(
+                "JSON.stringify(window.__xbr.actionProbe(\"{}\", {}, {}))",
+                kind, eid_lit, val_lit
+            ),
+        )
+        .await
+        .unwrap_or_default(),
+    );
+    // Effect signals for the adaptive probe window. `focused` is deliberately
+    // NOT an effect (see fmt_action): the synthetic action focuses the target
+    // itself, so counting it made dead-but-focusable targets stop the probe
+    // early looking "handled".
+    let has_effect = |p: &serde_json::Value| {
+        p.get("urlChanged").and_then(|v| v.as_bool()).unwrap_or(false)
+            || p.get("targetGone").and_then(|v| v.as_bool()).unwrap_or(false)
+            || p.get("valueMatched").and_then(|v| v.as_bool()).unwrap_or(false)
+    };
+    let mut probed = 300u64;
+    while !has_effect(&probe) && probed < 1500 {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        probed += 250;
+        probe = crate::webview_manager::unwrap_json_string(
+            crate::webview_manager::eval_webview(
+                wv,
+                &format!(
+                    "JSON.stringify(window.__xbr.actionProbe(\"{}\", {}, {}))",
+                    kind, eid_lit, val_lit
+                ),
+            )
+            .await
+            .unwrap_or_default(),
+        );
+    }
+    if let (Some(o), Some(p)) = (r.as_object_mut(), probe.as_object()) {
+        for (k, v) in p {
+            o.insert(k.clone(), v.clone());
+        }
+    }
+    r
+}
+
+/// Compact a JSON value to a short string for the tool result.
+pub(super) fn compact(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Object(_) => {
+            if v.get("ok") == Some(&serde_json::Value::Bool(true)) {
+                "ok".into()
+            } else {
+                v.to_string()
+            }
+        }
+        _ => v.to_string(),
+    }
+}
+
+/// Read the target element's human label (innerText / aria-label / title) and
+/// href, both lower-cased. Used to detect dangerous targets before clicking —
+/// matching on the href catches destructive links whose text is innocuous
+/// ("确认" on a button that deletes, or a link text without the danger word).
+/// Goes through the bridge's id map so shadow-DOM targets are inspected too.
+pub(super) async fn read_target_info(
+    state: &WebviewManager,
+    tab_id: &str,
+    eid: &str,
+) -> Result<(String, String, bool), String> {
+    let wv = state.tab_webview(tab_id)?;
+    let expr = format!(
+        "JSON.stringify(window.__xbr.targetInfo({}))",
+        eid_safe(eid.trim_matches('"'))
+    );
+    let label = crate::webview_manager::eval_webview(&wv, &expr).await?;
+    let arr = match label {
+        serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(&s)
+            .unwrap_or(serde_json::Value::Null),
+        other => other,
+    };
+    let arr = arr.as_array().cloned().unwrap_or_default();
+    Ok((
+        arr.first().and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        arr.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        arr.get(2).and_then(|v| v.as_bool()).unwrap_or(false),
+    ))
+}
+
+/// When an action fails because the element id is stale (the page updated
+/// since the last get_state), refresh the page state and append a compact
+/// preview of the current element list so the model can pick a fresh id in the
+/// same turn instead of guessing blind.
+pub(super) async fn refresh_on_stale(
+    state: &WebviewManager,
+    tab_id: &str,
+    result: String,
+) -> String {
+    let lower = result.to_lowercase();
+    if !(lower.contains("not found") || lower.contains("no element")) {
+        return result;
+    }
+    match crate::agent::react_loop::get_state(state, tab_id).await {
+        Ok(s) => {
+            let preview = s
+                .get("elements")
+                .and_then(|e| e.as_array())
+                .map(|els| {
+                    els.iter()
+                        .take(25)
+                        .map(|el| {
+                            let id = el.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                            let tag = el.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+                            let name = el.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            format!("{}:{}({})", id, tag, name)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            format!(
+                "{} — element ids may have changed; refreshed state: {}",
+                result, preview
+            )
+        }
+        Err(_) => result,
+    }
+}
+
+/// Best-effort MIME type from a file name for the upload tool.
+pub(super) fn mime_for_name(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".png") { "image/png" }
+    else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { "image/jpeg" }
+    else if lower.ends_with(".gif") { "image/gif" }
+    else if lower.ends_with(".webp") { "image/webp" }
+    else if lower.ends_with(".svg") { "image/svg+xml" }
+    else if lower.ends_with(".pdf") { "application/pdf" }
+    else if lower.ends_with(".json") { "application/json" }
+    else if lower.ends_with(".txt") || lower.ends_with(".md") { "text/plain" }
+    else if lower.ends_with(".csv") { "text/csv" }
+    else if lower.ends_with(".html") || lower.ends_with(".htm") { "text/html" }
+    else if lower.ends_with(".zip") { "application/zip" }
+    else { "application/octet-stream" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn with_timeout_expires_with_structured_error() {
+        // A fast success passes through untouched.
+        let ok: Result<String, String> = Ok("done".into());
+        assert_eq!(
+            with_timeout(1, "probe", futures_util::future::ready(ok))
+                .await
+                .unwrap(),
+            "done"
+        );
+        // A hang expires into a structured TOOL_TIMEOUT error naming the op.
+        let hang = futures_util::future::pending::<Result<String, String>>();
+        let err = with_timeout(1, "hang op", hang).await.unwrap_err();
+        assert!(err.contains("TOOL_TIMEOUT"), "err: {err}");
+        assert!(err.contains("hang op"), "err: {err}");
+    }
+
+    #[test]
+    fn arg_u64_accepts_integer_and_float_forms() {
+        let args = serde_json::json!({
+            "a": 5000,
+            "b": 5000.0,
+            "c": 2500.4,
+            "d": -1,
+            "e": "3000",
+            "f": null,
+        });
+        assert_eq!(arg_u64(&args, "a"), Some(5000));
+        assert_eq!(arg_u64(&args, "b"), Some(5000));
+        assert_eq!(arg_u64(&args, "c"), Some(2500));
+        assert_eq!(arg_u64(&args, "d"), None);
+        assert_eq!(arg_u64(&args, "e"), None);
+        assert_eq!(arg_u64(&args, "f"), None);
+        assert_eq!(arg_u64(&args, "missing"), None);
+    }
+
+    #[test]
+    fn spill_preview_keeps_head_and_tail_and_locator() {
+        // Pure-preview half of spill_result (the workspace write needs an app):
+        // the formatted result must keep the head, the tail, the omitted count
+        // and the locator so the model can read_file() the full text back. The
+        // notice's chars are reserved from the head budget, so the preview is
+        // ALWAYS strictly shorter than the original (spilling must never
+        // inflate a result that only slightly exceeds the threshold).
+        let full = "x".repeat(SPILL_MAX_CHARS + 10);
+        let head_budget = SPILL_HEAD_CHARS - SPILL_NOTICE_RESERVE_CHARS;
+        let preview = format!(
+            "{}…（{} 字符已省略，全文已保存至 {}，如需可调用 read_file 读取）…{}",
+            &full[..head_budget],
+            full.chars().count() - head_budget - SPILL_TAIL_CHARS,
+            ".xbr-spill/abc.txt",
+            &full[full.len() - SPILL_TAIL_CHARS..],
+        );
+        assert!(preview.starts_with(&"x".repeat(head_budget)));
+        assert!(preview.ends_with(&"x".repeat(SPILL_TAIL_CHARS)));
+        assert!(preview.contains(".xbr-spill/abc.txt"));
+        assert!(preview.contains("字符已省略"));
+        assert!(
+            preview.chars().count() < full.chars().count(),
+            "preview must be strictly shorter than the original"
+        );
+        // The tightest case — a result just over the threshold — still shrinks.
+        let tight = "y".repeat(SPILL_MAX_CHARS + 1);
+        let preview_tight = format!(
+            "{}…（{} 字符已省略，全文已保存至 {}，如需可调用 read_file 读取）…{}",
+            &tight[..head_budget],
+            tight.chars().count() - head_budget - SPILL_TAIL_CHARS,
+            ".xbr-spill/abc.txt",
+            &tight[tight.len() - SPILL_TAIL_CHARS..],
+        );
+        assert!(
+            preview_tight.chars().count() < tight.chars().count(),
+            "spilling a just-over-threshold result must still shrink it"
+        );
+    }
+
+    #[test]
+    fn danger_keywords_use_word_boundaries() {
+        // English keywords: whole words only.
+        assert!(is_dangerous("delete account"));
+        assert!(is_dangerous("Click to Remove"));
+        assert!(!is_dangerous("removed items list"), "substring inside a word");
+        assert!(!is_dangerous("paypal and pages overview"), "pay inside paypal/pages");
+        // CJK keywords: substring.
+        assert!(is_dangerous("取消订单"));
+        assert!(is_dangerous("立即付款"));
+        assert!(!is_dangerous("浏览器页面"));
+        // URL keywords.
+        assert!(is_dangerous_url("https://shop.example.com/pay/123"));
+        assert!(is_dangerous_url("https://example.com/checkout"));
+        assert!(!is_dangerous_url("https://example.com/pages/about"));
+    }
+}

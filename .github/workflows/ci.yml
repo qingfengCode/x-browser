@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  frontend:
+    name: Frontend (lint + typecheck + test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npx vue-tsc --noEmit
+      - run: npm test
+
+  backend:
+    name: Backend (cargo test)
+    # Windows: the app targets WebView2 and parts of the code (GDI screenshots,
+    # SendInput human-like input) are Windows-only — testing on the target
+    # platform is the honest signal.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      # tauri's build script requires the configured frontendDist (../dist) to
+      # exist; normally `tauri` creates it via beforeBuildCommand, but a bare
+      # `cargo test` doesn't — drop in a placeholder.
+      - run: New-Item -ItemType Directory -Force -Path dist | Out-Null; Set-Content dist/index.html "placeholder"
+        shell: pwsh
+      - run: cargo test --manifest-path src-tauri/Cargo.toml
+
+  # Blocking hygiene: clippy with -D warnings — any lint fails CI. The stale
+  # "non-blocking" comment below this job used to claim otherwise; the job has
+  # been blocking all along, and the codebase is now warning-free.
+  clippy:
+    name: Clippy (-D warnings)
+    runs-on: windows-latest
+    
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: New-Item -ItemType Directory -Force -Path dist | Out-Null; Set-Content dist/index.html "placeholder"
+        shell: pwsh
+      - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings

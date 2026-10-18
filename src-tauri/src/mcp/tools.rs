@@ -1,0 +1,1262 @@
+// The MCP tool surface: the BrowserMcp handler (an AppHandle holder), its
+// helpers, and the #[tool_router] impl with every tool + ServerHandler wiring.
+
+use rmcp::{
+    handler::server::tool::ToolRouter,
+    handler::server::wrapper::Parameters,
+    model::{CallToolResult, ContentBlock, ServerCapabilities, ServerInfo},
+    tool, tool_handler, tool_router, ErrorData, ServerHandler,
+};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::storage::SettingsState;
+use crate::webview_manager::WebviewManager;
+
+use super::params::*;
+
+/// The MCP server handler. Holds an AppHandle to reach WebviewManager state.
+#[derive(Clone)]
+pub(super) struct BrowserMcp {
+    app: AppHandle,
+    /// Tools the user chose to expose (empty = all). Snapshot taken per
+    /// connection so a settings change applies without restarting the server.
+    exposed: std::collections::HashSet<String>,
+}
+
+impl BrowserMcp {
+    pub(super) fn new(app: AppHandle) -> Self {
+        // `tool_router()` registers every #[tool] handler; the registry is
+        // kept alive by the router's internal Arc, so dropping it is fine.
+        let _ = Self::tool_router();
+        let exposed = app
+            .try_state::<SettingsState>()
+            .map(|s| s.0.lock().mcp_server.exposed_tools.iter().cloned().collect())
+            .unwrap_or_default();
+        Self { app, exposed }
+    }
+
+    /// The tool router with non-exposed tools disabled: hidden from
+    /// `tools/list` AND rejected by `tools/call`, so a filtered tool is
+    /// truly not exposed (not merely invisible).
+    fn exposed_router(&self) -> ToolRouter<Self> {
+        let mut router = Self::tool_router();
+        if !self.exposed.is_empty() {
+            for name in super::server::tool_names() {
+                if !self.exposed.contains(name) {
+                    router.disable_route(name);
+                }
+            }
+        }
+        router
+    }
+
+    /// Execution-mode gate (自动/手动/白名单) for mutating tools — the MCP
+    /// counterpart of the agent's confirmation gate, closing the gap where an
+    /// external client could click a pay button with no dialog while the
+    /// built-in agent would have asked. Auto = today's behavior (no gate);
+    /// Manual asks for every mutating tool; Whitelist asks unless the tool is
+    /// in `auto_approve_tools`. Mutating classification comes from the tool
+    /// registry (`registry::mcp_is_mutating`). Confirmation reuses the
+    /// agent's dialog flow (frontend `xbr://agent-confirm` +
+    /// `resolve_agent_action`) under the synthetic task id "mcp" — unknown to
+    /// the cancel map, so only the 120s dialog timeout bounds the external
+    /// client's wait.
+    async fn exec_gate(&self, tool: &str, desc: &str) -> Result<(), CallToolResult> {
+        use crate::agent::exec_mode::ExecutionMode;
+        let (mode, auto) = {
+            let s = self.app.state::<SettingsState>();
+            let g = s.0.lock();
+            (g.mcp_server.exec_mode, g.mcp_server.auto_approve_tools.clone())
+        };
+        if !crate::agent::tools::registry::mcp_is_mutating(tool) {
+            return Ok(());
+        }
+        let must_ask = match mode {
+            ExecutionMode::Auto => false,
+            ExecutionMode::Manual => true,
+            ExecutionMode::Whitelist => !auto.iter().any(|t| t == tool),
+        };
+        if !must_ask {
+            return Ok(());
+        }
+        let reason = if mode == ExecutionMode::Manual {
+            "MCP 执行模式为「手动」：所有改动操作需在浏览器中确认"
+        } else {
+            "MCP 执行模式为「白名单」：该工具未在白名单中"
+        };
+        let controller = self.app.state::<crate::agent::AgentController>();
+        crate::agent::tools::util::maybe_confirm(
+            &self.app,
+            &controller,
+            "mcp",
+            "mcp",
+            0,
+            0,
+            tool,
+            &format!("MCP {tool} — {desc}"),
+            reason,
+        )
+        .await
+        .map_err(Self::err)
+    }
+
+    /// Resolve a tab id, falling back to the active tab. Accepts ids, numeric
+    /// indices ("0" = first tab) and title/url prefixes; errors list the
+    /// available tabs so the caller can correct itself.
+    fn resolve_tab(&self, tab_id: &Option<String>) -> Result<String, ErrorData> {
+        let state = self.app.state::<WebviewManager>();
+        match tab_id {
+            Some(id) if !id.is_empty() => crate::webview_manager::resolve_tab_ref(&state, id)
+                .map_err(|e| ErrorData::invalid_params(e, None)),
+            _ => state
+                .active_id()
+                .ok_or_else(|| ErrorData::invalid_params("no active tab", None)),
+        }
+    }
+
+    /// Get the webview for a tab (or active tab); on failure return a ready
+    /// error CallToolResult so the caller can short-circuit with `?`-like flow.
+    async fn webview_for(&self, tab_id: &Option<String>) -> Result<tauri::Webview, CallToolResult> {
+        let id = match self.resolve_tab(tab_id) {
+            Ok(id) => id,
+            Err(e) => return Err(Self::err(e.to_string())),
+        };
+        let state = self.app.state::<WebviewManager>();
+        match state.tab_webview(&id) {
+            Ok(w) => Ok(w),
+            Err(e) => Err(Self::err(e)),
+        }
+    }
+
+    /// Real (OS-level) input lands in whatever currently has focus. Activate
+    /// the resolved tab first so a caller passing a background `tab_id` doesn't
+    /// type into the unrelated active tab — the parameter promised targeting.
+    async fn activate_for_real_input(&self, tab_id: &Option<String>) -> Result<(), String> {
+        let id = self.resolve_tab(tab_id).map_err(|e| e.to_string())?;
+        let state = self.app.state::<WebviewManager>();
+        if state.active_id().as_deref() == Some(id.as_str()) {
+            return Ok(());
+        }
+        crate::webview_manager::activate_tab_inner(&state, &id);
+        state.set_active_id(id.clone());
+        let _ = self.app.emit("xbr://active-changed", &id);
+        Ok(())
+    }
+
+    fn text(text: impl Into<String>) -> CallToolResult {
+        CallToolResult::success(vec![ContentBlock::text(text.into())])
+    }
+
+    fn json(v: &serde_json::Value) -> CallToolResult {
+        Self::text(serde_json::to_string_pretty(v).unwrap_or_default())
+    }
+
+    fn err(msg: impl Into<String>) -> CallToolResult {
+        CallToolResult::error(vec![ContentBlock::text(msg.into())])
+    }
+}
+
+// --- MCP Tools --------------------------------------------------------------
+
+#[tool_router]
+impl BrowserMcp {
+    #[tool(
+        description = "Navigate the browser to a URL or search query. Uses the active tab if tab_id is omitted."
+    )]
+    async fn navigate(
+        &self,
+        Parameters(NavigateParams { url, tab_id }): Parameters<NavigateParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("navigate", "跳转页面").await {
+            return Ok(r);
+        }
+        let id = self.resolve_tab(&tab_id)?;
+        // Reuse the command's navigate logic so tab metadata (title/url/loading)
+        // stays in sync, instead of eval'ing location.href directly.
+        match crate::webview_manager::navigate(
+            self.app.clone(),
+            self.app.state::<WebviewManager>(),
+            id,
+            url.clone(),
+        )
+        .await
+        {
+            Ok(()) => Ok(Self::text(format!("Navigated to {}", url))),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Clear a site's stored data (like the DevTools Storage panel's 'Clear site data'): localStorage, sessionStorage, IndexedDB, Cache Storage, service workers, and the site's cookies. Use to reset a site before re-testing flows that must start clean. With `all: true`, clears the WHOLE profile — HTTP cache, every origin's storage, and all cookies (logs you out of every site)."
+    )]
+    async fn clear_site_data(
+        &self,
+        Parameters(ClearSiteDataParams { url, tab_id, all }): Parameters<ClearSiteDataParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("clear_site_data", "清空站点数据").await {
+            return Ok(r);
+        }
+        let wv = match self.webview_for(&tab_id).await {
+            Ok(w) => w,
+            Err(r) => return Ok(r),
+        };
+        match crate::webview_manager::clear_site_data_inner(&wv, url, all).await {
+            Ok(v) => Ok(Self::text(
+                serde_json::to_string_pretty(&v).unwrap_or_default(),
+            )),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Get the current page state: URL, title, visible text, and a list of interactive elements (each with id, tag, role, text, and bounding-box coordinates for visual grounding)."
+    )]
+    async fn get_page_state(
+        &self,
+        Parameters(TabIdParams { tab_id }): Parameters<TabIdParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        // Delegates to the webview_manager command — the bridge JS used to be
+        // duplicated here verbatim (any bridge change had to be synced twice).
+        let id = match self.resolve_tab(&tab_id) {
+            Ok(id) => id,
+            Err(e) => return Err(e),
+        };
+        match crate::webview_manager::get_tab_state(self.app.state::<WebviewManager>(), id).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Click an interactive element by its numeric id (from the page state's elements list)."
+    )]
+    async fn click_element(
+        &self,
+        Parameters(ElementParams { element_id, tab_id }): Parameters<ElementParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("click_element", "点击页面元素").await {
+            return Ok(r);
+        }
+        let id = match self.resolve_tab(&tab_id) {
+            Ok(id) => id,
+            Err(e) => return Err(e),
+        };
+        let wv = match self.webview_for(&tab_id).await {
+            Ok(w) => w,
+            Err(r) => return Ok(r),
+        };
+        let state = self.app.state::<WebviewManager>();
+        // JSON-encode so a string id becomes a quoted JS literal — a bare
+        // splice like window.__xbr.click(abc) is a ReferenceError.
+        let eid = serde_json::to_string(&element_id).unwrap_or_else(|_| "\"\"".into());
+        // click + 300ms effect probe (urlChanged/targetGone/focused) + real-input
+        // fallback when the synthetic click has no observable effect.
+        match crate::webview_manager::click_with_probe(&state, &wv, &id, &eid).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(description = "Type text into an input element identified by its numeric id.")]
+    async fn fill_element(
+        &self,
+        Parameters(FillParams {
+            element_id,
+            value,
+            tab_id,
+        }): Parameters<FillParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("fill_element", "填写输入框").await {
+            return Ok(r);
+        }
+        let id = match self.resolve_tab(&tab_id) {
+            Ok(id) => id,
+            Err(e) => return Err(e),
+        };
+        match crate::webview_manager::fill_element(
+            self.app.state::<WebviewManager>(),
+            id,
+            element_id,
+            value,
+        )
+        .await
+        {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(description = "Scroll the page up or down by most of a viewport.")]
+    async fn scroll(
+        &self,
+        Parameters(ScrollParams { direction, tab_id }): Parameters<ScrollParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("scroll", "滚动页面").await {
+            return Ok(r);
+        }
+        let id = match self.resolve_tab(&tab_id) {
+            Ok(id) => id,
+            Err(e) => return Err(e),
+        };
+        match crate::webview_manager::scroll_tab(self.app.state::<WebviewManager>(), id, direction)
+            .await
+        {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(description = "Extract the main article text of the current page.")]
+    async fn extract_text(
+        &self,
+        Parameters(TabIdParams { tab_id }): Parameters<TabIdParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = match self.resolve_tab(&tab_id) {
+            Ok(id) => id,
+            Err(e) => return Err(e),
+        };
+        match crate::webview_manager::extract_tab(self.app.state::<WebviewManager>(), id).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Extract an HTML table to structured JSON {headers, rows}. Optionally specify a CSS selector; defaults to the first table."
+    )]
+    async fn extract_table(
+        &self,
+        Parameters(ExtractTableParams { selector, tab_id }): Parameters<ExtractTableParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = match self.resolve_tab(&tab_id) {
+            Ok(id) => id,
+            Err(e) => return Err(e),
+        };
+        match crate::webview_manager::extract_table(
+            self.app.state::<WebviewManager>(),
+            id,
+            selector,
+        )
+        .await
+        {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Find text on the page: highlights all matches and jumps to the first/last. Returns {count, index}."
+    )]
+    async fn find_in_page(
+        &self,
+        Parameters(FindParams {
+            query,
+            forward,
+            tab_id,
+        }): Parameters<FindParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::find_in_page(state, id, query, forward).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Extract all links on the page (optionally scoped by CSS selector). Returns {count, links:[{text, href}]}."
+    )]
+    async fn extract_links(
+        &self,
+        Parameters(LinkParams { selector, tab_id }): Parameters<LinkParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::extract_links(state, id, selector).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Wait until a CSS selector reaches a given state in the page: attached / visible (default) / hidden / detached (MutationObserver-backed). Returns {found, state}."
+    )]
+    async fn wait_for_selector(
+        &self,
+        Parameters(WaitParams {
+            selector,
+            timeout,
+            state: wait_state,
+            tab_id,
+        }): Parameters<WaitParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::wait_for_selector(state, id, selector, timeout, wait_state)
+            .await
+        {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Wait until the page's visible text contains the given substring (case-insensitive, 200ms polling). Returns {found, text}. Use when the outcome surfaces as text — an error message, a success toast, an updated value."
+    )]
+    async fn wait_for_text(
+        &self,
+        Parameters(WaitTextParams {
+            text,
+            timeout,
+            tab_id,
+        }): Parameters<WaitTextParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::wait_for_text(state, id, text, timeout).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Wait until the page's network activity settles: no requests in flight and none completed within quiet_ms (default 800). Returns {idle, pending, sinceLast} — check `idle` before asserting or extracting."
+    )]
+    async fn wait_for_network_idle(
+        &self,
+        Parameters(NetworkIdleParams {
+            timeout,
+            quiet_ms,
+            tab_id,
+        }): Parameters<NetworkIdleParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::wait_for_network_idle(state, id, timeout, quiet_ms).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Search the CURRENT page element index for elements matching `query` — by visible text/name substring (by: text, default), exact role/tag/type (by: role), or CSS selector (by: selector). Returns up to 20 candidates with their CURRENT ids; use it to resolve element ids from a description instead of guessing from a stale state list."
+    )]
+    async fn locate_element(
+        &self,
+        Parameters(LocateParams {
+            query,
+            by,
+            limit,
+            tab_id,
+        }): Parameters<LocateParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::locate_element(state, id, query, by, limit).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Select an <option> in a <select> element: match by `value` first, or by the option's visible text via `label`."
+    )]
+    async fn select_option(
+        &self,
+        Parameters(SelectParams {
+            element_id,
+            value,
+            label,
+            tab_id,
+        }): Parameters<SelectParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("select_option", "选择下拉选项").await {
+            return Ok(r);
+        }
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::select_option(state, id, element_id, value, label).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Dispatch a key press for a named key (Enter, Tab, Escape, ArrowDown, …) to the focused element."
+    )]
+    async fn press_key(
+        &self,
+        Parameters(KeyParams { key, tab_id }): Parameters<KeyParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("press_key", "按键").await {
+            return Ok(r);
+        }
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::press_key(state, id, key).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Hover an interactive element by its numeric id (from the page state's elements list)."
+    )]
+    async fn hover_element(
+        &self,
+        Parameters(ElementParams { element_id, tab_id }): Parameters<ElementParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("hover_element", "悬停元素").await {
+            return Ok(r);
+        }
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::hover_element(state, id, element_id).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Capture a screenshot of the current page. Returns the image as base64 PNG (you can see it)."
+    )]
+    async fn screenshot(
+        &self,
+        Parameters(TabIdParams { tab_id }): Parameters<TabIdParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let state = self.app.state::<WebviewManager>();
+        let wv = match self.webview_for(&tab_id).await {
+            Ok(w) => w,
+            Err(r) => return Ok(r),
+        };
+        // Numbered element frames on the screenshot: the model matches the
+        // badge numbers against the element list from get_page_state.
+        let annos = crate::agent::screenshot::annotations_from_state(
+            &crate::webview_manager::eval_webview(&wv, "JSON.stringify(window.__xbr.getState())")
+                .await
+                .unwrap_or_default()
+                .to_string(),
+        );
+        // Crop to the tab's effective webview rect (letterboxed viewport when
+        // resize_viewport is active), so pixels ↔ element coordinates align.
+        let resolved = self.resolve_tab(&tab_id)?;
+        let rect = state
+            .webview_rect(&resolved)
+            .unwrap_or_else(|_| state.content_rect());
+        match crate::agent::screenshot::capture_bytes(&wv, &rect, &annos).await {
+            Ok(bytes) => {
+                use base64::{engine::general_purpose::STANDARD, Engine as _};
+                let b64 = STANDARD.encode(&bytes);
+                Ok(CallToolResult::success(vec![ContentBlock::image(
+                    b64,
+                    "image/png",
+                )]))
+            }
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(description = "List all open tabs with their id, title, url, and loading state.")]
+    async fn list_tabs(&self) -> Result<CallToolResult, ErrorData> {
+        let state = self.app.state::<WebviewManager>();
+        let tabs = state.list_info();
+        let active = state.active_id();
+        Ok(Self::json(
+            &serde_json::json!({ "active": active, "tabs": tabs }),
+        ))
+    }
+
+    #[tool(
+        description = "Run an autonomous AI agent task on the browser. The agent navigates, clicks, fills, extracts, screenshots, and reasons step-by-step to accomplish the task. Optionally specify a scene (generic/agent/test/security/crawler/analytics) for tailored behavior. Returns structured JSON {outcome, summary, steps} — outcome is \"completed\" (the run ended with the model's final content) / \"cancelled\" (user stopped it) / \"error\" (system failure or step limit). The engine does NOT judge whether the task succeeded — read `summary` and judge it yourself."
+    )]
+    async fn run_agent_task(
+        &self,
+        Parameters(params): Parameters<AgentTaskParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("run_agent_task", "委托内置 Agent 执行任务").await {
+            return Ok(r);
+        }
+        let state = self.app.state::<WebviewManager>();
+        let controller = self.app.state::<crate::agent::AgentController>();
+        let tab_id = self.resolve_tab(&params.tab_id)?;
+        let scene = match params.scene.as_deref() {
+            Some("agent") => crate::agent::scenes::Scene::Agent,
+            Some("test") => crate::agent::scenes::Scene::Test,
+            Some("security") => crate::agent::scenes::Scene::Security,
+            Some("crawler") => crate::agent::scenes::Scene::Crawler,
+            Some("analytics") => crate::agent::scenes::Scene::Analytics,
+            _ => crate::agent::scenes::Scene::Generic,
+        };
+        let agent_params = crate::agent::react_loop::AgentParams {
+            tab_id,
+            task: params.task,
+            scene,
+            job_id: Some(format!("mcp-{}", uuid::Uuid::new_v4())),
+            exec_mode: None,
+        };
+        // The autonomous vision loop is dispatched when scene == Agent; the
+        // generic ReAct loop handles every other scene.
+        let result = if scene == crate::agent::scenes::Scene::Agent {
+            crate::agent::autonomous::run_autonomous_agent_inner(
+                &self.app,
+                &state,
+                &controller,
+                agent_params,
+            )
+            .await
+        } else {
+            crate::agent::react_loop::run_agent_task_inner(
+                &self.app,
+                &state,
+                &controller,
+                agent_params,
+            )
+            .await
+        };
+        match result {
+            Ok(r) => Ok(Self::text(
+                serde_json::to_string_pretty(&r).unwrap_or_default(),
+            )),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Open a new browser tab. Optionally navigate it to a URL; the new tab becomes active."
+    )]
+    async fn new_tab(
+        &self,
+        Parameters(NewTabParams { url }): Parameters<NewTabParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("new_tab", "打开新标签页").await {
+            return Ok(r);
+        }
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::create_tab_inner(
+            &self.app,
+            &state,
+            url.clone().filter(|u| !u.trim().is_empty()),
+            Some(true),
+        ) {
+            Ok(res) => Ok(Self::text(format!(
+                "Opened new tab {} (id: {})",
+                url.unwrap_or_default(),
+                res.id
+            ))),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Switch the active tab by id, numeric index (\"0\" = first), or title/url prefix."
+    )]
+    async fn switch_tab(
+        &self,
+        Parameters(SwitchTabParams { tab_id }): Parameters<SwitchTabParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("switch_tab", "切换标签页").await {
+            return Ok(r);
+        }
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::resolve_tab_ref(&state, &tab_id) {
+            Ok(real) => {
+                crate::webview_manager::activate_tab_inner(&state, &real);
+                state.set_active_id(real.clone());
+                let _ = self.app.emit("xbr://active-changed", &real);
+                Ok(Self::text(format!("Switched to tab {}", real)))
+            }
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Close a browser tab. If it was active, the most recent remaining tab becomes active."
+    )]
+    async fn close_tab(
+        &self,
+        Parameters(CloseTabParams { tab_id }): Parameters<CloseTabParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("close_tab", "关闭标签页").await {
+            return Ok(r);
+        }
+        let state = self.app.state::<WebviewManager>();
+        let id = match self.resolve_tab(&tab_id) {
+            Ok(id) => id,
+            Err(e) => return Ok(Self::err(e.to_string())),
+        };
+        match crate::webview_manager::close_tab_inner(&self.app, &state, &id).await {
+            Ok(()) => Ok(Self::text(format!("Closed tab {}", id))),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Execute arbitrary JavaScript on the page and return the result as JSON (escape hatch)."
+    )]
+    async fn evaluate(
+        &self,
+        Parameters(EvaluateParams { expression, tab_id }): Parameters<EvaluateParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("evaluate", "执行 JavaScript").await {
+            return Ok(r);
+        }
+        let wv = match self.webview_for(&tab_id).await {
+            Ok(w) => w,
+            Err(r) => return Ok(r),
+        };
+        // eval() (not a parenthesized expression) so multi-statement scripts
+        // and expression sequences work — the tool is documented as arbitrary JS.
+        let js = format!(
+            "JSON.stringify((function(){{try{{return eval({})}}catch(e){{return {{error:e.message}}}}}})())",
+            serde_json::to_string(&expression).unwrap_or_else(|_| "\"\"".into())
+        );
+        match crate::webview_manager::eval_webview(&wv, &js).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Extract a list of structured records. `selector` matches each record container; `fields` maps output keys to {selector, attr?} resolved per element."
+    )]
+    async fn extract_all(
+        &self,
+        Parameters(ExtractRecordsParams {
+            selector,
+            fields,
+            tab_id,
+        }): Parameters<ExtractRecordsParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        let opts = serde_json::json!({
+            "selector": selector.unwrap_or_default(),
+            "fields": fields.unwrap_or(serde_json::json!({})),
+        });
+        match crate::webview_manager::extract_all(state, id, opts).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Extract a single structured record: `selector` scopes one container; `fields` maps output keys to {selector, attr?}."
+    )]
+    async fn extract_structured(
+        &self,
+        Parameters(ExtractRecordsParams {
+            selector,
+            fields,
+            tab_id,
+        }): Parameters<ExtractRecordsParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        let opts = serde_json::json!({
+            "selector": selector.unwrap_or_default(),
+            "fields": fields.unwrap_or(serde_json::json!({})),
+        });
+        match crate::webview_manager::extract_structured(state, id, opts).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Wait for the page to finish loading / settle (readyState complete + settle delay)."
+    )]
+    async fn wait_for_load(
+        &self,
+        Parameters(WaitLoadParams { timeout, tab_id }): Parameters<WaitLoadParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let wv = match self.webview_for(&tab_id).await {
+            Ok(w) => w,
+            Err(r) => return Ok(r),
+        };
+        let to = timeout.unwrap_or(15000);
+        // Promise polled by eval_promise_poll (ExecuteScript doesn't await
+        // promises; the helper stashes the result in its own per-call slot).
+        let promise = format!("window.__xbr.waitForLoad({})", to);
+        match crate::webview_manager::eval_promise_poll(&wv, &promise, to).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Pause for a duration (milliseconds) to let animations, AJAX, or lazy content settle."
+    )]
+    async fn wait(
+        &self,
+        Parameters(DelayParams { duration_ms }): Parameters<DelayParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        // u64::MAX would sleep indefinitely; only the client disconnecting
+        // could cancel it. Cap the pause at 5 minutes.
+        let ms = duration_ms.unwrap_or(1000).min(300_000);
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        Ok(Self::text(format!("Waited {}ms", ms)))
+    }
+
+    // --- Observability (automation-mode capture) -----------------------------
+    //
+    // Console / network / dialog capture only runs while automation mode is on
+    // (set_automation); these tools read the page-local buffers. The agent run
+    // tools turn automation on for the duration of their run.
+
+    #[tool(
+        description = "Most recent console messages captured from the page (log/info/warn/error), optionally filtered by level (debug/info/warn/error)."
+    )]
+    async fn get_console_messages(
+        &self,
+        Parameters(ConsoleParams {
+            level,
+            limit,
+            tab_id,
+        }): Parameters<ConsoleParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::get_console_messages(state, id, level, limit).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Most recent network requests observed on the page (fetch/XHR/resource), optionally filtered by URL substring and status (0 = failed/unfinished)."
+    )]
+    async fn get_network_requests(
+        &self,
+        Parameters(NetworkParams {
+            url,
+            status,
+            limit,
+            tab_id,
+        }): Parameters<NetworkParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::get_network_requests(state, id, url, status, limit).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Semantic accessibility tree of the page (Playwright-style ARIA snapshot): roles + accessible names, tagged with element ids for actionable nodes. maxNodes caps the tree (default 400)."
+    )]
+    async fn get_aria_snapshot(
+        &self,
+        Parameters(AriaParams { max_nodes, tab_id }): Parameters<AriaParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::get_aria_snapshot(state, id, max_nodes).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "axe-style accessibility check over the page (+ same-origin iframes): missing alt/name/label, duplicate ids, aria-hidden with focusable content. Returns a list of {rule, target, message} violations."
+    )]
+    async fn check_accessibility(
+        &self,
+        Parameters(TabIdParams { tab_id }): Parameters<TabIdParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::check_accessibility(state, id).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "JS dialogs (alert/confirm/prompt) that fired since automation mode started, with the response given to each."
+    )]
+    async fn get_dialogs(
+        &self,
+        Parameters(TabIdParams { tab_id }): Parameters<TabIdParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::get_dialogs(state, id).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Locate an element ANYWHERE on the page by description, auto-scrolling to scan it: index → search → scroll one viewport → search again, covering below-the-fold and lazy-loaded content. On success the target is scrolled into view and returned with its CURRENT id, ready for click_element/fill_element. Use when locate_element can't see the target (long pages, virtual lists)."
+    )]
+    async fn find_element(
+        &self,
+        Parameters(FindScanParams {
+            query,
+            by,
+            timeout_ms,
+            tab_id,
+        }): Parameters<FindScanParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::find_element(state, id, query, by, timeout_ms).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Detect and close blocking overlays — cookie banners, consent walls, newsletter modals, popups — by clicking their accept/close/reject control (EN + 中文). Call this FIRST when actions report elements 'covered' by a banner."
+    )]
+    async fn dismiss_overlay(
+        &self,
+        Parameters(TabIdParams { tab_id }): Parameters<TabIdParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("dismiss_overlay", "关闭页面浮层").await {
+            return Ok(r);
+        }
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::dismiss_overlay(state, id).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "List ALL interactive elements inside one layout region from the page state's regions skeleton — bypassing the global element cap, so huge lists/tables inside a region are fully enumerated with usable ids."
+    )]
+    async fn zoom_region(
+        &self,
+        Parameters(RegionParams { region_id, tab_id }): Parameters<RegionParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::zoom_region(state, id, region_id).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Full detail for ONE network request by its rid (from get_network_requests): method, url, status, duration, REQUEST body, and RESPONSE body (text/JSON/XML, truncated at 32k). The definitive way to debug API-driven pages."
+    )]
+    async fn get_request_detail(
+        &self,
+        Parameters(RequestIdParams { request_id, tab_id }): Parameters<RequestIdParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::get_request_detail(state, id, request_id).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Type a query into the page's search box and submit it (locates the box by heuristics, fills, presses Enter, waits for results). One call replaces the locate → fill → press → wait sequence."
+    )]
+    async fn search_page(
+        &self,
+        Parameters(SearchPageParams { query, tab_id }): Parameters<SearchPageParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("search_page", "页面搜索并提交").await {
+            return Ok(r);
+        }
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::search_page(state, id, query).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Configure how future confirm/prompt dialogs are answered automatically (alerts always proceed). value: boolean for confirm, string for prompt. Pass null to let dialogs behave natively."
+    )]
+    async fn set_dialog_response(
+        &self,
+        Parameters(DialogResponseParams {
+            dialog_type,
+            value,
+            tab_id,
+        }): Parameters<DialogResponseParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("set_dialog_response", "应答页面弹窗").await {
+            return Ok(r);
+        }
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::set_dialog_response(state, id, dialog_type, value).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    // --- Navigation & layout --------------------------------------------------
+
+    #[tool(
+        description = "Navigate the tab one step back in history (like the browser Back button)."
+    )]
+    async fn go_back(
+        &self,
+        Parameters(TabIdParams { tab_id }): Parameters<TabIdParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("go_back", "后退").await {
+            return Ok(r);
+        }
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::go_back(self.app.clone(), state, id).await {
+            Ok(()) => Ok(Self::text("Went back")),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Navigate the tab one step forward in history (like the browser Forward button)."
+    )]
+    async fn go_forward(
+        &self,
+        Parameters(TabIdParams { tab_id }): Parameters<TabIdParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("go_forward", "前进").await {
+            return Ok(r);
+        }
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::go_forward(self.app.clone(), state, id).await {
+            Ok(()) => Ok(Self::text("Went forward")),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(description = "Set the page zoom factor (0.25–3.0, 1.0 = 100%).")]
+    async fn set_zoom(
+        &self,
+        Parameters(ZoomParams { factor, tab_id }): Parameters<ZoomParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("set_zoom", "设置缩放").await {
+            return Ok(r);
+        }
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::set_zoom(state, id, factor) {
+            Ok(()) => Ok(Self::text(format!(
+                "Zoom set to {}",
+                factor.clamp(0.25, 3.0)
+            ))),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Emulate a viewport size (CSS px) for responsive testing: the webview is letterboxed to width×height and centered; screenshots crop to it. Width or height ≤ 0 resets to the full window."
+    )]
+    async fn resize_viewport(
+        &self,
+        Parameters(ViewportParams {
+            width,
+            height,
+            tab_id,
+        }): Parameters<ViewportParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("resize_viewport", "调整视口").await {
+            return Ok(r);
+        }
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::set_viewport(state, id, width, height) {
+            Ok(()) => Ok(Self::text(format!(
+                "Viewport set to {}×{}",
+                if width > 0.0 { width as i64 } else { -1 },
+                if height > 0.0 { height as i64 } else { -1 }
+            ))),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    // --- Extended interactions ------------------------------------------------
+
+    #[tool(
+        description = "Double-click an element by its numeric id (select a word, open folders/media)."
+    )]
+    async fn double_click(
+        &self,
+        Parameters(ElementParams { element_id, tab_id }): Parameters<ElementParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("double_click", "双击元素").await {
+            return Ok(r);
+        }
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::double_click_element(state, id, element_id).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Move keyboard focus to an element by its numeric id, without clicking it."
+    )]
+    async fn focus_element(
+        &self,
+        Parameters(ElementParams { element_id, tab_id }): Parameters<ElementParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("focus_element", "聚焦元素").await {
+            return Ok(r);
+        }
+        let id = self.resolve_tab(&tab_id)?;
+        let state = self.app.state::<WebviewManager>();
+        match crate::webview_manager::focus_element(state, id, element_id).await {
+            Ok(v) => Ok(Self::json(&v)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Type text on the REAL keyboard (OS-level input: physical keys for ASCII, clipboard paste for CJK/emoji). The app window is brought to the foreground first — do not move the mouse while typing. Prefer fill_element for input fields."
+    )]
+    async fn type_text(
+        &self,
+        Parameters(TypeTextParams { text, tab_id }): Parameters<TypeTextParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("type_text", "真实键盘输入文本").await {
+            return Ok(r);
+        }
+        let wv = match self.webview_for(&tab_id).await {
+            Ok(w) => w,
+            Err(r) => return Ok(r),
+        };
+        if let Err(e) = self.activate_for_real_input(&tab_id).await {
+            return Ok(Self::err(e));
+        }
+        if let Err(e) = crate::agent::input::ensure_foreground(&wv) {
+            return Ok(Self::err(e));
+        }
+        match crate::agent::input::type_text_async(text.clone()).await {
+            Ok(()) => Ok(Self::text(format!(
+                "Typed {} characters",
+                text.chars().count()
+            ))),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Turn automation mode on/off for the whole browser. While on, console/network/dialog capture runs on every tab so get_console_messages / get_network_requests / get_dialogs see activity (agent runs enable it automatically). Turn it off when your session is done so manual browsing is unaffected. Reference counted: safe to call repeatedly."
+    )]
+    async fn set_automation(
+        &self,
+        Parameters(AutomationParams { on }): Parameters<AutomationParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let state = self.app.state::<WebviewManager>();
+        state.set_automation(on);
+        Ok(Self::text(if on {
+            "Automation mode ON: capturing console/network/dialogs on all tabs"
+        } else {
+            "Automation mode OFF"
+        }))
+    }
+
+    #[tool(
+        description = "Press a key or modifier COMBO on the REAL keyboard (OS-level input), e.g. \"Enter\", \"ctrl+a\", \"alt+f4\". The app window is brought to the foreground first. Prefer press_key for simple named keys on the page."
+    )]
+    async fn key_press(
+        &self,
+        Parameters(KeyParams { key, tab_id }): Parameters<KeyParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.exec_gate("key_press", "真实键盘按键").await {
+            return Ok(r);
+        }
+        let wv = match self.webview_for(&tab_id).await {
+            Ok(w) => w,
+            Err(r) => return Ok(r),
+        };
+        if let Err(e) = self.activate_for_real_input(&tab_id).await {
+            return Ok(Self::err(e));
+        }
+        if let Err(e) = crate::agent::input::ensure_foreground(&wv) {
+            return Ok(Self::err(e));
+        }
+        match crate::agent::input::press_key_async(key.clone()).await {
+            Ok(()) => Ok(Self::text(format!("Pressed {}", key))),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+}
+
+// --- ServerHandler ----------------------------------------------------------
+
+// `router = ...` routes list/call through the exposure-filtered router
+// (default would be the unfiltered `Self::tool_router()`).
+#[tool_handler(router = self.exposed_router())]
+impl ServerHandler for BrowserMcp {
+    fn get_info(&self) -> ServerInfo {
+        let mut info = ServerInfo::default();
+        info.server_info.name = "x-browser".into();
+        info.instructions = Some(
+            "Control the X-Browser: navigate, click, fill, scroll, extract text/tables, \
+             screenshot, list tabs. Use get_page_state (or get_aria_snapshot for the \
+             semantic tree) first to see elements and their ids. While an agent or MCP \
+             session is active, get_console_messages / get_network_requests / get_dialogs \
+             expose the page's runtime activity, and set_dialog_response answers \
+             confirm/prompt dialogs automatically. resize_viewport + set_zoom support \
+             responsive testing; go_back/go_forward navigate history."
+                .into(),
+        );
+        // Advertise the tools capability: strict clients (Claude Desktop etc.)
+        // only call tools/list when initialize declares it — with an empty
+        // capabilities object they show "No tools yet" despite the server
+        // listing 42 tools.
+        info.capabilities = server_capabilities();
+        info
+    }
+}
+
+/// The server's capability set. Extracted so tests can assert on it directly.
+/// Capabilities *must* include tools, or strict clients never call tools/list.
+fn server_capabilities() -> ServerCapabilities {
+    ServerCapabilities::builder().enable_tools().build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The `#[tool_router]` macro must register every `#[tool]` fn, and the
+    /// registered set must EXACTLY match the registry-derived tool list —
+    /// before the registry, `TOOL_NAMES` was a hand-maintained copy that
+    /// could drift from the `#[tool]` methods (a typo advertised a tool that
+    /// fails at call time, or hid one that existed). Empty = clients see
+    /// "No tools yet".
+    #[test]
+    fn tool_router_registers_all_tools() {
+        let tools = BrowserMcp::tool_router().list_all();
+        assert!(!tools.is_empty(), "tool router registered no tools");
+        let registered: std::collections::HashSet<String> =
+            tools.iter().map(|t| t.name.to_string()).collect();
+        let declared: std::collections::HashSet<String> = crate::mcp::server::tool_names()
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            registered, declared,
+            "MCP `#[tool]` routes and the registry-derived tool list drifted"
+        );
+    }
+
+    /// initialize must advertise the tools capability — strict clients
+    /// (Claude Desktop etc.) only call tools/list when it is declared.
+    #[test]
+    fn get_info_advertises_tools_capability() {
+        let caps = server_capabilities();
+        assert!(
+            caps.tools.is_some(),
+            "ServerInfo must declare capabilities.tools, got {:?}",
+            caps
+        );
+    }
+}

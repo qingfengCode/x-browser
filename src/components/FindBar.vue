@@ -3,6 +3,7 @@
 // webview via the injected bridge and steps through them.
 
 import { ref, watch } from "vue";
+import { errorMessage } from "../lib/errors";
 import { useTabsStore } from "../stores/tabs";
 import * as api from "../lib/tauri";
 import type { FindResult } from "../lib/tauri";
@@ -16,24 +17,35 @@ const status = ref("");
 // Monotonic token so a slow findInPage reply can't overwrite the status of a
 // newer query (fast typing fired several searches in flight).
 let seq = 0;
+// The tab that owns the current in-page find state. close() must clear THAT
+// tab: after switching tabs it cleared the new active tab instead, leaving
+// the old page's highlights with no visible way to remove them.
+let searchTabId: string | null = null;
 
 async function run(forward: boolean) {
   const id = tabs.activeId;
   if (!id) return;
   const q = query.value;
   const my = ++seq;
+  if (searchTabId && searchTabId !== id) {
+    // Find state is per-tab — drop the previous tab's highlights when the
+    // bar starts searching on a different page.
+    await api.clearFind(searchTabId).catch(() => {});
+    searchTabId = null;
+  }
   if (!q.trim()) {
     status.value = "";
     await api.clearFind(id);
     return;
   }
+  searchTabId = id;
   try {
     const res: FindResult = await api.findInPage(id, q, forward);
     if (seq !== my) return; // a newer query already took over
     status.value = res.count ? `${res.index}/${res.count}` : "无结果";
   } catch (e) {
     if (seq !== my) return;
-    status.value = String(e);
+    status.value = errorMessage(e);
   }
 }
 
@@ -44,13 +56,15 @@ async function next(forward: boolean) {
     const res = await api.findNext(id, forward);
     status.value = res.count ? `${res.index}/${res.count}` : "无结果";
   } catch (e) {
-    status.value = String(e);
+    status.value = errorMessage(e);
   }
 }
 
 async function close() {
-  const id = tabs.activeId;
+  ++seq; // invalidate in-flight find replies for the closed session
+  const id = searchTabId ?? tabs.activeId;
   if (id) await api.clearFind(id).catch(() => {});
+  searchTabId = null;
   query.value = "";
   status.value = "";
   emit("close");
@@ -88,11 +102,11 @@ watch(query, () => run(true));
   display: flex;
   align-items: center;
   gap: 4px;
-  background: var(--chrome-bg);
-  border: 1px solid var(--border);
+  background: var(--chrome-bg-3);
+  border: 1px solid var(--border-light);
   border-radius: var(--radius-lg);
-  padding: 4px 6px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+  padding: 5px 7px;
+  box-shadow: var(--shadow-pop);
 }
 .btn {
   width: 22px;
@@ -110,16 +124,18 @@ watch(query, () => run(true));
 }
 input {
   width: 160px;
-  background: var(--chrome-bg-2);
+  background: var(--chrome-bg);
   border: 1px solid var(--border);
   color: var(--text);
   border-radius: var(--radius);
-  padding: 3px 7px;
+  padding: 3px 8px;
   font-size: 12px;
   outline: none;
+  transition: border-color 0.12s, box-shadow 0.12s;
 }
 input:focus {
   border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-dim);
 }
 .status {
   font-size: 11px;

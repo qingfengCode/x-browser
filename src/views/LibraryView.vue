@@ -28,8 +28,12 @@ const items = computed(() => {
 });
 
 async function refresh() {
-  if (tab.value === "history") history.value = await api.listHistory();
-  else bookmarks.value = await api.listBookmarks();
+  try {
+    if (tab.value === "history") history.value = await api.listHistory();
+    else bookmarks.value = await api.listBookmarks();
+  } catch (e) {
+    console.error("[library] refresh failed:", e);
+  }
 }
 
 async function open(url: string) {
@@ -43,8 +47,14 @@ async function open(url: string) {
 
 async function clearAll() {
   if (tab.value === "history") {
-    await api.clearHistory();
-    history.value = [];
+    try {
+      await api.clearHistory();
+      history.value = [];
+    } catch (e) {
+      // Keep the list visible when the backend refused — clearing the local
+      // mirror anyway made the UI lie until the next refresh.
+      console.error("[library] clearHistory failed:", e);
+    }
   }
 }
 
@@ -64,7 +74,7 @@ onMounted(refresh);
     <div class="lib-modal">
       <header>
         <div class="lib-tabs">
-          <button :class="{ on: tab === 'history' }" @click="(tab = 'history'), refresh()">历史记录</button>
+          <button :class="{ on: tab === 'history' }" @click="(tab = 'history'), refresh()">浏览历史</button>
           <button :class="{ on: tab === 'bookmarks' }" @click="(tab = 'bookmarks'), refresh()">书签</button>
         </div>
         <input v-model="query" class="search" placeholder="搜索…" />
@@ -85,7 +95,7 @@ onMounted(refresh);
       </div>
 
       <footer v-if="tab === 'history' && history.length">
-        <button class="ghost" @click="clearAll">清除全部历史</button>
+        <button class="ghost danger" @click="clearAll">清除全部浏览历史</button>
       </footer>
     </div>
   </div>
@@ -194,7 +204,7 @@ header {
 }
 .url {
   font-size: 10.5px;
-  color: var(--text-faint);
+  color: var(--text-dim);
   margin-top: 2px;
   white-space: nowrap;
   overflow: hidden;
@@ -218,5 +228,15 @@ footer {
 }
 .ghost:hover {
   color: var(--text);
+  background: var(--hover);
+}
+/* Destructive footer action (clear all history): reads as dangerous. */
+.ghost.danger {
+  color: var(--danger);
+  border-color: rgba(229, 104, 111, 0.35);
+}
+.ghost.danger:hover {
+  color: var(--danger);
+  background: rgba(229, 104, 111, 0.12);
 }
 </style>

@@ -1,0 +1,280 @@
+// Wire data model: Message/Content/tool-call types, request/response, usage,
+// error enum. Split out of the former single-file provider.rs.
+
+use serde::{Deserialize, Serialize};
+
+use crate::storage::ProviderConfig;
+
+/// A chat message in the canonical (OpenAI-like) shape.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub role: Role,
+    /// Message content: plain text, or multimodal parts (text + images).
+    /// `#[serde(untagged)]` on Content makes pure-text serialize as a JSON
+    /// string (OpenAI's simple form) and parts serialize as an array.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<Content>,
+    /// When the assistant calls a tool.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// When role == Tool, the name of the tool this result is for.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// When role == Tool, the id of the tool call this responds to.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool_call_id: String,
+}
+
+/// Multimodal message content: either a plain string or an array of typed parts.
+/// `untagged` so a Text serializes as `"..."` and Parts as `[{...},{...}]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Content {
+    Text(String),
+    Parts(Vec<ContentPart>),
+}
+
+/// One part of a multimodal message. Mirrors OpenAI's content-part shape.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentPart {
+    Text { text: String },
+    ImageUrl { image_url: ImageUrl },
+}
+
+/// An image reference: either a data URI (`data:image/png;base64,...`) or a URL.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageUrl {
+    pub url: String,
+}
+
+impl Content {
+    /// Shorthand for plain text content.
+    pub fn text(s: impl Into<String>) -> Self {
+        Content::Text(s.into())
+    }
+}
+
+impl Message {
+    pub fn system(text: impl Into<String>) -> Self {
+        Message {
+            role: Role::System,
+            content: Some(Content::text(text)),
+            tool_calls: vec![],
+            name: String::new(),
+            tool_call_id: String::new(),
+        }
+    }
+    pub fn user(text: impl Into<String>) -> Self {
+        Message {
+            role: Role::User,
+            content: Some(Content::text(text)),
+            tool_calls: vec![],
+            name: String::new(),
+            tool_call_id: String::new(),
+        }
+    }
+    /// User message with text + one or more images (base64 data URIs).
+    pub fn user_with_images(text: impl Into<String>, images: Vec<String>) -> Self {
+        let mut parts: Vec<ContentPart> = Vec::with_capacity(images.len() + 1);
+        let t = text.into();
+        if !t.is_empty() {
+            parts.push(ContentPart::Text { text: t });
+        }
+        for url in images {
+            parts.push(ContentPart::ImageUrl {
+                image_url: ImageUrl { url },
+            });
+        }
+        Message {
+            role: Role::User,
+            content: Some(Content::Parts(parts)),
+            tool_calls: vec![],
+            name: String::new(),
+            tool_call_id: String::new(),
+        }
+    }
+    pub fn assistant(text: Option<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Message {
+            role: Role::Assistant,
+            content: text.map(Content::text),
+            tool_calls,
+            name: String::new(),
+            tool_call_id: String::new(),
+        }
+    }
+    pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Message {
+            role: Role::Tool,
+            content: Some(Content::text(content)),
+            tool_calls: vec![],
+            name: String::new(),
+            tool_call_id: tool_call_id.into(),
+        }
+    }
+    // NOTE: there is deliberately NO tool-result-with-image constructor. The
+    // OpenAI chat protocol only allows `image_url` parts inside `user`
+    // messages — a tool message carrying one is a hard 400 ("Image URLs are
+    // only allowed for messages with role 'user'") that also poisons the
+    // history. Callers push a plain tool_result and attach screenshots via
+    // [`Message::user_with_images`] (superseded in place by the agent loops).
+
+    /// Rough token estimate used for context-budget trimming. We have no
+    /// tokenizer, so estimate by script: CJK chars ≈1 token each, everything
+    /// else ≈4 chars per token. (The old flat chars/2 systematically
+    /// underestimated Chinese-heavy agent contexts by ~2x — compaction fired
+    /// too late and runs leaned on the context-overflow retry path.)
+    /// Images get a fixed per-image estimate (a downscaled screenshot costs
+    /// roughly 1–2k vision tokens regardless of its byte size); counting the
+    /// base64 character length used to rate one PNG at ~700k tokens, which
+    /// tripped the context trimmer on every vision round and destroyed the
+    /// whole conversation history.
+    pub fn est_tokens(&self) -> usize {
+        const EST_IMAGE_TOKENS: usize = 1500;
+        let text_tokens = |s: &str| {
+            let mut cjk = 0usize;
+            let mut other = 0usize;
+            for ch in s.chars() {
+                if is_cjk(ch) {
+                    cjk += 1;
+                } else {
+                    other += 1;
+                }
+            }
+            cjk + other / 4 + 1
+        };
+        let content_tokens: usize = match &self.content {
+            Some(Content::Text(t)) => text_tokens(t),
+            Some(Content::Parts(parts)) => parts
+                .iter()
+                .map(|p| match p {
+                    ContentPart::Text { text } => text_tokens(text),
+                    ContentPart::ImageUrl { .. } => EST_IMAGE_TOKENS,
+                })
+                .sum(),
+            None => 0,
+        };
+        let tool_tokens: usize = self
+            .tool_calls
+            .iter()
+            .map(|t| text_tokens(&t.function.arguments))
+            .sum();
+        // Only count the ids when actually present (empty tool/name fields).
+        let id_tokens = |s: &str| if s.is_empty() { 0 } else { text_tokens(s) };
+        content_tokens + tool_tokens + id_tokens(&self.name) + id_tokens(&self.tool_call_id)
+    }
+}
+
+/// Rough CJK detection for token estimation: the unified ideograph blocks +
+/// extensions, compatibility forms, CJK punctuation, and fullwidth forms.
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x4E00..=0x9FFF        // CJK Unified Ideographs
+        | 0x3400..=0x4DBF      // Extension A
+        | 0x20000..=0x2A6DF    // Extension B
+        | 0xF900..=0xFAFF      // Compatibility Ideographs
+        | 0x3000..=0x303F      // CJK punctuation
+        | 0xFF01..=0xFF60      // Fullwidth forms
+    )
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+/// Effective request timeout in seconds: the provider's configured value when
+/// set (>0), otherwise the built-in `default`. Used for the non-streaming
+/// total timeout and the streaming read (idle) timeout.
+pub fn request_timeout_secs(provider: &ProviderConfig, default: u64) -> u64 {
+    if provider.request_timeout > 0 {
+        u64::from(provider.request_timeout)
+    } else {
+        default
+    }
+}
+
+/// A tool/function the model may call (browser actions in our case).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: String, // always "function"
+    pub function: FunctionCall,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FunctionCall {
+    pub name: String,
+    /// Raw JSON string of arguments.
+    pub arguments: String,
+}
+
+/// A tool definition presented to the model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tool {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: ToolFunction,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolFunction {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema for parameters, as a serde_json::Value.
+    pub parameters: serde_json::Value,
+}
+
+/// Request to a provider.
+#[derive(Debug, Clone)]
+pub struct ChatRequest {
+    pub messages: Vec<Message>,
+    pub tools: Vec<Tool>,
+    /// Sampling temperature.
+    pub temperature: f32,
+}
+
+/// Token usage reported by the provider for one request. Agent loops
+/// accumulate this per run so jobs history shows what a task cost.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+/// Parsed response, normalized to the canonical shape regardless of provider.
+#[derive(Debug, Clone)]
+pub struct ChatResponse {
+    /// The assistant's textual reply (may be empty if only tool_calls).
+    pub content: String,
+    /// The model's chain-of-thought (reasoning_content / thinking blocks), if
+    /// the provider returned any. Passed through to the UI verbatim.
+    pub reasoning: Option<String>,
+    /// Tool calls the model wants us to execute.
+    pub tool_calls: Vec<ToolCall>,
+    /// Whether the provider cut the reply off at its output limit
+    /// (`finish_reason: "length"` / `stop_reason: "max_tokens"`). A truncated
+    /// reply with tool calls has INCOMPLETE arguments — executing them would
+    /// run tools with default parameters — so agent loops refuse to run them.
+    pub truncated: bool,
+    /// Token usage for this request, when the provider reported it.
+    pub usage: Option<Usage>,
+}
+
+/// Error returned by providers.
+#[derive(Debug, thiserror::Error)]
+pub enum LlmError {
+    #[error("no active provider configured")]
+    NoProvider,
+    #[error("network error: {0}")]
+    Network(String),
+    #[error("provider returned error ({status}): {body}")]
+    Api { status: u16, body: String },
+    #[error("could not parse provider response: {0}")]
+    Parse(String),
+}

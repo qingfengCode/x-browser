@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "x-browser",
-  "version": "0.1.0",
+  "version": "0.1.12",
   "identifier": "com.xbrowser.app",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -19,14 +19,21 @@
         "minWidth": 800,
         "minHeight": 600,
         "decorations": false,
-        "backgroundColor": [27, 29, 31, 255]
+        "backgroundColor": [
+          21,
+          23,
+          28,
+          255
+        ]
       }
     ],
     "security": {
-      "csp": null,
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data: blob: https: http:; media-src 'self' asset: http://asset.localhost data: blob:; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1612 http://localhost:1612",
       "assetProtocol": {
         "enable": true,
-        "scope": ["$TEMP/**"]
+        "scope": [
+          "$TEMP/**"
+        ]
       }
     }
   },
@@ -44,9 +51,9 @@
   "plugins": {
     "updater": {
       "endpoints": [
-        "https://github.com/qingfengCode/x-browser/releases/latest/download/{{target}}-{{arch}}"
+        "https://qf99.tos-cn-beijing.volces.com/x-browser/update.json"
       ],
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENFMTQ4QTA2MkI3REYxNEUKUldSTzhYMHJCb29VemcrMGFPRVRyODZvbXlmVHZjTE1lWlRHNTIxMCt5QWpGdTJaWUJHTVV4Q0gK"
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDlFMEM0N0UwREIyMDlCNEYKUldSUG15RGI0RWNNbnM3TXVjdk9DQUdvaTJkMVYxZmdPVElvc0VwSTU3V29yc3Bva2o0a0ZkNmUK"
     }
   }
 }

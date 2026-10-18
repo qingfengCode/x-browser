@@ -17,6 +17,49 @@
  */
 (function () {
   if (window.__xbr && window.__xbr.__installed) return;
+  // Windows WebView2 runs initialization scripts in EVERY frame (wry ignores
+  // `for_main_frame_only` there). An iframe copy would fire its own meta
+  // reports — each one navigating the iframe to xbr-internal:// and destroying
+  // its real content right after load — and would build a second element-id
+  // table that shadows the top frame's ids. The top-frame copy already reaches
+  // same-origin frames through `frameOf`, so subframe copies exit.
+  if (window !== window.top) return;
+
+  // --- native snapshots -------------------------------------------------------
+  // The bridge object is frozen against replacement, but the NATIVES it
+  // depends on stay patchable by the page AFTER injection: a hostile page can
+  // swap JSON.stringify (corrupt send()/previews), redefine the input value
+  // setter (fill()/type() would run page-controlled code), or fake
+  // getComputedStyle (visibility/overlay observations lie). Init scripts run
+  // BEFORE page scripts, so capture the originals once and route every bridge
+  // use through these snapshots.
+  var NAT = {
+    stringify: JSON.stringify,
+    getComputedStyle: window.getComputedStyle,
+    Event: window.Event,
+    KeyboardEvent: window.KeyboardEvent,
+    MouseEvent: window.MouseEvent,
+  };
+  // Snapshot the native `value` descriptors too: getOwnPropertyDescriptor at
+  // CALL time returns whatever the page left on the prototype by then.
+  var VALUE_DESCS = {};
+  (function () {
+    var protos = {
+      input: window.HTMLInputElement,
+      textarea: window.HTMLTextAreaElement,
+      select: window.HTMLSelectElement,
+    };
+    for (var tag in protos) {
+      try {
+        VALUE_DESCS[tag] = Object.getOwnPropertyDescriptor(
+          protos[tag].prototype,
+          "value"
+        );
+      } catch (e) {
+        VALUE_DESCS[tag] = null;
+      }
+    }
+  })();
 
   var DATA_ATTR = "data-xb-id";
   // id → element map, rebuilt on every index(). Elements inside shadow roots
@@ -34,11 +77,37 @@
   // reshuffle every id (which would make the model click the wrong element).
   var lastSeen = {}; // signature -> [{ id, px, py, used }]
   var idCounter = 0;
-  // URL before the most recent click() — the effect probe compares against it.
-  var lastClickUrl = "";
+  // URL before the most recent ACTION (click/fill/select/scroll/…) — the
+  // generic effect probe compares against it to report navigation.
+  var lastActionUrl = "";
+  // Pre-action baseline for the effect probe. Focus is NOT usable as an
+  // effect signal — the synthetic sequence focuses the element itself, so
+  // `focused` is tautologically true for every focusable target (and that
+  // silenced the OS real-input fallback on exactly the buttons/links it was
+  // built for). Real effects are instead detected as: URL change, target
+  // gone, DOM mutation (domVersion), or a native-state change (checkbox
+  // checked / value / selectedIndex / details.open / aria-expanded).
+  var lastActionDom = -1;
+  var lastActionState = {};
+
+  // Snapshot the state right before an action so clickProbe can compare.
+  function captureActionBaseline(el) {
+    lastActionUrl = location.href;
+    lastActionDom = domVersion;
+    lastActionState = {
+      checked: el && el.checked !== undefined ? el.checked : undefined,
+      selectedIndex: el && el.selectedIndex !== undefined ? el.selectedIndex : undefined,
+      value: el && "value" in el ? el.value : undefined,
+      open: el && el.open !== undefined ? el.open : undefined,
+      expanded:
+        el && el.hasAttribute && el.hasAttribute("aria-expanded")
+          ? el.getAttribute("aria-expanded")
+          : null,
+    };
+  }
   // Upper bound on the element list sent to the model per turn (keeps prompts
   // bounded on huge pages; the cap prefers viewport-visible elements).
-  var MAX_ELEMENTS = 80;
+  var MAX_ELEMENTS = 120;
   // Selectors for "actionable" elements the agent may interact with.
   var ACTIONABLE =
     'a, button, input, textarea, select, summary, [role="button"], [role="link"], ' +
@@ -53,7 +122,7 @@
 
   function send(kind, payload) {
     try {
-      var data = encodeURIComponent(JSON.stringify(payload));
+      var data = encodeURIComponent(NAT.stringify(payload));
       var url =
         "xbr-internal://" + kind + "?l=" + encodeURIComponent(label()) + "&d=" + data;
       window.location.href = url;
@@ -77,7 +146,7 @@
     var rs = el.getBoundingClientRect();
     if (rs.width === 0 || rs.height === 0) return false;
     var w = el.ownerDocument.defaultView;
-    var style = w.getComputedStyle(el);
+    var style = NAT.getComputedStyle.call(w, el);
     if (
       style.display === "none" ||
       style.visibility === "hidden" ||
@@ -85,11 +154,18 @@
     )
       return false;
     // Hidden containers hide their children too (the element's own computed
-    // style doesn't reveal an ancestor's display:none / visibility:hidden).
+    // style doesn't reveal an ancestor's display:none / visibility:hidden —
+    // nor an ancestor's opacity:0, which fades whole subtrees out while
+    // leaving hit-testing tricks alive).
     var p = el.parentElement;
     while (p && p !== el.ownerDocument.documentElement) {
-      var ps = w.getComputedStyle(p);
-      if (ps.display === "none" || ps.visibility === "hidden") return false;
+      var ps = NAT.getComputedStyle.call(w, p);
+      if (
+        ps.display === "none" ||
+        ps.visibility === "hidden" ||
+        ps.opacity === "0"
+      )
+        return false;
       p = p.parentElement;
     }
     // Inside a same-origin iframe the element's own frame-local rect can look
@@ -132,6 +208,42 @@
     return tag;
   }
 
+  // Human-facing label for a form control: associated <label> (for= or
+  // wrapping), aria-labelledby text, then aria-label. Falls back to "" (the
+  // placeholder is already reported separately). Computed for the model so it
+  // can pick the right field on form-heavy pages without guessing.
+  function labelOf(el) {
+    var doc = el.ownerDocument;
+    var lb = el.getAttribute("aria-labelledby");
+    if (lb) {
+      var parts = lb.split(/\s+/).map(function (id) {
+        var n = doc.getElementById(id);
+        return n ? (n.innerText || n.textContent || "").trim() : "";
+      }).filter(Boolean);
+      if (parts.length) return parts.join(" ").slice(0, 80);
+    }
+    var aria = (el.getAttribute("aria-label") || "").trim();
+    if (aria) return aria.slice(0, 80);
+    try {
+      if (el.labels && el.labels.length) {
+        var t = (el.labels[0].innerText || "").trim();
+        if (t) return t.slice(0, 80);
+      }
+    } catch (e) {}
+    if (el.id) {
+      var lab = doc.querySelector('label[for="' + CSSescape(el.id) + '"]');
+      if (lab) return (lab.innerText || "").trim().slice(0, 80);
+    }
+    var wrap = el.closest ? el.closest("label") : null;
+    if (wrap) return (wrap.innerText || "").trim().slice(0, 80);
+    return "";
+  }
+
+  function CSSescape(s) {
+    if (window.CSS && CSS.escape) return CSS.escape(s);
+    return String(s).replace(/["\\\]]/g, "\\$&");
+  }
+
   // Recursively collect actionable elements, piercing shadow roots and walking
   // into same-origin iframes (cross-origin frames stay opaque — the browser
   // security model forbids touching them from the top frame). `budget` caps the
@@ -159,9 +271,27 @@
       out.push(el);
       budget.used++;
       frameOf.set(el, framePath);
-      // Pierce open shadow roots of descendants.
-      if (el.shadowRoot) collectActionable(el.shadowRoot, out, framePath, budget);
     }
+    // Pierce EVERY open shadow root under this tree, not just those of
+    // actionable hosts: component sites put their buttons inside
+    // <my-card>/<x-foo> shadow roots whose host tag matches nothing in
+    // ACTIONABLE, so those controls used to be invisible to the agent.
+    // TreeWalker does not cross shadow boundaries itself — each root is
+    // visited by the recursive call. Scan-capped so a pathological DOM can't
+    // stall get_state().
+    try {
+      var walkerDoc = root.ownerDocument || root;
+      if (walkerDoc.createTreeWalker && typeof NodeFilter !== "undefined") {
+        var walker = walkerDoc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, null);
+        var scanned = 0;
+        var node = walker.nextNode();
+        while (node && scanned < 20000 && budget.used < budget.max) {
+          scanned++;
+          if (node.shadowRoot) collectActionable(node.shadowRoot, out, framePath, budget);
+          node = walker.nextNode();
+        }
+      }
+    } catch (e) {}
     var frames = root.querySelectorAll("iframe");
     for (var i = 0; i < frames.length && budget.used < budget.max; i++) {
       var fdoc = null;
@@ -222,11 +352,18 @@
     return 0;
   }
 
-  // Element box in page coordinates: viewport box + every scroll offset
-  // (window AND nested overflow containers — a modal/chat-pane scroll used to
-  // skew coordinates and make human-mode clicks land off-target). For elements
-  // inside same-origin iframes, each frame's box and scroll offsets are added
-  // so page coordinates are always relative to the TOP document.
+  // Element box in TOP-DOCUMENT page coordinates. getBoundingClientRect()
+  // ALREADY reflects every scroll — window, nested overflow containers, and
+  // each frame's internal scroll (it is viewport-relative, after all layout).
+  // The correct conversion is therefore: viewport box + THIS frame's window
+  // scroll, then for same-origin iframes add the frame element's viewport
+  // box and each ancestor frame's window scroll, up to the top document.
+  //
+  // (A previous version ALSO added every ancestor container's scrollLeft/Top
+  // on top of the rect — double-counting, since the rect already includes it.
+  // An inner pane scrolled 500px shifted every reported y by +500 and the
+  // human-mode real click landed 500px below the target. pageRectOf is also
+  // invariant under container scrolling, so scrollIntoView could not mask it.)
   function pageRectOf(el) {
     var r = el.getBoundingClientRect();
     var left = r.left;
@@ -234,14 +371,6 @@
     var w = el.ownerDocument.defaultView;
     left += w.scrollX || 0;
     top += w.scrollY || 0;
-    var p = el.parentElement;
-    while (p) {
-      if (p.scrollLeft || p.scrollTop) {
-        left += p.scrollLeft;
-        top += p.scrollTop;
-      }
-      p = p.parentElement;
-    }
     var fr = w.frameElement;
     while (fr) {
       var ir = fr.getBoundingClientRect();
@@ -250,14 +379,6 @@
       var w2 = fr.ownerDocument.defaultView;
       left += w2.scrollX || 0;
       top += w2.scrollY || 0;
-      var p2 = fr.parentElement;
-      while (p2) {
-        if (p2.scrollLeft || p2.scrollTop) {
-          left += p2.scrollLeft;
-          top += p2.scrollTop;
-        }
-        p2 = p2.parentElement;
-      }
       fr = w2.frameElement;
     }
     return { left: left, top: top, width: r.width, height: r.height };
@@ -319,7 +440,9 @@
     var outView = [];
     for (var i = 0; i < out.length; i++) {
       var rr = viewportRectOf(out[i]);
-      if (rr.top < vh && rr.bottom > 0 && rr.left < vw && rr.right > 0) {
+      // viewportRectOf returns {left, top, width, height} — visibility is
+      // "box intersects the viewport", so test top+height / left+width.
+      if (rr.top < vh && rr.top + rr.height > 0 && rr.left < vw && rr.left + rr.width > 0) {
         inView.push(out[i]);
       } else {
         outView.push(out[i]);
@@ -383,13 +506,140 @@
     }
   }
 
+  // --- page regions (v9) ------------------------------------------------------
+  // A coarse layout skeleton (landmarks: header/nav/main/aside/footer/form…)
+  // so the model first scans the page SHAPE, then zooms into one region via
+  // zoom_region when it needs the full element list there (elements in a huge
+  // list/table region routinely exceed the global cap).
+  var REGION_SEL =
+    'header, nav, main, aside, footer, form, [role="banner"], [role="navigation"], ' +
+    '[role="main"], [role="contentinfo"], [role="complementary"], [role="search"], ' +
+    '[role="region"], [role="form"], [role="dialog"]';
+  var REGION_TAG_ROLES = {
+    header: "banner", nav: "navigation", main: "main",
+    aside: "complementary", footer: "contentinfo", form: "form",
+  };
+  var lastRegions = []; // [{regionId, role, label, rect:{x,y,w,h}, el}]
+
+  function computeRegions() {
+    lastRegions = [];
+    var nodes;
+    try { nodes = document.querySelectorAll(REGION_SEL); } catch (e) { nodes = []; }
+    for (var i = 0; i < nodes.length && lastRegions.length < 12; i++) {
+      var el = nodes[i];
+      if (el === document.body || el === document.documentElement) continue;
+      if (!visible(el)) continue;
+      var r = el.getBoundingClientRect();
+      if (r.width < 40 || r.height < 24) continue;
+      var role =
+        el.getAttribute("role") ||
+        REGION_TAG_ROLES[el.tagName.toLowerCase()] ||
+        "region";
+      var label = (el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
+      lastRegions.push({
+        regionId: "r" + (lastRegions.length + 1),
+        role: role,
+        label: label.slice(0, 60),
+        rect: {
+          x: Math.round(r.left), y: Math.round(r.top),
+          w: Math.round(r.width), h: Math.round(r.height),
+        },
+        el: el,
+      });
+    }
+    return lastRegions;
+  }
+
+  // Smallest containing region wins (a nav inside the header reports "nav",
+  // not the banner around it).
+  function regionIdOf(vx, vy) {
+    var best = null;
+    var bestArea = Infinity;
+    for (var i = 0; i < lastRegions.length; i++) {
+      var rg = lastRegions[i].rect;
+      if (vx >= rg.x && vx <= rg.x + rg.w && vy >= rg.y && vy <= rg.y + rg.h) {
+        var area = rg.w * rg.h;
+        if (area < bestArea) { bestArea = area; best = lastRegions[i].regionId; }
+      }
+    }
+    return best;
+  }
+
+  // Assign a fresh id to an element that index() didn't reach (beyond the
+  // global cap) — used by zoomRegion so off-cap elements stay actionable.
+  function ensureId(el) {
+    var id = el.getAttribute(DATA_ATTR);
+    if (id && idMap.get(id) === el) return id;
+    idCounter++;
+    id = String(idCounter);
+    el.setAttribute(DATA_ATTR, id);
+    idMap.set(id, el);
+    return id;
+  }
+
+  // Full element inventory for ONE region, bypassing the global cap: every
+  // actionable element inside the region gets an id and appears in the list.
+  function zoomRegion(regionId) {
+    // NOTE: do NOT call index() here. index() wipes data-xb-id off every
+    // element in idMap (including the off-cap ids ensureId minted on a previous
+    // zoom), so calling it first made every zoom hand out brand-new ids and
+    // orphaned the model's earlier ids. computeRegions() re-scans the DOM on
+    // its own; ensureId reuses any still-valid id/attribute below.
+    computeRegions();
+    var region = null;
+    for (var i = 0; i < lastRegions.length; i++) {
+      if (lastRegions[i].regionId === String(regionId)) { region = lastRegions[i]; break; }
+    }
+    if (!region) {
+      return {
+        ok: false,
+        error: "region " + regionId + " not found; call get_state() for the current regions list",
+        regions: lastRegions.map(function (r) {
+          return { regionId: r.regionId, role: r.role, label: r.label };
+        }),
+      };
+    }
+    var els = [];
+    collectActionable(region.el, els, frameOf.get(region.el) || "", { used: 0, max: 300 });
+    var items = [];
+    for (var j = 0; j < els.length; j++) {
+      var el = els[j];
+      var id = ensureId(el);
+      var pr = pageRectOf(el);
+      var vr = viewportRectOf(el);
+      var tag = el.tagName.toLowerCase();
+      var item = {
+        id: id, tag: tag, role: roleOf(el), name: nameOf(el), text: textOf(el),
+        x: Math.round(pr.left), y: Math.round(pr.top),
+        vx: Math.round(vr.left), vy: Math.round(vr.top),
+        width: Math.round(vr.width), height: Math.round(vr.height),
+      };
+      if (tag === "input" || tag === "textarea" || tag === "select") {
+        item.label = labelOf(el);
+        var v = el.value;
+        if (typeof v === "string" && v.length > 60) v = v.slice(0, 57) + "...";
+        item.value = v;
+      }
+      items.push(item);
+    }
+    return {
+      ok: true,
+      region: { regionId: region.regionId, role: region.role, label: region.label },
+      count: items.length,
+      elements: items,
+      text: (region.el.innerText || "").slice(0, 1500),
+    };
+  }
+
   function getStateInner() {
     index();
+    computeRegions();
     var items = [];
     idMap.forEach(function (el, id) {
-      // Page coordinates (incl. nested scroll-container offsets) for
-      // human-mode real-mouse targeting; vx/vy viewport coordinates map
-      // 1:1 onto screenshots (which only show the viewport).
+      // Page coordinates (window scroll + iframe chain; getBoundingClientRect
+      // already includes container scrolls) for human-mode real-mouse
+      // targeting; vx/vy viewport coordinates map 1:1 onto screenshots
+      // (which only show the viewport).
       var pr = pageRectOf(el);
       // Top-viewport box — for iframe elements the frame chain is added so
       // vx/vy still map 1:1 onto screenshots and annotation boxes.
@@ -415,6 +665,14 @@
       };
       var fr = frameOf.get(el);
       if (fr) item.frame = fr;
+      // Containing layout region (v9): r1..r12 from the regions skeleton.
+      var rid = regionIdOf(Math.round(vr.left + vr.width / 2), Math.round(vr.top + vr.height / 2));
+      if (rid) item.region = rid;
+      // Associated human label for form controls (v9).
+      if (tag === "input" || tag === "textarea" || tag === "select") {
+        var lab = labelOf(el);
+        if (lab) item.label = lab;
+      }
       // Interaction state so the model doesn't try to click/fill dead controls.
       if (el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true")
         item.disabled = true;
@@ -453,6 +711,14 @@
       viewport: { w: window.innerWidth, h: window.innerHeight },
       elements: items,
     };
+    // Layout skeleton (v9): landmarks the model can zoom into via zoom_region.
+    if (lastRegions.length) {
+      out.regions = lastRegions.map(function (r) {
+        var o = { regionId: r.regionId, role: r.role, rect: r.rect };
+        if (r.label) o.label = r.label;
+        return o;
+      });
+    }
     // Recent page failures so the agent notices broken JS / failed requests
     // without explicitly polling. Only populated while automation mode is on.
     // Keys are always present (empty arrays when nothing failed) so the model
@@ -467,6 +733,19 @@
       .slice(-5)
       .map(function (m) { return { url: m.url, status: m.status }; });
     out.failedRequests = fails;
+    // CAPTCHA / bot-challenge wall detection (v9): when present, the model
+    // should STOP and report it needs a human instead of blind-clicking.
+    // Cached ~1.5s gated by domVersion: detectObstacle walks every same-origin
+    // iframe + script tag, which is O(DOM) on a page with many frames — getState
+    // can run several times per second during a tight action loop, and the
+    // wall state rarely changes mid-fight.
+    if (obstacleCache.version !== domVersion || Date.now() - obstacleCache.time > 1500) {
+      obstacleCache.result = detectObstacle();
+      obstacleCache.time = Date.now();
+      obstacleCache.version = domVersion;
+    }
+    var obs = obstacleCache.result;
+    if (obs.blocked) out.obstacles = obs.obstacles;
     // DOM delta since the previous getState() — lets the agent see whether its
     // click/fill actually changed the page (v8, automation mode only).
     out.changes = takeChanges();
@@ -484,6 +763,29 @@
     return null;
   }
 
+  // Stale-id self-heal: when an action's element vanished, attach the freshest
+  // actionable candidates (with their CURRENT ids) to the error so the model
+  // can retry in the same round instead of burning one on get_state().
+  function notFound(id) {
+    var els = [];
+    try {
+      collectActionable(document.documentElement, els, "", { used: 0, max: 14 });
+    } catch (e) {
+      /* keep whatever we collected */
+    }
+    var fresh = [];
+    for (var i = 0; i < els.length; i++) {
+      var eid = els[i].getAttribute(DATA_ATTR);
+      if (!eid) continue;
+      fresh.push({ id: eid, tag: els[i].tagName.toLowerCase(), text: textOf(els[i]) });
+    }
+    return {
+      ok: false,
+      error: "element " + id + " not found (page updated; call getState() for fresh ids)",
+      freshIds: fresh,
+    };
+  }
+
   // Lower-cased label + href of an indexed element — the engine's danger check
   // uses this so shadow-DOM targets are inspected too (byId, not querySelector).
   // Third element = whether the element still exists in the current index.
@@ -498,6 +800,359 @@
     ];
   }
 
+  // Search the current indexed element set, so the model can resolve a target
+  // from a description instead of guessing ids out of a stale list. Calls
+  // index() first — returned ids are CURRENT. `by` ∈ text (default; substring
+  // match on visible text or accessible name), role (exact role/tag/type
+  // match), selector (CSS querySelectorAll, cross-referenced with the idMap so
+  // matched elements report their current id even after re-renders).
+  // Candidates capped at `limit` (default 20, max 20).
+  function locateElement(query, opts) {
+    index();
+    opts = opts || {};
+    var q = String(query || "").trim();
+    var by = String(opts.by || "text").toLowerCase();
+    var limit = Math.max(1, Math.min(opts.limit || 20, 20));
+    var out = [];
+    var total = 0;
+    if (by === "selector") {
+      var matched = [];
+      try { matched = Array.from(document.querySelectorAll(q)); } catch (e) { matched = []; }
+      total = matched.length;
+      for (var i = 0; i < matched.length && out.length < limit; i++) {
+        var m = matched[i];
+        var cid = null;
+        idMap.forEach(function (el, eid) {
+          if (cid === null && el === m) cid = eid;
+        });
+        // A selector hit can sit outside the global index cap (never indexed)
+        // — mint an id so the candidate is actionable instead of id:null (the
+        // same trick findElement uses), and report the same shape as the
+        // text/role branches below.
+        if (cid === null) cid = ensureId(m);
+        var c = { id: cid, tag: m.tagName.toLowerCase(), role: roleOf(m), name: nameOf(m), text: textOf(m) };
+        var tp = m.getAttribute && m.getAttribute("type");
+        if (tp) c.type = tp;
+        out.push(c);
+      }
+      return { count: total, truncated: total > limit, candidates: out, query: q, by: by };
+    }
+    var ql = q.toLowerCase();
+    idMap.forEach(function (el, id) {
+      var tag = el.tagName.toLowerCase();
+      var role = roleOf(el);
+      var type = el.getAttribute("type") || "";
+      var hit = false;
+      if (!q) {
+        hit = true;
+      } else if (by === "role") {
+        hit = role === ql || tag === ql || type === ql;
+      } else {
+        hit =
+          textOf(el).toLowerCase().indexOf(ql) !== -1 ||
+          nameOf(el).toLowerCase().indexOf(ql) !== -1;
+      }
+      if (!hit) return;
+      total++;
+      if (out.length < limit) {
+        var c = { id: id, tag: tag, role: role, name: nameOf(el), text: textOf(el) };
+        if (type) c.type = type;
+        out.push(c);
+      }
+    });
+    return { count: total, truncated: total > limit, candidates: out, query: q, by: by };
+  }
+
+  // --- find with auto-scroll (v9) ---------------------------------------------
+  //
+  // locateElement only sees the current index, which prefers viewport-visible
+  // elements — a target below the fold is invisible to it. findElement scans
+  // like a human: index → look → scroll one viewport → look again, until the
+  // page bottom, then one more top-down pass (late lazy-loads), then keep
+  // polling until `timeout` for async renders. On a hit the element is scrolled
+  // into view and re-indexed so the returned id is immediately actionable.
+  function findElement(query, opts) {
+    opts = opts || {};
+    var by = String(opts.by || "text").toLowerCase();
+    var timeout = Math.min(Number(opts.timeout) || 10000, 20000);
+    return new Promise(function (resolve) {
+      var start = Date.now();
+      var wrappedToTop = false;
+      var doc = document.scrollingElement || document.documentElement;
+      function step() {
+        var res = locateElement(query, { by: by, limit: 5 });
+        if (res.candidates && res.candidates.length) {
+          var c = res.candidates[0];
+          var el = c.id != null ? idMap.get(String(c.id)) : null;
+          // Selector matches can sit outside the global index cap (id null,
+          // element never indexed). Mint an id so the returned candidate is
+          // immediately actionable instead of a dead end.
+          if (!el && by === "selector") {
+            try {
+              var m = document.querySelector(query);
+              if (m && m.nodeType === 1) {
+                c.id = ensureId(m);
+                el = m;
+              }
+            } catch (e) { /* invalid selector already handled by locateElement */ }
+          }
+          if (el) scrollIntoViewDeep(el);
+          resolve({ found: true, query: query, by: by, candidate: c, candidates: res.candidates });
+          return;
+        }
+        var maxScroll = Math.max(0, doc.scrollHeight - window.innerHeight);
+        var y = window.scrollY || window.pageYOffset || 0;
+        if (y < maxScroll - 4) {
+          window.scrollBy(0, Math.round(window.innerHeight * 0.9));
+          setTimeout(step, 350); // let lazy content render
+        } else if (!wrappedToTop) {
+          wrappedToTop = true;
+          window.scrollTo(0, 0);
+          setTimeout(step, 350);
+        } else if (Date.now() - start < timeout) {
+          setTimeout(step, 500);
+        } else {
+          resolve({ found: false, query: query, by: by });
+        }
+      }
+      step();
+    });
+  }
+
+  // --- overlay dismissal (v9) ---------------------------------------------------
+  //
+  // Cookie banners / newsletter modals / notification popups are the most
+  // common obstacle between the agent and the real page. dismissOverlay finds
+  // a covering overlay (fixed/absolute, high z-index, large viewport overlap),
+  // then clicks its accept/close control. Returns what it matched and clicked.
+  var OVERLAY_ACCEPT_RE =
+    /^(accept( all)?|agree|i agree|got it|okay|ok|close|dismiss|decline|later|not now|no thanks|continue( browsing)?|reject( all)?|拒绝|不接受|不同意|暂不|以后再说|关闭|知道了|同意|接受|允许|继续浏览|跳过)/i;
+  var OVERLAY_ACCEPT_CONTAINS =
+    /accept|agree|got it|dismiss|not now|no thanks|reject|拒绝|不同意|暂不|以后再说|知道了|关闭|同意|接受|允许|继续浏览|跳过|只使用必要|necessary only|仅必要/i;
+
+  function overlayCandidates() {
+    var vw = window.innerWidth;
+    var vh = window.innerHeight;
+    var out = [];
+    var nodes;
+    try {
+      nodes = document.querySelectorAll('div, section, aside, dialog, [role="dialog"], [aria-modal="true"]');
+    } catch (e) { nodes = []; }
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (el === document.body || el === document.documentElement) continue;
+      if (isEngineNode(el) || (el.id === "xbr-linkage-host")) continue;
+      var st;
+      try { st = NAT.getComputedStyle(el); } catch (e) { continue; }
+      if (st.position !== "fixed" && st.position !== "absolute") continue;
+      var r = el.getBoundingClientRect();
+      if (r.width < vw * 0.3 || r.height < 60) continue;
+      // Overlap with the viewport must be substantial.
+      var ox = Math.min(r.right, vw) - Math.max(r.left, 0);
+      var oy = Math.min(r.bottom, vh) - Math.max(r.top, 0);
+      if (ox * oy < vw * vh * 0.15) continue;
+      // Must actually cover content (the topmost element at its center is
+      // inside it, not the page underneath).
+      var z = parseInt(st.zIndex, 10) || 0;
+      var modal = el.getAttribute("aria-modal") === "true" || el.tagName === "DIALOG";
+      if (!modal && z < 40) continue;
+      out.push({ el: el, zIndex: z, area: r.width * r.height });
+    }
+    // Deepest/highest first.
+    out.sort(function (a, b) { return b.zIndex - a.zIndex || b.area - a.area; });
+    return out;
+  }
+
+  function overlayCloseButtons(overlay) {
+    var btns = [];
+    var nodes;
+    try {
+      nodes = overlay.querySelectorAll('button, a, [role="button"], [aria-label], summary');
+    } catch (e) { nodes = []; }
+    for (var i = 0; i < nodes.length && btns.length < 8; i++) {
+      var el = nodes[i];
+      if (el.hasAttribute("disabled")) continue;
+      if (!visible(el)) continue;
+      var aria = (el.getAttribute("aria-label") || "").trim();
+      var text = (el.innerText || el.value || "").trim();
+      if (aria.length > 60 || text.length > 60) continue; // real close buttons are short
+      var hay = (aria + " " + text).trim();
+      if (
+        /close|dismiss|关闭|×|✕|✖|&#/i.test(aria) ||
+        OVERLAY_ACCEPT_RE.test(hay) ||
+        (hay.length <= 40 && OVERLAY_ACCEPT_CONTAINS.test(hay))
+      ) {
+        btns.push(el);
+      }
+    }
+    return btns;
+  }
+
+  function dismissOverlay() {
+    return new Promise(function (resolve) {
+      var clicked = [];
+      var started = Date.now();
+      function finish(extra) {
+        var out = { dismissed: clicked.length > 0, clicked: clicked, remaining: overlayCandidates().length };
+        if (extra) for (var k in extra) out[k] = extra[k];
+        resolve(out);
+      }
+      function attempt() {
+        // Hard stops: too many attempts or time budget exhausted.
+        if (clicked.length >= 4 || Date.now() - started > 8000) {
+          finish({ hint: "dismiss attempts exhausted — use get_state() and close the overlay manually by element id" });
+          return;
+        }
+        var overlays = overlayCandidates();
+        if (!overlays.length) {
+          resolve({ dismissed: clicked.length > 0, clicked: clicked, remaining: 0 });
+          return;
+        }
+        // Try the topmost overlay's close/accept controls.
+        for (var i = 0; i < overlays.length; i++) {
+          var btns = overlayCloseButtons(overlays[i].el);
+          if (!btns.length) continue;
+          var b = btns[0];
+          var desc = (b.getAttribute("aria-label") || b.innerText || b.value || "").trim().slice(0, 40);
+          var r = clickEl(b, b.getAttribute(DATA_ATTR) || "");
+          clicked.push({ label: desc, ok: !!r.ok });
+          // Give the overlay time to animate out, then re-check.
+          setTimeout(attempt, 600);
+          return;
+        }
+        finish({
+          hint: "overlay detected but no accept/close control matched — use get_state() and click its close element by id",
+        });
+      }
+      attempt();
+    });
+  }
+
+  // --- obstacle / anti-bot detection (v9) ------------------------------------
+  //
+  // CAPTCHAs and bot challenges are the wall the agent most often meets on
+  // real sites — and blind-clicking them wastes turns and can worsen the
+  // challenge. detectObstacle fingerprints the KNOWN walls (reCAPTCHA /
+  // hCaptcha / Cloudflare Turnstile / GeeTest / DataDome / PerimeterX) so
+  // get_state can tell the model "this needs a human", instead of letting it
+  // guess.
+  var OBSTACLE_SIGS = [
+    { type: "recaptcha", re: /recaptcha|google\.com\/recaptcha/i },
+    { type: "hcaptcha", re: /hcaptcha\.com/i },
+    { type: "cloudflare-turnstile", re: /challenges\.cloudflare\.com|turnstile/i },
+    { type: "geetest", re: /geetest\.com/i },
+    { type: "datadome", re: /datadome|cts\.ddrsp\.com/i },
+    { type: "perimeterx", re: /perimeterx|px-cdn|pxchk/i },
+    { type: "arkose", re: /arkoselabs|funcaptcha/i },
+  ];
+  var CHALLENGE_TEXT_RE =
+    /unusual traffic|verify you are human|are you a robot|确认您是真人|安全验证|人机验证|异常流量|请完成验证/i;
+
+  // getStateInner caches detectObstacle() here; see the call site for why.
+  var obstacleCache = { time: 0, version: -1, result: { blocked: false, needsHuman: false, obstacles: [] } };
+
+  function detectObstacle() {
+    var obstacles = [];
+    var seen = {};
+    // Same-origin iframes are inspectable directly; cross-origin ones leak
+    // their src attribute — the fingerprint lives in the URL either way.
+    forEachSameOriginFrame(document, function (doc) {
+      var frames = doc.querySelectorAll("iframe[src]");
+      for (var i = 0; i < frames.length; i++) {
+        var src = frames[i].getAttribute("src") || "";
+        for (var j = 0; j < OBSTACLE_SIGS.length; j++) {
+          if (!seen[OBSTACLE_SIGS[j].type] && OBSTACLE_SIGS[j].re.test(src)) {
+            seen[OBSTACLE_SIGS[j].type] = true;
+            obstacles.push({ type: OBSTACLE_SIGS[j].type, source: "iframe", detail: src.slice(0, 120) });
+          }
+        }
+      }
+    });
+    // Script tags (turnstile/dGeetest can load widgetless scripts).
+    var scripts = document.querySelectorAll("script[src]");
+    for (var i = 0; i < scripts.length; i++) {
+      var s = scripts[i].getAttribute("src") || "";
+      for (var j = 0; j < OBSTACLE_SIGS.length; j++) {
+        if (!seen[OBSTACLE_SIGS[j].type] && OBSTACLE_SIGS[j].re.test(s)) {
+          seen[OBSTACLE_SIGS[j].type] = true;
+          obstacles.push({ type: OBSTACLE_SIGS[j].type, source: "script", detail: s.slice(0, 120) });
+        }
+      }
+    }
+    // Full-page challenge interstitials (Cloudflare "checking your browser").
+    var bodyText = (document.body && document.body.innerText ? document.body.innerText : "").slice(0, 3000);
+    if (CHALLENGE_TEXT_RE.test(bodyText)) {
+      obstacles.push({ type: "challenge-text", source: "text" });
+    }
+    return { blocked: obstacles.length > 0, needsHuman: obstacles.length > 0, obstacles: obstacles };
+  }
+
+  // --- intent primitives (v9) --------------------------------------------------
+  //
+  // High-frequency compound intents as one tool call: the model says WHAT it
+  // wants ("search for X") and the bridge executes the whole procedure
+  // (locate the search box → click/focus → type → Enter → wait for results)
+  // with the same self-heal logic the individual actions use. Saves 4-8
+  // turns per intent and removes a whole class of element-guessing mistakes.
+  function intentSearch(query) {
+    return new Promise(function (resolve) {
+      var q = String(query == null ? "" : query);
+      if (!q.trim()) {
+        resolve({ ok: false, error: "empty query" });
+        return;
+      }
+      // Search box heuristics, strongest signal first.
+      var sels = [
+        'input[type="search"]',
+        '[role="searchbox"]',
+        'form[role="search"] input:not([type="hidden"])',
+        'input[name*="search" i]',
+        'input[id*="search" i]',
+        'input[placeholder*="search" i]',
+        'input[aria-label*="search" i]',
+        'input[placeholder*="搜索" i]',
+        'input[aria-label*="搜索" i]',
+      ];
+      var box = null;
+      for (var i = 0; i < sels.length && !box; i++) {
+        var nodes;
+        try { nodes = document.querySelectorAll(sels[i]); } catch (e) { continue; }
+        for (var j = 0; j < nodes.length; j++) {
+          if (visible(nodes[j]) && !nodes[j].hasAttribute("disabled")) { box = nodes[j]; break; }
+        }
+      }
+      if (!box) {
+        resolve({ ok: false, error: "no search box found — use get_state/locate_element and fill manually" });
+        return;
+      }
+      scrollIntoViewDeep(box);
+      var label = labelOf(box) || (box.getAttribute("placeholder") || "").slice(0, 40);
+      var r = fill(elIndexOf(box), q);
+      if (!r || r.ok !== true) {
+        resolve({ ok: false, error: "fill failed: " + (r && r.error), box: label });
+        return;
+      }
+      setTimeout(function () {
+        lastActionUrl = location.href;
+        pressKey("enter");
+        // Wait for results: settle on network idle, bounded.
+        waitForNetworkIdle(8000, 700).then(function (w) {
+          resolve({
+            ok: true,
+            box: label,
+            url: location.href,
+            networkIdle: !!(w && w.idle),
+          });
+        });
+      }, 150);
+    });
+  }
+
+  // Current xb id for an element (assigns one if it isn't indexed yet).
+  function elIndexOf(el) {
+    return ensureId(el);
+  }
+
   // --- element highlighting (v8) -------------------------------------------
   // Visual feedback for the agent's next action: a green outline + numbered
   // badge, same style as the screenshot annotations (#00E676 box, #212134
@@ -508,6 +1163,9 @@
   // their own frame document — fixed positioning + the frame-local rect stay
   // consistent there, and the badge rides along when the top page scrolls.
   var hlElements = new Set(); // currently highlighted elements
+  // Previous inline outline styles, restored on clear — resetting to ""
+  // destroyed a site's own inline outline declarations.
+  var hlPrevStyles = new Map();
   var hlBadge = null; // current badge element
   var hlBadgeDoc = null; // document that owns the badge
   var hlBadgeEl = null; // highlighted element the badge anchors to
@@ -523,6 +1181,12 @@
       };
     }
     hlElements.add(el);
+    if (!hlPrevStyles.has(el)) {
+      hlPrevStyles.set(el, {
+        outline: el.style.outline,
+        outlineOffset: el.style.outlineOffset,
+      });
+    }
     el.style.outline = "2px solid #00E676";
     el.style.outlineOffset = "2px";
     if (!hlBadge) {
@@ -562,12 +1226,16 @@
 
   function clearHighlights() {
     hlElements.forEach(function (el) {
+      // Restore the element's OWN inline styles instead of blanking them —
+      // "" destroyed sites that styled targets via inline outline rules.
       if (el.isConnected) {
-        el.style.outline = "";
-        el.style.outlineOffset = "";
+        var prev = hlPrevStyles.get(el);
+        el.style.outline = prev ? prev.outline : "";
+        el.style.outlineOffset = prev ? prev.outlineOffset : "";
       }
     });
     hlElements.clear();
+    hlPrevStyles.clear();
     if (hlOnScroll && hlBadgeDoc) {
       var win = hlBadgeDoc.defaultView;
       win.removeEventListener("scroll", hlOnScroll, true);
@@ -590,35 +1258,102 @@
   // plus the tag of the first added node for a one-line summary).
   var changeObs = null;
   var changeCounts = { added: 0, removed: 0, attr: 0, first: "", url: "", title: "" };
+  // Monotonic page-change counter (v9): every real (non-engine) mutation bumps
+  // it. Unlike changeCounts it never resets, so it can gate cheap caches that
+  // must know "did the DOM change since I last looked" — e.g. detectObstacle.
+  var domVersion = 0;
+  // v9 element-level diff detail (capped lists): actionable added elements,
+  // removed elements (with their last id/name), and attr/text changes keyed by
+  // xb id — so the model sees WHAT changed, not just how much.
+  var DETAIL_CAP = 20;
+  var changeDetail = { added: [], removed: [], changed: [] };
+
+  function isActionableEl(el) {
+    if (!el || el.nodeType !== 1 || !el.matches) return false;
+    try { return el.matches(ACTIONABLE); } catch (e) { return false; }
+  }
+
+  // Compact element brief for the diff lists: current xb id (if indexed),
+  // tag, role and a short label.
+  function elBrief(el) {
+    var id = null;
+    try { id = el.getAttribute(DATA_ATTR); } catch (e) {}
+    var b = {
+      tag: el.tagName ? el.tagName.toLowerCase() : "#node",
+      name: (typeof el.getAttribute === "function" ? el.getAttribute("aria-label") : "") || "",
+      text: textOf(el),
+    };
+    if (id) b.id = id;
+    return b;
+  }
 
   function installChangeTracker() {
     if (changeObs) return;
     // Baseline URL/title at install time so the first getState() doesn't
     // report a spurious urlChanged/titleChanged.
     changeCounts = { added: 0, removed: 0, attr: 0, first: "", url: location.href, title: document.title };
+    changeDetail = { added: [], removed: [], changed: [] };
     changeObs = new MutationObserver(function (mutations) {
       for (var i = 0; i < mutations.length; i++) {
         var m = mutations[i];
         // Skip the engine's own bookkeeping: data-xb-id rewrites from index()
         // and the highlight badge (data-xb-hl) must not look like page changes.
+        // The filters below MUST run before domVersion/changeCounts are
+        // touched — index() removes+re-sets data-xb-id on every element each
+        // getState, and highlight writes/clears style.outline; counting those
+        // self-inflicted mutations would bump domVersion every round and make
+        // the detectObstacle cache gate always miss.
         if (isEngineNode(m.target)) continue;
         if (m.type === "attributes") {
           if (m.attributeName === DATA_ATTR) continue;
+          // The highlight outline rewrites `style` on live elements — ignore
+          // that too (both while highlighted and the cleanup write).
+          if (m.attributeName === "style" && hlElements.has(m.target)) continue;
+          domVersion++;
           changeCounts.attr++;
+          if (changeDetail.changed.length < DETAIL_CAP && m.target.nodeType === 1) {
+            var cb = elBrief(m.target);
+            var nv = m.target.getAttribute(m.attributeName);
+            if (nv && nv.length > 40) nv = nv.slice(0, 37) + "...";
+            changeDetail.changed.push({
+              id: cb.id || null, tag: cb.tag, attr: m.attributeName, value: nv,
+            });
+          }
+        } else if (m.type === "characterData") {
+          domVersion++;
+          if (changeDetail.changed.length < DETAIL_CAP && m.target && m.target.parentElement) {
+            var pb = elBrief(m.target.parentElement);
+            changeDetail.changed.push({
+              id: pb.id || null, tag: pb.tag, attr: "text",
+              value: short(String(m.target.nodeValue || "")),
+            });
+          }
         } else if (m.type === "childList") {
+          var real = false;
           if (m.addedNodes && m.addedNodes.length) {
             for (var k = 0; k < m.addedNodes.length; k++) {
               if (isEngineNode(m.addedNodes[k])) continue;
+              real = true;
               changeCounts.added++;
               if (!changeCounts.first) changeCounts.first = nodeBrief(m.addedNodes[k]);
+              var an = m.addedNodes[k];
+              if (changeDetail.added.length < DETAIL_CAP && isActionableEl(an) && visible(an)) {
+                changeDetail.added.push(elBrief(an));
+              }
             }
           }
           if (m.removedNodes && m.removedNodes.length) {
             for (var k2 = 0; k2 < m.removedNodes.length; k2++) {
               if (isEngineNode(m.removedNodes[k2])) continue;
+              real = true;
               changeCounts.removed++;
+              var rn = m.removedNodes[k2];
+              if (changeDetail.removed.length < DETAIL_CAP && isActionableEl(rn)) {
+                changeDetail.removed.push(elBrief(rn));
+              }
             }
           }
+          if (real) domVersion++;
         }
       }
     });
@@ -626,19 +1361,22 @@
       childList: true,
       subtree: true,
       attributes: true,
-      characterData: false,
+      characterData: true,
+      characterDataOldValue: false,
     });
   }
 
-  // True for nodes the engine itself creates or mutates (highlight badge, and
-  // element-attribute rewrites during index()). These are excluded from the
-  // change summary so the agent only sees real page changes.
+  // True for nodes the engine itself creates or mutates (highlight badge,
+  // find-in-page marks, and element-attribute rewrites during index()). These
+  // are excluded from the change summary so the agent only sees real page
+  // changes — Ctrl+F marks used to be reported as page mutations (and could
+  // confuse frameworks watching the DOM).
   function isEngineNode(n) {
     return (
       n &&
       n.nodeType === 1 &&
-      n.getAttribute &&
-      n.getAttribute("data-xb-hl") !== null
+      ((n.getAttribute && n.getAttribute("data-xb-hl") !== null) ||
+        n.tagName === "XB-FIND-MARK")
     );
   }
 
@@ -681,7 +1419,14 @@
       first: c.first,
       tracking: true,
     };
+    // Element-level detail (v9): actionable elements that appeared/vanished
+    // and attr/text changes, each capped. `changed` may include null-id
+    // entries for elements not in the current index.
+    if (changeDetail.added.length) out.addedElements = changeDetail.added;
+    if (changeDetail.removed.length) out.removedElements = changeDetail.removed;
+    if (changeDetail.changed.length) out.changedElements = changeDetail.changed;
     changeCounts = { added: 0, removed: 0, attr: 0, first: "", url: location.href, title: document.title };
+    changeDetail = { added: [], removed: [], changed: [] };
     return out;
   }
 
@@ -729,30 +1474,77 @@
     }
   }
 
-  function click(id) {
-    var el = byId(id);
-    if (!el) {
-      return {
-        ok: false,
-        error: "element " + id + " not found (page updated; call getState() for fresh ids)",
-      };
+  // Dispatch one mouse/pointer event at the element center. Many component
+  // libraries (and anti-bot checks) listen for the full sequence rather than
+  // just `click`, so click() fires the whole real-browser order: pointerdown →
+  // mousedown → focus → pointerup → mouseup → click.
+  function fireMouse(el, type, detail, buttons) {
+    var r = el.getBoundingClientRect();
+    var opts = {
+      bubbles: true,
+      cancelable: true,
+      // clientX/Y are frame-local; nested iframes get correct coords because
+      // the event is dispatched on the element inside its own document.
+      clientX: r.left + r.width / 2,
+      clientY: r.top + r.height / 2,
+      button: 0,
+      buttons: buttons,
+      detail: detail,
+      view: el.ownerDocument.defaultView,
+    };
+    if (type.indexOf("pointer") === 0) {
+      opts.pointerId = 1;
+      opts.isPrimary = true;
+      opts.pointerType = "mouse";
+      try { el.dispatchEvent(new PointerEvent(type, opts)); } catch (e) {}
+    } else {
+      try { el.dispatchEvent(new NAT.MouseEvent(type, opts)); } catch (e) {}
     }
+  }
+
+  // Core click on a resolved element (shared by click() and dismissOverlay()).
+  function clickEl(el, id) {
     // Instant scroll: a smooth scroll would keep shifting the page while the
     // click fires, leaving the target half-scrolled and coordinates stale.
     scrollIntoViewDeep(el);
     var check = checkInteractable(el, id);
     if (!check.ok) return check;
-    // Record the pre-click URL so the probe can detect navigation.
-    lastClickUrl = location.href;
-    el.click();
+    // Snapshot URL/DOM/native state so the probe can detect navigation,
+    // DOM changes and state toggles (see captureActionBaseline).
+    captureActionBaseline(el);
+    // Full event sequence (real browsers focus on mousedown). The final
+    // native el.click() keeps default actions (link navigation, form submit)
+    // which bare dispatchEvent does not trigger.
+    fireMouse(el, "pointerdown", 1, 1);
+    fireMouse(el, "mousedown", 1, 1);
+    if (el.focus && el.ownerDocument.activeElement !== el) {
+      try { el.focus({ preventScroll: true }); } catch (e) {}
+    }
+    fireMouse(el, "pointerup", 1, 0);
+    fireMouse(el, "mouseup", 1, 0);
+    try { el.click(); } catch (e) {
+      fireMouse(el, "click", 1, 0);
+    }
     return { ok: true };
   }
 
+  function click(id) {
+    var el = byId(id);
+    if (!el) return notFound(id);
+    return clickEl(el, id);
+  }
+
   // Effect probe: the engine calls this ~300ms after a successful click to
-  // report what observably changed (navigation, element removed, focus moved)
-  // so the model can tell the click actually took effect instead of blindly
-  // re-clicking. Kept synchronous on purpose — eval_with_callback doesn't await
-  // promises, so the probe is a separate eval the engine schedules.
+  // report what observably changed so the model can tell the click actually
+  // took effect instead of blindly re-clicking. Kept synchronous on purpose —
+  // eval_with_callback doesn't await promises, so the probe is a separate eval
+  // the engine schedules.
+  //
+  // Note: `focused` is reported but is NOT an effect signal (see the
+  // lastActionUrl/captureActionBaseline comment) — the synthetic click focuses
+  // the target itself. Effects are urlChanged / targetGone / domChanged /
+  // stateChanged, which the engine's escalation uses to decide on a REAL
+  // OS-level click retry.
   function clickProbe(id) {
     var el = idMap.get(String(id));
     // Focus lives in the element's own frame document (activeElement is
@@ -760,9 +1552,25 @@
     var active = el
       ? el.ownerDocument.activeElement
       : document.activeElement;
+    var changed = false;
+    if (el) {
+      var curExpanded =
+        el.hasAttribute && el.hasAttribute("aria-expanded")
+          ? el.getAttribute("aria-expanded")
+          : null;
+      changed =
+        (lastActionState.checked !== undefined && el.checked !== lastActionState.checked) ||
+        (lastActionState.selectedIndex !== undefined &&
+          el.selectedIndex !== lastActionState.selectedIndex) ||
+        (lastActionState.value !== undefined && el.value !== lastActionState.value) ||
+        (lastActionState.open !== undefined && el.open !== lastActionState.open) ||
+        (lastActionState.expanded !== null && curExpanded !== lastActionState.expanded);
+    }
     return {
-      urlChanged: location.href !== lastClickUrl,
+      urlChanged: location.href !== lastActionUrl,
       targetGone: !el || !el.isConnected,
+      domChanged: domVersion !== lastActionDom,
+      stateChanged: changed,
       focused:
         !!el &&
         !!active &&
@@ -770,61 +1578,198 @@
     };
   }
 
+  // Generic effect probe for non-click actions: the engine calls this ~300ms
+  // after fill/select/scroll/hover/… and merges the result into the action's
+  // tool result, so the model sees whether the action observably took effect
+  // (and, for fill, whether a framework rolled the value back).
+  function actionProbe(kind, id, value) {
+    var el = id != null && id !== "" ? idMap.get(String(id)) : null;
+    var active = el
+      ? el.ownerDocument.activeElement
+      : document.activeElement;
+    var out = {
+      urlChanged: location.href !== lastActionUrl,
+      targetGone: id != null && id !== "" && (!el || !el.isConnected),
+      focused:
+        id != null && id !== "" &&
+        !!el && !!active && (active === el || el.contains(active)),
+    };
+    if (kind === "fill" && el && el.value !== undefined) {
+      var v = el.value || "";
+      if (v.length > 60) v = v.slice(0, 57) + "...";
+      out.valueNow = v;
+      out.valueMatched = el.value === value;
+    }
+    if (kind === "select" && el && el.tagName === "SELECT") {
+      out.selectedIndex = el.selectedIndex;
+    }
+    if (kind === "scroll") {
+      out.scrollY = (document.scrollingElement || document.documentElement).scrollTop;
+    }
+    return out;
+  }
+
+  // Element center in TOP-document VIEWPORT coordinates (frame boxes stacked,
+  // NO scroll offsets — viewportRectOf math) for the engine's real-input
+  // fallback when a synthetic click has no observable effect. The engine
+  // converts with viewport_to_screen (no top-scroll subtraction); using page
+  // coordinates here would double-count the top scroll, and the OLD pageRectOf
+  // version added each inner frame's own scroll too, shifting real clicks by
+  // that amount for targets inside scrolled same-origin iframes.
+  function elementCenter(id) {
+    var el = byId(id);
+    if (!el) return { ok: false };
+    var vr = viewportRectOf(el);
+    return {
+      ok: true,
+      x: Math.round(vr.left + vr.width / 2),
+      y: Math.round(vr.top + vr.height / 2),
+    };
+  }
+
   function fill(id, value) {
     var el = byId(id);
-    if (!el) {
-      return {
-        ok: false,
-        error: "element " + id + " not found (page updated; call getState() for fresh ids)",
-      };
-    }
+    if (!el) return notFound(id);
     if (el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true") {
       return { ok: false, error: "element " + id + " is disabled" };
     }
     if (el.readOnly) {
       return { ok: false, error: "element " + id + " is read-only" };
     }
+    lastActionUrl = location.href;
     el.focus();
     // contenteditable regions hold text in textContent, not .value.
     if (el.isContentEditable) {
       el.textContent = value;
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-      return { ok: true };
+      el.dispatchEvent(new NAT.Event("input", { bubbles: true }));
+      el.dispatchEvent(new NAT.Event("change", { bubbles: true }));
+      return { ok: true, valueNow: short(el.textContent) };
     }
     var tag = el.tagName.toLowerCase();
     if (tag === "input" || tag === "textarea" || tag === "select") {
-      // Use the NATIVE prototype setter so React controlled inputs treat this
-      // as a real user change — a direct `el.value = ...` is rolled back by
-      // React's value tracker on the next render.
-      var proto =
-        tag === "input" ? window.HTMLInputElement.prototype :
-        tag === "textarea" ? window.HTMLTextAreaElement.prototype :
-        window.HTMLSelectElement.prototype;
-      var desc = proto && Object.getOwnPropertyDescriptor(proto, "value");
+      // Use the NATIVE prototype setter (snapshotted at injection — a
+      // redefined prototype setter would run page code) so React controlled
+      // inputs treat this as a real user change — a direct `el.value = ...`
+      // is rolled back by React's value tracker on the next render.
+      var desc = VALUE_DESCS[tag] || null;
       if (desc && desc.set) {
         desc.set.call(el, value);
       } else {
         el.value = value;
       }
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.dispatchEvent(new Event("change", { bubbles: true }));
-      return { ok: true };
+      el.dispatchEvent(new NAT.Event("input", { bubbles: true }));
+      el.dispatchEvent(new NAT.Event("change", { bubbles: true }));
+      // Immediate read-back: the engine merges it into the tool result; the
+      // 300ms actionProbe re-checks for framework rollbacks.
+      return { ok: true, valueNow: short(el.value), valueMatched: el.value === value };
     }
     return { ok: false, error: "element " + id + " is not a text input" };
   }
 
+  // Per-character typing: fires keydown/keypress/input/keyup per char and
+  // inserts via the native value setter (React-safe, same trick as fill).
+  // Handles search suggestions, autocompletes, masked/validated inputs and
+  // editors that rebuild state on each keystroke — cases where a single bulk
+  // `fill` produces no effect. Returns ok plus the final value read-back.
+  function typeText(id, value) {
+    var el = byId(id);
+    if (!el) return notFound(id);
+    if (el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true") {
+      return { ok: false, error: "element " + id + " is disabled" };
+    }
+    if (el.readOnly) {
+      return { ok: false, error: "element " + id + " is read-only" };
+    }
+    if (!el.isContentEditable) {
+      var tag = el.tagName.toLowerCase();
+      if (tag !== "input" && tag !== "textarea") {
+        return { ok: false, error: "element " + id + " is not a text input" };
+      }
+    }
+    lastActionUrl = location.href;
+    el.focus();
+    var text = String(value == null ? "" : value);
+    // Native value setter snapshotted at injection (see VALUE_DESCS).
+    var desc = el.isContentEditable
+      ? null
+      : VALUE_DESCS[el.tagName.toLowerCase()] || null;
+
+    function key(type, ch) {
+      // keyCode/key mapping is approximate; sites listening for specific
+      // keys per char are rare, the important part is the event ORDER.
+      try {
+        el.dispatchEvent(new NAT.KeyboardEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          key: ch,
+          keyCode: ch ? ch.charCodeAt(0) : 0,
+          which: ch ? ch.charCodeAt(0) : 0,
+          view: el.ownerDocument.defaultView,
+        }));
+      } catch (e) {}
+    }
+    function insertChar(ch) {
+      if (el.isContentEditable) {
+        var n = document.createTextNode(ch);
+        var sel = el.ownerDocument.getSelection();
+        if (sel && sel.rangeCount && el.contains(sel.anchorNode)) {
+          var range = sel.getRangeAt(0);
+          range.deleteContents();
+          range.insertNode(n);
+          range.setStartAfter(n);
+          range.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        } else {
+          el.appendChild(n);
+        }
+      } else {
+        var s = el.value;
+        var pos = el.selectionStart != null ? el.selectionStart : s.length;
+        var end = el.selectionEnd != null ? el.selectionEnd : s.length;
+        var next = s.slice(0, pos) + ch + s.slice(end);
+        if (desc && desc.set) desc.set.call(el, next);
+        else el.value = next;
+        var np = pos + ch.length;
+        try { el.setSelectionRange(np, np); } catch (e) {}
+      }
+    }
+
+    for (var i = 0; i < text.length; i++) {
+      var ch = text[i];
+      key("keydown", ch);
+      key("keypress", ch);
+      insertChar(ch);
+      el.dispatchEvent(new NAT.Event("input", { bubbles: true }));
+      key("keyup", ch);
+    }
+    el.dispatchEvent(new NAT.Event("change", { bubbles: true }));
+    var now = el.isContentEditable ? el.textContent : el.value;
+    return { ok: true, valueNow: short(now), valueMatched: now === text };
+  }
+
+  function short(s) {
+    var v = s == null ? "" : String(s);
+    if (v.length > 60) v = v.slice(0, 57) + "...";
+    return v;
+  }
+
   function scroll(direction) {
+    lastActionUrl = location.href;
     var amt = window.innerHeight * 0.8;
     if (direction === "up") window.scrollBy(0, -amt);
     else window.scrollBy(0, amt);
-    return { ok: true };
+    return {
+      ok: true,
+      scrollY: (document.scrollingElement || document.documentElement).scrollTop,
+    };
   }
 
   // Scroll an inner scroll container (modal, chat pane, overflow:auto box).
   function scrollElement(id, dy, dx) {
     var el = byId(id);
-    if (!el) return { ok: false, error: "element " + id + " not found" };
+    if (!el) return notFound(id);
+    lastActionUrl = location.href;
     el.scrollBy({ top: dy || 0, left: dx || 0, behavior: "auto" });
     return { ok: true, top: el.scrollTop, left: el.scrollLeft };
   }
@@ -955,30 +1900,51 @@
     opts = opts || {};
     var sel = opts.selector || opts.container;
     var fields = opts.fields || {};
-    var containers = sel ? Array.from(document.querySelectorAll(sel)) : [];
-    var rows = containers.map(function (c) {
-      var row = {};
-      for (var key in fields) {
-        if (Object.prototype.hasOwnProperty.call(fields, key)) {
-          row[key] = readField(c, fields[key] || {});
+    var containers;
+    try {
+      containers = sel ? Array.from(document.querySelectorAll(sel)) : [];
+    } catch (e) {
+      // An invalid selector used to throw out of the whole eval; the engine
+      // then surfaced a bare `null` with no explanation.
+      return { error: "invalid selector: " + sel, count: 0, rows: [], url: location.href };
+    }
+    var rows;
+    try {
+      rows = containers.map(function (c) {
+        var row = {};
+        for (var key in fields) {
+          if (Object.prototype.hasOwnProperty.call(fields, key)) {
+            row[key] = readField(c, fields[key] || {});
+          }
         }
-      }
-      return row;
-    });
+        return row;
+      });
+    } catch (e) {
+      return { error: "invalid field selector: " + (e && e.message), count: 0, rows: [], url: location.href };
+    }
     return { count: rows.length, rows: rows, url: location.href };
   }
 
   // Extract a single record (one container) by selector + fields.
   function extractStructured(opts) {
     opts = opts || {};
-    var root = opts.selector ? document.querySelector(opts.selector) : document.body;
+    var root;
+    try {
+      root = opts.selector ? document.querySelector(opts.selector) : document.body;
+    } catch (e) {
+      return { error: "invalid selector: " + opts.selector, found: false, row: {}, url: location.href };
+    }
     if (!root) return { found: false, row: {}, url: location.href };
     var fields = opts.fields || {};
     var row = {};
-    for (var key in fields) {
-      if (Object.prototype.hasOwnProperty.call(fields, key)) {
-        row[key] = readField(root, fields[key] || {});
+    try {
+      for (var key in fields) {
+        if (Object.prototype.hasOwnProperty.call(fields, key)) {
+          row[key] = readField(root, fields[key] || {});
+        }
       }
+    } catch (e) {
+      return { error: "invalid field selector: " + (e && e.message), found: false, row: {}, url: location.href };
     }
     return { found: true, row: row, url: location.href };
   }
@@ -987,7 +1953,12 @@
   // repeating the last header value into merged cells.
   function extractTable(opts) {
     opts = opts || {};
-    var table = document.querySelector(opts.selector || "table");
+    var table;
+    try {
+      table = document.querySelector(opts.selector || "table");
+    } catch (e) {
+      return { error: "invalid selector: " + opts.selector, found: false, headers: [], rows: [], url: location.href };
+    }
     if (!table) return { found: false, headers: [], rows: [], url: location.href };
     var headers = [];
     var thead = table.querySelector("thead");
@@ -1014,7 +1985,12 @@
   // Extract all links on the page (optionally scoped by selector).
   function extractLinks(opts) {
     opts = opts || {};
-    var scope = opts.selector ? document.querySelector(opts.selector) : document;
+    var scope;
+    try {
+      scope = opts.selector ? document.querySelector(opts.selector) : document;
+    } catch (e) {
+      return { error: "invalid selector: " + opts.selector, count: 0, links: [], url: location.href };
+    }
     var root = scope || document;
     var anchors = Array.from(root.querySelectorAll("a[href]"));
     var links = anchors.map(function (a) {
@@ -1070,12 +2046,13 @@
     });
   }
 
-  // Wait for the document to reach a given readyState (default "complete").
+  // Wait for the document to reach readyState "complete" (the documented
+  // semantics). Resolving on "interactive" made wait_for_load report success
+  // while resources were still streaming and JS was still mutating the page.
   function waitForLoad(timeout) {
     timeout = timeout || 15000;
     return new Promise(function (resolve) {
-      var state = document.readyState;
-      if (state === "complete" || state === "interactive") {
+      if (document.readyState === "complete") {
         // Small settle delay for late JS rendering.
         setTimeout(function () { resolve({ ready: true }); }, 300);
         return;
@@ -1105,12 +2082,57 @@
     });
   }
 
+  // Wait until the page's visible body text contains `text` (case-insensitive,
+  // 200ms polling). Catches outcomes that only show up as text — an error
+  // message, a success toast, an updated price — which wait_for_selector's DOM
+  // states cannot express.
+  function waitForText(text, timeout) {
+    timeout = timeout || 10000;
+    var needle = String(text || "").toLowerCase();
+    var start = Date.now();
+    return new Promise(function (resolve) {
+      (function poll() {
+        var bodyText = (document.body && document.body.innerText ? document.body.innerText : "");
+        if (!needle || bodyText.toLowerCase().indexOf(needle) !== -1) {
+          resolve({ found: true, text: short(bodyText) });
+        } else if (Date.now() - start > timeout) {
+          resolve({ found: false, text: short(bodyText) });
+        } else {
+          setTimeout(poll, 200);
+        }
+      })();
+    });
+  }
+
+  // Wait until network activity settles: no requests in flight AND no
+  // completion within the last `quietMs` (default 800ms). Polls the
+  // automation-capture counters (pendingRequests/lastNetworkTime, set by the
+  // fetch/XHR/resource wrappers below) — outside automation mode nothing is
+  // tracked, so the page reports idle immediately.
+  function waitForNetworkIdle(timeout, quietMs) {
+    timeout = timeout || 15000;
+    quietMs = quietMs || 800;
+    var start = Date.now();
+    return new Promise(function (resolve) {
+      (function poll() {
+        var sinceLast = Date.now() - lastNetworkTime;
+        if (pendingRequests === 0 && sinceLast >= quietMs) {
+          resolve({ idle: true, pending: 0, sinceLast: sinceLast });
+        } else if (Date.now() - start > timeout) {
+          resolve({ idle: false, pending: pendingRequests, sinceLast: sinceLast });
+        } else {
+          setTimeout(poll, 200);
+        }
+      })();
+    });
+  }
+
   // --- extra interactions ----------------------------------------------------
 
   // Read attributes of an indexed element.
   function getAttrs(id, attrs) {
     var el = byId(id);
-    if (!el) return { ok: false, error: "element " + id + " not found" };
+    if (!el) return notFound(id);
     var out = {};
     (attrs || []).forEach(function (a) { out[a] = el.getAttribute(a); });
     return { ok: true, attrs: out };
@@ -1120,10 +2142,11 @@
   // text (labels often differ from values, e.g. "United States" vs "us").
   function selectOption(id, value, label) {
     var el = byId(id);
-    if (!el) return { ok: false, error: "element " + id + " not found" };
+    if (!el) return notFound(id);
     if (el.tagName.toLowerCase() !== "select") {
       return { ok: false, error: "element " + id + " is not a <select>" };
     }
+    lastActionUrl = location.href;
     var opts = el.options;
     var target = null;
     if (value) {
@@ -1145,8 +2168,13 @@
       };
     }
     el.value = target.value;
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-    return { ok: true, selected: target.value, text: target.text.trim().slice(0, 80) };
+    el.dispatchEvent(new NAT.Event("change", { bubbles: true }));
+    return {
+      ok: true,
+      selected: target.value,
+      text: target.text.trim().slice(0, 80),
+      selectedIndex: el.selectedIndex,
+    };
   }
 
   var KEYCODES = {
@@ -1161,11 +2189,14 @@
   // combos ("ctrl+enter", "alt+shift+1"). Populates the legacy keyCode/which
   // fields for sites that still branch on them.
   function pressKey(key) {
+    // Split on '+' ONLY: '-' is part of key names like "ctrl+-" (zoom out),
+    // which the old /\+|-/ split turned into ["ctrl"] and rejected.
     var parts = String(key || "")
-      .split(/\+|-/)
+      .split("+")
       .map(function (s) { return s.trim().toLowerCase(); })
       .filter(Boolean);
     if (!parts.length) return { ok: false, error: "empty key" };
+    lastActionUrl = location.href;
     var ctrl = false, shift = false, alt = false, meta = false, main = null;
     for (var i = 0; i < parts.length; i++) {
       var p = parts[i];
@@ -1178,7 +2209,10 @@
     }
     if (!main) return { ok: false, error: "missing key (only modifiers given)" };
     var keyCode = KEYCODES[main];
-    if (!keyCode && main.length === 1) keyCode = main.toUpperCase().charCodeAt(0);
+    if (!keyCode && main.length === 1) {
+      if (main === "-" || main === "_") keyCode = 189; // VK_OEM_MINUS
+      else keyCode = main.toUpperCase().charCodeAt(0);
+    }
     var opts = {
       bubbles: true,
       cancelable: true,
@@ -1191,7 +2225,7 @@
     };
     var el = document.activeElement || document.body;
     ["keydown", "keypress", "keyup"].forEach(function (type) {
-      var ev = new KeyboardEvent(type, opts);
+      var ev = new NAT.KeyboardEvent(type, opts);
       // keyCode/which aren't in the KeyboardEventInit dict — attach explicitly.
       try {
         Object.defineProperty(ev, "keyCode", { value: keyCode });
@@ -1204,10 +2238,22 @@
 
   // Hover an indexed element (for menus that reveal on hover). Pointer events
   // first (modern handlers), then mouse events (legacy ones). CSS :hover
-  // itself needs a REAL pointer — use 仿人 (human) mode for that.
+  // itself needs a REAL pointer — the engine escalates to an OS-level mouse
+  // move via hoverProbe when the synthetic hover had no effect.
+  var hoverBaseline = null; // {count, expanded, url} captured at hover time
+
   function hover(id) {
     var el = byId(id);
-    if (!el) return { ok: false, error: "element " + id + " not found" };
+    if (!el) return notFound(id);
+    lastActionUrl = location.href;
+    // Baseline for the effect probe: indexed-element count + the target's
+    // aria-expanded. A hover that opens a menu adds actionable elements or
+    // flips aria-expanded — the engine polls hoverProbe() for exactly that.
+    hoverBaseline = {
+      count: idMap.size,
+      expanded: el.getAttribute("aria-expanded"),
+      url: location.href,
+    };
     var r = el.getBoundingClientRect();
     var cx = r.left + r.width / 2;
     var cy = r.top + r.height / 2;
@@ -1215,10 +2261,25 @@
     try { el.dispatchEvent(new PointerEvent("pointerover", common)); } catch (e) {}
     try { el.dispatchEvent(new PointerEvent("pointerenter", common)); } catch (e) {}
     try { el.dispatchEvent(new PointerEvent("pointermove", common)); } catch (e) {}
-    el.dispatchEvent(new MouseEvent("mouseover", common));
-    el.dispatchEvent(new MouseEvent("mouseenter", common));
-    el.dispatchEvent(new MouseEvent("mousemove", common));
+    el.dispatchEvent(new NAT.MouseEvent("mouseover", common));
+    el.dispatchEvent(new NAT.MouseEvent("mouseenter", common));
+    el.dispatchEvent(new NAT.MouseEvent("mousemove", common));
     return { ok: true };
+  }
+
+  // Effect probe for hover: menu revealed (new actionable elements indexed),
+  // aria-expanded flipped, or navigation. Called by the engine ~300ms after
+  // hover(). `reindex` triggers a fresh index() so lazy menu items get ids.
+  function hoverProbe(id, reindex) {
+    if (reindex) index();
+    var el = idMap.get(String(id));
+    var b = hoverBaseline || {};
+    var expanded = el ? el.getAttribute("aria-expanded") : undefined;
+    return {
+      revealed: idMap.size > (b.count || 0),
+      expandedChanged: expanded !== undefined && expanded !== b.expanded,
+      urlChanged: location.href !== (b.url || ""),
+    };
   }
 
   // Upload a file into an <input type=file>. The bytes arrive as base64 (read
@@ -1226,7 +2287,8 @@
   // selection via DataTransfer + change event.
   function uploadFile(id, name, base64, mime) {
     var el = byId(id);
-    if (!el) return { ok: false, error: "element " + id + " not found" };
+    if (!el) return notFound(id);
+    lastActionUrl = location.href;
     if (el.tagName.toLowerCase() !== "input" || el.type !== "file") {
       return { ok: false, error: "element " + id + " is not a file input" };
     }
@@ -1242,8 +2304,8 @@
     var dt = new DataTransfer();
     dt.items.add(file);
     el.files = dt.files;
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
+    el.dispatchEvent(new NAT.Event("input", { bubbles: true }));
+    el.dispatchEvent(new NAT.Event("change", { bubbles: true }));
     return { ok: true, name: file.name, size: file.size };
   }
 
@@ -1252,8 +2314,9 @@
   function drag(fromId, toId) {
     var from = byId(fromId);
     var to = byId(toId);
-    if (!from) return { ok: false, error: "source element " + fromId + " not found" };
-    if (!to) return { ok: false, error: "target element " + toId + " not found" };
+    if (!from) return notFound(fromId);
+    if (!to) return notFound(toId);
+    lastActionUrl = location.href;
     var r1 = from.getBoundingClientRect();
     var r2 = to.getBoundingClientRect();
     var x1 = r1.left + r1.width / 2;
@@ -1287,16 +2350,16 @@
         };
       };
       from.dispatchEvent(new PointerEvent("pointerdown", pOpts(x1, y1)));
-      from.dispatchEvent(new MouseEvent("mousedown", pOpts(x1, y1)));
+      from.dispatchEvent(new NAT.MouseEvent("mousedown", pOpts(x1, y1)));
       for (var i = 1; i <= 5; i++) {
         var x = x1 + ((x2 - x1) * i) / 5;
         var y = y1 + ((y2 - y1) * i) / 5;
         var over = document.elementFromPoint(x, y) || to;
         over.dispatchEvent(new PointerEvent("pointermove", pOpts(x, y)));
-        document.dispatchEvent(new MouseEvent("mousemove", pOpts(x, y)));
+        document.dispatchEvent(new NAT.MouseEvent("mousemove", pOpts(x, y)));
       }
       to.dispatchEvent(new PointerEvent("pointerup", pOpts(x2, y2)));
-      to.dispatchEvent(new MouseEvent("mouseup", pOpts(x2, y2)));
+      to.dispatchEvent(new NAT.MouseEvent("mouseup", pOpts(x2, y2)));
     } catch (e) { /* best-effort */ }
     return { ok: true };
   }
@@ -1445,6 +2508,14 @@
   var consoleErrorHandler = null;
   var consoleRejectionHandler = null;
   var networkInstalled = false;
+  // In-flight request count + timestamp of the last completion. waitForNetworkIdle
+  // polls these to decide when the page's network activity has settled.
+  var pendingRequests = 0;
+  var lastNetworkTime = 0;
+  // Request id counter (v9): every buffered request gets a stable "n<number>"
+  // id so get_request_detail(rid) can return the full record incl. bodies.
+  var netCounter = 0;
+  var BODY_CAP = 32768;
   var fetchOrig = null;
   var xhrOpenOrig = null;
   var xhrSendOrig = null;
@@ -1452,12 +2523,93 @@
   var dialogsInstalled = false;
   var dialogOrig = null;
 
+  // Body capture helpers (v9): request bodies (strings / urlencoded / FormData
+  // keys) and response bodies (text-ish content types only) are recorded so
+  // the agent can debug API-driven sites without DevTools.
+  function reqBodyOf(init, input) {
+    try {
+      var b = init && init.body;
+      if (!b) return "";
+      if (typeof b === "string") return b.slice(0, 8192);
+      if (b instanceof URLSearchParams) return b.toString().slice(0, 8192);
+      if (typeof FormData !== "undefined" && b instanceof FormData) {
+        var parts = [];
+        b.forEach(function (v, k) { parts.push(k + "=" + (typeof v === "string" ? v : "(file)")); });
+        return parts.join("&").slice(0, 8192);
+      }
+      return "(" + (b.constructor && b.constructor.name || "body") + ")";
+    } catch (e) {
+      return "";
+    }
+  }
+
+  function textContentType(ct) {
+    ct = (ct || "").toLowerCase();
+    return (
+      ct.indexOf("text/") !== -1 ||
+      ct.indexOf("json") !== -1 ||
+      ct.indexOf("xml") !== -1 ||
+      ct.indexOf("javascript") !== -1 ||
+      ct.indexOf("urlencoded") !== -1 ||
+      ct === ""
+    );
+  }
+
+  // Read at most `cap` characters of a cloned response, cancelling the reader
+  // once the cap is reached. `resp.clone().text()` downloaded the ENTIRE body
+  // first — a page fetching a huge file during automation peaked at the full
+  // response size in page memory just to keep 32k of it.
+  function readBodyCapped(resp, cap) {
+    return new Promise(function (resolve) {
+      var body = resp.body;
+      if (!body || typeof body.getReader !== "function" || typeof TextDecoder === "undefined") {
+        resp.text().then(function (t) {
+          resolve(t.length > cap ? t.slice(0, cap) + "…(truncated)" : t);
+        }).catch(function () { resolve(""); });
+        return;
+      }
+      var reader = body.getReader();
+      var decoder = new TextDecoder();
+      var out = "";
+      var capped = false;
+      function finish() {
+        try { out += decoder.decode(); } catch (e) {}
+        if (out.length > cap) { out = out.slice(0, cap); capped = true; }
+        resolve(capped ? out + "…(truncated)" : out);
+      }
+      (function pump() {
+        reader.read().then(function (r) {
+          if (r.done) { finish(); return; }
+          out += decoder.decode(r.value, { stream: true });
+          if (out.length > cap) {
+            capped = true;
+            try { reader.cancel(); } catch (e) {}
+            finish();
+            return;
+          }
+          pump();
+        }).catch(function () { finish(); });
+      })();
+    });
+  }
+
+  function captureRespBody(entry, resp) {
+    try {
+      var ct = resp.headers && resp.headers.get ? resp.headers.get("content-type") || "" : "";
+      if (!textContentType(ct)) return;
+      readBodyCapped(resp.clone(), BODY_CAP).then(function (t) {
+        entry.respBody = t;
+        entry.respType = ct.split(";")[0];
+      }).catch(function () {});
+    } catch (e) {}
+  }
+
   function fmtArg(a) {
     if (a === null) return "null";
     if (a === undefined) return "undefined";
     if (typeof a === "string") return a;
     if (a instanceof Error) return a.message || String(a);
-    try { return JSON.stringify(a); } catch (e) { return String(a); }
+    try { return NAT.stringify(a); } catch (e) { return String(a); }
   }
 
   function pushBuffer(buf, cap, entry) {
@@ -1524,17 +2676,35 @@
       var start = performance.now();
       var url = typeof input === "string" ? input : (input && input.url) || String(input);
       var method = ((init && init.method) || (input && input.method) || "GET").toUpperCase();
-      return fetchOrig.apply(this, arguments).then(
+      pendingRequests++;
+      var p;
+      try {
+        p = fetchOrig.apply(this, arguments);
+      } catch (e) {
+        pendingRequests--;
+        throw e;
+      }
+      return p.then(
         function (resp) {
-          pushBuffer(networkBuffer, NET_CAP, {
+          pendingRequests = Math.max(0, pendingRequests - 1);
+          lastNetworkTime = Date.now();
+          var entry = {
+            rid: "n" + (++netCounter),
             type: "fetch", method: method, url: url,
             status: resp.status, ok: resp.ok,
             duration: Math.round(performance.now() - start), time: Date.now(),
-          });
+          };
+          var rb = reqBodyOf(init, input);
+          if (rb) entry.reqBody = rb;
+          captureRespBody(entry, resp);
+          pushBuffer(networkBuffer, NET_CAP, entry);
           return resp;
         },
         function (err) {
+          pendingRequests = Math.max(0, pendingRequests - 1);
+          lastNetworkTime = Date.now();
           pushBuffer(networkBuffer, NET_CAP, {
+            rid: "n" + (++netCounter),
             type: "fetch", method: method, url: url,
             status: 0, ok: false, failed: true,
             error: String((err && err.message) || err),
@@ -1548,22 +2718,53 @@
     xhrOpenOrig = XMLHttpRequest.prototype.open;
     xhrSendOrig = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.open = function (method, url) {
-      this._xbr = { method: String(method || "GET").toUpperCase(), url: String(url), start: performance.now() };
+      this._xbr = { method: String(method || "GET").toUpperCase(), url: String(url), start: performance.now(), body: "" };
       return xhrOpenOrig.apply(this, arguments);
     };
-    XMLHttpRequest.prototype.send = function () {
+    XMLHttpRequest.prototype.send = function (body) {
       var self = this;
-      this.addEventListener("loadend", function () {
+      if (self._xbr && body != null) {
+        var rb = typeof body === "string" ? body : String(body);
+        self._xbr.body = rb.slice(0, 8192);
+      }
+      pendingRequests++;
+      // The listener removes ITSELF after firing: a page reusing one XHR for
+      // many requests used to accumulate one listener per send — N sends
+      // pushed N entries per response and decremented pendingRequests N
+      // times (clamped at 0), so waitForNetworkIdle could report idle while
+      // requests were still in flight.
+      function onXbrLoadEnd() {
+        self.removeEventListener("loadend", onXbrLoadEnd);
+        pendingRequests = Math.max(0, pendingRequests - 1);
+        lastNetworkTime = Date.now();
         var m = self._xbr || {};
-        pushBuffer(networkBuffer, NET_CAP, {
+        var entry = {
+          rid: "n" + (++netCounter),
           type: "xhr", method: m.method || "GET", url: m.url || "",
           status: self.status, ok: self.status >= 200 && self.status < 300,
           failed: self.status === 0,
           duration: Math.round(performance.now() - (m.start || performance.now())),
           time: Date.now(),
-        });
-      });
-      return xhrSendOrig.apply(this, arguments);
+        };
+        if (m.body) entry.reqBody = m.body;
+        try {
+          var ct = (self.getResponseHeader("content-type") || "").toLowerCase();
+          if (textContentType(ct) && self.responseType !== "blob" && self.responseText) {
+            var t = self.responseText;
+            entry.respBody = t.length > BODY_CAP ? t.slice(0, BODY_CAP) + "…(truncated)" : t;
+            entry.respType = ct.split(";")[0];
+          }
+        } catch (e) {}
+        pushBuffer(networkBuffer, NET_CAP, entry);
+      }
+      self.addEventListener("loadend", onXbrLoadEnd);
+      try {
+        return xhrSendOrig.apply(this, arguments);
+      } catch (e) {
+        pendingRequests--;
+        self.removeEventListener("loadend", onXbrLoadEnd);
+        throw e;
+      }
     };
     // Resource Timing covers everything else (img/css/script...). No HTTP
     // status for those — duration/size are the signal.
@@ -1580,6 +2781,9 @@
               duration: Math.round(e.duration), transferSize: e.transferSize || 0,
               time: Date.now(),
             });
+            // Resources complete here (fetch/xhr are covered by their
+            // wrappers) — refresh the idle clock so waitForNetworkIdle sees it.
+            lastNetworkTime = Date.now();
           }
         });
         perfObs.observe({ entryTypes: ["resource"] });
@@ -1690,6 +2894,19 @@
       out.unshift(n);
     }
     return { count: out.length, requests: out };
+  }
+
+  // Full record (incl. captured request/response bodies, when the content
+  // type was text-ish) for one buffered request id ("n17" from
+  // getNetworkRequests / get_state).
+  function getRequestDetail(rid) {
+    rid = String(rid || "");
+    for (var i = networkBuffer.length - 1; i >= 0; i--) {
+      if (networkBuffer[i].rid === rid) {
+        return { found: true, request: networkBuffer[i] };
+      }
+    }
+    return { found: false, error: "no request with id " + rid + " in the buffer" };
   }
 
   function getDialogs() {
@@ -1938,12 +3155,7 @@
   // this does not trigger default link navigation for <a> targets.
   function doubleClick(id) {
     var el = byId(id);
-    if (!el) {
-      return {
-        ok: false,
-        error: "element " + id + " not found (page updated; call getState() for fresh ids)",
-      };
-    }
+    if (!el) return notFound(id);
     scrollIntoViewDeep(el);
     var check = checkInteractable(el, id);
     if (!check.ok) return check;
@@ -1951,7 +3163,8 @@
     var cx = r.left + r.width / 2;
     var cy = r.top + r.height / 2;
     var doc = el.ownerDocument;
-    lastClickUrl = location.href;
+    // Snapshot URL/DOM/native state before the sequence (see clickProbe).
+    captureActionBaseline(el);
     function fire(type, detail, buttons) {
       var opts = {
         bubbles: true,
@@ -1969,7 +3182,7 @@
         opts.pointerType = "mouse";
         try { el.dispatchEvent(new PointerEvent(type, opts)); } catch (e) {}
       } else {
-        try { el.dispatchEvent(new MouseEvent(type, opts)); } catch (e) {}
+        try { el.dispatchEvent(new NAT.MouseEvent(type, opts)); } catch (e) {}
       }
     }
     fire("pointerdown", 1, 1); fire("mousedown", 1, 1);
@@ -1977,11 +3190,17 @@
     fire("pointerdown", 2, 1); fire("mousedown", 2, 1);
     fire("pointerup", 2, 0); fire("mouseup", 2, 0); fire("click", 2, 0);
     try {
-      el.dispatchEvent(new MouseEvent("dblclick", {
+      el.dispatchEvent(new NAT.MouseEvent("dblclick", {
         bubbles: true, cancelable: true, clientX: cx, clientY: cy,
         button: 0, detail: 2, view: doc.defaultView,
       }));
     } catch (e) {}
+    // Keep default behaviors (link navigation, folder open) that bare
+    // dispatchEvent can't trigger — two real .click()s like the browser does
+    // for a genuine double click. The engine escalates to OS-level input via
+    // its effect probe when even this has no observable effect.
+    try { el.click(); } catch (e) {}
+    try { el.click(); } catch (e) {}
     return { ok: true };
   }
 
@@ -1989,7 +3208,8 @@
   // for typing) without clicking it.
   function focusElement(id) {
     var el = byId(id);
-    if (!el) return { ok: false, error: "element " + id + " not found" };
+    if (!el) return notFound(id);
+    lastActionUrl = location.href;
     scrollIntoViewDeep(el);
     if (el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true") {
       return { ok: false, error: "element " + id + " is disabled" };
@@ -2006,15 +3226,25 @@
 
   // --- install --------------------------------------------------------------
 
-  window.__xbr = {
+  var xbrBridge = {
     __installed: true,
-    version: 8,
+    version: 9,
     reportMeta: reportMeta,
     index: index,
     getState: getState,
+    locateElement: locateElement,
+    findElement: findElement,
+    dismissOverlay: dismissOverlay,
+    zoomRegion: zoomRegion,
+    detectObstacle: detectObstacle,
+    intentSearch: intentSearch,
     click: click,
     clickProbe: clickProbe,
+    actionProbe: actionProbe,
+    hoverProbe: hoverProbe,
+    elementCenter: elementCenter,
     fill: fill,
+    typeText: typeText,
     scroll: scroll,
     scrollElement: scrollElement,
     extract: extract,
@@ -2030,6 +3260,8 @@
     waitForSelector: waitForSelector,
     waitForLoad: waitForLoad,
     waitForUrl: waitForUrl,
+    waitForText: waitForText,
+    waitForNetworkIdle: waitForNetworkIdle,
     // extra interactions
     getAttrs: getAttrs,
     selectOption: selectOption,
@@ -2042,6 +3274,7 @@
     setAutomation: setAutomation,
     getConsoleMessages: getConsoleMessages,
     getNetworkRequests: getNetworkRequests,
+    getRequestDetail: getRequestDetail,
     getDialogs: getDialogs,
     setDialogResponse: setDialogResponse,
     // accessibility
@@ -2058,6 +3291,30 @@
     disableLinkage: disableLinkage,
   };
 
+  // The page runs in the SAME JS world as this injected bridge, so a page
+  // script could otherwise replace or patch window.__xbr wholesale: return
+  // fake page states, fake click success, fake targetInfo (bypassing the
+  // dangerous-click confirmation), or a fake elementCenter — which the
+  // engine converts into REAL OS click coordinates. Freeze the namespace and
+  // define the global as non-writable/non-configurable so every eval hits the
+  // engine's own implementation. (A page can still lie through DOM APIs, but
+  // it can no longer impersonate the bridge itself.)
+  try {
+    Object.freeze(xbrBridge);
+  } catch (e) {}
+  try {
+    Object.defineProperty(window, "__xbr", {
+      value: xbrBridge,
+      writable: false,
+      enumerable: false,
+      configurable: false,
+    });
+  } catch (e) {
+    // Engines that reject redefining window properties: keep the reference
+    // (best effort). The __installed guard still prevents double installs.
+    window.__xbr = xbrBridge;
+  }
+
   // Passive reporting hooks.
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", reportMeta, { once: true });
@@ -2065,6 +3322,21 @@
     reportMeta();
   }
   window.addEventListener("load", reportMeta, { once: true });
+  // SPA route changes never fire load, and hash/fragment navigation is
+  // invisible to NavigationStarting as well — report (throttled) so the
+  // address bar and history follow single-page apps. Rust validates the
+  // reported URL against the tab's trusted origin, so same-origin pushState
+  // passes while spoofed cross-origin reports are dropped.
+  var pendingMetaReport = null;
+  function scheduleMetaReport() {
+    if (pendingMetaReport) return;
+    pendingMetaReport = setTimeout(function () {
+      pendingMetaReport = null;
+      reportMeta();
+    }, 300);
+  }
+  window.addEventListener("popstate", scheduleMetaReport);
+  window.addEventListener("hashchange", scheduleMetaReport);
   var lastTitle = document.title;
   setInterval(function () {
     if (document.title !== lastTitle) {

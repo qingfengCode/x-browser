@@ -5,6 +5,7 @@
 // the `script_action` backend command — the same logic the MCP server uses.
 
 import { computed, nextTick, onMounted, ref } from "vue";
+import { errorMessage } from "../../lib/errors";
 import * as api from "../../lib/tauri";
 import type { WorkspaceEntry } from "../../lib/tauri";
 
@@ -32,7 +33,9 @@ const script = ref("");
 const saved = ref(false);
 const showNewFile = ref(false);
 const newFileName = ref("");
-const confirmDelete = ref(false);
+const confirmDelete = ref<string | null>(null); // file path the 🗑 confirmation is armed for
+// Guards loadFile against out-of-order workspaceRead replies (see loadFile).
+let loadSeq = 0;
 
 const output = ref<{ kind: "log" | "info" | "warn" | "error" | "done"; text: string }[]>([]);
 const running = ref(false);
@@ -82,7 +85,7 @@ async function refreshWorkspace() {
       script.value = DEMO_SCRIPT;
     }
   } catch (e) {
-    workspaceError.value = String(e);
+    workspaceError.value = errorMessage(e);
     files.value = [];
   }
 }
@@ -97,7 +100,7 @@ async function saveWorkspace() {
     script.value = "";
     await refreshWorkspace();
   } catch (e) {
-    workspaceError.value = String(e);
+    workspaceError.value = errorMessage(e);
   }
 }
 
@@ -110,11 +113,18 @@ function startEditWorkspace() {
 
 async function loadFile() {
   if (!currentFile.value) return;
+  // A fast A→B switch fires two reads; without this guard a slow reply for A
+  // could land after B's and make the editor show A's code while the dropdown
+  // says B — "save" would then write A's content into B.
+  const my = ++loadSeq;
   try {
-    script.value = await api.workspaceRead(currentFile.value);
+    const content = await api.workspaceRead(currentFile.value);
+    if (my !== loadSeq) return;
+    script.value = content;
     workspaceError.value = "";
   } catch (e) {
-    workspaceError.value = String(e);
+    if (my !== loadSeq) return;
+    workspaceError.value = errorMessage(e);
   }
 }
 
@@ -128,7 +138,7 @@ async function saveFile(flash = true) {
     }
     workspaceError.value = "";
   } catch (e) {
-    workspaceError.value = String(e);
+    workspaceError.value = errorMessage(e);
   }
 }
 
@@ -139,31 +149,50 @@ async function createFile() {
     workspaceError.value = "文件名需以 .js 结尾，如 task.js";
     return;
   }
-  await api.workspaceWrite(name, "// 新脚本\n");
-  showNewFile.value = false;
-  newFileName.value = "";
-  await refreshFilesAndSelect(name);
+  try {
+    await api.workspaceWrite(name, "// 新脚本\n");
+    showNewFile.value = false;
+    newFileName.value = "";
+    await refreshFilesAndSelect(name);
+  } catch (e) {
+    workspaceError.value = errorMessage(e);
+  }
 }
 
 async function deleteFile() {
   if (!currentFile.value) return;
-  if (!confirmDelete.value) {
-    confirmDelete.value = true;
-    setTimeout(() => (confirmDelete.value = false), 2500);
+  // The confirmation arms for a SPECIFIC file: a boolean used to carry the
+  // armed state across file switches, so arming 🗑 on file A and then
+  // clicking 🗑 on file B within the 2.5s window deleted B on the first
+  // click (no confirmation for what was actually deleted).
+  if (confirmDelete.value !== currentFile.value) {
+    const armed = currentFile.value;
+    confirmDelete.value = armed;
+    setTimeout(() => {
+      if (confirmDelete.value === armed) confirmDelete.value = null;
+    }, 2500);
     return;
   }
-  await api.workspaceDelete(currentFile.value);
-  confirmDelete.value = false;
-  currentFile.value = null;
-  script.value = "";
-  await refreshWorkspace();
+  try {
+    await api.workspaceDelete(currentFile.value);
+    confirmDelete.value = null;
+    currentFile.value = null;
+    script.value = "";
+    await refreshWorkspace();
+  } catch (e) {
+    workspaceError.value = errorMessage(e);
+  }
 }
 
 async function refreshFilesAndSelect(select: string | null) {
-  files.value = await api.workspaceList();
-  if (select) {
-    currentFile.value = select;
-    await loadFile();
+  try {
+    files.value = await api.workspaceList();
+    if (select) {
+      currentFile.value = select;
+      await loadFile();
+    }
+  } catch (e) {
+    workspaceError.value = errorMessage(e);
   }
 }
 
@@ -177,7 +206,7 @@ function buildXbr(): Record<string, unknown> {
     try {
       return await api.scriptAction(action, params);
     } catch (e) {
-      throw new Error(String(e));
+      throw new Error(errorMessage(e));
     }
   };
   return {
@@ -210,6 +239,12 @@ function buildXbr(): Record<string, unknown> {
     waitForSelector: (selector: string, opts?: { timeout?: number; state?: string }, tabId?: string) =>
       act("waitForSelector", { selector, ...opts, tabId }),
     waitForLoad: (timeout?: number, tabId?: string) => act("waitForLoad", { timeout, tabId }),
+    waitForText: (text: string, timeout?: number, tabId?: string) =>
+      act("waitForText", { text, timeout, tabId }),
+    waitForNetworkIdle: (opts?: { timeout?: number; quietMs?: number }, tabId?: string) =>
+      act("waitForNetworkIdle", { ...opts, tabId }),
+    locateElement: (query: string, opts?: { by?: "text" | "role" | "selector"; limit?: number }, tabId?: string) =>
+      act("locateElement", { query, ...opts, tabId }),
     // tabs
     listTabs: () => act("listTabs", {}),
     newTab: (url?: string) => act("newTab", { url }),
@@ -233,11 +268,14 @@ function buildXbr(): Record<string, unknown> {
 
 async function run() {
   if (!workspaceDir.value || running.value) return;
-  if (currentFile.value) await saveFile(false);
-  output.value = [];
+  // Set the running flag BEFORE the saveFile await: the save is a real
+  // backend round-trip, and a second "▶ 运行" click during it used to pass
+  // the still-false `running` guard and start a parallel run.
   running.value = true;
   abortFlag.value = false;
   try {
+    if (currentFile.value) await saveFile(false);
+    output.value = [];
     // `AsyncFunction` = the constructor of async functions (avoids CSP-irrelevant
     // direct eval); scripts get `xbr` + a sandbox console as parameters.
     type AsyncFunctionCtor = new (...args: string[]) => (...args: unknown[]) => Promise<unknown>;
@@ -256,7 +294,7 @@ async function run() {
     await fn(buildXbr(), sandboxConsole);
     pushOut("done", ["✓ 脚本执行完成"]);
   } catch (e) {
-    const msg = e instanceof Error ? e.message : String(e);
+    const msg = e instanceof Error ? e.message : errorMessage(e);
     pushOut("error", ["✗ " + msg]);
   } finally {
     running.value = false;
@@ -291,6 +329,9 @@ function loadSnapshot(snap: ScriptRunSnapshot) {
 
 defineExpose({
   loadSnapshot,
+  /** Stop a running script (used by the sidebar when the mode is switched
+   *  away mid-run). */
+  stop,
   /** Current editor content — used by the sidebar to summarize the session. */
   getCurrentCode: () => script.value,
 });
@@ -334,20 +375,46 @@ console.log("截图已保存到工作区 screenshot.txt");
 
 <template>
   <div class="script-panel">
-    <!-- Mode picker injected by the sidebar (lets the user switch modes). Held
-         in a row wrapper: this panel is a column flex layout, so the two
-         dropdowns must sit side by side on one compact line — directly as
-         children they each stretch to a full-width row. -->
-    <div class="picker-bar">
-      <slot name="picker" />
+    <template v-if="workspaceDir">
+      <!-- editor -->
+      <textarea
+        v-model="script"
+        class="editor"
+        spellcheck="false"
+        placeholder="// 编写脚本，xbr.* 控制浏览器，console.log 输出到下方面板"
+      ></textarea>
+
+      <!-- output -->
+      <div ref="outEl" class="output">
+        <div v-for="(l, i) in output" :key="i" class="out-line" :class="l.kind">{{ l.text }}</div>
+        <div v-if="!output.length" class="out-empty">运行脚本后在此显示输出…</div>
+      </div>
+    </template>
+
+    <div v-else class="ws-guide">
+      设置一个工作区目录后，可在此编写并运行脚本控制浏览器：<br />
+      导航、点击、填表、提取、截图、多标签页、委托 Agent 等。<br /><br />
+      在下方输入目录路径（需已存在）并点击「保存」。
     </div>
-    <!-- workspace row -->
+
+    <!-- All controls live at the bottom, stacked toward the composer:
+         workspace row → file row → picker/actions bar. -->
     <div class="ws-row">
-      <span class="ws-label">📁 工作区</span>
+      <span class="ws-label">
+        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">
+          <path d="M2.5 4.2a1 1 0 0 1 1-1h3l1.2 1.6h3.8a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1z" />
+        </svg>
+        工作区
+      </span>
       <template v-if="workspaceDir && !editingWorkspace">
         <span class="ws-path" :title="workspaceDir">{{ shortPath }}</span>
         <button class="mini" @click="startEditWorkspace" title="更改工作区">更改</button>
-        <button class="mini" @click="refreshWorkspace" title="刷新">⟳</button>
+        <button class="mini" @click="refreshWorkspace" title="刷新">
+          <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.62-3.9" />
+            <path d="M13.65 2.3v3.2h-3.2" />
+          </svg>
+        </button>
       </template>
       <template v-else>
         <input
@@ -362,57 +429,68 @@ console.log("截图已保存到工作区 screenshot.txt");
     </div>
     <p v-if="workspaceError" class="ws-error">{{ workspaceError }}</p>
 
-    <template v-if="workspaceDir">
-      <!-- file row -->
-      <div class="file-row">
-        <select v-model="currentFile" class="file-select" @change="loadFile">
-          <option value="" disabled>选择文件…</option>
-          <option v-for="f in files" :key="f.path" :value="f.path">
-            {{ f.isDir ? "📁 " : "📄 " }}{{ f.path }}{{ f.isDir ? "/" : "" }}
-          </option>
-        </select>
-        <input
-          v-if="showNewFile"
-          v-model="newFileName"
-          class="ws-input new-file"
-          placeholder="task.js"
-          @keydown.enter="createFile"
-        />
+    <div v-if="workspaceDir" class="file-row">
+      <select v-model="currentFile" class="file-select" @change="loadFile">
+        <option value="" disabled>选择文件…</option>
+        <option v-for="f in files" :key="f.path" :value="f.path">
+          {{ f.isDir ? "📁 " : "📄 " }}{{ f.path }}{{ f.isDir ? "/" : "" }}
+        </option>
+      </select>
+      <input
+        v-if="showNewFile"
+        v-model="newFileName"
+        class="ws-input new-file"
+        placeholder="task.js"
+        @keydown.enter="createFile"
+      />
         <button class="mini" :title="showNewFile ? '取消' : '新建脚本'" @click="showNewFile = !showNewFile">
-          {{ showNewFile ? "✕" : "＋" }}
+          <svg v-if="showNewFile" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+            <path d="M4 4l8 8M12 4l-8 8" />
+          </svg>
+          <svg v-else viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+            <path d="M8 3v10M3 8h10" />
+          </svg>
         </button>
         <button class="mini danger" :disabled="!currentFile" @click="deleteFile" title="删除文件">
-          {{ confirmDelete ? "确认？" : "🗑" }}
+          <span v-if="confirmDelete === currentFile">确认？</span>
+          <svg v-else viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 4.5h10M6.5 4.5V3.2c0-.4.3-.7.7-.7h1.6c.4 0 .7.3.7.7v1.3M5 4.5l.5 8c0 .55.45 1 1 1h3c.55 0 1-.45 1-1l.5-8" />
+          </svg>
         </button>
+    </div>
+
+    <!-- Bottom composer bar, mirroring the ask-mode input box: mode/model
+         picker (injected via slot) bottom-left, run/stop/save bottom-right.
+         Rendered unconditionally so the mode switcher is reachable even
+         without a workspace. Wraps to two lines on the default sidebar
+         width, one line when widened. -->
+    <div class="bottom-bar">
+      <div class="picker-bar">
+        <slot name="picker" />
       </div>
-
-      <!-- editor -->
-      <textarea
-        v-model="script"
-        class="editor"
-        spellcheck="false"
-        placeholder="// 编写脚本，xbr.* 控制浏览器，console.log 输出到下方面板"
-      ></textarea>
-
-      <!-- actions -->
       <div class="actions">
-        <button class="btn run" :disabled="running" @click="run">{{ running ? "运行中…" : "▶ 运行" }}</button>
-        <button class="btn stop" :disabled="!running" @click="stop">⏹ 停止</button>
-        <button class="btn" :disabled="!currentFile" @click="saveFile()">💾 保存</button>
+        <button class="btn run" :disabled="running || !workspaceDir" @click="run">
+          <svg viewBox="0 0 16 16" width="10" height="10" fill="currentColor">
+            <path d="M5 3.2v9.6L13 8z" />
+          </svg>
+          {{ running ? "运行中…" : "运行" }}
+        </button>
+        <button class="btn stop" :disabled="!running" @click="stop">
+          <svg viewBox="0 0 16 16" width="10" height="10" fill="currentColor">
+            <rect x="3.5" y="3.5" width="9" height="9" rx="1.5" />
+          </svg>
+          停止
+        </button>
+        <button class="btn" :disabled="!currentFile" @click="saveFile()">
+          <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">
+            <path d="M3.5 3.5h7l2 2v7h-9z" />
+            <path d="M5.5 3.5v2.6h5V3.5" />
+            <path d="M5.5 12.5V9h5v3.5" />
+          </svg>
+          保存
+        </button>
         <span v-if="saved" class="saved">已保存 ✓</span>
       </div>
-
-      <!-- output -->
-      <div ref="outEl" class="output">
-        <div v-for="(l, i) in output" :key="i" class="out-line" :class="l.kind">{{ l.text }}</div>
-        <div v-if="!output.length" class="out-empty">运行脚本后在此显示输出…</div>
-      </div>
-    </template>
-
-    <div v-else class="ws-guide">
-      设置一个工作区目录后，可在此编写并运行脚本控制浏览器：<br />
-      导航、点击、填表、提取、截图、多标签页、委托 Agent 等。<br /><br />
-      在上方输入目录路径（需已存在）并点击「保存」。
     </div>
   </div>
 </template>
@@ -427,11 +505,22 @@ console.log("截图已保存到工作区 screenshot.txt");
   gap: 6px;
   box-sizing: border-box;
 }
+/* Bottom composer bar: picker left, actions right. On the default sidebar
+   width the two groups don't fit one line — flex-wrap drops the actions to a
+   second right-aligned row; a widened sidebar gets the single-line form. */
+.bottom-bar {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+}
 /* Mode/model picker row (injected via the picker slot): one compact line so
    the model dropdown follows the mode dropdown instead of becoming a second
    full-width row. */
 .picker-bar {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -452,6 +541,9 @@ console.log("截图已保存到工作区 screenshot.txt");
   flex: 0 0 auto;
 }
 .ws-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   color: var(--text-dim);
   white-space: nowrap;
 }
@@ -480,16 +572,21 @@ console.log("截图已保存到工作区 screenshot.txt");
 .ws-error {
   margin: 0;
   font-size: 10.5px;
-  color: #e06c6c;
+  color: var(--danger);
   flex: 0 0 auto;
 }
 .ws-guide {
+  flex: 1 1 auto;
   font-size: 11.5px;
   line-height: 1.7;
   color: var(--text-dim);
   padding: 12px 4px;
 }
 .mini {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   background: var(--chrome-bg-2);
   border: 1px solid var(--border);
   color: var(--text-dim);
@@ -510,10 +607,10 @@ console.log("截图已保存到工作区 screenshot.txt");
   font-weight: 600;
 }
 .mini.danger {
-  color: #e06c6c;
+  color: var(--danger);
 }
 .mini.danger:hover {
-  border-color: #e06c6c;
+  border-color: var(--danger);
 }
 .file-row {
   display: flex;
@@ -558,8 +655,13 @@ console.log("截图已保存到工作区 screenshot.txt");
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
+  margin-left: auto;
 }
 .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
   background: var(--chrome-bg-2);
   border: 1px solid var(--border);
   color: var(--text);
@@ -578,8 +680,8 @@ console.log("截图已保存到工作区 screenshot.txt");
   font-weight: 600;
 }
 .btn.stop {
-  color: #e06c6c;
-  border-color: rgba(224, 108, 108, 0.4);
+  color: var(--danger);
+  border-color: rgba(229, 104, 111, 0.4);
 }
 .btn:disabled {
   opacity: 0.5;
@@ -587,7 +689,7 @@ console.log("截图已保存到工作区 screenshot.txt");
 }
 .saved {
   font-size: 10.5px;
-  color: #8bd88b;
+  color: var(--success);
 }
 .output {
   flex: 0 0 auto;
@@ -614,13 +716,13 @@ console.log("截图已保存到工作区 screenshot.txt");
   color: var(--text-dim);
 }
 .out-line.warn {
-  color: #d9a05b;
+  color: var(--warn);
 }
 .out-line.error {
-  color: #e06c6c;
+  color: var(--danger);
 }
 .out-line.done {
-  color: #8bd88b;
+  color: var(--success);
 }
 .out-empty {
   color: var(--text-faint);
