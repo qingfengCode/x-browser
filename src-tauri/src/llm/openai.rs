@@ -81,8 +81,12 @@ impl<'a> ReqBody<'a> {
             DEFAULT_MAX_TOKENS
         };
         // Thinking switch, sent in both vendor dialects (see field docs).
-        // `Auto` sends nothing so strict endpoints keep working.
+        // `Auto` sends nothing so strict endpoints keep working. Reasoning
+        // models NEVER get the fields: strict OpenAI endpoints reject unknown
+        // params, and the vendor switches are meaningless to them — an
+        // explicit On/Off setting used to 400 every request unrecoverably.
         let (thinking, enable_thinking) = match provider.thinking {
+            _ if is_openai_reasoning_model(&provider.model) => (None, None),
             ThinkingMode::Auto => (None, None),
             ThinkingMode::On => (
                 Some(ThinkingParam { kind: "enabled" }),

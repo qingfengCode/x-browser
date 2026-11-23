@@ -48,4 +48,37 @@ describe("useSkills", () => {
     const persisted = JSON.parse(localStorage.getItem("xbr-skills")!) as { name: string }[];
     expect(persisted.map((s) => s.name)).toEqual(["a"]);
   });
+
+  it("updateSkill edits fields in place and persists", () => {
+    const { skills, addSkill, updateSkill } = useSkills();
+    addSkill({ name: "旧名", description: "旧描述", content: "旧内容" }, "来源");
+    const id = skills.value[0].id;
+
+    updateSkill(id, { name: "新名", description: "新描述", content: "新内容" });
+    expect(skills.value[0]).toMatchObject({
+      name: "新名",
+      description: "新描述",
+      content: "新内容",
+    });
+    const persisted = JSON.parse(localStorage.getItem("xbr-skills")!) as {
+      name: string;
+      content: string;
+    }[];
+    expect(persisted[0]).toMatchObject({ name: "新名", content: "新内容" });
+
+    // Partial patch only touches the given fields.
+    updateSkill(id, { content: "仅改内容" });
+    expect(skills.value[0]).toMatchObject({ name: "新名", content: "仅改内容" });
+
+    // A blank name never blanks the skill out; unknown ids are ignored.
+    updateSkill(id, { name: "   " });
+    expect(skills.value[0].name).toBe("新名");
+    expect(() => updateSkill("skill-nope", { name: "x" })).not.toThrow();
+
+    // Caps match parseSkill's (name 40 / description 200 / content 8000).
+    updateSkill(id, { name: "长".repeat(60), description: "d".repeat(300), content: "c".repeat(9000) });
+    expect(skills.value[0].name.length).toBe(40);
+    expect(skills.value[0].description.length).toBe(200);
+    expect(skills.value[0].content.length).toBe(8000);
+  });
 });

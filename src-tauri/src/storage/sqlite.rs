@@ -88,7 +88,11 @@ pub(crate) fn create_schema(conn: &Connection) -> Result<(), String> {
             started_at  INTEGER NOT NULL,
             finished_at INTEGER NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS jobs_seq ON jobs(seq);",
+        CREATE INDEX IF NOT EXISTS jobs_seq ON jobs(seq);
+        CREATE TABLE IF NOT EXISTS meta (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );",
     )
     .map_err(|e| e.to_string())
 }
@@ -96,9 +100,16 @@ pub(crate) fn create_schema(conn: &Connection) -> Result<(), String> {
 // --- one-time import from the JSON store ------------------------------------
 
 /// Move pre-migration `history` / `jobs` keys from the JSON store into the
-/// database. Idempotent: absent keys are a no-op, and each collection's
-/// import lands in one SQLite transaction BEFORE its store key is deleted —
-/// a crash mid-migration simply retries on the next launch.
+/// database. One-shot per collection: the completion marker is written in the
+/// SAME transaction as the import, so a crash either replays the whole import
+/// (no marker) or skips it entirely (marker committed). The store key is only
+/// deleted AFTER that commit, and a crash in that last step can no longer
+/// duplicate anything — the old marker-less flow re-imported the whole list
+/// whenever the key delete didn't land, and history (no unique constraint)
+/// DOUBLED. A corrupt stored value is backed up to `<key>.corrupt` and
+/// imported as empty — the same degradation as every other collection (the
+/// old early-`?` left `init_conn` failing forever, breaking every
+/// history/jobs command until the file was hand-edited).
 fn migrate_from_store(app: &AppHandle, conn: &mut Connection) -> Result<(), String> {
     // Serialize with every other JSON-store read-modify-write: these
     // delete+save cycles used to bypass STORE_WRITE_LOCK, so a concurrent
@@ -108,25 +119,81 @@ fn migrate_from_store(app: &AppHandle, conn: &mut Connection) -> Result<(), Stri
         return Ok(());
     };
     if let Some(v) = store.get(super::history::KEY) {
-        let entries: Vec<HistoryEntry> = serde_json::from_value(v).map_err(|e| e.to_string())?;
-        {
-            let tx = conn.transaction().map_err(|e| e.to_string())?;
-            import_history(&tx, &entries)?;
-            tx.commit().map_err(|e| e.to_string())?;
+        if migration_done(conn, super::history::KEY)? {
+            // Marker committed but the key delete didn't land (crash between
+            // the two) — drop the leftover key instead of re-importing.
+            store.delete(super::history::KEY);
+            let _ = store.save();
+        } else {
+            let entries: Vec<HistoryEntry> = match serde_json::from_value(v.clone()) {
+                Ok(list) => list,
+                Err(e) => {
+                    super::backup_corrupt_value(
+                        &store,
+                        super::history::KEY,
+                        v,
+                        "history migration",
+                    );
+                    log::warn!("history migration: corrupt legacy data imported as empty: {e}");
+                    Vec::new()
+                }
+            };
+            {
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                import_history(&tx, &entries)?;
+                mark_migration(&tx, super::history::KEY)?;
+                tx.commit().map_err(|e| e.to_string())?;
+            }
+            store.delete(super::history::KEY);
+            let _ = store.save();
         }
-        store.delete(super::history::KEY);
-        let _ = store.save();
     }
     if let Some(v) = store.get(super::jobs::KEY) {
-        let jobs: Vec<Job> = serde_json::from_value(v).map_err(|e| e.to_string())?;
-        {
-            let tx = conn.transaction().map_err(|e| e.to_string())?;
-            import_jobs(&tx, &jobs)?;
-            tx.commit().map_err(|e| e.to_string())?;
+        if migration_done(conn, super::jobs::KEY)? {
+            store.delete(super::jobs::KEY);
+            let _ = store.save();
+        } else {
+            let jobs: Vec<Job> = match serde_json::from_value(v.clone()) {
+                Ok(list) => list,
+                Err(e) => {
+                    super::backup_corrupt_value(&store, super::jobs::KEY, v, "jobs migration");
+                    log::warn!("jobs migration: corrupt legacy data imported as empty: {e}");
+                    Vec::new()
+                }
+            };
+            {
+                let tx = conn.transaction().map_err(|e| e.to_string())?;
+                import_jobs(&tx, &jobs)?;
+                mark_migration(&tx, super::jobs::KEY)?;
+                tx.commit().map_err(|e| e.to_string())?;
+            }
+            store.delete(super::jobs::KEY);
+            let _ = store.save();
         }
-        store.delete(super::jobs::KEY);
-        let _ = store.save();
     }
+    Ok(())
+}
+
+/// Whether the one-time import of `key` already committed (marker row in the
+/// meta table, written inside the import's own transaction).
+fn migration_done(conn: &Connection, key: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM meta WHERE key = ?1)",
+        params![format!("imported_{key}")],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v != 0)
+    .map_err(|e| e.to_string())
+}
+
+/// Record the import-completion marker (must run inside the import's
+/// transaction so marker + data commit atomically).
+fn mark_migration(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<(), String> {
+    tx.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+        params![format!("imported_{key}"), "1"],
+    )
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 

@@ -79,7 +79,7 @@ function onClick(e: MouseEvent) {
 .md :deep(li) { margin: 1px 0; }
 .md :deep(li > p) { margin-bottom: 2px; }
 .md :deep(code) {
-  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   background: rgba(255, 255, 255, 0.09);
   padding: 1px 4px;

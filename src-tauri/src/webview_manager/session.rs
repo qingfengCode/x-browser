@@ -1,4 +1,4 @@
-//! Session state: cookies, devtools, zoom, viewport, pin, linkage.
+//! Session state: cookies, devtools, zoom, viewport, pin, linkage, UA mode.
 
 use super::*;
 
@@ -233,12 +233,117 @@ pub fn toggle_devtools(state: State<'_, WebviewManager>, id: String) -> Result<(
     Ok(())
 }
 
-/// Set the zoom factor for a tab (1.0 = 100%). Clamped to [0.25, 3.0].
+/// Set the zoom factor for a tab. Clamped to [0.25, 5.0] (WebView2's range).
+/// Sync on purpose: sync commands run on the main thread, which is the
+/// apartment the WebView2 COM objects belong to — `set_zoom` would be a
+/// cross-thread COM call from an async worker.
 #[tauri::command]
-pub fn set_zoom(state: State<'_, WebviewManager>, id: String, factor: f64) -> Result<(), crate::error::AppError> {
-    let wv = state.tab_webview(&id)?;
-    let f = factor.clamp(0.25, 3.0);
-    wv.set_zoom(f).map_err(crate::error::AppError::from)
+pub fn set_zoom(
+    app: AppHandle,
+    state: State<'_, WebviewManager>,
+    id: String,
+    factor: f64,
+) -> Result<f64, String> {
+    set_zoom_inner(&app, &state, &id, factor)
+}
+
+/// Shared inner for the command, the `zoom_step` ladder and the bridge's
+/// zoom-shortcut reports: clamps, mirrors the factor in the tab ledger
+/// (TabInfo → frontend), applies it to the webview and notifies the chrome.
+pub(crate) fn set_zoom_inner(
+    app: &AppHandle,
+    state: &WebviewManager,
+    id: &str,
+    factor: f64,
+) -> Result<f64, String> {
+    let f = if factor.is_finite() { factor.clamp(0.25, 5.0) } else { 1.0 };
+    // Snapshot the webview under the lock, apply outside it (`set_zoom` is a
+    // main-thread dispatch — same discipline as navigate/eval).
+    let wv = {
+        let mut tabs = state.tabs.lock();
+        let tab = tabs
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or_else(|| format!("tab {} not found", id))?;
+        tab.zoom = f;
+        tab.webview.clone()
+    };
+    wv.set_zoom(f).map_err(|e| e.to_string())?;
+    let _ = app.emit("xbr://tab-updated", &state.list_info());
+    Ok(f)
+}
+
+/// Chrome-style discrete zoom levels (the ladder Ctrl +/- walks up and down).
+const ZOOM_LEVELS: [f64; 17] = [
+    0.25, 0.3333, 0.5, 0.6667, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0,
+    5.0,
+];
+
+/// The next ladder level strictly above (`delta` > 0) or below (`delta` < 0)
+/// `current`; 0 resets to 100%. Fuzzy compare (1e-3) so a stored 0.3333
+/// matches its own rung instead of skipping to the next one.
+fn step_zoom(current: f64, delta: i32) -> f64 {
+    if delta == 0 {
+        return 1.0;
+    }
+    let cur = current.clamp(0.25, 5.0);
+    if delta > 0 {
+        ZOOM_LEVELS
+            .iter()
+            .find(|l| **l > cur + 1e-3)
+            .copied()
+            .unwrap_or(ZOOM_LEVELS[ZOOM_LEVELS.len() - 1])
+    } else {
+        ZOOM_LEVELS
+            .iter()
+            .rev()
+            .find(|l| **l < cur - 1e-3)
+            .copied()
+            .unwrap_or(ZOOM_LEVELS[0])
+    }
+}
+
+/// Step the tab's zoom up (+1) / down (−1) / reset (0) along [`ZOOM_LEVELS`].
+/// One shared ladder keeps the address-bar buttons, the chrome shortcuts and
+/// the in-page bridge gestures stepping identically.
+#[tauri::command]
+pub fn zoom_step(
+    app: AppHandle,
+    state: State<'_, WebviewManager>,
+    id: String,
+    delta: i32,
+) -> Result<f64, String> {
+    let current = {
+        let tabs = state.tabs.lock();
+        tabs.iter()
+            .find(|t| t.id == id)
+            .map(|t| t.zoom)
+            .ok_or_else(|| format!("tab {} not found", id))?
+    };
+    set_zoom_inner(&app, &state, &id, step_zoom(current, delta))
+}
+
+/// Apply a zoom gesture reported by the injected bridge ("in" / "out" /
+/// "reset") — see the zoom-shortcut section of agent_bridge.js.
+pub(crate) fn apply_zoom_dir(
+    app: &AppHandle,
+    state: &WebviewManager,
+    id: &str,
+    dir: &str,
+) -> Result<f64, String> {
+    let current = {
+        let tabs = state.tabs.lock();
+        tabs.iter()
+            .find(|t| t.id == id)
+            .map(|t| t.zoom)
+            .ok_or_else(|| format!("tab {} not found", id))?
+    };
+    let delta = match dir {
+        "in" => 1,
+        "out" => -1,
+        _ => 0,
+    };
+    set_zoom_inner(app, state, id, step_zoom(current, delta))
 }
 
 /// Emulate a viewport size for a tab (responsive testing): the webview is
@@ -319,9 +424,16 @@ pub fn set_linkage_mode(
     } else {
         "window.__xbr && window.__xbr.disableLinkage()"
     };
-    let tabs = state.tabs.lock();
-    for t in tabs.iter() {
-        let _ = t.webview.eval(call);
+    // Snapshot the webviews under the lock, eval OUTSIDE it (the codebase-wide
+    // invariant: eval dispatches to the main thread, which may wait on the
+    // tabs lock — see geometry.rs). Today this command only runs on the main
+    // thread, but the guard keeps it safe if an agent/MCP path ever reuses it.
+    let webviews: Vec<Webview> = {
+        let tabs = state.tabs.lock();
+        tabs.iter().map(|t| t.webview.clone()).collect()
+    };
+    for wv in &webviews {
+        let _ = wv.eval(call);
     }
     Ok(())
 }
@@ -330,6 +442,147 @@ pub fn set_linkage_mode(
 #[tauri::command]
 pub fn get_linkage_mode(state: State<'_, WebviewManager>) -> bool {
     *state.linkage_enabled.lock()
+}
+
+// --- User-Agent: desktop / mobile page mode ----------------------------------
+
+/// UA sent while a tab is in mobile page mode (iPhone Safari). Sites that
+/// serve different HTML per UA (m.example.com variants) pick their mobile
+/// version; purely responsive sites additionally get the phone-width viewport
+/// below so a mobile-only layout isn't stretched across a desktop window.
+const MOBILE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) \
+                         AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 \
+                         Mobile/15E148 Safari/604.1";
+/// Viewport (logical px) letterboxed while a tab is in mobile page mode —
+/// reuses the responsive-testing override, so screenshots and human-mode
+/// coordinates stay 1:1 with the letterboxed area.
+const MOBILE_VIEWPORT: (f64, f64) = (390.0, 844.0);
+
+/// Switch a tab between desktop and mobile page mode. WebView2's User-Agent
+/// is a per-webview RUNTIME setting (ICoreWebView2Settings2), so the live
+/// webview is switched in place and reloaded — no tab recreation, history and
+/// scroll state stay. Mobile mode = iPhone UA + phone-width letterboxed
+/// viewport; switching back restores the original desktop UA (captured once
+/// from the chrome webview, which is never toggled) and the full content rect.
+///
+/// Async on purpose: the COM call is dispatched to the main thread (WebView2
+/// objects belong to the thread that created them) and `run_on_main_thread`
+/// blocks until it ran — from a sync command on the main thread that would
+/// deadlock, same class as `create_tab`.
+#[tauri::command]
+pub async fn set_tab_ua(
+    app: AppHandle,
+    state: State<'_, WebviewManager>,
+    id: String,
+    mobile: bool,
+) -> Result<(), String> {
+    // Snapshot the webview + newtab flag under the lock; everything that
+    // dispatches to the main thread happens outside it (codebase invariant,
+    // see geometry.rs).
+    let (wv, is_newtab) = {
+        let tabs = state.tabs.lock();
+        let t = tabs
+            .iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| format!("tab {} not found", id))?;
+        (t.webview.clone(), t.is_newtab)
+    };
+
+    // Capture the real desktop UA once, from the chrome webview (never
+    // UA-toggled). Needed both to store before the first mobile switch and to
+    // restore when switching back.
+    if state.default_ua.lock().is_none() {
+        if let Some(main) = app.get_webview("main") {
+            if let Ok(v) = eval_webview(&main, "navigator.userAgent").await {
+                if let Some(s) = v.as_str() {
+                    *state.default_ua.lock() = Some(s.to_string());
+                }
+            }
+        }
+    }
+    let ua = if mobile {
+        MOBILE_UA.to_string()
+    } else {
+        state
+            .default_ua
+            .lock()
+            .clone()
+            .ok_or_else(|| "无法读取默认 User-Agent，无法恢复桌面版".to_string())?
+    };
+
+    // Apply the UA on the main thread via the WebView2 COM interface.
+    apply_user_agent(&wv, &ua)?;
+
+    // Bookkeeping + viewport override (the letterbox re-places an active tab).
+    {
+        let mut tabs = state.tabs.lock();
+        let tab = tabs
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or_else(|| format!("tab {} not found", id))?;
+        tab.ua_mobile = mobile;
+        tab.viewport = if mobile {
+            Some(MOBILE_VIEWPORT)
+        } else {
+            None
+        };
+    }
+    // Compute the is-active flag and DROP the guard before activating: the
+    // guard in an `if` condition lives to the end of the statement (see the
+    // comment in create_tab_inner), and activate_tab_inner's place() calls
+    // dispatch to the main thread — same explicit-drop idiom as
+    // close_tab_inner, never hold active_id across a dispatch.
+    let is_active = {
+        let active = state.active_id.lock();
+        active.as_deref() == Some(id.as_str())
+    };
+    if is_active {
+        activate_tab_inner(&state, &id);
+    }
+
+    // The UA only affects document loads from here on — reload so the switch
+    // is visible immediately. A new-tab page has no document to reload; its
+    // first navigation will already use the new UA.
+    if !is_newtab {
+        reload_tab_inner(&app, &state, &id)?;
+    } else {
+        let _ = app.emit("xbr://tab-updated", &state.list_info());
+    }
+    Ok(())
+}
+
+/// Set a webview's User-Agent through WebView2's `ICoreWebView2Settings2`.
+/// The COM objects are apartment-bound to the main/UI thread that created the
+/// controller, so the call runs inside `with_webview` (which dispatches there;
+/// callers must be off the main thread or it deadlocks).
+#[cfg(windows)]
+fn apply_user_agent(wv: &Webview, ua: &str) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let wv = wv.clone();
+    let ua = ua.to_string();
+    wv.with_webview(move |platform| {
+        let res = (|| -> Result<(), String> {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings2;
+            use windows_core::{Interface, HSTRING};
+            let core = unsafe { platform.controller().CoreWebView2() }
+                .map_err(|e| e.to_string())?;
+            let settings = unsafe { core.Settings() }.map_err(|e| e.to_string())?;
+            let s2: ICoreWebView2Settings2 =
+                settings.cast().map_err(|e| e.to_string())?;
+            // Safe: HSTRING is a valid wide string for the call's lifetime.
+            unsafe { s2.SetUserAgent(&HSTRING::from(ua.as_str())) }
+                .map_err(|e| e.to_string())
+        })();
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("dispatch to webview thread failed: {}", e))?;
+    rx.recv().map_err(|_| "UA switch task died".to_string())?
+}
+
+/// Non-Windows stub: the UA switch is WebView2-specific.
+#[cfg(not(windows))]
+fn apply_user_agent(_wv: &Webview, _ua: &str) -> Result<(), String> {
+    Err("移动版切换仅支持 Windows (WebView2)".into())
 }
 
 /// Insert text into the currently focused element on a page (input, textarea,

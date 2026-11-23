@@ -3,6 +3,8 @@
 // header, collapsed by default; clicking it toggles the reasoning body.
 // `busy` switches the label to "思考中…" while the model is still streaming.
 
+import Icon from "./Icon.vue";
+
 defineProps<{
   text: string;
   open: boolean;
@@ -15,9 +17,9 @@ const emit = defineEmits<{ (e: "toggle"): void }>();
 <template>
   <div class="thinking" :class="{ open }">
     <button class="thinking-head" :class="{ busy: busy && !open }" @click="emit('toggle')">
-      <span class="th-ic">{{ busy && !open ? "⏳" : "🧠" }}</span>
+      <span class="th-ic"><Icon :name="busy && !open ? 'clock' : 'sparkles'" :size="12" /></span>
       <span class="th-lbl">{{ open ? "收起思考" : busy ? "思考中…" : "已深度思考" }}</span>
-      <span class="th-expand">{{ open ? "▾" : "▸" }}</span>
+      <span class="th-expand"><Icon :name="open ? 'chevron-down' : 'chevron-right'" :size="10" /></span>
     </button>
     <div v-if="open" class="thinking-body">{{ text }}</div>
   </div>
@@ -43,7 +45,7 @@ const emit = defineEmits<{ (e: "toggle"): void }>();
   font-size: 11px;
   font-family: inherit;
   cursor: pointer;
-  transition: border-color 0.12s, background 0.12s, color 0.12s;
+  transition: border-color var(--dur-fast), background var(--dur-fast), color var(--dur-fast);
 }
 .thinking-head:hover {
   border-color: var(--border-light);
@@ -55,15 +57,17 @@ const emit = defineEmits<{ (e: "toggle"): void }>();
   border-style: dashed;
 }
 .th-ic {
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
   flex-shrink: 0;
 }
 .th-lbl {
   white-space: nowrap;
 }
 .th-expand {
+  display: inline-flex;
+  align-items: center;
   margin-left: 2px;
-  font-size: 9px;
   color: var(--text-faint);
 }
 .thinking-body {

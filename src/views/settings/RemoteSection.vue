@@ -9,6 +9,7 @@ import { errorMessage } from "../../lib/errors";
 import { useSettingsStore } from "../../stores/settings";
 import * as api from "../../lib/tauri";
 import type { McpServerSettings } from "../../lib/tauri";
+import Icon from "../../components/Icon.vue";
 
 const props = defineProps<{
   initial: McpServerSettings;
@@ -109,6 +110,108 @@ const ALL_TOOL_NAMES = TOOL_CATALOG.flatMap((g) => g.tools.map((t) => t.name));
 /** Tooltip shown on danger-flagged tools. */
 const DANGER_HINT = "可执行任意脚本 / 注入系统级输入或运行完整智能体任务，谨慎暴露";
 
+/** Quick exposure presets mirroring the agent's 操作方法 picker (自动 /
+ *  截图 / 代码 / curl / 仿人 / MCP / 增强 — see agent/modes.rs). Each set is
+ *  that mode's intent mapped onto the MCP surface: tools the mode uses but
+ *  that have no MCP counterpart (curl, mouse_*, page_source, workspace file
+ *  tools) cannot be exposed here and are therefore absent. */
+const TOOL_PRESETS: { value: string; label: string; hint: string; tools: string[] }[] = (() => {
+  const NAV = ["navigate", "new_tab", "switch_tab", "close_tab", "list_tabs"];
+  const NAV_FULL = [...NAV, "go_back", "go_forward", "set_zoom", "resize_viewport", "zoom_region"];
+  const INTERACT = [
+    "click_element", "double_click", "fill_element", "hover_element", "focus_element",
+    "select_option", "press_key", "scroll", "set_dialog_response", "dismiss_overlay",
+    "set_automation",
+  ];
+  const READ = [
+    "get_page_state", "extract_text", "extract_table", "extract_links", "extract_all",
+    "extract_structured", "search_page", "find_in_page", "locate_element", "find_element",
+    "screenshot", "get_aria_snapshot", "check_accessibility",
+  ];
+  const WAIT = [
+    "wait_for_selector", "wait_for_text", "wait_for_network_idle", "wait_for_load", "wait",
+  ];
+  const NET = [
+    "get_console_messages", "get_network_requests", "get_request_detail", "get_dialogs",
+  ];
+  const presets = [
+    {
+      value: "auto",
+      label: "自动",
+      hint: "暴露全部工具，由外部客户端按任务自行选择",
+      tools: [...ALL_TOOL_NAMES],
+    },
+    {
+      value: "screenshot",
+      label: "截图",
+      hint: "视觉操作：截图 + 元素点击/填表 + 读取/等待（不含 JS、真实键鼠、智能体委托）",
+      tools: [...NAV_FULL, ...INTERACT, ...READ, ...WAIT, ...NET],
+    },
+    {
+      value: "code",
+      label: "代码",
+      hint: "用 evaluate 写 JavaScript 驱动页面，配合读取/等待/网络观察",
+      tools: [
+        "evaluate", ...NAV, "get_page_state", "locate_element", "extract_text",
+        "extract_all", "extract_table", "extract_links", "extract_structured",
+        "screenshot", ...WAIT, ...NET,
+      ],
+    },
+    {
+      value: "curl",
+      label: "curl",
+      hint: "网络与读取为主；MCP 未暴露 curl 工具，用 evaluate 发请求替代",
+      tools: [
+        "evaluate", ...NAV, "get_page_state", "extract_text", "extract_all",
+        "extract_table", "screenshot", "wait", "wait_for_load",
+        "get_console_messages", "get_network_requests", "get_request_detail",
+      ],
+    },
+    {
+      value: "human",
+      label: "仿人",
+      hint: "真实键盘输入 + 截图/元素操作；MCP 未暴露真实鼠标工具（mouse_*）",
+      tools: [
+        "type_text", "key_press", ...NAV, "get_page_state", "locate_element",
+        "extract_text", "extract_all", "extract_table", "extract_links",
+        "extract_structured", "screenshot", ...WAIT, "scroll",
+      ],
+    },
+    {
+      value: "mcp",
+      label: "MCP",
+      hint: "只读信息模式：导航 / 读取 / 截图 / 标签页，不操作页面",
+      tools: [
+        ...NAV, "wait", "wait_for_load", "get_page_state", "extract_text",
+        "extract_all", "extract_table", "screenshot",
+      ],
+    },
+    {
+      value: "enhanced",
+      label: "增强",
+      hint: "全部交互工具（前后端源码与工作区工具不在 MCP 暴露范围）",
+      tools: ALL_TOOL_NAMES.filter((n) => n !== "run_agent_task"),
+    },
+  ];
+  return presets.map((p) => ({ ...p, tools: [...new Set(p.tools)] }));
+})();
+
+/** Last applied preset (or the one matching a saved selection). Empty = 自定义. */
+const activePreset = ref("");
+/** Which preset exactly matches this tool list (empty when none does). */
+function matchPreset(names: string[]): string {
+  const set = new Set(names);
+  return (
+    TOOL_PRESETS.find(
+      (p) => p.tools.length === set.size && p.tools.every((n) => set.has(n)),
+    )?.value ?? ""
+  );
+}
+function applyToolPreset(preset: { value: string; tools: string[] }) {
+  localMcp.exposedTools = [...preset.tools];
+  activePreset.value = preset.value;
+}
+
 // Editable copy of the persisted settings; applied (and restarted) on demand.
 // Off by default; the server only starts after the user enables it.
 const localMcp = reactive<McpServerSettings>({
@@ -130,6 +233,7 @@ watch(
     if (!localMcp.exposedTools?.length) localMcp.exposedTools = [...ALL_TOOL_NAMES];
     if (!localMcp.execMode) localMcp.execMode = "auto";
     if (!localMcp.autoApproveTools) localMcp.autoApproveTools = [];
+    activePreset.value = matchPreset(localMcp.exposedTools);
   },
   { immediate: true, deep: true },
 );
@@ -142,9 +246,11 @@ function toggleTool(name: string, on: boolean) {
   if (on) sel.add(name);
   else sel.delete(name);
   localMcp.exposedTools = [...sel];
+  activePreset.value = matchPreset(localMcp.exposedTools);
 }
 function selectAllTools(on: boolean) {
   localMcp.exposedTools = on ? [...ALL_TOOL_NAMES] : [];
+  activePreset.value = matchPreset(localMcp.exposedTools);
 }
 
 /** Whitelist-mode auto-approve helpers (execution mode 手动/白名单). */
@@ -280,9 +386,10 @@ defineExpose({ collect });
 </script>
 
 <template>
-  <div class="mcp-server">
-    <div class="prov-head">
-      <strong>远程控制</strong>
+  <div>
+    <h3 class="section-title">远程控制</h3>
+    <div class="mcp-server">
+      <div class="prov-head">
       <span class="help-tip" tabindex="0">
         <span class="help-icon">?</span>
         <span class="help-pop">
@@ -294,7 +401,7 @@ defineExpose({ collect });
         </span>
       </span>
       <span v-if="mcpServerStatus" class="mcp-status" :class="{ on: mcpServerStatus.running }">
-        {{ mcpServerStatus.running ? "● 运行中" : "○ 未运行" }}
+        <span class="status-dot"></span>{{ mcpServerStatus.running ? "运行中" : "未运行" }}
       </span>
       <div class="prov-actions">
         <button
@@ -304,14 +411,15 @@ defineExpose({ collect });
           title="按当前配置重启服务（含工具暴露范围）"
           @click="applyLocalMcp()"
         >
-          ⟳ 应用更改
+          <Icon name="refresh" :size="12" /> 应用更改
         </button>
         <button
           class="link test"
           :disabled="mcpApplyBusy"
           @click="mcpServerStatus?.running ? stopMcp() : startMcp()"
         >
-          {{ mcpServerStatus?.running ? "■ 停止服务" : "▶ 启动服务" }}
+          <Icon :name="mcpServerStatus?.running ? 'stop' : 'play'" :size="12" />
+          {{ mcpServerStatus?.running ? "停止服务" : "启动服务" }}
         </button>
       </div>
     </div>
@@ -392,12 +500,29 @@ defineExpose({ collect });
           <span class="help-icon">?</span>
           <span class="help-pop">
             只暴露勾选的工具：未勾选的对客户端完全不可用（列表里看不到、调用会被拒绝）。
-            修改后点击「应用更改」或重新启动服务生效。带 ⚠ 的工具能力较强，请按需暴露。
+            修改后点击「应用更改」或重新启动服务生效。带警示标记的工具能力较强，请按需暴露。
           </span>
         </span>
         <span class="te-count">{{ localMcp.exposedTools.length }} / {{ ALL_TOOL_NAMES.length }}</span>
         <button class="link te-act" @click="selectAllTools(true)">全选</button>
         <button class="link te-act" @click="selectAllTools(false)">全不选</button>
+      </div>
+      <!-- One-click exposure presets, mirroring the agent's 操作方法 modes.
+           They only fill the checklist; apply/restart still goes through
+           「应用更改」. Any manual edit flips the row to 自定义. -->
+      <div class="te-presets">
+        <span class="te-presets-label">操作预设</span>
+        <button
+          v-for="p in TOOL_PRESETS"
+          :key="p.value"
+          class="preset-chip"
+          :class="{ on: activePreset === p.value }"
+          :title="`${p.label}：${p.hint}（${p.tools.length} 个工具）`"
+          @click="applyToolPreset(p)"
+        >
+          {{ p.label }}
+        </button>
+        <span class="te-presets-state">{{ activePreset ? "" : "自定义" }}</span>
       </div>
       <div class="te-groups">
         <div v-for="g in TOOL_CATALOG" :key="g.title" class="te-group">
@@ -415,7 +540,7 @@ defineExpose({ collect });
                 @change="toggleTool(t.name, ($event.target as HTMLInputElement).checked)"
               />
               <span>{{ t.label }}</span>
-              <span v-if="t.danger" class="te-warn" :title="DANGER_HINT">⚠</span>
+              <Icon v-if="t.danger" name="alert" :size="10" class="te-warn" :title="DANGER_HINT" />
             </label>
           </div>
         </div>
@@ -438,7 +563,8 @@ defineExpose({ collect });
                 <span class="help-pop">已自动生成，粘贴到 Claude Desktop / Cursor 即可。</span>
               </span>
               <button class="link" :disabled="mcpCopied" @click="copyMcpConfig">
-                {{ mcpCopied ? "已复制 ✓" : "📋 复制配置" }}
+                <Icon :name="mcpCopied ? 'check' : 'copy'" :size="12" />
+                {{ mcpCopied ? "已复制" : "复制配置" }}
               </button>
             </div>
             <pre class="mcp-config">{{ mcpServerStatus.configJson }}</pre>
@@ -450,12 +576,36 @@ defineExpose({ collect });
       </template>
       <template v-else>未运行。点击「启动服务」后自动生成 Token 与客户端配置。</template>
     </div>
+    </div>
   </div>
 </template>
 
 <style scoped src="./shared.css"></style>
 
 <style scoped>
+.link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.prov-actions .link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.status-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 5px;
+  border-radius: 50%;
+  background: var(--text-faint);
+  vertical-align: middle;
+}
+.mcp-status.on .status-dot {
+  background: var(--success);
+  box-shadow: 0 0 5px rgba(var(--success-rgb) / 0.7);
+}
 /* Tool exposure checklist — compact grouped checkboxes inside a card. */
 .tool-expose {
   margin-top: var(--space-2);
@@ -475,13 +625,55 @@ defineExpose({ collect });
   color: var(--text-dim);
 }
 .te-count {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-faint);
   margin-left: auto;
 }
 .te-head .te-act {
   margin-left: 0;
-  font-size: 10.5px;
+  font-size: 11px;
+}
+/* One-click exposure presets (mirror the agent's 操作方法 modes). */
+.te-presets {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin-bottom: var(--space-2);
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--chrome-bg-2);
+}
+.te-presets-label {
+  font-size: 11px;
+  color: var(--text-faint);
+  margin-right: 2px;
+}
+.preset-chip {
+  border: 1px solid var(--border-light);
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  line-height: 16px;
+  padding: 1px 9px;
+  border-radius: var(--radius-full);
+  cursor: pointer;
+  transition: background var(--dur-fast), color var(--dur-fast), border-color var(--dur-fast);
+}
+.preset-chip:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+.preset-chip.on {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--accent-dim);
+}
+.te-presets-state {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-faint);
 }
 .te-groups {
   display: grid;
@@ -492,7 +684,7 @@ defineExpose({ collect });
   min-width: 0;
 }
 .te-group-title {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-faint);
   letter-spacing: 0.5px;
   margin-bottom: 4px;
@@ -522,11 +714,11 @@ defineExpose({ collect });
 }
 .te-warn {
   color: var(--warn);
-  font-size: 10px;
+  font-size: 11px;
 }
 .te-empty {
   margin: var(--space-2) 0 0;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--warn);
 }
 </style>

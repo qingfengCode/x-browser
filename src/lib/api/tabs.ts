@@ -12,6 +12,10 @@ export interface TabInfo {
   loading: boolean;
   isNewtab: boolean;
   pinned: boolean;
+  /** Mobile page mode: iPhone UA + phone-width viewport (see setTabUa). */
+  uaMobile: boolean;
+  /** Page zoom factor (1.0 = 100%), per tab. */
+  zoom: number;
 }
 
 /** Logical-pixel rectangle where tab content should render. */
@@ -39,17 +43,14 @@ export const closeTab = (id: string) => invoke<void>("close_tab", { id });
 
 export const activateTab = (id: string) => invoke<void>("activate_tab", { id });
 
-export const setContentRect = (rect: ContentRect) =>
-  invoke<void>("set_content_rect", { rect });
+export const setContentRect = (rect: ContentRect) => invoke<void>("set_content_rect", { rect });
 
 /** Push every tab webview off-screen while a chrome-rendered modal overlay is
  *  open (the main webview sits BELOW the tab webviews, so the overlay would
  *  otherwise render behind the active page). `false` re-places the active tab. */
-export const setContentHidden = (hidden: boolean) =>
-  invoke<void>("set_content_hidden", { hidden });
+export const setContentHidden = (hidden: boolean) => invoke<void>("set_content_hidden", { hidden });
 
-export const navigate = (id: string, input: string) =>
-  invoke<void>("navigate", { id, input });
+export const navigate = (id: string, input: string) => invoke<void>("navigate", { id, input });
 
 export const reloadTab = (id: string) => invoke<void>("reload_tab", { id });
 
@@ -97,8 +98,7 @@ export interface ExtractResult {
   text: string;
 }
 
-export const getTabState = (id: string) =>
-  invoke<TabState>("get_tab_state", { id });
+export const getTabState = (id: string) => invoke<TabState>("get_tab_state", { id });
 
 export const clickElement = (id: string, elementId: string | number) =>
   invoke<{ ok: boolean; error?: string }>("click_element", {
@@ -116,8 +116,7 @@ export const fillElement = (id: string, elementId: string | number, value: strin
 export const scrollTab = (id: string, direction: "up" | "down") =>
   invoke<{ ok: boolean }>("scroll_tab", { id, direction });
 
-export const extractTab = (id: string) =>
-  invoke<ExtractResult>("extract_tab", { id });
+export const extractTab = (id: string) => invoke<ExtractResult>("extract_tab", { id });
 
 // --- Find in page -----------------------------------------------------------
 
@@ -137,7 +136,11 @@ export const clearFind = (id: string) => invoke<void>("clear_find", { id });
 // --- Settings (Phase 3) -----------------------------------------------------
 
 /** Extract a list of records (crawler). */
-export const extractAll = (id: string, selector: string, fields: Record<string, { selector?: string; attr?: string }>) =>
+export const extractAll = (
+  id: string,
+  selector: string,
+  fields: Record<string, { selector?: string; attr?: string }>,
+) =>
   invoke<{ count: number; rows: Record<string, string>[]; url: string }>("extract_all", {
     id,
     opts: { selector, fields },
@@ -166,7 +169,17 @@ export const waitForLoad = (id: string, timeout = 15000) =>
 // --- DevTools + zoom --------------------------------------------------------
 
 export const toggleDevtools = (id: string) => invoke<void>("toggle_devtools", { id });
-export const setZoom = (id: string, factor: number) =>
-  invoke<void>("set_zoom", { id, factor });
+export const setZoom = (id: string, factor: number) => invoke<number>("set_zoom", { id, factor });
+
+/** Step a tab's zoom along the backend's Chrome-style ladder:
+ *  delta +1 = zoom in, −1 = zoom out, 0 = reset to 100%. Returns the applied
+ *  factor. Kept backend-side so the address-bar buttons, chrome shortcuts and
+ *  in-page Ctrl+wheel gestures all step identically. */
+export const zoomStep = (id: string, delta: number) => invoke<number>("zoom_step", { id, delta });
+
 export const setPinned = (id: string, pinned: boolean) =>
   invoke<void>("set_pinned", { id, pinned });
+
+/** Switch a tab between desktop and mobile page mode (UA + viewport). The
+ *  backend reloads the page so the switch takes effect immediately. */
+export const setTabUa = (id: string, mobile: boolean) => invoke<void>("set_tab_ua", { id, mobile });

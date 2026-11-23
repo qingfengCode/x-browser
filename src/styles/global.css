@@ -16,7 +16,7 @@
   --chrome-bg-2: #1e2127;
   --chrome-bg-3: #262a31;
   --content-bg: #ffffff;
-  --overlay: rgba(6, 8, 12, 0.6);
+  --overlay: rgba(6, 8, 12, 0.62);
 
   /* Lines & states */
   --border: #2a2e35;
@@ -25,26 +25,36 @@
   --hover-strong: rgba(255, 255, 255, 0.1);
   --active: rgba(255, 255, 255, 0.09);
 
-  /* Text */
-  --text: #e6e9ee;
-  --text-dim: #9aa2ad;
-  --text-faint: #6d7480;
+  /* Text — three legible levels; all pass WCAG AA on the chrome surfaces.
+     --text-ghost is decorative only (carets, separators), never body copy. */
+  --text: #e8ebf0;
+  --text-dim: #aab2bd;
+  --text-faint: #8a919d;
+  --text-ghost: #6d7480;
 
   /* Accent (AI indigo -> violet) */
   --accent: #6a8dff;
   --accent-strong: #4d7bff;
-  --accent-dim: rgba(106, 141, 255, 0.18);
+  --accent-ink: #14161a; /* text/icon color on solid accent */
+  --accent-dim: rgba(var(--accent-rgb) / 0.18);
   --accent-grad: linear-gradient(135deg, #5b8cff 0%, #8f6dff 100%);
+  --accent-rgb: 106 141 255;
   --danger: #e5686f;
+  --danger-rgb: 229 104 111;
   --warn: #e6b455;
+  --warn-rgb: 230 180 85;
   --success: #34d399;
+  --success-rgb: 52 211 153;
 
   /* Elevation */
   --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.24);
   --shadow-2: 0 4px 16px rgba(0, 0, 0, 0.35);
+  --shadow-menu: 0 8px 24px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.28);
   --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.3);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.55), 0 4px 16px rgba(0, 0, 0, 0.3);
 
   /* Geometry scale */
+  --radius-xs: 4px;
   --radius: 6px;
   --radius-lg: 8px;
   --radius-xl: 12px;
@@ -52,6 +62,29 @@
   --space-1: 4px;
   --space-2: 8px;
   --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+
+  /* Type scale + monospace stack (was repeated in every code surface). */
+  --text-xs: 11px;
+  --text-sm: 12px;
+  --text-base: 13px;
+  --text-md: 14px;
+  --text-lg: 16px;
+  --font-mono: ui-monospace, "Cascadia Mono", Consolas, "Courier New", monospace;
+
+  /* Motion */
+  --dur-fast: 120ms;
+  --dur-pop: 180ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* Layers */
+  --z-find: 40;
+  --z-popover: 60;
+  --z-overlay: 100;
+  --z-modal: 110;
+  --z-menu: 1000;
 
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica,
     Arial, "PingFang SC", "Microsoft YaHei", sans-serif;
@@ -63,6 +96,25 @@
      light theme (white) while option text inherits the app's light --text —
      white-on-white. */
   color-scheme: dark;
+}
+
+/* One control reset for the whole app: components no longer need to repeat
+   `font-family: inherit` on every button. */
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+button {
+  cursor: pointer;
+}
+button:disabled {
+  cursor: default;
+}
+::placeholder {
+  color: var(--text-faint);
 }
 
 html,
@@ -97,7 +149,7 @@ body,
 
 /* Selection + keyboard focus ring, app-wide. */
 ::selection {
-  background: rgba(106, 141, 255, 0.32);
+  background: rgba(var(--accent-rgb) / 0.32);
 }
 
 /* Native <select> popup fallback: color-scheme: dark above already renders
@@ -109,9 +161,36 @@ option {
   color: var(--text);
 }
 
+/* Native <select> still appears in settings / scene toolbars. Give it the same
+   shape and a custom chevron as the Dropdown trigger (scoped rules that set a
+   `background` shorthand must use `background-color` so the chevron survives). */
+select {
+  appearance: none;
+  -webkit-appearance: none;
+  background-color: var(--chrome-bg-2);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'%3E%3Cpath d='M1 1l4 4 4-4' fill='none' stroke='%238a919d' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 10px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text);
+  padding: 5px 26px 5px 8px;
+}
+
 :focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 1px;
+  outline-offset: 2px;
+}
+
+/* One focus treatment for text controls. Components keep their border-color
+   deltas, but the ring and the outline reset are centralized. */
+input:not([type="checkbox"]):not([type="radio"]):focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  border-color: var(--accent);
+  outline: none;
+  box-shadow: 0 0 0 3px var(--accent-dim);
 }
 
 /* --- Shared chat composer + message styles ----------------------------------
@@ -125,7 +204,7 @@ option {
   background: var(--chrome-bg-2);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
-  transition: border-color 0.12s, box-shadow 0.12s;
+  transition: border-color var(--dur-fast), box-shadow var(--dur-fast);
 }
 .input-box:hover {
   border-color: var(--border-light);
@@ -181,7 +260,7 @@ option {
   background: var(--border-light);
   transform: translate(-50%, -50%);
   opacity: 0;
-  transition: opacity 0.12s;
+  transition: opacity var(--dur-fast);
 }
 .resize-grip:hover::after {
   opacity: 1;
@@ -214,11 +293,11 @@ option {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  transition: filter 0.12s, transform 0.12s, box-shadow 0.12s, background 0.12s;
+  transition: filter var(--dur-fast), transform var(--dur-fast), box-shadow var(--dur-fast), background var(--dur-fast);
 }
 .send:hover:not(:disabled) {
   filter: brightness(1.12);
-  box-shadow: 0 2px 10px rgba(106, 141, 255, 0.4);
+  box-shadow: 0 2px 10px rgba(var(--accent-rgb) / 0.4);
 }
 .send:active:not(:disabled) {
   transform: scale(0.92);
@@ -235,7 +314,7 @@ option {
   color: #fff;
 }
 .send.stop:hover:not(:disabled) {
-  box-shadow: 0 2px 10px rgba(229, 104, 111, 0.4);
+  box-shadow: 0 2px 10px rgba(var(--danger-rgb) / 0.4);
 }
 /* Streaming placeholder: bouncing typing dots. */
 .dots {
@@ -251,7 +330,7 @@ option {
   background: var(--text-faint);
   animation: typing-bounce 1.2s infinite ease-in-out;
 }
-.dots i:nth-child(2) { animation-delay: 0.15s; }
+.dots i:nth-child(2) { animation-delay: var(--dur-fast); }
 .dots i:nth-child(3) { animation-delay: 0.3s; }
 @keyframes typing-bounce {
   0%, 60%, 100% { transform: translateY(0); opacity: 0.4; }
@@ -277,9 +356,9 @@ option {
 }
 .msg.user .bubble {
   background: var(--accent-grad);
-  color: #14161a;
+  color: var(--accent-ink);
   border-bottom-right-radius: 2px;
-  box-shadow: 0 2px 10px rgba(106, 141, 255, 0.25);
+  box-shadow: 0 2px 10px rgba(var(--accent-rgb) / 0.25);
 }
 
 /* --- Shared agent confirmation / question dialogs ----------------------------
@@ -287,13 +366,16 @@ option {
    rendered by both the agent loop panel (AgentPanel) and the scene runner
    (SceneRunner) — one definition here instead of two drifting copies. */
 .confirm {
-  background: rgba(230, 180, 85, 0.08);
-  border: 1px solid rgba(230, 180, 85, 0.4);
+  background: rgba(var(--warn-rgb) / 0.08);
+  border: 1px solid rgba(var(--warn-rgb) / 0.4);
   border-radius: var(--radius-lg);
   padding: var(--space-2);
   font-size: 12px;
 }
 .confirm-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
   font-weight: 600;
   margin-bottom: var(--space-1);
 }
@@ -319,7 +401,7 @@ option {
 }
 .confirm-actions .danger {
   background: var(--danger);
-  color: #14161a;
+  color: var(--accent-ink);
   font-weight: 600;
 }
 .confirm-actions .ghost {
@@ -329,13 +411,53 @@ option {
 }
 .confirm-actions .primary {
   background: var(--accent);
-  color: #fff;
+  color: var(--accent-ink);
   font-weight: 600;
+}
+/* "本会话默认允许" checkbox on the confirm card (shared by both panels) */
+.confirm-remember {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: var(--space-2);
+  cursor: pointer;
+  color: var(--text-dim);
+  user-select: none;
+}
+.confirm-remember input {
+  accent-color: var(--warn);
+  cursor: pointer;
+}
+/* Slim banner shown while session auto-allow is armed (no dialogs appear
+   anymore) — keeps the user aware and offers a one-click disarm. */
+.confirm-notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid rgba(var(--warn-rgb) / 0.3);
+  background: rgba(var(--warn-rgb) / 0.05);
+  border-radius: var(--radius);
+  padding: 4px 8px;
+  font-size: 11px;
+  color: var(--warn);
+}
+.confirm-notice span {
+  flex: 1 1 auto;
+}
+.confirm-notice button {
+  flex: 0 0 auto;
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: var(--radius);
+  padding: 2px 10px;
+  font-size: 11px;
+  cursor: pointer;
 }
 /* ask_user_question variant */
 .confirm.ask {
-  border-color: rgba(106, 141, 255, 0.4);
-  background: rgba(106, 141, 255, 0.07);
+  border-color: rgba(var(--accent-rgb) / 0.4);
+  background: rgba(var(--accent-rgb) / 0.07);
 }
 .ask-item { margin-top: var(--space-2); }
 .ask-question {
@@ -381,4 +503,70 @@ option {
   color: var(--text);
   padding: 5px 7px;
   font-size: 12px;
+}
+
+/* --- Shared overlay + modal shell -------------------------------------------
+   Every dialog (settings, library, jobs, about, provider editor) adds these
+   classes so the backdrop blur, elevation and entrance motion stay identical. */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-overlay);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--overlay);
+  backdrop-filter: blur(3px);
+  animation: overlay-in var(--dur-fast) var(--ease);
+}
+.modal-card {
+  background: var(--chrome-bg);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-modal);
+  animation: modal-in var(--dur-pop) var(--ease-out);
+}
+@keyframes overlay-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes modal-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+/* Popovers / menus: same entrance language as dialogs, just shorter. */
+@keyframes pop-in {
+  from { opacity: 0; transform: translateY(-2px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Loading placeholders used by list views (history / jobs). */
+.skeleton-row {
+  height: 34px;
+  border-radius: var(--radius);
+  background: linear-gradient(
+    90deg,
+    var(--hover) 0%,
+    var(--hover-strong) 50%,
+    var(--hover) 100%
+  );
+  background-size: 200% 100%;
+  animation: skeleton-shimmer 1.2s linear infinite;
+}
+@keyframes skeleton-shimmer {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+
+/* Respect the OS reduced-motion preference app-wide (spinners, typing dots,
+   AI pulse, modal entrances). */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

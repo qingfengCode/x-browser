@@ -36,3 +36,6 @@ src-tauri/updater.key
 # Build script & generated update manifest (personal tooling, not part of the repo)
 scripts/
 review.md
+
+# Vendored external reference sources (61MB, not required by the build)
+deepseek-harness/

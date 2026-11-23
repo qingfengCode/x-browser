@@ -72,8 +72,23 @@ pub(super) async fn run(
             } else {
                 filename.trim().to_string()
             };
-            // Sanitize: no path separators in the file name.
-            let name = name.replace(['/', '\\'], "_");
+            // Sanitize: path separators, drive/ADS colons and the other
+            // Windows-reserved characters must not reach the file system
+            // (a `:` in particular would write an NTFS alternate data stream
+            // instead of a visible file).
+            let name: String = name
+                .chars()
+                .map(|c| {
+                    if matches!(
+                        c,
+                        '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'
+                    ) {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
             let path = unique_download_path(dir.join(&name));
             // Attach the CURRENT TAB's cookies so authenticated downloads
             // (exports, invoices, private files) succeed. Reading the webview

@@ -5,6 +5,7 @@
 // popup; the menu opens upward because the button sits at the box's bottom.
 
 import { onBeforeUnmount, ref } from "vue";
+import Icon from "./Icon.vue";
 
 defineProps<{
   /** Saved skills (id + display name). */
@@ -35,28 +36,33 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocDown));
       :class="{ on: open }"
       title="插入图片 / 使用技能"
       @click="open = !open"
-    >＋</button>
+    ><Icon name="plus" :size="14" /></button>
     <div v-if="open" class="menu">
       <button v-if="image" class="item" @click="open = false; emit('image')">
-        <span class="ic">📷</span>
+        <span class="ic"><Icon name="image" :size="13" /></span>
         <span class="lbl">插入图片</span>
       </button>
       <div v-if="image && skills.length" class="sep"></div>
       <template v-if="skills.length">
-        <div class="sec">✨ 技能 — 点击填入输入框</div>
+        <div class="sec"><Icon name="sparkles" :size="11" /> 技能 — 点击填入输入框</div>
         <div
           v-for="s in skills"
           :key="s.id"
           class="item skill"
           :title="s.name"
+          role="button"
+          tabindex="0"
           @click="open = false; emit('skill', s.id)"
+          @keydown.enter="open = false; emit('skill', s.id)"
         >
-          <span class="ic">✨</span>
+          <span class="ic"><Icon name="sparkles" :size="12" /></span>
           <span class="lbl">{{ s.name }}</span>
-          <span class="del" title="删除技能" @click.stop="emit('delete', s.id)">🗑</span>
+          <button class="del" title="删除技能" aria-label="删除技能" @click.stop="emit('delete', s.id)">
+            <Icon name="trash" :size="11" />
+          </button>
         </div>
       </template>
-      <div v-if="!skills.length" class="empty">暂无技能 — 点标题栏 ✨ 可把会话存为技能</div>
+      <div v-if="!skills.length" class="empty">暂无技能 — 可在 ⋯ 菜单「技能管理」新建，或把会话总结为技能</div>
     </div>
   </div>
 </template>
@@ -68,13 +74,15 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocDown));
   flex-shrink: 0;
 }
 .plus-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: none;
   background: transparent;
   color: var(--text-dim);
-  font-size: 15px;
   line-height: 1;
   cursor: pointer;
-  padding: 3px 6px;
+  padding: 4px 7px;
   border-radius: var(--radius);
 }
 .plus-btn:hover,
@@ -91,15 +99,16 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocDown));
   max-width: 240px;
   max-height: 260px;
   overflow-y: auto;
-  background: var(--chrome-bg-2);
+  background: var(--chrome-bg-3);
   border: 1px solid var(--border-light);
-  border-radius: var(--radius);
-  box-shadow: 0 -6px 20px rgba(0, 0, 0, 0.4);
-  padding: 3px;
-  z-index: 50;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-menu);
+  padding: 4px;
+  z-index: var(--z-popover);
   display: flex;
   flex-direction: column;
   gap: 1px;
+  animation: pop-in var(--dur-fast) var(--ease-out);
 }
 .item {
   display: flex;
@@ -121,26 +130,40 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocDown));
   background: var(--hover);
   color: var(--text);
 }
+.ic {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-faint);
+}
+.item:hover .ic {
+  color: var(--text-dim);
+}
 .item .lbl {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* Per-skill delete — revealed on row hover, like the history popup. */
+/* Per-skill delete — revealed on row hover / keyboard focus. */
 .del {
+  display: inline-flex;
+  align-items: center;
   flex: 0 0 auto;
-  font-size: 11px;
+  border: none;
+  background: transparent;
+  color: inherit;
   opacity: 0;
-  padding: 1px 3px;
+  padding: 2px 4px;
   border-radius: var(--radius);
   cursor: pointer;
 }
-.item.skill:hover .del {
+.item.skill:hover .del,
+.item.skill:focus-within .del {
   opacity: 1;
 }
 .del:hover {
-  background: rgba(229, 104, 111, 0.2);
+  color: var(--danger);
+  background: rgba(var(--danger-rgb) / 0.2);
 }
 .sep {
   height: 1px;
@@ -148,9 +171,12 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocDown));
   margin: 3px 4px;
 }
 .sec {
-  font-size: 10.5px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
   color: var(--text-faint);
-  padding: 3px 6px 4px;
+  padding: 4px 6px;
 }
 .empty {
   padding: 8px;

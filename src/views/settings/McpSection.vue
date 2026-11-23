@@ -62,6 +62,7 @@ defineExpose({ collect });
 
 <template>
   <div>
+    <h3 class="section-title">MCP 服务器</h3>
     <p class="hint">
       配置联网搜索等 MCP 服务器后，智能体在 MCP 模式下会把服务器工具（以
       <code>mcp_*</code> 前缀）合并进可用工具。支持 Streamable HTTP 协议（如 Brave Search / Fetch /
@@ -88,7 +89,7 @@ defineExpose({ collect });
           :disabled="mcpTestBusy[id as string]"
           @click="testMcp(id as string)"
         >
-          {{ mcpTestBusy[id as string] ? "测试中…" : "🔌 测试连接" }}
+          {{ mcpTestBusy[id as string] ? "测试中…" : "测试连接" }}
         </button>
       </div>
       <div

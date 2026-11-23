@@ -338,7 +338,7 @@ fn confirm_label(name: &str, args: &serde_json::Value) -> String {
         "dismiss_overlay" => "关闭页面浮层（点击 accept/close 控件）".into(),
         "go_back" => "后退到上一页".into(),
         "go_forward" => "前进到下一页".into(),
-        "set_zoom" => format!("将页面缩放设为 {}", f("factor").clamp(0.25, 3.0)),
+        "set_zoom" => format!("将页面缩放设为 {}", f("factor").clamp(0.25, 5.0)),
         "resize_viewport" => {
             if f("width") > 0.0 && f("height") > 0.0 {
                 format!("将视口调整为 {}×{}", f("width"), f("height"))

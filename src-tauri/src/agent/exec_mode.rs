@@ -20,13 +20,19 @@ use tauri::AppHandle;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ExecutionMode {
-    /// Scene default policy (danger keywords still confirm).
-    #[default]
-    Auto,
     /// Every state-changing call confirms.
     Manual,
     /// Listed tools run; every other state-changing call confirms.
     Whitelist,
+    /// Scene default policy (danger keywords still confirm). Last variant +
+    /// `serde(other)`: an unknown saved value (hand-edited config, a future
+    /// rename) must fall back here instead of failing the WHOLE Settings
+    /// parse — a parse failure silently resets every setting to defaults on
+    /// the next save (the documented ApiFormat/ThinkingMode incident; this
+    /// enum is embedded in Settings twice via mcp_server/agent_exec).
+    #[default]
+    #[serde(other)]
+    Auto,
 }
 
 impl ExecutionMode {

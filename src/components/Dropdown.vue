@@ -4,6 +4,7 @@
 // global theme tokens (var(--...)) so it matches every other surface.
 
 import { nextTick, onBeforeUnmount, ref } from "vue";
+import Icon from "./Icon.vue";
 
 export interface DropdownOption {
   value: string;
@@ -78,7 +79,7 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
     >
       <span v-if="selected()?.icon" class="ic">{{ selected()!.icon }}</span>
       <span class="lbl">{{ selected()?.label || placeholder || "—" }}</span>
-      <span class="caret" :class="{ open }">▾</span>
+      <span class="caret" :class="{ open }"><Icon name="chevron-down" :size="10" /></span>
     </button>
     <div v-if="open" class="menu">
       <button
@@ -115,7 +116,7 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
   font-size: 12px;
   font-family: inherit;
   line-height: 1.4;
-  transition: border-color 0.12s, background 0.12s;
+  transition: border-color var(--dur-fast), background var(--dur-fast);
   max-width: 220px;
 }
 .trigger:hover {
@@ -154,34 +155,36 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
   white-space: nowrap;
 }
 .caret {
+  display: inline-flex;
+  align-items: center;
   margin-left: 2px;
   color: var(--text-faint);
-  font-size: 9px;
-  transition: transform 0.12s;
+  transition: transform var(--dur-fast);
 }
 .caret.open {
   transform: rotate(180deg);
 }
 .menu {
   position: absolute;
-  top: calc(100% + 2px);
+  top: calc(100% + 3px);
   left: 0;
   min-width: 100%;
   max-width: 260px;
-  background: var(--chrome-bg-2);
+  background: var(--chrome-bg-3);
   border: 1px solid var(--border-light);
-  border-radius: var(--radius);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
-  padding: 3px;
-  z-index: 50;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-menu);
+  padding: 4px;
+  z-index: var(--z-popover);
   display: flex;
   flex-direction: column;
   gap: 1px;
+  animation: pop-in var(--dur-fast) var(--ease-out);
 }
 .dropdown.up .menu {
   top: auto;
-  bottom: calc(100% + 2px);
-  box-shadow: 0 -6px 20px rgba(0, 0, 0, 0.4);
+  bottom: calc(100% + 3px);
+  box-shadow: var(--shadow-menu);
 }
 .item {
   display: flex;
@@ -190,14 +193,14 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
   background: transparent;
   border: none;
   color: var(--text-dim);
-  padding: 5px 8px;
+  padding: 6px 8px;
   border-radius: var(--radius);
   cursor: pointer;
   font-size: 12px;
   font-family: inherit;
   text-align: left;
   white-space: nowrap;
-  transition: background 0.1s, color 0.1s;
+  transition: background var(--dur-fast), color var(--dur-fast);
 }
 .item:hover:not(:disabled) {
   background: var(--hover);

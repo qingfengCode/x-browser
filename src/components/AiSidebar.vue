@@ -11,6 +11,7 @@ import { useInputHistory } from "../composables/useInputHistory";
 import { useDragResize } from "../composables/useDragResize";
 import { newId, useSessionHistory, type SavedSession } from "../composables/useSessionHistory";
 import { parseSkill, useSkills } from "../composables/useSkills";
+import SkillManager from "./SkillManager.vue";
 import { fmtTime } from "../lib/format";
 import * as api from "../lib/tauri";
 import { errorMessage, friendlyError } from "../lib/errors";
@@ -21,6 +22,7 @@ import ModelPicker from "./ModelPicker.vue";
 import PlusMenu from "./PlusMenu.vue";
 import PickerRow from "./PickerRow.vue";
 import ThinkingBlock from "./ThinkingBlock.vue";
+import Icon from "./Icon.vue";
 import ContextMenu, { type MenuItem } from "./ContextMenu.vue";
 import MarkdownText from "./MarkdownText.vue";
 import TestPanel from "./panels/TestPanel.vue";
@@ -106,14 +108,17 @@ function openMoreMenu(e: MouseEvent) {
 }
 
 /** Session actions that used to be bare icon buttons in the header — as
- *  labeled menu items they are self-describing again. 设置 is ALWAYS present:
- *  the welcome screen's ⚙ CTA only renders before a model is configured, so
- *  without this entry a configured user has no way to open settings from the
- *  sidebar at all. */
+ *  labeled menu items they are self-describing again. No 设置 entry: the main
+ *  window's title bar keeps a settings button one click away while the
+ *  sidebar is docked beside it; the sidebar itself only offers settings
+ *  through the unconfigured CTAs (welcome / 前往设置 links). */
 function moreItems(): MenuItem[] {
   const items: MenuItem[] = [
-    { label: "会话记录", action: () => (showHistory.value = true) },
-    { label: "打开设置", action: () => emit("openSettings") },
+    { label: "会话记录", action: () => (showHistory.value = true, showSkills.value = false) },
+    { label: "技能管理", action: () => (showSkills.value = true, showHistory.value = false) },
+    // Jobs overlay — same "revisit past output" category as the two above;
+    // its old header button was the odd one out beside the close control.
+    { label: "任务结果", action: () => emit("openJobs") },
   ];
   if (mode.value !== "auto" && configured.value && !skillBusy.value) {
     items.push({
@@ -223,8 +228,10 @@ function newConversation() {
   stopModeRun(mode.value);
   clearScheduledSave();
   saveCurrent();
-  if (mode.value === "ask") messages.value = [];
-  else agentRef.value?.clearConversation();
+  if (mode.value === "ask") {
+    messages.value = [];
+    reasoningOpen.value = {};
+  } else agentRef.value?.clearConversation();
   agentTitle.value = "";
   currentId.value = newId();
   showHistory.value = false;
@@ -262,6 +269,8 @@ function openSession(s: SavedSession) {
     } else {
       mode.value = "ask";
       if (s.messages) messages.value = s.messages.map((m) => ({ ...m, id: newId() }));
+      // Collapse states are per-session by index — carry none over.
+      reasoningOpen.value = {};
     }
   } finally {
     openingSession = false;
@@ -280,9 +289,11 @@ function deleteSession(id: string) {
 // script) into a reusable skill via the model; the skill-bar above the agent
 // task input lists saved skills so the user can load one into the composer.
 // Storage + parsing live in the useSkills composable.
-const { skills, addSkill, removeSkill } = useSkills();
+const { skills, addSkill, removeSkill, updateSkill } = useSkills();
 const skillBusy = ref(false);
 const skillSaved = ref(false);
+/** 技能管理 popup (⋯ menu) — full CRUD over the library. */
+const showSkills = ref(false);
 
 /** Plain-text snapshot of the current session (null when nothing to save). */
 function currentSessionText(): string | null {
@@ -357,6 +368,14 @@ function selectAgentSkill(id: string) {
   agentRef.value?.selectSkill(sk.id, sk.name, sk.content);
 }
 
+/** 技能管理's 使用: dispatch to whichever composer the current mode owns —
+ *  agent pins the chip, ask fills the input; other modes hide the button. */
+function useSkill(id: string) {
+  if (mode.value === "agent") selectAgentSkill(id);
+  else loadSkillIntoInput(id);
+  showSkills.value = false;
+}
+
 /** Header 💾 (task mode): ping the active GenericPanel to open its
  *  save-as-template dialog (it owns the current task text). */
 function saveTaskTemplate() {
@@ -405,10 +424,10 @@ const scriptRef = ref<InstanceType<typeof ScriptPanel> | null>(null);
 
 const sceneOptions: DropdownOption[] = [
   { value: "generic", label: "通用" },
-  { value: "test", label: "🧪 测试" },
-  { value: "security", label: "🛡 安全" },
-  { value: "crawler", label: "🕷 爬虫" },
-  { value: "analytics", label: "📊 分析" },
+  { value: "test", label: "测试" },
+  { value: "security", label: "安全" },
+  { value: "crawler", label: "爬虫" },
+  { value: "analytics", label: "分析" },
 ];
 
 // --- auto-generated conversation title (top header) ---
@@ -424,10 +443,6 @@ function titleFrom(text: string): string {
     .trim();
   return clean.length > 20 ? clean.slice(0, 20) + "…" : clean;
 }
-
-const convIcon = computed(() =>
-  ({ ask: "💬", auto: "🤖", agent: "🧠", script: "📜" })[mode.value]
-);
 
 const convTitle = computed(() => {
   if (mode.value === "script") return "脚本工作区";
@@ -520,7 +535,9 @@ function searchMsg(text: string) {
   const id = tabs.activeId;
   if (!id) return;
   const query = text.length > 100 ? text.slice(0, 100) : text;
-  api.navigate(id, query);
+  // Route through the store: it catches the rejection (tab closed in a race)
+  // and resyncs, instead of leaking an unhandled rejection.
+  void tabs.navigate(id, query);
 }
 
 // --- message deletion (paired user request + assistant reply) ----------------
@@ -541,12 +558,16 @@ function removeMsgAt(i: number) {
 }
 
 /** Index of the message paired with i (an adjacent message of the opposite
- *  role), or null when no pairing exists (e.g. a standalone hint bubble). */
+ *  role), or null when no pairing exists (e.g. a standalone hint bubble).
+ *  A user message pairs with the reply AFTER it; an assistant message pairs
+ *  with its question BEFORE it. Scanning [i+1, i-1] for both roles made
+ *  deleting a reply remove the NEXT question instead of its own. */
 function pairIndex(i: number): number | null {
   const m = messages.value[i];
   if (!m) return null;
   const want = m.role === "user" ? "assistant" : "user";
-  for (const j of [i + 1, i - 1]) {
+  const order = m.role === "user" ? [i + 1, i - 1] : [i - 1, i + 1];
+  for (const j of order) {
     if (j >= 0 && j < messages.value.length && messages.value[j].role === want) return j;
   }
   return null;
@@ -868,6 +889,7 @@ watch(
     // next send.
     if (newMode === "ask") {
       messages.value = [];
+      reasoningOpen.value = {};
       focusComposer();
     } else if (newMode === "agent") {
       agentRef.value?.clearConversation();
@@ -890,7 +912,7 @@ watch(
          items beat bare icons for recognizability); only window-level
          actions (jobs / close) dock at the far right behind a divider. -->
     <div class="conv-head" data-tauri-drag-region>
-      <span class="conv-icon" data-tauri-drag-region>{{ convIcon }}</span>
+      <span class="conv-icon" data-tauri-drag-region><Icon name="sparkles" :size="13" /></span>
       <span class="conv-title" data-tauri-drag-region>{{ convTitle }}</span>
       <!-- Tab picker (agent mode): toggles the floating tab list rendered
            inside AgentPanel; state lives in the panel via its expose. Kept
@@ -917,7 +939,7 @@ watch(
           <path d="M8 3.5v9M3.5 8h9" />
         </svg>
       </button>
-      <!-- More: session actions (history / skill / template). -->
+      <!-- More: review/history entries (history / skills / jobs) + template. -->
       <button
         class="head-btn"
         :class="{ on: !!moreMenu }"
@@ -930,15 +952,8 @@ watch(
           <circle cx="12.5" cy="8" r="1.3" />
         </svg>
       </button>
-      <!-- Window-level actions (used to live in SidebarApp's drag strip):
-           jobs left of the close control, close at the very edge. -->
-      <button class="head-btn" title="任务结果" @click="emit('openJobs')">
-        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
-          <path d="M5.5 4.2h8M5.5 8h8M5.5 11.8h8" />
-          <path d="M2.6 4.2h.01M2.6 8h.01M2.6 11.8h.01" />
-        </svg>
-      </button>
-      <span class="head-sep"></span>
+      <!-- Close at the very edge (used to live in SidebarApp's drag strip;
+           the jobs button that kept it company moved into the ⋯ menu). -->
       <button class="head-btn win-close" title="关闭 AI 助手" @click="emit('closeSidebar')">
         <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
           <path d="M4 4l8 8M12 4l-8 8" />
@@ -960,19 +975,38 @@ watch(
     <div v-if="showHistory" ref="histEl" class="history-pop">
       <div class="pop-title">会话记录 — 点击恢复</div>
       <template v-if="sessions.length">
-        <button v-for="s in sessions" :key="s.id" class="hist-item" @click="openSession(s)">
-          <span class="hist-icon">{{ s.mode === "agent" ? "🧠" : s.mode === "script" ? "📜" : "💬" }}</span>
+        <div
+          v-for="s in sessions"
+          :key="s.id"
+          class="hist-item"
+          role="button"
+          tabindex="0"
+          @click="openSession(s)"
+          @keydown.enter="openSession(s)"
+        >
+          <span class="hist-icon"><Icon :name="s.mode === 'script' ? 'list' : 'sparkles'" :size="12" /></span>
           <span class="hist-text">{{ s.title || "未命名会话" }}</span>
           <span class="hist-time">{{ fmtTime(s.ts) }}</span>
-          <span class="hist-del" title="删除" @click.stop="deleteSession(s.id)">
-            <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M3 4.5h10M6.5 4.5V3.2c0-.4.3-.7.7-.7h1.6c.4 0 .7.3.7.7v1.3M5 4.5l.5 8c0 .55.45 1 1 1h3c.55 0 1-.45 1-1l.5-8" />
-            </svg>
-          </span>
-        </button>
+          <button class="hist-del" title="删除" aria-label="删除会话" @click.stop="deleteSession(s.id)">
+            <Icon name="trash" :size="12" />
+          </button>
+        </div>
       </template>
       <div v-else class="pop-empty">暂无会话记录 — 对话结束后会自动保存</div>
     </div>
+
+    <!-- 技能管理 popup: list / create / edit / delete / use the skill library
+         (mutations go through the same useSkills instance as the "+" menus). -->
+    <SkillManager
+      v-if="showSkills"
+      :skills="skills"
+      :can-use="mode === 'ask' || mode === 'agent'"
+      @close="showSkills = false"
+      @update="updateSkill"
+      @remove="removeSkill"
+      @use="useSkill"
+      @create="(d) => addSkill(d, '手动创建')"
+    />
 
     <!-- Ask mode: chat -->
     <template v-if="mode === 'ask'">
@@ -981,16 +1015,17 @@ watch(
           <div class="welcome">
             <div class="welcome-orb" aria-hidden="true">✦</div>
             <div class="welcome-title">AI 助手</div>
-            <template v-if="!configured">
+            <div v-if="!settings.loaded" class="welcome-sub">正在加载模型配置…</div>
+            <template v-else-if="!configured">
               <div class="welcome-sub">欢迎使用 AI 浏览器<br />支持 OpenAI / 智谱 GLM / DeepSeek / Ollama 等兼容接口</div>
-              <button class="welcome-cta" @click="emit('openSettings')">⚙ 配置 AI 模型</button>
+              <button class="welcome-cta" @click="emit('openSettings')"><Icon name="settings" :size="13" /> 配置 AI 模型</button>
             </template>
             <template v-else>
               <div class="welcome-sub">向 AI 提问关于当前页面的问题，<br />或让它总结、翻译网页内容。</div>
               <div class="welcome-chips">
                 <button v-for="ex in examples" :key="ex" @click="useExample(ex)">{{ ex }}</button>
               </div>
-              <div class="welcome-note">💡 在输入框左下角可切换「任务 / 智能体 / 脚本」，让 AI 自动操作网页</div>
+              <div class="welcome-note">在输入框左下角可切换「任务 / 智能体 / 脚本」，让 AI 自动操作网页</div>
             </template>
           </div>
         </div>
@@ -1210,7 +1245,9 @@ watch(
   background: var(--chrome-bg-2);
 }
 .conv-icon {
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
   flex-shrink: 0;
 }
 .conv-title {
@@ -1268,7 +1305,7 @@ watch(
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 8px 28px rgba(106, 141, 255, 0.4);
+  box-shadow: 0 8px 28px rgba(var(--accent-rgb) / 0.4);
   margin-bottom: 6px;
   user-select: none;
 }
@@ -1281,16 +1318,19 @@ watch(
 .welcome-sub { font-size: 11.5px; line-height: 1.7; }
 .welcome-cta {
   margin-top: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   background: var(--accent-grad);
   border: none;
-  color: #fff;
+  color: var(--accent-ink);
   font-size: 12px;
   font-family: inherit;
   border-radius: var(--radius-full);
   padding: 7px 16px;
   cursor: pointer;
-  box-shadow: 0 4px 14px rgba(106, 141, 255, 0.35);
-  transition: filter 0.12s, transform 0.12s;
+  box-shadow: 0 4px 14px rgba(var(--accent-rgb) / 0.35);
+  transition: filter var(--dur-fast), transform var(--dur-fast);
 }
 .welcome-cta:hover { filter: brightness(1.1); }
 .welcome-cta:active { transform: scale(0.97); }
@@ -1312,7 +1352,7 @@ watch(
   font-family: inherit;
   cursor: pointer;
   text-align: left;
-  transition: border-color 0.12s, background 0.12s, color 0.12s, transform 0.12s;
+  transition: border-color var(--dur-fast), background var(--dur-fast), color var(--dur-fast), transform var(--dur-fast);
 }
 .welcome-chips button:hover {
   border-color: var(--accent);
@@ -1335,7 +1375,7 @@ watch(
   align-items: center;
   justify-content: center;
   margin-top: 3px;
-  box-shadow: 0 2px 8px rgba(106, 141, 255, 0.35);
+  box-shadow: 0 2px 8px rgba(var(--accent-rgb) / 0.35);
   user-select: none;
 }
 /* Thinking block stacks above the bubble; toolbar docks bottom-right. */
@@ -1430,10 +1470,14 @@ watch(
   border-radius: var(--radius-full);
   box-shadow: var(--shadow-1);
   opacity: 0;
-  transition: opacity 0.15s, border-color 0.15s;
+  transition: opacity var(--dur-fast), border-color var(--dur-fast);
 }
-.msg:hover .msg-actions {
+.msg:hover .msg-actions,
+.msg:focus-within .msg-actions {
   opacity: 1;
+}
+@media (pointer: coarse) {
+  .msg-actions { opacity: 0.65; }
 }
 .msg-actions:hover {
   border-color: var(--border-light);
@@ -1442,22 +1486,22 @@ watch(
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: none;
   background: transparent;
   color: var(--text-faint);
   cursor: pointer;
   border-radius: 50%;
-  transition: background 0.12s, color 0.12s;
+  transition: background var(--dur-fast), color var(--dur-fast);
 }
 .msg-actions button:hover {
   background: var(--hover);
   color: var(--text);
 }
 .msg-actions .del:hover {
-  background: rgba(229, 115, 115, 0.18);
+  background: rgba(var(--danger-rgb) / 0.18);
   color: var(--danger);
 }
 /* Session controls in the header + history popup */
@@ -1484,17 +1528,9 @@ watch(
   background: var(--accent-dim);
   color: var(--accent);
 }
-/* Window-level actions sit behind a hairline divider. */
-.head-sep {
-  flex: 0 0 auto;
-  width: 1px;
-  align-self: stretch;
-  margin: 5px 3px 5px 5px;
-  background: var(--border);
-}
 /* Tab-count badge next to the stacked-tabs icon. */
 .tab-count {
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1;
   color: inherit;
 }
@@ -1510,18 +1546,19 @@ watch(
   width: 300px;
   max-height: 60%;
   overflow-y: auto;
-  background: var(--chrome-bg-2);
+  background: var(--chrome-bg-3);
   border: 1px solid var(--border-light);
-  border-radius: var(--radius);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-menu);
   padding: 4px;
-  z-index: 70;
+  z-index: var(--z-popover);
   display: flex;
   flex-direction: column;
   gap: 2px;
+  animation: pop-in var(--dur-fast) var(--ease-out);
 }
 .history-pop .pop-title {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-faint);
   padding: 3px 6px 5px;
   border-bottom: 1px solid var(--border);
@@ -1546,7 +1583,9 @@ watch(
   color: var(--text);
 }
 .hist-icon {
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-faint);
   flex: 0 0 auto;
 }
 .hist-text {
@@ -1557,22 +1596,33 @@ watch(
   white-space: nowrap;
 }
 .hist-time {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-faint);
   flex: 0 0 auto;
 }
 .hist-del {
+  display: inline-flex;
+  align-items: center;
+  border: none;
+  background: transparent;
+  color: inherit;
   font-size: 11px;
   opacity: 0;
   flex: 0 0 auto;
-  padding: 1px 3px;
+  padding: 2px 4px;
   border-radius: var(--radius);
+  cursor: pointer;
 }
-.hist-item:hover .hist-del {
+.hist-item:hover .hist-del,
+.hist-item:focus-within .hist-del {
   opacity: 1;
 }
+@media (pointer: coarse) {
+  .hist-del { opacity: 0.6; }
+}
 .hist-del:hover {
-  background: rgba(229, 115, 115, 0.2);
+  background: rgba(var(--danger-rgb) / 0.2);
+  color: var(--danger);
 }
 .history-pop .pop-empty {
   padding: 10px;

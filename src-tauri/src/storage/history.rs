@@ -54,14 +54,23 @@ fn add_history_sync(app: AppHandle, url: String, title: String) -> Result<(), St
 pub async fn list_history(app: AppHandle, limit: Option<usize>) -> Vec<HistoryEntry> {
     tauri::async_runtime::spawn_blocking(move || list_history_sync(app, limit))
         .await
-        .unwrap_or_default()
+        .unwrap_or_else(|e| {
+            log::error!("list_history task failed: {e}");
+            Vec::new()
+        })
 }
 
 fn list_history_sync(app: AppHandle, limit: Option<usize>) -> Vec<HistoryEntry> {
+    // Failure must not be indistinguishable from "no history": log it loudly
+    // so a broken database shows up in diagnostics instead of silently
+    // rendering an empty list.
     sqlite::with_conn(&app, |c| {
         sqlite::list_history(c, limit.unwrap_or(200) as i64)
     })
-    .unwrap_or_default()
+    .unwrap_or_else(|e| {
+        log::error!("list_history failed: {e}");
+        Vec::new()
+    })
 }
 
 /// Clear all history.

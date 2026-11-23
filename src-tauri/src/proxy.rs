@@ -54,11 +54,12 @@ pub fn webview_args(proxy: &ProxySettings) -> Option<String> {
             } else {
                 "http"
             };
-            // <-loopback> bypasses localhost so the local MCP server
-            // (127.0.0.1:16699) and other loopback endpoints never go through
-            // the proxy.
+            // No bypass list: Chromium already bypasses the proxy for loopback
+            // implicitly. `<-loopback>` would REMOVE that bypass (forcing
+            // localhost through the proxy — the mitm-proxy trick), which broke
+            // every local dev server / the built-in MCP server under Manual.
             Some(format!(
-                "--proxy-server={}://{}:{} --proxy-bypass-list=<-loopback> {}",
+                "--proxy-server={}://{}:{} {}",
                 scheme, host, proxy.port, DEFAULT_WRY_FEATURES
             ))
         }
@@ -94,7 +95,11 @@ mod tests {
     fn manual_builds_proxy_server_switch() {
         let args = webview_args(&proxy(ProxyMode::Manual, "http", "127.0.0.1", 7890)).unwrap();
         assert!(args.contains("--proxy-server=http://127.0.0.1:7890"));
-        assert!(args.contains("--proxy-bypass-list=<-loopback>"));
+        assert!(
+            !args.contains("--proxy-bypass-list"),
+            "`<-loopback>` would REMOVE Chromium's implicit loopback bypass and force \
+             localhost through the proxy"
+        );
         assert!(args.contains("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"));
     }
 

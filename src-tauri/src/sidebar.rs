@@ -5,6 +5,13 @@
 //! keeps its visual position, and the sidebar follows the main window on
 //! move/resize via the global window-event listener in [`on_window_event`].
 //!
+//! On Windows the sidebar is created as an OWNED window of the main window
+//! (`owner_raw`): the OS keeps it above the browser and hides/shows it together
+//! with the owner's minimize/restore, so the assistant can never be left
+//! floating when the browser is minimized — nor stay minimized when the browser
+//! is restored. The event-driven sync in [`sync_minimize_state`] is the
+//! cross-platform fallback (and catches programmatic minimize() calls).
+//!
 //! "Closing" the sidebar HIDES it instead of destroying it: the webview (and
 //! with it the whole frontend state — the current conversation, in-flight
 //! streams) keeps running, so reopening continues the session exactly where
@@ -184,7 +191,7 @@ pub fn open_sidebar(app: &AppHandle) -> Result<(), String> {
     // is mid-interaction (focus/input in flight) can lose its first paint and
     // leave a blank (black) surface; creating hidden then showing after the
     // webview has initialized sized+positioned avoids that race.
-    WebviewWindowBuilder::new(app, SIDEBAR_LABEL, WebviewUrl::App("index.html".into()))
+    let builder = WebviewWindowBuilder::new(app, SIDEBAR_LABEL, WebviewUrl::App("index.html".into()))
         .title("AI 助手")
         .decorations(false)
         // Resizable on purpose: `start_resize_dragging` (the east-edge strip,
@@ -205,9 +212,19 @@ pub fn open_sidebar(app: &AppHandle) -> Result<(), String> {
         .background_color(tauri::utils::config::Color(27, 29, 31, 255))
         .inner_size(SIDEBAR_WIDTH, orig_h.max(200.0))
         .position(init_x, orig_y)
-        .min_inner_size(280.0, 200.0)
-        .build()
-        .map_err(crate::error::AppError::from)?;
+        .min_inner_size(280.0, 200.0);
+    // Own the assistant window to the browser (Windows only). Windows then
+    // hides it whenever the browser is minimized and shows it again on
+    // restore, keeps it above the browser in the z-order, and minimizes the
+    // whole pair when the taskbar button is used — no event-timing races.
+    // `main` is a plain Window (the tab webviews live on it, so it is not a
+    // single-webview "webview window"), hence owner_raw instead of owner.
+    #[cfg(windows)]
+    let builder = match main.hwnd() {
+        Ok(main_hwnd) => builder.owner_raw(main_hwnd),
+        Err(_) => builder,
+    };
+    builder.build().map_err(crate::error::AppError::from)?;
 
     shrink_and_dock(app)?;
 
@@ -243,6 +260,9 @@ fn show_sidebar(app: &AppHandle) -> Result<(), String> {
         .get_window(SIDEBAR_LABEL)
         .ok_or_else(|| "sidebar window not found".to_string())?;
     shrink_and_dock(app)?;
+    // A previously minimized window stays minimized through show() — restore
+    // it explicitly so reopening always lands on a visible assistant.
+    let _ = sb.unminimize();
     let _ = sb.show();
     let _ = sb.set_focus();
     let _ = app.emit("xbr://sidebar-opened", ());
@@ -420,17 +440,30 @@ pub fn dock_sidebar(app: &AppHandle) {
     let Some(main) = app.get_window("main") else {
         return;
     };
+    // While the browser is minimized, its window rect is the iconified
+    // placeholder (-32000, tiny size): docking from it used to shove the
+    // assistant to a bogus rect (and, if hidden, leave that garbage for the
+    // next show). The restore path re-docks from real geometry instead.
+    if main.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let Some(sb) = app.get_window(SIDEBAR_LABEL) else {
+        return;
+    };
+    // A hidden ("closed") assistant has no live dock target; reopening goes
+    // through show_sidebar -> shrink_and_dock, which reads fresh geometry.
+    if !sb.is_visible().unwrap_or(false) {
+        return;
+    }
     // A maximized main window's right edge is the monitor edge — docking
     // flush would push the assistant off-screen (even clamped, it would sit
     // ON TOP of the maximized browser). Re-shrink instead, mirroring what
     // opening the sidebar on a maximized window does. The shrink's set_size
     // un-maximizes, so the Resized event this triggers re-enters on the
     // normal (non-maximized) path — no loop.
-    if let Some(sb) = app.get_window(SIDEBAR_LABEL) {
-        if sb.is_visible().unwrap_or(false) && main.is_maximized().unwrap_or(false) {
-            let _ = shrink_and_dock(app);
-            return;
-        }
+    if main.is_maximized().unwrap_or(false) {
+        let _ = shrink_and_dock(app);
+        return;
     }
     let Ok(sf) = main.scale_factor() else { return };
     let (Ok(pos), Ok(size)) = (main.outer_position(), main.outer_size()) else {
@@ -454,13 +487,19 @@ fn sync_minimize_state(app: &AppHandle) {
     let Some(sb) = app.get_window(SIDEBAR_LABEL) else { return };
     let main_min = main.is_minimized().unwrap_or(false);
     let sb_min = sb.is_minimized().unwrap_or(false);
+    // A "closed" sidebar is hidden, not minimized. It must stay hidden through
+    // a browser minimize/restore cycle — unminimizing it unconditionally used
+    // to resurrect a stray assistant window the user had closed.
+    let sb_visible = sb.is_visible().unwrap_or(false);
     if main_min {
         // Browser minimized → minimize the assistant too (only the browser's
         // restore can bring it back, since it is invisible in the taskbar).
-        if !sb_min && sb.is_visible().unwrap_or(false) {
+        // On Windows the owned-window relationship already hides it with the
+        // browser; the explicit minimize covers the fallback path.
+        if !sb_min && sb_visible {
             let _ = sb.minimize();
         }
-    } else if sb_min {
+    } else if sb_min && sb_visible {
         // Browser restored/focused → restore the assistant with it (restoring
         // a minimized window also raises it, so the pair comes back together
         // on top instead of the assistant staying covered by other apps).
@@ -494,6 +533,21 @@ pub fn on_window_event(app: &AppHandle, label: &str, event: &tauri::WindowEvent)
             _ => {}
         },
         "sidebar" => match event {
+            // The assistant can be minimized on its own (Win+Down, system
+            // menu). It has no taskbar entry, so a lone minimize would strand
+            // it off-screen with no way back — take the browser down with it
+            // and let the pair restore together from the taskbar.
+            tauri::WindowEvent::Resized(_) => {
+                let Some(sb) = app.get_window(SIDEBAR_LABEL) else { return };
+                if !sb.is_minimized().unwrap_or(false) {
+                    return;
+                }
+                if let Some(main) = app.get_window("main") {
+                    if !main.is_minimized().unwrap_or(false) {
+                        let _ = main.minimize();
+                    }
+                }
+            }
             // Any close gesture (JS close(), Alt+F4) becomes a hide so the
             // session survives; the window is only truly destroyed together
             // with the main window above.

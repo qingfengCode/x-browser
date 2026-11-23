@@ -142,15 +142,21 @@ fn collect(
     if depth > MAX_DEPTH {
         return Ok(());
     }
-    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
+    // Best-effort traversal: one unreadable entry (ACL denial, a file locked
+    // by another process, a vanishing temp file) must not fail the whole
+    // listing — skip it and keep going. The top-level read_dir still fails
+    // loudly (the caller asked for THIS directory).
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if depth == 0 => return Err(e.to_string()),
+        Err(_) => return Ok(()),
+    };
+    for entry in entries {
+        let Ok(entry) = entry else { continue };
         let p = entry.path();
-        let rel = p
-            .strip_prefix(root)
-            .map_err(|e| e.to_string())?
-            .to_string_lossy()
-            .replace('\\', "/");
-        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        let Ok(rel_raw) = p.strip_prefix(root) else { continue };
+        let rel = rel_raw.to_string_lossy().replace('\\', "/");
+        let Ok(ft) = entry.file_type() else { continue };
         let is_dir = ft.is_dir();
         out.push(WorkspaceEntry {
             name: entry.file_name().to_string_lossy().into_owned(),
@@ -276,6 +282,15 @@ pub(crate) fn workspace_write_sync(
     // a symlink pointing outside the workspace caused mkdir side-effects
     // outside it before the containment check rejected the write.
     ensure_inside(&root, &target)?;
+    // The target itself must not be a symlink/junction: a DANGLING one passes
+    // ensure_inside (exists() is false, so the check falls back to the parent
+    // — which is legitimately inside) and `write` would then follow the link,
+    // creating the file OUTSIDE the workspace.
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err("路径是符号链接，已拒绝写入".into());
+        }
+    }
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
     }
@@ -299,6 +314,20 @@ pub async fn workspace_delete(
 pub(crate) fn workspace_delete_sync(app: &AppHandle, rel_path: String) -> Result<(), String> {
     let root = workspace_root(app)?;
     let target = resolve_rel(&root, &rel_path)?;
+    // A symlink/junction must be deleted as the LINK itself: canonicalize
+    // resolves it to the target, and remove_dir_all on the resolved path
+    // destroyed the linked directory's real contents while leaving the
+    // link behind — deleting "link" nuked "docs" (the rm/Explorer semantic
+    // is to remove the link).
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return if meta.is_dir() {
+                std::fs::remove_dir(&target).map_err(|e| e.to_string())
+            } else {
+                std::fs::remove_file(&target).map_err(|e| e.to_string())
+            };
+        }
+    }
     let canonical = std::fs::canonicalize(&target).map_err(|e| e.to_string())?;
     if !canonical.starts_with(&root) {
         return Err("路径超出工作区".into());
@@ -403,14 +432,22 @@ fn search_dir(
     if depth > MAX_DEPTH {
         return Ok(());
     }
-    for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+    // Best-effort traversal (same rationale as `collect`): one unreadable
+    // entry must not abort the whole search. The top-level read_dir still
+    // fails loudly.
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if depth == 0 => return Err(e.to_string()),
+        Err(_) => return Ok(()),
+    };
+    for entry in entries {
         if out.len() >= max {
             return Ok(());
         }
-        let entry = entry.map_err(|e| e.to_string())?;
+        let Ok(entry) = entry else { continue };
         let p = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() {
             if !is_generated_dir(&name) {
                 // Same junction guard as `collect`: only descend when the
@@ -422,7 +459,7 @@ fn search_dir(
                 }
             }
         } else if ft.is_file() {
-            let meta = entry.metadata().map_err(|e| e.to_string())?;
+            let Ok(meta) = entry.metadata() else { continue };
             if meta.len() > 512 * 1024 {
                 continue;
             }

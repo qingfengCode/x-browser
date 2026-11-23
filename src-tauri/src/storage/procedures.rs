@@ -245,11 +245,18 @@ fn scrub_url_secrets(url: &str) -> String {
         "auth",
     ] {
         // Cheap, layout-preserving scrub: find `name=` in the query part and
-        // blank everything up to the next & / # / end.
+        // blank everything up to the next & / # / end. `lower` is recomputed
+        // from the CURRENT `out` every iteration: `out` is rewritten by each
+        // replacement, so a snapshot taken up front desynced the indices —
+        // slicing panicked on short secrets at the URL end and spliced `***`
+        // at wrong offsets (leaking the head of later secrets).
         let needle = format!("{}=", name);
-        let lower = out.to_ascii_lowercase();
         let mut search_from = 0usize;
-        while let Some(rel) = lower[search_from..].find(&needle) {
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(rel) = lower[search_from..].find(&needle) else {
+                break;
+            };
             let start = search_from + rel + needle.len();
             // Only match a standalone param name (preceded by ? & # or ;).
             let prev = lower[..search_from + rel]
@@ -265,6 +272,8 @@ fn scrub_url_secrets(url: &str) -> String {
                 // Keep params after this one intact.
                 let tail = out[end..].to_string();
                 out = format!("{}***{}", &out[..start], tail);
+                // Skip past the inserted "***" (the new out keeps everything
+                // before `start` unchanged, so start+3 is always in bounds).
                 search_from = start + 3;
             } else {
                 search_from = search_from + rel + 1;
@@ -375,5 +384,28 @@ mod tests {
         let mut args = json!({"url": "https://x.test/list?page=2&sort=top"});
         mask_args("navigate", &mut args);
         assert_eq!(args["url"], json!("https://x.test/list?page=2&sort=top"));
+    }
+
+    #[test]
+    fn short_secret_at_url_end_does_not_panic() {
+        // Regression: a replacement at the very end used to advance the search
+        // offset past the STALE lowercase snapshot's length and panic on the
+        // next slice (byte index out of bounds).
+        let mut args = json!({"url": "https://x.test/?auth=1"});
+        mask_args("navigate", &mut args);
+        assert_eq!(args["url"], json!("https://x.test/?auth=***"));
+    }
+
+    #[test]
+    fn second_secret_in_same_url_is_fully_scrubbed() {
+        // Regression: after the first replacement the stale index snapshot
+        // spliced `***` at a wrong offset, leaving the second secret's head
+        // visible ("SECR***").
+        let mut args = json!({"url": "https://x.test/?token=SECRET1&token=SECRET2"});
+        mask_args("navigate", &mut args);
+        assert_eq!(
+            args["url"],
+            json!("https://x.test/?token=***&token=***")
+        );
     }
 }

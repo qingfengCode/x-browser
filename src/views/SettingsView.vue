@@ -26,6 +26,7 @@ import AgentExecSection from "./settings/AgentExecSection.vue";
 import SearchSection from "./settings/SearchSection.vue";
 import ProxySection from "./settings/ProxySection.vue";
 import RemoteSection from "./settings/RemoteSection.vue";
+import Icon from "../components/Icon.vue";
 
 const emit = defineEmits<{ (e: "close"): void }>();
 const props = defineProps<{ initialTab?: string }>();
@@ -133,11 +134,11 @@ async function save() {
 </script>
 
 <template>
-  <div class="settings-overlay" @click.self="emit('close')">
-    <div class="settings-modal">
+  <div class="settings-overlay modal-overlay" @click.self="emit('close')">
+    <div class="settings-modal modal-card">
       <header>
         <h2>设置</h2>
-        <button class="close" @click="emit('close')">×</button>
+        <button class="close" aria-label="关闭" @click="emit('close')"><Icon name="close" :size="16" /></button>
       </header>
 
       <!-- Grouped vertical nav: agent family on top, browser family below.
@@ -159,10 +160,11 @@ async function save() {
         </nav>
 
         <div class="body">
+          <div v-if="!snapshot" class="body-loading">正在加载设置…</div>
           <!-- Sections stay mounted (v-show): unsaved drafts must survive nav
                switches, and the footer 保存 collects every section regardless
                of which one is visible. -->
-          <template v-if="snapshot">
+          <template v-else>
             <ModelSection
               v-show="tab === 'model'"
               ref="modelRef"
@@ -208,11 +210,10 @@ async function save() {
 .settings-overlay {
   position: fixed;
   inset: 0;
-  background: var(--overlay);
   display: flex;
   align-items: center;
   justify-content: center;
-  z-index: 50;
+  z-index: var(--z-overlay);
 }
 .settings-modal {
   position: relative;
@@ -225,9 +226,6 @@ async function save() {
   max-height: 86vh;
   display: flex;
   flex-direction: column;
-  background: var(--chrome-bg);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
   color: var(--text);
 }
 header {
@@ -243,13 +241,15 @@ h2 {
   font-weight: 600;
 }
 .close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: none;
   background: transparent;
   color: var(--text-dim);
-  font-size: 18px;
   cursor: pointer;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border-radius: var(--radius);
 }
 .close:hover {
@@ -272,7 +272,7 @@ h2 {
   overflow-y: auto;
 }
 .nav-group {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-faint);
   letter-spacing: 0.08em;
   padding: var(--space-2) 10px 3px;
@@ -290,15 +290,17 @@ h2 {
   border-radius: var(--radius);
   cursor: pointer;
   white-space: nowrap;
+  transition: background var(--dur-fast), color var(--dur-fast);
 }
 .side-nav button:hover {
   color: var(--text);
   background: var(--hover);
 }
 .side-nav button.on {
-  color: var(--text);
-  background: var(--active);
+  color: var(--accent);
+  background: var(--accent-dim);
   font-weight: 600;
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 /* Live "running" dot next to a nav item (remote control). */
 .nav-dot {
@@ -308,7 +310,7 @@ h2 {
   margin-left: 6px;
   border-radius: 50%;
   background: var(--success);
-  box-shadow: 0 0 5px rgba(52, 211, 153, 0.7);
+  box-shadow: 0 0 5px rgba(var(--success-rgb) / 0.7);
   vertical-align: middle;
 }
 .body {
@@ -316,6 +318,14 @@ h2 {
   min-width: 0;
   padding: var(--space-3);
   overflow: auto;
+}
+.body-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  color: var(--text-faint);
+  font-size: 12px;
 }
 footer {
   display: flex;
@@ -337,13 +347,13 @@ footer {
 .primary {
   background: var(--accent);
   border: none;
-  color: #14161a;
+  color: var(--accent-ink);
   font-weight: 600;
   border-radius: var(--radius);
   padding: 6px 18px;
   font-size: 12px;
   cursor: pointer;
-  transition: filter 0.12s;
+  transition: filter var(--dur-fast);
 }
 .primary:hover:not(:disabled) {
   filter: brightness(1.1);

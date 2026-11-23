@@ -18,10 +18,10 @@ defineProps<{
 const emit = defineEmits<{ (e: "update:modelValue", v: string): void }>();
 
 const modeOptions: DropdownOption[] = [
-  { value: "ask", label: "对话", icon: "💬" },
-  { value: "auto", label: "任务", icon: "🤖" },
-  { value: "agent", label: "智能体", icon: "🧠" },
-  { value: "script", label: "脚本", icon: "📜" },
+  { value: "ask", label: "对话" },
+  { value: "auto", label: "任务" },
+  { value: "agent", label: "智能体" },
+  { value: "script", label: "脚本" },
 ];
 </script>
 

@@ -7,6 +7,7 @@ import { errorMessage } from "../lib/errors";
 import { useTabsStore } from "../stores/tabs";
 import * as api from "../lib/tauri";
 import type { FindResult } from "../lib/tauri";
+import Icon from "./Icon.vue";
 
 defineProps<{ visible: boolean }>();
 const emit = defineEmits<{ (e: "close"): void }>();
@@ -78,8 +79,8 @@ watch(query, () => run(true));
 
 <template>
   <div v-if="visible" class="findbar">
-    <button class="btn" title="上一个" @click="next(false)">↑</button>
-    <button class="btn" title="下一个" @click="next(true)">↓</button>
+    <button class="btn" title="上一个" aria-label="上一个" @click="next(false)"><Icon name="chevron-up" :size="13" /></button>
+    <button class="btn" title="下一个" aria-label="下一个" @click="next(true)"><Icon name="chevron-down" :size="13" /></button>
     <input
       v-model="query"
       type="text"
@@ -89,7 +90,7 @@ watch(query, () => run(true));
       @keydown.esc.prevent="close"
     />
     <span class="status">{{ status }}</span>
-    <button class="btn close" title="关闭 (Esc)" @click="close">×</button>
+    <button class="btn close" title="关闭 (Esc)" aria-label="关闭" @click="close"><Icon name="close" :size="14" /></button>
   </div>
 </template>
 
@@ -98,7 +99,7 @@ watch(query, () => run(true));
   position: absolute;
   top: var(--space-2);
   right: var(--space-3);
-  z-index: 40;
+  z-index: var(--z-find);
   display: flex;
   align-items: center;
   gap: 4px;
@@ -106,17 +107,20 @@ watch(query, () => run(true));
   border: 1px solid var(--border-light);
   border-radius: var(--radius-lg);
   padding: 5px 7px;
-  box-shadow: var(--shadow-pop);
+  box-shadow: var(--shadow-menu);
+  animation: pop-in var(--dur-fast) var(--ease-out);
 }
 .btn {
-  width: 22px;
-  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
   border: none;
   background: transparent;
   color: var(--text-dim);
   border-radius: var(--radius);
   cursor: pointer;
-  font-size: 13px;
 }
 .btn:hover {
   background: var(--hover);
@@ -131,7 +135,7 @@ input {
   padding: 3px 8px;
   font-size: 12px;
   outline: none;
-  transition: border-color 0.12s, box-shadow 0.12s;
+  transition: border-color var(--dur-fast), box-shadow var(--dur-fast);
 }
 input:focus {
   border-color: var(--accent);
@@ -144,6 +148,6 @@ input:focus {
   text-align: center;
 }
 .close {
-  font-size: 16px;
+  color: var(--text-dim);
 }
 </style>

@@ -122,6 +122,15 @@
 
   function send(kind, payload) {
     try {
+      // Never navigate before the document's `load` event has fired. The
+      // pseudo-navigation below is cancelled by the host (on_navigation),
+      // but the attempt alone makes Chromium DROP the document's pending
+      // load event — pages that bootstrap from window load (e.g.
+      // xiaoyouxi.qq.com, whose real app scripts are injected by an
+      // onloadScript loader) would stay a hollow SSR shell forever. Early
+      // reports are dropped, not queued: title/url/loading are all
+      // re-reported from the load handler below.
+      if (document.readyState !== "complete") return;
       var data = encodeURIComponent(NAT.stringify(payload));
       var url =
         "xbr-internal://" + kind + "?l=" + encodeURIComponent(label()) + "&d=" + data;
@@ -3315,13 +3324,24 @@
     window.__xbr = xbrBridge;
   }
 
-  // Passive reporting hooks.
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", reportMeta, { once: true });
-  } else {
-    reportMeta();
+  // Passive reporting hooks. The FIRST report must wait until the document's
+  // `load` event has dispatched: an xbr-internal pseudo-navigation before
+  // that cancels Chromium's pending load event (see send()), breaking
+  // load-event bootstraps. The setTimeout tick lets the page's own load
+  // listeners run before any navigation churn starts.
+  window.addEventListener(
+    "load",
+    function () {
+      setTimeout(reportMeta, 0);
+    },
+    { once: true }
+  );
+  // Bridge installed on an already-complete document (about:blank, late
+  // injection): load has already fired, report right away — the listener
+  // above will never run.
+  if (document.readyState === "complete") {
+    setTimeout(reportMeta, 0);
   }
-  window.addEventListener("load", reportMeta, { once: true });
   // SPA route changes never fire load, and hash/fragment navigation is
   // invisible to NavigationStarting as well — report (throttled) so the
   // address bar and history follow single-page apps. Rust validates the
@@ -3337,6 +3357,63 @@
   }
   window.addEventListener("popstate", scheduleMetaReport);
   window.addEventListener("hashchange", scheduleMetaReport);
+
+  // --- browser zoom gestures -------------------------------------------------
+  // While a page webview has focus the chrome never sees the keyboard, so the
+  // browser-level zoom combos are intercepted here at capture phase and
+  // forwarded through the bridge; Rust steps the per-tab zoom ladder. This
+  // mirrors a real browser: Ctrl +/-/0 and Ctrl+wheel always zoom the BROWSER,
+  // never the site's own handlers.
+  (function () {
+    var lastZoomReport = 0;
+    function reportZoom(dir) {
+      // Wheel gestures and held-key repeats fire far faster than the ladder
+      // should step — coalesce bursts into one step per 120ms.
+      var now = Date.now();
+      if (now - lastZoomReport < 120) return;
+      lastZoomReport = now;
+      send("zoom", { dir: dir });
+    }
+    // Alt must NOT be held: on Windows AltGr = Ctrl+Alt, so European layouts
+    // type []{} etc. via AltGr+Minus/Equal (physical code Minus/Equal) — those
+    // are typing, not zoom (same reason Chrome ignores Ctrl+Alt combos).
+    function zoomMod(e) {
+      return (e.ctrlKey || e.metaKey) && !e.altKey;
+    }
+    document.addEventListener(
+      "keydown",
+      function (e) {
+        if (!zoomMod(e)) return;
+        var c = e.code;
+        var dir =
+          c === "Equal" || c === "NumpadAdd"
+            ? "in"
+            : c === "Minus" || c === "NumpadSubtract"
+              ? "out"
+              : c === "Digit0" || c === "Numpad0"
+                ? "reset"
+                : null;
+        if (!dir) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        reportZoom(dir);
+      },
+      true
+    );
+    // Ctrl+wheel (incl. trackpad pinch, which Chromium reports the same way).
+    // Non-passive is required for preventDefault; the handler returns early
+    // for every non-ctrl wheel so page scrolling is untouched.
+    document.addEventListener(
+      "wheel",
+      function (e) {
+        if (!zoomMod(e)) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        reportZoom(e.deltaY < 0 ? "in" : "out");
+      },
+      { capture: true, passive: false }
+    );
+  })();
   var lastTitle = document.title;
   setInterval(function () {
     if (document.title !== lastTitle) {

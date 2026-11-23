@@ -135,4 +135,40 @@ describe("useAgentDialogs", () => {
     expect(resolveAsk).toHaveBeenCalledWith("q2", []);
     expect(d.pendingAsk.value).toBeNull();
   });
+
+  it("allow with the checkbox armed auto-allows the rest of the session", async () => {
+    const { d } = await mountDialogs();
+    confirmHandlers[0](confirm("c1"));
+    d.rememberAllow.value = true;
+    await d.answerConfirm(true);
+    expect(d.sessionAutoAllow.value).toBe(true);
+    resolveAction.mockClear();
+
+    // Next confirm: allowed immediately, no dialog shows, no deny-takeover.
+    confirmHandlers[0](confirm("c2"));
+    expect(d.pendingConfirm.value).toBeNull();
+    expect(resolveAction).toHaveBeenCalledTimes(1);
+    expect(resolveAction).toHaveBeenCalledWith("c2", true);
+    resolveAction.mockClear();
+
+    // resetAutoAllow (撤销 / new session) brings the dialog back.
+    d.resetAutoAllow();
+    confirmHandlers[0](confirm("c3"));
+    expect(d.pendingConfirm.value).toMatchObject({ requestId: "c3" });
+    expect(resolveAction).not.toHaveBeenCalled();
+  });
+
+  it("deny with the checkbox checked does NOT arm auto-allow", async () => {
+    const { d } = await mountDialogs();
+    confirmHandlers[0](confirm("c1"));
+    d.rememberAllow.value = true;
+    await d.answerConfirm(false);
+    expect(d.sessionAutoAllow.value).toBe(false);
+    // The checkbox resets with the dialog either way.
+    expect(d.rememberAllow.value).toBe(false);
+
+    confirmHandlers[0](confirm("c2"));
+    expect(d.pendingConfirm.value).toMatchObject({ requestId: "c2" });
+    expect(resolveAction).not.toHaveBeenCalledWith("c2", true);
+  });
 });

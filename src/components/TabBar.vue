@@ -22,6 +22,10 @@ function onContext(t: TabInfo, e: MouseEvent) {
       action: () => tabs.reload(t.id),
     },
     {
+      label: t.uaMobile ? "切回桌面版页面" : "切换移动版页面",
+      action: () => tabs.setUa(t.id, !t.uaMobile),
+    },
+    {
       label: "复制链接",
       action: () => navigator.clipboard?.writeText(t.url).catch(() => {}),
     },
@@ -65,32 +69,60 @@ function onAuxClick(t: TabInfo, e: MouseEvent) {
            takes the favicon's slot — it was previously a "📌 " title prefix
            that the hidden title made invisible. -->
       <span v-else-if="t.pinned" class="pin" title="已固定">
-        <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+        <svg
+          viewBox="0 0 16 16"
+          width="11"
+          height="11"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.5"
+          stroke-linecap="round"
+        >
           <circle cx="8" cy="5.2" r="2.4" />
           <path d="M8 7.6v6" />
         </svg>
       </span>
       <span v-else class="favicon">
-        <svg viewBox="0 0 16 16" width="8" height="8" fill="none" stroke="rgba(255,255,255,0.55)" stroke-width="1.6">
+        <svg
+          viewBox="0 0 16 16"
+          width="8"
+          height="8"
+          fill="none"
+          stroke="rgba(255,255,255,0.55)"
+          stroke-width="1.6"
+        >
           <circle cx="8" cy="8" r="5.6" />
           <path d="M2.4 8h11.2" />
-          <path d="M8 2.4c1.5 1.6 2.2 3.5 2.2 5.6S9.5 12 8 13.6C6.5 12 5.8 10.1 5.8 8S6.5 4 8 2.4z" />
+          <path
+            d="M8 2.4c1.5 1.6 2.2 3.5 2.2 5.6S9.5 12 8 13.6C6.5 12 5.8 10.1 5.8 8S6.5 4 8 2.4z"
+          />
         </svg>
       </span>
       <span class="title">{{ t.title || t.url || "新标签页" }}</span>
-      <button
-        v-if="!t.pinned"
-        class="close"
-        title="关闭标签页"
-        @click.stop="tabs.close(t.id)"
-      >
-        <svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+      <button v-if="!t.pinned" class="close" title="关闭标签页" @click.stop="tabs.close(t.id)">
+        <svg
+          viewBox="0 0 16 16"
+          width="10"
+          height="10"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+        >
           <path d="M4 4l8 8M12 4l-8 8" />
         </svg>
       </button>
     </div>
     <button class="new-tab" title="新建标签页 (Ctrl+T)" @click="tabs.newTab()">
-      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+      <svg
+        viewBox="0 0 16 16"
+        width="12"
+        height="12"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.6"
+        stroke-linecap="round"
+      >
         <path d="M8 3v10M3 8h10" />
       </svg>
     </button>
@@ -105,13 +137,7 @@ function onAuxClick(t: TabInfo, e: MouseEvent) {
         </svg>
       </button>
     </span>
-    <ContextMenu
-      v-if="menu"
-      :x="menu.x"
-      :y="menu.y"
-      :items="menu.items"
-      @close="menu = null"
-    />
+    <ContextMenu v-if="menu" :x="menu.x" :y="menu.y" :items="menu.items" @close="menu = null" />
   </div>
 </template>
 
@@ -130,7 +156,9 @@ function onAuxClick(t: TabInfo, e: MouseEvent) {
   overflow-y: hidden;
   scrollbar-width: none;
 }
-.tabbar::-webkit-scrollbar { display: none; }
+.tabbar::-webkit-scrollbar {
+  display: none;
+}
 .tab {
   position: relative;
   display: flex;
@@ -148,14 +176,19 @@ function onAuxClick(t: TabInfo, e: MouseEvent) {
   font-size: 12px;
   white-space: nowrap;
   overflow: hidden;
-  transition: background 0.14s, color 0.14s, box-shadow 0.14s;
+  transition:
+    background var(--dur-fast),
+    color var(--dur-fast),
+    box-shadow var(--dur-fast);
 }
 .tab.pinned {
   min-width: 40px;
   max-width: 60px;
   padding: 0 4px;
 }
-.tab.pinned .title { display: none; }
+.tab.pinned .title {
+  display: none;
+}
 .tab:hover {
   background: var(--hover);
   color: var(--text);
@@ -164,7 +197,9 @@ function onAuxClick(t: TabInfo, e: MouseEvent) {
 .tab.active {
   background: var(--chrome-bg-2);
   color: var(--text);
-  box-shadow: var(--shadow-1), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  box-shadow:
+    var(--shadow-1),
+    inset 0 1px 0 rgba(255, 255, 255, 0.04);
 }
 .tab.active::after {
   content: "";
@@ -234,11 +269,20 @@ function onAuxClick(t: TabInfo, e: MouseEvent) {
   justify-content: center;
   border-radius: var(--radius);
   opacity: 0;
-  transition: opacity 0.12s, background 0.12s, color 0.12s;
+  transition:
+    opacity var(--dur-fast),
+    background var(--dur-fast),
+    color var(--dur-fast);
 }
 .tab:hover .close,
-.tab.active .close {
+.tab.active .close,
+.tab:focus-within .close {
   opacity: 1;
+}
+@media (pointer: coarse) {
+  .tab .close {
+    opacity: 0.55;
+  }
 }
 .close:hover {
   background: var(--hover-strong);
@@ -255,7 +299,9 @@ function onAuxClick(t: TabInfo, e: MouseEvent) {
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: background 0.12s, color 0.12s;
+  transition:
+    background var(--dur-fast),
+    color var(--dur-fast);
 }
 .new-tab:hover {
   background: var(--hover);
@@ -269,8 +315,8 @@ function onAuxClick(t: TabInfo, e: MouseEvent) {
   margin-left: auto;
   padding: 0 9px;
   border-radius: var(--radius-full);
-  background: rgba(52, 211, 153, 0.1);
-  border: 1px solid rgba(52, 211, 153, 0.35);
+  background: rgba(var(--success-rgb) / 0.1);
+  border: 1px solid rgba(var(--success-rgb) / 0.35);
   color: var(--success);
   font-size: 11px;
   flex: 0 0 auto;
@@ -281,12 +327,19 @@ function onAuxClick(t: TabInfo, e: MouseEvent) {
   height: 7px;
   border-radius: 50%;
   background: var(--success);
-  box-shadow: 0 0 6px rgba(52, 211, 153, 0.8);
+  box-shadow: 0 0 6px rgba(var(--success-rgb) / 0.8);
   animation: aipulse 1s ease-in-out infinite;
 }
 @keyframes aipulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.35; transform: scale(0.75); }
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.75);
+  }
 }
 .ai-text {
   white-space: nowrap;
@@ -302,9 +355,9 @@ function onAuxClick(t: TabInfo, e: MouseEvent) {
   align-items: center;
   justify-content: center;
   border-radius: var(--radius);
-  transition: background 0.12s;
+  transition: background var(--dur-fast);
 }
 .ai-stop:hover {
-  background: rgba(52, 211, 153, 0.22);
+  background: rgba(var(--success-rgb) / 0.22);
 }
 </style>

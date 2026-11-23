@@ -15,6 +15,14 @@ export function useAgentDialogs(opts: {
   isCurrent: (taskId: string | undefined) => boolean;
 }) {
   const pendingConfirm = ref<AgentConfirm | null>(null);
+  // "本会话默认允许" checkbox on the showing confirm — arms sessionAutoAllow
+  // only when the user then clicks 允许 (deny with it checked is a one-off
+  // deny; arming on deny would be the opposite of what the user meant).
+  const rememberAllow = ref(false);
+  // Armed state: every later confirm of this session auto-allows without a
+  // dialog. Session-scoped by the owner (AgentPanel resets it on new/loaded
+  // conversations) and never persisted.
+  const sessionAutoAllow = ref(false);
   // ask_user_question dialog: the model's questions + per-question UI state
   // (selected option(s) + optional custom free text).
   const pendingAsk = ref<AgentAsk | null>(null);
@@ -28,6 +36,12 @@ export function useAgentDialogs(opts: {
     unlisten.push(
       await onAgentConfirm((c) => {
         if (!opts.isCurrent(c.taskId)) return;
+        // Auto-allow armed: answer immediately, dialog never shows. The
+        // backend gate is bypassed exactly as if the user had clicked 允许.
+        if (sessionAutoAllow.value) {
+          api.resolveAgentAction(c.requestId, true).catch(() => {});
+          return;
+        }
         // A second confirm while one is still showing: answer the OLD request
         // with "deny" so its backend one-shot resolves instead of dangling for
         // the full 120s timeout (the old dialog's verdict would be lost anyway).
@@ -35,6 +49,7 @@ export function useAgentDialogs(opts: {
         if (prev && prev.requestId !== c.requestId) {
           api.resolveAgentAction(prev.requestId, false).catch(() => {});
         }
+        rememberAllow.value = false;
         pendingConfirm.value = c;
       }),
     );
@@ -53,11 +68,21 @@ export function useAgentDialogs(opts: {
     );
   })().catch(() => {});
 
-  /** Answer the showing confirm (allow/deny) and clear it. */
+  /** Answer the showing confirm (allow/deny) and clear it. Allowing with the
+   *  "本会话默认允许" checkbox checked arms auto-allow for the session. */
   async function answerConfirm(allow: boolean) {
     const c = pendingConfirm.value;
+    if (allow && rememberAllow.value) sessionAutoAllow.value = true;
+    rememberAllow.value = false;
     pendingConfirm.value = null;
     if (c) await api.resolveAgentAction(c.requestId, allow).catch(() => {});
+  }
+
+  /** Disarm "本会话默认允许" (the notice's 撤销 button, and a new/loaded
+   *  conversation — the choice belonged to the previous session's context). */
+  function resetAutoAllow() {
+    sessionAutoAllow.value = false;
+    rememberAllow.value = false;
   }
 
   /** Resolve the showing ask with empty answers (skip) and clear it. */
@@ -123,7 +148,10 @@ export function useAgentDialogs(opts: {
     pendingConfirm,
     pendingAsk,
     askState,
+    rememberAllow,
+    sessionAutoAllow,
     answerConfirm,
+    resetAutoAllow,
     skipAsk,
     toggleAsk,
     pickAsk,

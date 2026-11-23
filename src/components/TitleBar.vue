@@ -139,7 +139,7 @@ onBeforeUnmount(() => {
   height: 17px;
   border-radius: 5px;
   background: var(--accent-grad);
-  box-shadow: 0 1px 4px rgba(91, 140, 255, 0.4);
+  box-shadow: 0 1px 4px rgba(var(--accent-rgb) / 0.4);
 }
 .brand-name {
   font-size: 12px;
@@ -163,7 +163,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: background 0.12s, color 0.12s;
+  transition: background var(--dur-fast), color var(--dur-fast);
 }
 
 .tb-btn:hover {

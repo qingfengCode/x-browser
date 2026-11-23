@@ -107,7 +107,10 @@ pub fn run() {
             // DevTools + zoom
             webview_manager::toggle_devtools,
             webview_manager::set_zoom,
+            webview_manager::zoom_step,
             webview_manager::set_pinned,
+            // Desktop / mobile page mode (UA + viewport)
+            webview_manager::set_tab_ua,
             // Linkage mode (Page ↔ AI)
             webview_manager::set_linkage_mode,
             webview_manager::get_linkage_mode,

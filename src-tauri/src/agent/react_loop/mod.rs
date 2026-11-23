@@ -206,11 +206,14 @@ pub async fn run_agent_task_inner(
         .clone()
         .unwrap_or_else(|| format!("task-{}", uuid::Uuid::new_v4()));
     let scene_label = serde_json::to_string(&params.scene).unwrap_or_default();
-    emit_agent_running(app, &task_id, &scene_label);
     // Concurrency cap (UI / MCP / script / chat all flow through here or the
     // sibling entries): too many simultaneous runs interleave page actions on
-    // the same tabs faster than a human can supervise.
+    // the same tabs faster than a human can supervise. Checked BEFORE the
+    // status event: a rejected run must never emit agent-status — the
+    // frontend's global "running" badge would stick forever (its done handler
+    // ignores events from other task ids, so no later done would clear it).
     controller.try_begin_run(&task_id)?;
+    emit_agent_running(app, &task_id, &scene_label);
     // Cleanup safety net for every exit path (including panics).
     let _run_guard = RunGuard::new(controller, &task_id);
     // Capture before the params are moved into the core loop (job persistence
@@ -305,15 +308,15 @@ pub(crate) async fn persist_job(
         finished_at: crate::storage::now_millis(),
     };
     let app2 = app.clone();
+    // Both the task failure and the storage failure surface as String here —
+    // persisting a job is best-effort and must never fail the run itself.
     let save_res =
-        tauri::async_runtime::spawn_blocking(move || crate::storage::save_job(app2, job))
+        tauri::async_runtime::spawn_blocking(move || crate::storage::jobs::save_job_sync(&app2, job))
             .await
-            .map_err(crate::error::AppError::from);
-    match save_res {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) | Err(e) => {
-            log::warn!("failed to persist job {}: {}", task_id, e);
-        }
+            .map_err(|e| e.to_string())
+            .and_then(|r| r);
+    if let Err(e) = save_res {
+        log::warn!("failed to persist job {}: {}", task_id, e);
     }
 }
 

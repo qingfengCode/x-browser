@@ -53,7 +53,7 @@ watch(
       starred.value = false;
     }
   },
-  { immediate: true }
+  { immediate: true },
 );
 
 async function toggleBookmark() {
@@ -101,6 +101,25 @@ function submit() {
   (document.activeElement as HTMLElement | null)?.blur();
 }
 
+// Toggle the active tab between desktop and mobile page mode: the backend
+// swaps the webview's User-Agent (iPhone UA) + letterboxes a phone viewport
+// and reloads, so mobile-adapted sites render their real mobile version.
+function toggleUa() {
+  const tab = tabs.active;
+  if (!tab || tab.isNewtab) return;
+  tabs.setUa(tab.id, !tab.uaMobile);
+}
+
+// Page zoom stepper. The ladder lives in the backend (zoom_step) so these
+// buttons, the Ctrl+=/-/0 chrome shortcuts and the in-page Ctrl+wheel bridge
+// gestures all step identically. delta 0 = reset to 100%.
+function zoomBy(delta: number) {
+  const id = tabs.activeId;
+  if (id) tabs.zoomStep(id, delta);
+}
+
+const zoomPct = computed(() => Math.round((tabs.active?.zoom ?? 1) * 100) + "%");
+
 function focusAddress() {
   focused.value = true;
   // Select all for quick replacement.
@@ -109,42 +128,162 @@ function focusAddress() {
     input?.select();
   });
 }
+
+function onBlur() {
+  focused.value = false;
+  // Restore the current tab's URL: text typed without submitting used to stay
+  // in the address bar forever (the watch above only resyncs when the url or
+  // isNewtab actually changes, which a plain blur is not).
+  const t = tabs.active;
+  value.value = t?.isNewtab ? "" : (t?.url ?? "");
+}
 </script>
 
 <template>
   <div class="toolbar">
-    <button class="nav-btn" :disabled="!tabs.active || !tabs.active.canGoBack" title="后退 (Alt+←)" @click="tabs.active && tabs.back(tabs.active.id)">
-      <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <button
+      class="nav-btn"
+      :disabled="!tabs.active || !tabs.active.canGoBack"
+      title="后退 (Alt+←)"
+      @click="tabs.active && tabs.back(tabs.active.id)"
+    >
+      <svg
+        viewBox="0 0 16 16"
+        width="15"
+        height="15"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.6"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
         <path d="M9.5 3.5 5 8l4.5 4.5" />
       </svg>
     </button>
-    <button class="nav-btn" :disabled="!tabs.active || !tabs.active.canGoForward" title="前进 (Alt+→)" @click="tabs.active && tabs.forward(tabs.active.id)">
-      <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <button
+      class="nav-btn"
+      :disabled="!tabs.active || !tabs.active.canGoForward"
+      title="前进 (Alt+→)"
+      @click="tabs.active && tabs.forward(tabs.active.id)"
+    >
+      <svg
+        viewBox="0 0 16 16"
+        width="15"
+        height="15"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.6"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
         <path d="M6.5 3.5 11 8l-4.5 4.5" />
       </svg>
     </button>
-    <button class="nav-btn" :disabled="!tabs.active" title="刷新 (Ctrl+R)" @click="tabs.active && tabs.reload(tabs.active.id)">
-      <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <button
+      class="nav-btn"
+      :disabled="!tabs.active"
+      title="刷新 (Ctrl+R)"
+      @click="tabs.active && tabs.reload(tabs.active.id)"
+    >
+      <svg
+        viewBox="0 0 16 16"
+        width="14"
+        height="14"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.6"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
         <path d="M13.5 8a5.5 5.5 0 1 1-1.62-3.9" />
         <path d="M13.65 2.3v3.2h-3.2" />
       </svg>
     </button>
 
     <form class="address" @submit.prevent="submit">
-      <svg class="addr-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <svg
+        class="addr-icon"
+        viewBox="0 0 16 16"
+        width="12"
+        height="12"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.4"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
         <circle cx="8" cy="8" r="5.6" />
-        <path d="M2.4 8h11.2M8 2.4c1.5 1.6 2.2 3.5 2.2 5.6S9.5 12 8 13.6C6.5 12 5.8 10.1 5.8 8S6.5 4 8 2.4z" />
+        <path
+          d="M2.4 8h11.2M8 2.4c1.5 1.6 2.2 3.5 2.2 5.6S9.5 12 8 13.6C6.5 12 5.8 10.1 5.8 8S6.5 4 8 2.4z"
+        />
       </svg>
       <input
         v-model="value"
         type="text"
         :placeholder="searchPlaceholder"
         @focus="focusAddress"
-        @blur="focused = false"
+        @blur="onBlur"
         spellcheck="false"
       />
     </form>
 
+    <div class="zoom-ctl" title="页面缩放：Ctrl + 加号/减号/0，或按住 Ctrl 滚动；点击百分比复位">
+      <button class="nav-btn" :disabled="!tabs.active" @click="zoomBy(-1)">
+        <svg
+          viewBox="0 0 16 16"
+          width="14"
+          height="14"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+        >
+          <path d="M3.5 8h9" />
+        </svg>
+      </button>
+      <button
+        class="zoom-pct"
+        :class="{ adjusted: (tabs.active?.zoom ?? 1) !== 1 }"
+        :disabled="!tabs.active"
+        @click="zoomBy(0)"
+      >
+        {{ zoomPct }}
+      </button>
+      <button class="nav-btn" :disabled="!tabs.active" @click="zoomBy(1)">
+        <svg
+          viewBox="0 0 16 16"
+          width="14"
+          height="14"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+        >
+          <path d="M8 3.5v9M3.5 8h9" />
+        </svg>
+      </button>
+    </div>
+    <button
+      class="nav-btn"
+      :class="{ on: tabs.active?.uaMobile }"
+      :title="tabs.active?.uaMobile ? '切回桌面版页面' : '切换移动版页面 (手机 UA + 手机宽度)'"
+      :disabled="!tabs.active || tabs.active.isNewtab"
+      @click="toggleUa"
+    >
+      <svg
+        viewBox="0 0 16 16"
+        width="14"
+        height="14"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
+        <rect x="4.75" y="1.5" width="6.5" height="13" rx="1.6" />
+        <path d="M7 12.6h2" />
+      </svg>
+    </button>
     <button
       class="nav-btn star"
       :class="{ on: starred }"
@@ -152,15 +291,44 @@ function focusAddress() {
       :disabled="!tabs.active || !tabs.active.url.startsWith('http')"
       @click="toggleBookmark"
     >
-      <svg v-if="starred" viewBox="0 0 16 16" width="15" height="15" fill="currentColor" stroke="none">
-        <path d="M8 1.9l1.9 3.86 4.24.62-3.07 3 .72 4.22L8 11.6l-3.79 2 .72-4.22-3.07-3 4.24-.62z" />
+      <svg
+        v-if="starred"
+        viewBox="0 0 16 16"
+        width="15"
+        height="15"
+        fill="currentColor"
+        stroke="none"
+      >
+        <path
+          d="M8 1.9l1.9 3.86 4.24.62-3.07 3 .72 4.22L8 11.6l-3.79 2 .72-4.22-3.07-3 4.24-.62z"
+        />
       </svg>
-      <svg v-else viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">
-        <path d="M8 1.9l1.9 3.86 4.24.62-3.07 3 .72 4.22L8 11.6l-3.79 2 .72-4.22-3.07-3 4.24-.62z" />
+      <svg
+        v-else
+        viewBox="0 0 16 16"
+        width="15"
+        height="15"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.4"
+        stroke-linejoin="round"
+      >
+        <path
+          d="M8 1.9l1.9 3.86 4.24.62-3.07 3 .72 4.22L8 11.6l-3.79 2 .72-4.22-3.07-3 4.24-.62z"
+        />
       </svg>
     </button>
     <button class="nav-btn" title="浏览历史 (Ctrl+H)" @click="emit('openLibrary')">
-      <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <svg
+        viewBox="0 0 16 16"
+        width="14"
+        height="14"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
         <circle cx="8" cy="8" r="5.6" />
         <path d="M8 4.8V8l2.3 1.5" />
       </svg>
@@ -171,7 +339,15 @@ function focusAddress() {
       :title="bookmarksBarOn ? '隐藏书签栏' : '显示书签栏'"
       @click="emit('toggleBookmarksBar')"
     >
-      <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round">
+      <svg
+        viewBox="0 0 16 16"
+        width="14"
+        height="14"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.5"
+        stroke-linejoin="round"
+      >
         <path d="M4 2.5h8v11l-4-2.5-4 2.5z" />
       </svg>
     </button>
@@ -182,8 +358,13 @@ function focusAddress() {
       @click="emit('toggleSidebar')"
     >
       <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor" stroke="none">
-        <path d="M8 1.6c.55 2.9 1.85 4.2 4.75 4.75-2.9.55-4.2 1.85-4.75 4.75-.55-2.9-1.85-4.2-4.75-4.75C6.15 5.8 7.45 4.5 8 1.6z" />
-        <path d="M12.3 9.9c.25 1.3.85 1.9 2.15 2.15-1.3.25-1.9.85-2.15 2.15-.25-1.3-.85-1.9-2.15-2.15 1.3-.25 1.9-.85 2.15-2.15z" opacity="0.85" />
+        <path
+          d="M8 1.6c.55 2.9 1.85 4.2 4.75 4.75-2.9.55-4.2 1.85-4.75 4.75-.55-2.9-1.85-4.2-4.75-4.75C6.15 5.8 7.45 4.5 8 1.6z"
+        />
+        <path
+          d="M12.3 9.9c.25 1.3.85 1.9 2.15 2.15-1.3.25-1.9.85-2.15 2.15-.25-1.3-.85-1.9-2.15-2.15 1.3-.25 1.9-.85 2.15-2.15z"
+          opacity="0.85"
+        />
       </svg>
     </button>
   </div>
@@ -211,7 +392,9 @@ function focusAddress() {
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: background 0.12s, color 0.12s;
+  transition:
+    background var(--dur-fast),
+    color var(--dur-fast);
 }
 .nav-btn:hover:not(:disabled) {
   background: var(--hover);
@@ -220,6 +403,39 @@ function focusAddress() {
 .nav-btn:disabled {
   opacity: 0.3;
   cursor: default;
+}
+/* Zoom stepper: [−][100%][+] between the address input and the right-side
+   buttons; the percent value reads as accent once adjusted. */
+.zoom-ctl {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+}
+.zoom-pct {
+  min-width: 40px;
+  height: 28px;
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  border-radius: var(--radius);
+  transition:
+    background var(--dur-fast),
+    color var(--dur-fast);
+}
+.zoom-pct:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+.zoom-pct:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+.zoom-pct.adjusted {
+  color: var(--accent);
 }
 /* AI toggle: outlined sparkles normally, gradient chip when the panel is on. */
 .nav-btn.ai {
@@ -231,7 +447,7 @@ function focusAddress() {
 .nav-btn.ai.on {
   background: var(--accent-grad);
   color: #fff;
-  box-shadow: 0 1px 6px rgba(91, 140, 255, 0.45);
+  box-shadow: 0 1px 6px rgba(var(--accent-rgb) / 0.45);
 }
 .nav-btn.star.on {
   color: var(--warn);
@@ -253,7 +469,7 @@ function focusAddress() {
   left: 10px;
   color: var(--text-faint);
   pointer-events: none;
-  transition: color 0.12s;
+  transition: color var(--dur-fast);
 }
 .address:focus-within .addr-icon {
   color: var(--accent);
@@ -268,7 +484,10 @@ function focusAddress() {
   padding: 0 12px 0 30px;
   font-size: 12.5px;
   outline: none;
-  transition: border-color 0.12s, box-shadow 0.12s, background 0.12s;
+  transition:
+    border-color var(--dur-fast),
+    box-shadow var(--dur-fast),
+    background var(--dur-fast);
 }
 .address input::placeholder {
   color: var(--text-faint);

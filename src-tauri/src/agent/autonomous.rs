@@ -51,9 +51,11 @@ pub async fn run_autonomous_agent_inner(
         .job_id
         .clone()
         .unwrap_or_else(|| format!("task-{}", uuid::Uuid::new_v4()));
-    react_loop::emit_agent_running(app, &task_id, "agent");
-    // Concurrency cap — see AgentController::try_begin_run.
+    // Concurrency cap BEFORE the status event — a rejected run must never
+    // emit agent-status, or the frontend's global "running" badge sticks
+    // (see run_agent_task_inner in react_loop for the full rationale).
     controller.try_begin_run(&task_id)?;
+    react_loop::emit_agent_running(app, &task_id, "agent");
     // Cleanup safety net for every exit path (including panics).
     let _run_guard = react_loop::RunGuard::new(controller, &task_id);
     let task_text = params.task.clone();

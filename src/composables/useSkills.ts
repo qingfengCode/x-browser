@@ -89,5 +89,20 @@ export function useSkills() {
     persist();
   }
 
-  return { skills, addSkill, removeSkill };
+  /** Edit an existing skill in place (技能管理's editor). Fields carry the
+   *  same caps as parseSkill so hand-edited and model-summarized skills stay
+   *  uniform; unknown ids are ignored. */
+  function updateSkill(
+    id: string,
+    patch: { name?: string; description?: string; content?: string },
+  ) {
+    const s = skills.value.find((x) => x.id === id);
+    if (!s) return;
+    if (patch.name !== undefined) s.name = patch.name.trim().slice(0, 40) || s.name;
+    if (patch.description !== undefined) s.description = patch.description.trim().slice(0, 200);
+    if (patch.content !== undefined) s.content = patch.content.trim().slice(0, 8000);
+    persist();
+  }
+
+  return { skills, addSkill, removeSkill, updateSkill };
 }

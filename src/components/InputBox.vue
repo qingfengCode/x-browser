@@ -88,7 +88,7 @@ watch(height, (h) => {
   padding: 0;
   border: none;
   background: var(--accent);
-  color: #14161a;
+  color: var(--accent-ink);
   font-size: 13px;
   line-height: 1;
   border-radius: 50%;
@@ -97,11 +97,11 @@ watch(height, (h) => {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  transition: filter 0.12s, transform 0.12s, box-shadow 0.12s, background 0.12s;
+  transition: filter var(--dur-fast), transform var(--dur-fast), box-shadow var(--dur-fast), background var(--dur-fast);
 }
 .input-actions :slotted(.run):hover:not(:disabled) {
   filter: brightness(1.12);
-  box-shadow: 0 2px 10px rgba(106, 141, 255, 0.4);
+  box-shadow: 0 2px 10px rgba(var(--accent-rgb) / 0.4);
 }
 .input-actions :slotted(.run):active:not(:disabled) {
   transform: scale(0.92);

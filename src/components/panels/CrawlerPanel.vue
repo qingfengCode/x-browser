@@ -7,6 +7,8 @@ import { computed, ref } from "vue";
 import { errorMessage } from "../../lib/errors";
 import SceneRunner from "../SceneRunner.vue";
 import InputBox from "../InputBox.vue";
+import ModelPicker from "../ModelPicker.vue";
+import Icon from "../Icon.vue";
 import * as api from "../../lib/tauri";
 import type { BatchCrawlOutput } from "../../lib/tauri";
 import { useSceneRun } from "../../composables/useSceneRun";
@@ -54,9 +56,15 @@ async function runBatch() {
   }
   if (!urls.length) { batchErr.value = "请输入至少一个 URL"; return; }
   if (!Object.keys(schemaFields).length) { batchErr.value = "请至少填写一个字段名和选择器"; return; }
-  if (unnamedCount > 0) { batchErr.value = `有 ${unnamedCount} 个字段缺少名称，已跳过`; }
+  if (unnamedCount > 0) {
+    // Keep the skip notice visible through the run — the unconditional reset
+    // below used to flash it away before a single paint, so skipped fields
+    // were silently dropped with zero feedback.
+    batchErr.value = `有 ${unnamedCount} 个字段缺少名称，已跳过`;
+  } else {
+    batchErr.value = "";
+  }
   batchBusy.value = true;
-  batchErr.value = "";
   batchResult.value = null;
   try {
     batchResult.value = await api.batchCrawl({
@@ -139,7 +147,7 @@ function exportData(fmt: "json" | "csv") {
           </template>
           <template #right>
             <ModelPicker borderless />
-            <button class="run" :disabled="!task.trim() || !props.tabId" title="抓取" @click="runAgent">🕷</button>
+            <button class="run" :disabled="!task.trim() || !props.tabId" title="抓取" @click="runAgent"><Icon name="bug" :size="14" /></button>
           </template>
         </InputBox>
       </div>
@@ -157,7 +165,7 @@ function exportData(fmt: "json" | "csv") {
             <input v-model="f.name" placeholder="字段名" />
             <input v-model="f.selector" placeholder="CSS 选择器" />
             <input v-model="f.attr" placeholder="属性(可选,如href)" />
-            <button class="link danger" @click="removeField(i)">✕</button>
+            <button class="link danger" @click="removeField(i)" title="删除字段"><Icon name="close" :size="11" /></button>
           </div>
         </div>
         <!-- Picker docks bottom-left of the run button — same composer
@@ -166,7 +174,7 @@ function exportData(fmt: "json" | "csv") {
           <slot name="picker" />
           <button v-if="batchBusy" class="link danger" @click="cancelBatch">停止</button>
           <button class="primary" :disabled="batchBusy" @click="runBatch">
-            {{ batchBusy ? "抓取中…" : "🕷 批量抓取" }}
+            {{ batchBusy ? "抓取中…" : "批量抓取" }}
           </button>
         </div>
         <p v-if="batchErr" class="warn">{{ batchErr }}</p>
@@ -211,10 +219,12 @@ function exportData(fmt: "json" | "csv") {
   margin-top: auto;
 }
 .primary {
-  background: var(--accent); border: none; color: #14161a; font-weight: 600;
-  border-radius: var(--radius-lg); padding: 7px 16px; cursor: pointer; font-size: 12px; white-space: nowrap;
+  background: var(--accent); border: none; color: var(--accent-ink); font-weight: 600;
+  border-radius: var(--radius); padding: 6px 16px; cursor: pointer; font-size: 12px; white-space: nowrap;
+  transition: filter var(--dur-fast);
 }
-.primary:disabled { opacity: 0.4; }
+.primary:hover:not(:disabled) { filter: brightness(1.1); }
+.primary:disabled { opacity: 0.5; }
 .direct { display: flex; flex-direction: column; gap: var(--space-2); }
 /* Picker bottom-left, run button bottom-right (composer position). */
 .run-row {
@@ -231,7 +241,7 @@ function exportData(fmt: "json" | "csv") {
 .blk-head { display: flex; justify-content: space-between; align-items: center; }
 .field-row { display: flex; gap: var(--space-1); }
 .field-row input { flex: 1; min-width: 0; }
-.link { background: transparent; border: none; color: var(--accent); cursor: pointer; font-size: 11px; padding: 0; }
+.link { display: inline-flex; align-items: center; background: transparent; border: none; color: var(--accent); cursor: pointer; font-size: 11px; padding: 0; }
 .link.danger { color: var(--danger); }
 .result { display: flex; flex-direction: column; gap: var(--space-1); flex: 1 1 auto; min-height: 0; }
 .result-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--text); }

@@ -59,17 +59,17 @@ onBeforeUnmount(() => {
 <style scoped>
 .ctx-menu {
   position: fixed;
-  z-index: 1000;
+  z-index: var(--z-menu);
   min-width: 160px;
   background: var(--chrome-bg-3);
   border: 1px solid var(--border-light);
   border-radius: var(--radius-lg);
   padding: 5px;
-  box-shadow: var(--shadow-pop);
+  box-shadow: var(--shadow-menu);
   display: flex;
   flex-direction: column;
   gap: 1px;
-  animation: ctx-in 0.1s ease-out;
+  animation: ctx-in var(--dur-fast) ease-out;
 }
 @keyframes ctx-in {
   from { opacity: 0; transform: translateY(-2px) scale(0.98); }
@@ -85,7 +85,7 @@ button {
   cursor: pointer;
   font-size: 12.5px;
   font-family: inherit;
-  transition: background 0.1s;
+  transition: background var(--dur-fast);
 }
 button:hover {
   background: var(--hover-strong);

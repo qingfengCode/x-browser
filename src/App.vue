@@ -50,10 +50,10 @@ const assistantOn = ref(false);
 watch(
   () => showSettings.value || showLibrary.value || showAbout.value,
   (overlayOpen) => {
-    api.setContentHidden(overlayOpen).catch((e) =>
-      console.error("[app] set_content_hidden failed:", e)
-    );
-  }
+    api
+      .setContentHidden(overlayOpen)
+      .catch((e) => console.error("[app] set_content_hidden failed:", e));
+  },
 );
 // Bookmarks bar visibility (toggleable from the toolbar; persisted locally —
 // it's a pure UI preference, not backend settings material).
@@ -76,24 +76,59 @@ onMounted(async () => {
   // One failed listener registration used to reject the whole onMounted
   // chain, leaving every LATER listener unregistered (and tabs.sync()/
   // settings.load() never running) — register each independently.
-  try { unlisten.push(await api.onTabsUpdated((t) => tabs.applyTabs(t))); }
-  catch (e) { console.error("[app] onTabsUpdated failed:", e); }
-  try { unlisten.push(await api.onActiveChanged((id) => tabs.applyActive(id))); }
-  catch (e) { console.error("[app] onActiveChanged failed:", e); }
+  try {
+    unlisten.push(await api.onTabsUpdated((t) => tabs.applyTabs(t)));
+  } catch (e) {
+    console.error("[app] onTabsUpdated failed:", e);
+  }
+  try {
+    unlisten.push(await api.onActiveChanged((id) => tabs.applyActive(id)));
+  } catch (e) {
+    console.error("[app] onActiveChanged failed:", e);
+  }
   // Keep the assistant toggle in sync if the sidebar window is closed directly.
-  try { unlisten.push(await api.onSidebarClosed(() => { assistantOn.value = false; })); }
-  catch (e) { console.error("[app] onSidebarClosed failed:", e); }
+  try {
+    unlisten.push(
+      await api.onSidebarClosed(() => {
+        assistantOn.value = false;
+      }),
+    );
+  } catch (e) {
+    console.error("[app] onSidebarClosed failed:", e);
+  }
   // ...and when it is (re)opened from elsewhere (page "Ask AI" bubble).
-  try { unlisten.push(await api.onSidebarOpened(() => { assistantOn.value = true; })); }
-  catch (e) { console.error("[app] onSidebarOpened failed:", e); }
+  try {
+    unlisten.push(
+      await api.onSidebarOpened(() => {
+        assistantOn.value = true;
+      }),
+    );
+  } catch (e) {
+    console.error("[app] onSidebarOpened failed:", e);
+  }
   // Settings saved in the sidebar window (or any other) must reload here too —
   // each window has its own Pinia store snapshot.
-  try { unlisten.push(await api.onSettingsChanged(() => { settings.load().catch((e) => console.error("[app] settings reload failed:", e)); })); }
-  catch (e) { console.error("[app] onSettingsChanged failed:", e); }
+  try {
+    unlisten.push(
+      await api.onSettingsChanged(() => {
+        settings.load().catch((e) => console.error("[app] settings reload failed:", e));
+      }),
+    );
+  } catch (e) {
+    console.error("[app] onSettingsChanged failed:", e);
+  }
   // The sidebar window's ⚙ / "前往设置" links can't render this dialog
   // themselves — they relay an open request through the backend instead.
-  try { unlisten.push(await api.onOpenSettings((tab) => { settingsTab.value = tab ?? "model"; showSettings.value = true; })); }
-  catch (e) { console.error("[app] onOpenSettings failed:", e); }
+  try {
+    unlisten.push(
+      await api.onOpenSettings((tab) => {
+        settingsTab.value = tab ?? "model";
+        showSettings.value = true;
+      }),
+    );
+  } catch (e) {
+    console.error("[app] onOpenSettings failed:", e);
+  }
   // Global "AI running" badge + stop button (v8).
   agent.init();
   try {
@@ -121,10 +156,22 @@ function onKeyDown(e: KeyboardEvent) {
   // so the page highlights are actually cleared (a bare `showFind=false`
   // left stale highlights + query in the webview).
   if (e.key === "Escape") {
-    if (showFind.value) { findBar.value?.close(); return; }
-    if (showAbout.value) { showAbout.value = false; return; }
-    if (showSettings.value) { showSettings.value = false; return; }
-    if (showLibrary.value) { showLibrary.value = false; return; }
+    if (showFind.value) {
+      findBar.value?.close();
+      return;
+    }
+    if (showAbout.value) {
+      showAbout.value = false;
+      return;
+    }
+    if (showSettings.value) {
+      showSettings.value = false;
+      return;
+    }
+    if (showLibrary.value) {
+      showLibrary.value = false;
+      return;
+    }
     return;
   }
   // Alt+Left / Alt+Right: browser back/forward.
@@ -153,6 +200,28 @@ function onKeyDown(e: KeyboardEvent) {
     const btn = document.querySelector<HTMLButtonElement>(".star");
     btn?.click();
     return;
+  }
+  // Ctrl+= / Ctrl+- / Ctrl+0: zoom the active tab in/out/reset. This covers
+  // focus inside the chrome (address bar, overlays); when a PAGE webview has
+  // focus the injected bridge reports the same combos to the backend, so both
+  // sides step the same backend ladder. Shift is allowed (Ctrl+Shift+= is the
+  // physical "+" zoom-in, same as Chrome); Alt is excluded because AltGr =
+  // Ctrl+Alt on Windows and European layouts type []{} with AltGr+these keys.
+  if (ctrl && !e.altKey) {
+    const c = e.code;
+    const delta =
+      c === "Equal" || c === "NumpadAdd"
+        ? 1
+        : c === "Minus" || c === "NumpadSubtract"
+          ? -1
+          : c === "Digit0" || c === "Numpad0"
+            ? 0
+            : null;
+    if (delta !== null) {
+      e.preventDefault();
+      if (tabs.activeId) tabs.zoomStep(tabs.activeId, delta);
+      return;
+    }
   }
   // F12 / Ctrl+Shift+I: toggle devtools for the active tab.
   if (e.key === "F12" || (ctrl && e.shiftKey && e.key.toLowerCase() === "i")) {
@@ -200,9 +269,7 @@ function onKeyDown(e: KeyboardEvent) {
     // event not yet applied) — findIndex then returns -1 and `next` used to
     // select a garbage entry. Guard it.
     if (idx < 0) return;
-    const next = e.shiftKey
-      ? (idx - 1 + tabs.count) % tabs.count
-      : (idx + 1) % tabs.count;
+    const next = e.shiftKey ? (idx - 1 + tabs.count) % tabs.count : (idx + 1) % tabs.count;
     tabs.select(tabs.tabs[next].id);
   } else if (key === "=" || key === "+") {
     e.preventDefault();
@@ -238,9 +305,12 @@ function onKeyDown(e: KeyboardEvent) {
 
 // Zoom is per-tab in the backend: restore the tab's remembered value when
 // switching (falling back to 1.0 for tabs never zoomed).
-watch(() => tabs.activeId, (id) => {
-  zoom.value = zoomMap.get(id ?? "") ?? 1.0;
-});
+watch(
+  () => tabs.activeId,
+  (id) => {
+    zoom.value = zoomMap.get(id ?? "") ?? 1.0;
+  },
+);
 
 onBeforeUnmount(() => {
   unlisten.forEach((u) => u());
@@ -254,10 +324,7 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="app">
-    <TitleBar
-      @open-about="showAbout = true"
-      @open-settings="showSettings = true"
-    />
+    <TitleBar @open-about="showAbout = true" @open-settings="showSettings = true" />
     <header class="chrome-top">
       <TabBar />
       <AddressBar

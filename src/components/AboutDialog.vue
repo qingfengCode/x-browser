@@ -150,23 +150,16 @@ async function downloadAndInstall() {
 </template>
 
 <style scoped>
-/* Same overlay/card conventions as SettingsView's nested modal. */
+/* Overlay/card paint and entrance motion come from the global
+   .modal-overlay/.modal-card shell; only the about dialog's size differs. */
 .about-overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 100;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--overlay);
+  z-index: var(--z-overlay);
 }
 
 .about-card {
   width: 340px;
-  padding: var(--space-3);
+  padding: var(--space-4);
   background: var(--chrome-bg-2);
-  border: 1px solid var(--border-light);
-  border-radius: var(--radius-lg);
 }
 
 .about-head {
@@ -181,7 +174,7 @@ async function downloadAndInstall() {
   flex: 0 0 auto;
   border-radius: 14px;
   background: var(--accent-grad);
-  box-shadow: 0 4px 14px rgba(91, 140, 255, 0.35);
+  box-shadow: 0 4px 14px rgba(var(--accent-rgb) / 0.35);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -252,7 +245,7 @@ async function downloadAndInstall() {
 .progress-bar {
   height: 100%;
   background: var(--accent);
-  transition: width 0.2s;
+  transition: width var(--dur-pop);
 }
 
 .modal-actions {
@@ -279,7 +272,7 @@ async function downloadAndInstall() {
 .btn.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #14161a;
+  color: var(--accent-ink);
   font-weight: 600;
 }
 

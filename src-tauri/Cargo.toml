@@ -1,6 +1,6 @@
 [package]
 name = "x-browser"
-version = "0.1.12"
+version = "0.1.21"
 description = "AI Browser built with Tauri"
 authors = ["you"]
 edition = "2021"
@@ -83,7 +83,12 @@ specta = "2.0.0-rc.25"
 
 # Platform-specific: screenshot capture (Windows GDI) + human-like native input
 # (SendInput mouse/keyboard, clipboard fallback for CJK typing).
+# webview2-com: same version tauri/wry already compile against, for the runtime
+# User-Agent switch (ICoreWebView2Settings2) behind set_tab_ua; windows-core
+# must match webview2-com's windows 0.62 so HSTRING/Interface types unify.
 [target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

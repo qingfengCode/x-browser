@@ -73,6 +73,8 @@ pub async fn navigate(
                 loading: t.loading,
                 is_newtab: t.is_newtab,
                 pinned: t.pinned,
+                ua_mobile: t.ua_mobile,
+                zoom: t.zoom,
             })
             .collect();
         (wv, info, prev)
@@ -108,10 +110,16 @@ pub async fn navigate(
     // (now real) webview back into the content rect so the page is visible.
     // Respects a per-tab viewport override (resize_viewport).
     if state.active_id.lock().as_deref() == Some(&id) {
-        let rect = *state.content_rect.lock();
-        let tabs = state.tabs.lock();
-        if let Some(t) = tabs.iter().find(|t| t.id == id) {
-            let (x, y, w, h) = effective_rect(t, &rect);
+        // Snapshot the geometry under the locks, then place OUTSIDE them:
+        // place() dispatches to the main thread, which may be waiting on the
+        // tabs lock for a bridge report — holding the lock across the
+        // dispatch is the documented deadlock (see geometry.rs).
+        let target = {
+            let rect = *state.content_rect.lock();
+            let tabs = state.tabs.lock();
+            tabs.iter().find(|t| t.id == id).map(|t| effective_rect(t, &rect))
+        };
+        if let Some((x, y, w, h)) = target {
             place(&wv, x, y, w, h);
         }
     }
@@ -126,6 +134,17 @@ pub async fn reload_tab(
     app: AppHandle,
     state: State<'_, WebviewManager>,
     id: String,
+) -> Result<(), String> {
+    reload_tab_inner(&app, &state, &id)
+}
+
+/// Inner reload shared by the command and `set_tab_ua` (a UA switch only takes
+/// effect on the next document load, so the tab is re-navigated). Callers run
+/// off the main thread.
+pub(crate) fn reload_tab_inner(
+    app: &AppHandle,
+    state: &WebviewManager,
+    id: &str,
 ) -> Result<(), String> {
     // Snapshot the webview + URL under the lock, then navigate outside it
     // (see `navigate`: the dispatch must not run while holding the tabs lock).
@@ -156,7 +175,7 @@ pub async fn reload_tab(
         tabs.iter().find(|t| t.id == id).map(|t| t.nav_gen).unwrap_or(0)
     };
     if gen > 0 {
-        schedule_loading_safety_net(&app, &id, gen);
+        schedule_loading_safety_net(app, id, gen);
     }
     Ok(())
 }
@@ -175,7 +194,8 @@ pub async fn go_back(
 ) -> Result<(), String> {
     // `eval` dispatches to the main thread — run it outside the tabs lock
     // (the main thread may be waiting on that lock for bridge reports).
-    let wv = {
+    // `moved` also reports whether the ledger was adjusted at all.
+    let (wv, moved) = {
         let mut tabs = state.tabs.lock();
         let tab = tabs
             .iter_mut()
@@ -189,10 +209,27 @@ pub async fn go_back(
             // double-count left can_go_forward permanently false after a
             // back() and can_go_back stuck on at the first page.
             tab.pending_history_move = Some(-1);
+            (tab.webview.clone(), true)
+        } else {
+            // Already at the first entry: driving the engine anyway used to
+            // land a real back() with NO pending flag, which the bookkeeping
+            // then counted as a NEW entry (truncating the forward ledger).
+            (tab.webview.clone(), false)
         }
-        tab.webview.clone()
     };
-    let _ = wv.eval("history.back()");
+    if !moved {
+        return Ok(());
+    }
+    if wv.eval("history.back()").is_err() {
+        // The dispatch failed — no navigation will land, so undo the ledger
+        // change (a dirty pending flag would corrupt the NEXT real
+        // navigation's bookkeeping). Same snapshot-rollback pattern as
+        // navigate()'s failure path.
+        if let Some(tab) = state.tabs.lock().iter_mut().find(|t| t.id == id) {
+            tab.history_pos += 1;
+            tab.pending_history_move = None;
+        }
+    }
     let _ = app.emit("xbr://tab-updated", &state.list_info());
     Ok(())
 }
@@ -205,7 +242,7 @@ pub async fn go_forward(
 ) -> Result<(), String> {
     // `eval` dispatches to the main thread — run it outside the tabs lock
     // (the main thread may be waiting on that lock for bridge reports).
-    let wv = {
+    let (wv, moved) = {
         let mut tabs = state.tabs.lock();
         let tab = tabs
             .iter_mut()
@@ -216,10 +253,21 @@ pub async fn go_forward(
             // Mirror of go_back: apply (not double-count) when the real
             // forward() navigation arrives via on_navigation.
             tab.pending_history_move = Some(1);
+            (tab.webview.clone(), true)
+        } else {
+            // At the newest entry — same guard as go_back.
+            (tab.webview.clone(), false)
         }
-        tab.webview.clone()
     };
-    let _ = wv.eval("history.forward()");
+    if !moved {
+        return Ok(());
+    }
+    if wv.eval("history.forward()").is_err() {
+        if let Some(tab) = state.tabs.lock().iter_mut().find(|t| t.id == id) {
+            tab.history_pos -= 1;
+            tab.pending_history_move = None;
+        }
+    }
     let _ = app.emit("xbr://tab-updated", &state.list_info());
     Ok(())
 }
@@ -271,6 +319,27 @@ pub(super) fn handle_bridge_report(app: &AppHandle, webview_label: &str, url: &u
                 // updates from this path are validated against the tab's last
                 // real navigation origin (see report_meta_inner).
                 let _ = report_meta_inner(&state, app, webview_label, title, href, loading, true);
+            }
+        }
+        "zoom" => {
+            // In-page zoom gestures (Ctrl +/-/0, Ctrl+wheel) forwarded by the
+            // injected bridge: while a page webview has focus the chrome never
+            // sees the keys, so the page reports them instead. Runs on the
+            // main thread (on_navigation callback) — same COM apartment the
+            // zoom call needs.
+            let dir = payload
+                .get("dir")
+                .and_then(|v| v.as_str())
+                .unwrap_or("reset")
+                .to_string();
+            if let Some(state) = app.try_state::<WebviewManager>() {
+                let tab_id = webview_label
+                    .strip_prefix("tab-")
+                    .unwrap_or(webview_label)
+                    .to_string();
+                if let Err(e) = apply_zoom_dir(app, &state, &tab_id, &dir) {
+                    log::debug!("zoom gesture on tab {} failed: {}", tab_id, e);
+                }
             }
         }
         "ask-ai" => {
@@ -395,6 +464,8 @@ fn report_meta_inner(
             loading: t.loading,
             is_newtab: t.is_newtab,
             pinned: t.pinned,
+            ua_mobile: t.ua_mobile,
+            zoom: t.zoom,
         })
         .collect();
     drop(tabs);

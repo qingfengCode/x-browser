@@ -131,6 +131,28 @@ export const useTabsStore = defineStore("tabs", {
       if (t) t.pinned = pinned;
     },
 
+    /** Switch a tab between desktop and mobile page mode. The backend reloads
+     *  and emits tab-updated; sync as a fallback if the call rejects. */
+    async setUa(id: string, mobile: boolean) {
+      try {
+        await api.setTabUa(id, mobile);
+      } catch (e) {
+        console.error("[tabs] setUa failed:", e);
+        await this.sync();
+      }
+    },
+
+    /** Step a tab's zoom (+1 in / −1 out / 0 reset). The backend emits
+     *  tab-updated with the new factor; sync as a fallback. */
+    async zoomStep(id: string, delta: number) {
+      try {
+        await api.zoomStep(id, delta);
+      } catch (e) {
+        console.error("[tabs] zoomStep failed:", e);
+        await this.sync();
+      }
+    },
+
     async closeOthers(id: string) {
       const others = this.tabs.filter((t) => t.id !== id && !t.pinned).map((t) => t.id);
       for (const oid of others) {

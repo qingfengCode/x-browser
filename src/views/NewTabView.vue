@@ -113,6 +113,12 @@ onMounted(() => loadBookmarks());
   padding-top: 11vh;
   background: var(--content-bg);
   overflow-y: auto;
+  /* Light start page: these greys are chosen for AA contrast on white
+     (the old #9aa1ab / #a8adb3 labels sat at 2.6:1 / 2.3:1). */
+  --nt-muted: #6b7280;
+  --nt-text: #4b515a;
+  --nt-line: #e7e9ee;
+  --nt-hover-shadow: rgba(23, 28, 45, 0.08);
 }
 /* Soft ambient glows behind the start page content. */
 .glow {
@@ -126,7 +132,7 @@ onMounted(() => loadBookmarks());
   height: 420px;
   top: -140px;
   left: 12vw;
-  background: rgba(91, 140, 255, 0.12);
+  background: rgba(var(--accent-rgb) / 0.12);
 }
 .glow-b {
   width: 380px;
@@ -157,7 +163,7 @@ onMounted(() => loadBookmarks());
   height: 38px;
   border-radius: 11px;
   background: var(--accent-grad);
-  box-shadow: 0 4px 14px rgba(91, 140, 255, 0.35);
+  box-shadow: 0 4px 14px rgba(var(--accent-rgb) / 0.35);
 }
 .logo {
   font-size: 30px;
@@ -175,7 +181,7 @@ onMounted(() => loadBookmarks());
 }
 .hint {
   font-size: 13px;
-  color: #9aa1ab;
+  color: var(--nt-muted);
   margin: 0 0 32px;
 }
 .section { width: 100%; margin-bottom: 22px; }
@@ -183,7 +189,7 @@ onMounted(() => loadBookmarks());
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 1px;
-  color: #a8adb3;
+  color: var(--nt-muted);
   margin-bottom: 10px;
   padding-left: 4px;
 }
@@ -203,12 +209,12 @@ onMounted(() => loadBookmarks());
   background: transparent;
   border-radius: var(--radius-lg);
   cursor: pointer;
-  transition: background 0.14s, border-color 0.14s, box-shadow 0.14s, transform 0.14s;
+  transition: background var(--dur-fast), border-color var(--dur-fast), box-shadow var(--dur-fast), transform var(--dur-fast);
 }
 .link:hover {
   background: #fff;
-  border-color: #e7e9ee;
-  box-shadow: 0 6px 18px rgba(23, 28, 45, 0.08);
+  border-color: var(--nt-line);
+  box-shadow: 0 6px 18px var(--nt-hover-shadow);
   transform: translateY(-1px);
 }
 .dot {
@@ -225,7 +231,7 @@ onMounted(() => loadBookmarks());
 }
 .name {
   font-size: 12px;
-  color: #4b515a;
+  color: var(--nt-text);
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;

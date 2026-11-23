@@ -6,6 +6,9 @@ import { computed, inject, ref } from "vue";
 import { errorMessage } from "../../lib/errors";
 import SceneRunner from "../SceneRunner.vue";
 import InputBox from "../InputBox.vue";
+import ModelPicker from "../ModelPicker.vue";
+import Icon from "../Icon.vue";
+import MarkdownText from "../MarkdownText.vue";
 import * as api from "../../lib/tauri";
 import { useSettingsStore } from "../../stores/settings";
 import { useSceneRun } from "../../composables/useSceneRun";
@@ -55,12 +58,12 @@ async function quickAnalyze(instruction: string) {
 
     <div class="quick">
       <span class="ql">快速分析（直接抽取表格，无需 Agent）：</span>
-      <button class="qb" :disabled="!props.tabId || quickBusy" @click="quickAnalyze('用中文总结这组数据的关键统计：行数、主要类别、数值范围和最大/最小值。')">📊 概览统计</button>
-      <button class="qb" :disabled="!props.tabId || quickBusy" @click="quickAnalyze('列出这组数据中最值得关注的 3 条记录并说明原因。')">🏆 Top 关注项</button>
+      <button class="qb" :disabled="!props.tabId || quickBusy" @click="quickAnalyze('用中文总结这组数据的关键统计：行数、主要类别、数值范围和最大/最小值。')"><Icon name="chart" :size="12" /> 概览统计</button>
+      <button class="qb" :disabled="!props.tabId || quickBusy" @click="quickAnalyze('列出这组数据中最值得关注的 3 条记录并说明原因。')"><Icon name="star" :size="12" /> Top 关注项</button>
     </div>
-    <p class="ql-note">💡 需要跨页/多步分析时，在下方的输入框输入目标用 Agent 模式。</p>
+    <p class="ql-note">需要跨页/多步分析时，在下方的输入框输入目标用 Agent 模式。</p>
     <p v-if="quickBusy" class="muted">分析中…</p>
-    <div v-if="quickResult" class="quick-result">{{ quickResult }}</div>
+    <div v-if="quickResult" class="quick-result"><MarkdownText :text="quickResult" /></div>
     <p v-if="quickErr" class="warn">{{ quickErr }}</p>
 
     <SceneRunner v-if="runTask" :key="runCount" scene="analytics" :task="runTask" :tab-id="props.tabId" />
@@ -79,7 +82,7 @@ async function quickAnalyze(instruction: string) {
         </template>
         <template #right>
           <ModelPicker borderless />
-          <button class="run" :disabled="!goal.trim() || !props.tabId" title="分析" @click="runAgent">📊</button>
+          <button class="run" :disabled="!goal.trim() || !props.tabId" title="分析" @click="runAgent"><Icon name="chart" :size="14" /></button>
         </template>
       </InputBox>
     </div>
@@ -95,20 +98,22 @@ async function quickAnalyze(instruction: string) {
 .quick { display: flex; flex-wrap: wrap; gap: var(--space-1); align-items: center; }
 .ql { font-size: 11px; color: var(--text-faint); }
 .qb {
+  display: inline-flex; align-items: center; gap: 4px;
   background: transparent; border: 1px solid var(--border); color: var(--text-dim);
-  border-radius: var(--radius); padding: 3px 8px; font-size: 11px; cursor: pointer;
+  border-radius: var(--radius); padding: 4px 9px; font-size: 11px; cursor: pointer;
+  transition: color var(--dur-fast), border-color var(--dur-fast), background var(--dur-fast);
 }
-.qb:hover:not(:disabled) { color: var(--text); }
+.qb:hover:not(:disabled) { color: var(--text); border-color: var(--border-light); background: var(--hover); }
 .qb:disabled { opacity: 0.4; }
 .muted { color: var(--text-faint); font-size: 12px; }
 .quick-result {
   background: var(--chrome-bg-2); border: 1px solid var(--border); border-radius: var(--radius-lg);
-  padding: var(--space-2); font-size: 12px; line-height: 1.6; white-space: pre-wrap; word-break: break-word;
+  padding: var(--space-3); font-size: 12px; line-height: 1.6; word-break: break-word;
 }
 .warn { color: var(--warn); font-size: 12px; }
 .ql-note { font-size: 11px; color: var(--text-faint); margin: 0; }
 .need-config {
-  background: rgba(230, 180, 85, 0.08); border: 1px solid rgba(230, 180, 85, 0.4);
+  background: rgba(var(--warn-rgb) / 0.08); border: 1px solid rgba(var(--warn-rgb) / 0.4);
   border-radius: var(--radius-lg); padding: var(--space-2); font-size: 12px; color: var(--text);
   display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap;
 }

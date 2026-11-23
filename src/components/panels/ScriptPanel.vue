@@ -23,6 +23,7 @@ const emit = defineEmits<{
 }>();
 
 const workspaceDir = ref<string | null>(null);
+const workspaceLoading = ref(true);
 const editingWorkspace = ref(false);
 const workspaceInput = ref("");
 const workspaceError = ref("");
@@ -69,24 +70,37 @@ function fmtArg(a: unknown): string {
 // --- workspace ---------------------------------------------------------------
 
 async function refreshWorkspace() {
-  workspaceDir.value = await api.getWorkspaceDir();
-  workspaceError.value = "";
-  if (!workspaceDir.value) {
-    files.value = [];
-    return;
-  }
+  workspaceLoading.value = true;
   try {
-    files.value = await api.workspaceList();
-    // First-time bootstrap: an empty workspace gets a demo script.
-    if (!files.value.length) {
-      await api.workspaceWrite("demo.js", DEMO_SCRIPT);
-      files.value = await api.workspaceList();
-      currentFile.value = "demo.js";
-      script.value = DEMO_SCRIPT;
+    try {
+      workspaceDir.value = await api.getWorkspaceDir();
+    } catch (e) {
+      // This call runs on mount with no surrounding catch — an unhandled
+      // rejection left the panel stuck mid-init with no error surfaced.
+      workspaceDir.value = null;
+      workspaceError.value = errorMessage(e);
+      return;
     }
-  } catch (e) {
-    workspaceError.value = errorMessage(e);
-    files.value = [];
+    workspaceError.value = "";
+    if (!workspaceDir.value) {
+      files.value = [];
+      return;
+    }
+    try {
+      files.value = await api.workspaceList();
+      // First-time bootstrap: an empty workspace gets a demo script.
+      if (!files.value.length) {
+        await api.workspaceWrite("demo.js", DEMO_SCRIPT);
+        files.value = await api.workspaceList();
+        currentFile.value = "demo.js";
+        script.value = DEMO_SCRIPT;
+      }
+    } catch (e) {
+      workspaceError.value = errorMessage(e);
+      files.value = [];
+    }
+  } finally {
+    workspaceLoading.value = false;
   }
 }
 
@@ -273,6 +287,12 @@ async function run() {
   // the still-false `running` guard and start a parallel run.
   running.value = true;
   abortFlag.value = false;
+  // Snapshot WHAT is running now: the editor stays editable during a long
+  // script, and switching files overwrites `script.value` — archiving from
+  // the refs in `finally` used to record the wrong code with this run's
+  // output (and loadSnapshot would then restore the wrong file's content).
+  const runFile = currentFile.value;
+  const runCode = script.value;
   try {
     if (currentFile.value) await saveFile(false);
     output.value = [];
@@ -283,7 +303,7 @@ async function run() {
     const fn = new AsyncFunction(
       "xbr",
       "console",
-      "return (async () => {\n" + script.value + "\n})()"
+      "return (async () => {\n" + runCode + "\n})()"
     );
     const sandboxConsole = {
       log: (...a: unknown[]) => pushOut("log", a),
@@ -301,8 +321,8 @@ async function run() {
     // Archive this run into the sidebar's session history (last 200 lines of
     // output to keep the localStorage payload bounded).
     emit("run-finished", {
-      file: currentFile.value,
-      code: script.value,
+      file: runFile,
+      code: runCode,
       output: output.value.slice(-200),
       ts: Date.now(),
     });
@@ -391,6 +411,8 @@ console.log("截图已保存到工作区 screenshot.txt");
       </div>
     </template>
 
+    <div v-else-if="workspaceLoading" class="ws-guide">正在加载工作区…</div>
+
     <div v-else class="ws-guide">
       设置一个工作区目录后，可在此编写并运行脚本控制浏览器：<br />
       导航、点击、填表、提取、截图、多标签页、委托 Agent 等。<br /><br />
@@ -433,7 +455,7 @@ console.log("截图已保存到工作区 screenshot.txt");
       <select v-model="currentFile" class="file-select" @change="loadFile">
         <option value="" disabled>选择文件…</option>
         <option v-for="f in files" :key="f.path" :value="f.path">
-          {{ f.isDir ? "📁 " : "📄 " }}{{ f.path }}{{ f.isDir ? "/" : "" }}
+          {{ f.path }}{{ f.isDir ? "/" : "" }}
         </option>
       </select>
       <input
@@ -558,20 +580,22 @@ console.log("截图已保存到工作区 screenshot.txt");
 .ws-input {
   flex: 1 1 auto;
   min-width: 0;
-  background: var(--chrome-bg-2);
+  background-color: var(--chrome-bg-2);
   border: 1px solid var(--border);
   color: var(--text);
   border-radius: var(--radius);
-  padding: 3px 6px;
+  padding: 4px 7px;
   font-size: 11px;
   outline: none;
+  transition: border-color var(--dur-fast), box-shadow var(--dur-fast);
 }
 .ws-input:focus {
   border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-dim);
 }
 .ws-error {
   margin: 0;
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--danger);
   flex: 0 0 auto;
 }
@@ -592,7 +616,7 @@ console.log("截图已保存到工作区 screenshot.txt");
   color: var(--text-dim);
   border-radius: var(--radius);
   padding: 2px 7px;
-  font-size: 10.5px;
+  font-size: 11px;
   cursor: pointer;
   flex: 0 0 auto;
 }
@@ -603,7 +627,7 @@ console.log("截图已保存到工作区 screenshot.txt");
 .mini.primary {
   background: var(--accent);
   border-color: var(--accent);
-  color: #14161a;
+  color: var(--accent-ink);
   font-weight: 600;
 }
 .mini.danger {
@@ -621,12 +645,12 @@ console.log("截图已保存到工作区 screenshot.txt");
 .file-select {
   flex: 1 1 auto;
   min-width: 0;
-  background: var(--chrome-bg-2);
+  background-color: var(--chrome-bg-2);
   border: 1px solid var(--border);
   color: var(--text);
   border-radius: var(--radius);
-  padding: 3px 4px;
-  font-size: 10.5px;
+  padding: 3px 24px 3px 6px;
+  font-size: 11px;
   outline: none;
 }
 .new-file {
@@ -636,15 +660,18 @@ console.log("截图已保存到工作区 screenshot.txt");
   flex: 1 1 auto;
   min-height: 120px;
   resize: none;
-  background: var(--chrome-bg-2);
+  background-color: var(--chrome-bg-2);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   color: var(--text);
-  padding: 8px;
-  font-family: ui-monospace, Consolas, "Courier New", monospace;
+  padding: 8px 10px;
+  font-family: var(--font-mono);
   font-size: 11.5px;
   line-height: 1.55;
   outline: none;
+  tab-size: 2;
+  caret-color: var(--accent);
+  transition: border-color var(--dur-fast), box-shadow var(--dur-fast);
   white-space: pre;
 }
 .editor:focus {
@@ -676,19 +703,19 @@ console.log("截图已保存到工作区 screenshot.txt");
 .btn.run {
   background: var(--accent);
   border-color: var(--accent);
-  color: #14161a;
+  color: var(--accent-ink);
   font-weight: 600;
 }
 .btn.stop {
   color: var(--danger);
-  border-color: rgba(229, 104, 111, 0.4);
+  border-color: rgba(var(--danger-rgb) / 0.4);
 }
 .btn:disabled {
   opacity: 0.5;
   cursor: default;
 }
 .saved {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--success);
 }
 .output {
@@ -699,9 +726,9 @@ console.log("截图已保存到工作区 screenshot.txt");
   background: rgba(0, 0, 0, 0.35);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 6px 8px;
-  font-family: ui-monospace, Consolas, monospace;
-  font-size: 10.5px;
+  padding: 7px 10px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
   line-height: 1.6;
 }
 .out-line {

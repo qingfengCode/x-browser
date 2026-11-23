@@ -2,6 +2,25 @@
 
 ## 未发布
 
+- **MCP 会话频繁报 "Session not found"**：rmcp 的 `LocalSessionManager` 默认 5 分钟无 JSON-RPC 消息即关闭会话（挂着的 SSE 长连接不算活动），会话被移除后客户端后续调用全部收到 404 "Not Found: Session not found"，且不自动重连的客户端（如 ZCode）无法自愈——AI 操作间隙、两次提问之间超过 5 分钟空闲即触发。关闭空闲超时（`session_config.keep_alive = None`）：会话只在客户端显式关闭（DELETE）或服务重启时终结；异常退出的客户端留下的少量会话在本地单用户场景可忽略
+- **MCP 2026-07-28 客户端拒载工具列表**：rmcp 3.1 宏生成的 `tools/list` 响应不带 `ttlMs`/`cacheScope` 缓存提示，而 2026-07-28 规范（SEP-2549）把它们列为 MUST —— 按 2026-07-28 连接的严格客户端（TS SDK Zod 校验）整表拒载（"Invalid result for tools/list: ttlMs expected number, cacheScope expected \"public\"|\"private\""）。在 `BrowserMcp` 手写 `list_tools` 覆盖宏生成版本（宏检测到已有方法即跳过生成）：协商版本 ≥ 2026-07-28 时补 `ttlMs: 0`（不缓存——暴露过滤按连接快照变化）+ `cacheScope: "public"`（工具列表对所有调用方一致），旧版本客户端响应保持原样；新增回归测试锁定版本门槛
+- **移动版 / 桌面版页面切换**：地址栏手机按钮 + 标签右键菜单可把当前标签切换为移动版页面（iPhone Safari User-Agent + 390×844 手机宽度 letterbox 视口，切换后自动刷新），再点切回桌面版（恢复真实桌面 UA + 全宽内容区）。WebView2 的 UA 是运行时可改设置（`ICoreWebView2Settings2`），在原 webview 上原地切换，不重建标签页、历史不丢；桌面 UA 首次切换时从主 webview 捕获缓存，避免硬编码过期
+- **页面缩放**：每个标签页独立缩放（25%–500%，Chrome 式 17 级档位），三个入口共享同一档位表——地址栏 `[−][100%][+]` 步进控件（点击百分比复位、非 100% 时高亮）、chrome 内 `Ctrl + =/-/0` 快捷键、页面获得焦点时由注入桥捕获的 `Ctrl + =/-/0` 与 `Ctrl+滚轮`（含触控板捏合）手势。缩放系数记入标签台账（`TabInfo.zoom`），WebView2 在同 webview 导航间自动保持；MCP / Agent / 脚本的 `set_zoom` 同步走新路径，范围放宽至 0.25–5.0
+
+## v0.1.17（2026-10-21）
+
+### 第九轮 · MCP 工具 schema 兼容性修复
+
+- **严格客户端无法载入工具列表**：MCP 参数中的 `serde_json::Value`（`element_id`、`extract_*` 的 `fields`、`set_dialog_response` 的 `value`）被 schemars 编译为布尔 schema `true`，符合 JSON Schema 规范但被 Claude Code / Anthropic API 等严格客户端整表拒载（"True is not of type 'object'"）。改为带类型的新参数类型（`ElementId` = integer|string、`DialogValue` = boolean|string、`FieldSpec` 结构），反序列化保持同样宽松（模型发数字或字符串 id 均可），生成的 schema 为具体 `anyOf` 且全部内联（无 `$ref`/`$defs`），9 个受影响工具（click/double_click/hover/focus/fill/select_option/extract_all/extract_structured/set_dialog_response）全部修复；新增回归测试锁定"任何工具 schema 不得含布尔子 schema"
+
+### 第八轮 · 远程控制工具预设
+
+- **远程控制 MCP 工具预设**：设置 → 远程控制 → 暴露的工具新增「操作预设」（自动 / 截图 / 代码 / curl / 仿人 / MCP / 增强），一键按智能体的操作方法勾选暴露范围；手动微调后自动显示「自定义」。预设按各模式的实际工具集映射，MCP 未暴露的工具（curl、真实鼠标、工作区源码等）在提示中注明
+
+### 第七轮 · 窗口联动
+
+- **AI 助手窗口跟随主窗口**：侧栏在 Windows 上改为主窗口的 owned window（所有者窗口），浏览器最小化时系统自动隐藏助手、还原时自动带出，不再依赖事件时序；隐藏（关闭）状态下最小化/还原浏览器不会让助手意外重现；单独最小化助手会连同浏览器一起最小化，避免这个无任务栏入口的窗口丢失
+
 ### 第六轮 · 交互体验提升
 
 - **动作可视化**：Agent 执行 click / fill / select / drag / 等动作前，目标元素实时高亮（绿色描边 + 编号徽章，滚动后自动跟随）；危险确认等待期间持续高亮

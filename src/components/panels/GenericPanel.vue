@@ -5,6 +5,8 @@
 import { onMounted, onBeforeUnmount, ref } from "vue";
 import SceneRunner from "../SceneRunner.vue";
 import InputBox from "../InputBox.vue";
+import ModelPicker from "../ModelPicker.vue";
+import Icon from "../Icon.vue";
 import * as api from "../../lib/tauri";
 import type { TaskTemplate } from "../../lib/tauri";
 import { useSceneRun } from "../../composables/useSceneRun";
@@ -85,7 +87,7 @@ onBeforeUnmount(() => {
       <div class="tpl-label">模板：</div>
       <div v-for="t in templates" :key="t.id" class="tpl-item">
         <button class="tpl" @click="loadTemplate(t)" :title="t.task">{{ t.name }}</button>
-        <button class="tpl-del" @click="removeTemplate(t.id)">✕</button>
+        <button class="tpl-del" @click="removeTemplate(t.id)" title="删除模板"><Icon name="close" :size="11" /></button>
       </div>
     </div>
 
@@ -105,7 +107,7 @@ onBeforeUnmount(() => {
         </template>
         <template #right>
           <ModelPicker borderless />
-          <button class="run" :disabled="!task.trim() || !props.tabId" title="运行" @click="run">▶</button>
+          <button class="run" :disabled="!task.trim() || !props.tabId" title="运行" @click="run"><Icon name="play" :size="12" /></button>
         </template>
       </InputBox>
     </div>
@@ -119,17 +121,19 @@ onBeforeUnmount(() => {
   margin-top: auto;
 }
 .primary {
-  background: var(--accent); border: none; color: #14161a; font-weight: 600;
-  border-radius: var(--radius-lg); padding: 7px 16px; cursor: pointer; font-size: 12px; white-space: nowrap;
+  background: var(--accent); border: none; color: var(--accent-ink); font-weight: 600;
+  border-radius: var(--radius); padding: 6px 16px; cursor: pointer; font-size: 12px; white-space: nowrap;
+  transition: filter var(--dur-fast);
 }
+.primary:hover:not(:disabled) { filter: brightness(1.1); }
 .primary.sm { padding: 5px 12px; }
-.primary:disabled { opacity: 0.4; }
+.primary:disabled { opacity: 0.5; }
 .ghost {
   background: transparent; border: 1px solid var(--border); color: var(--text-dim);
-  border-radius: var(--radius-lg); padding: 7px 14px; cursor: pointer; font-size: 12px;
+  border-radius: var(--radius); padding: 6px 14px; cursor: pointer; font-size: 12px;
 }
 .ghost.sm { padding: 5px 10px; }
-.ghost:hover:not(:disabled) { color: var(--text); }
+.ghost:hover:not(:disabled) { color: var(--text); background: var(--hover); }
 .save-dialog { display: flex; gap: var(--space-1); align-items: center; }
 .save-dialog input {
   flex: 1; background: var(--chrome-bg-2); border: 1px solid var(--border); color: var(--text);
@@ -144,7 +148,7 @@ onBeforeUnmount(() => {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .tpl:hover { color: var(--text); border-color: var(--accent); }
-.tpl-del { background: transparent; border: none; color: var(--text-faint); cursor: pointer; font-size: 10px; padding: 0 2px; }
+.tpl-del { display: inline-flex; align-items: center; background: transparent; border: none; color: var(--text-faint); cursor: pointer; font-size: 11px; padding: 0 2px; }
 .tpl-del:hover { color: var(--danger); }
 .warn { color: var(--warn); font-size: 12px; }
 </style>

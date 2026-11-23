@@ -123,8 +123,9 @@ pub(super) async fn run(
         "set_zoom" => {
             let f = args.get("factor").and_then(|v| v.as_f64()).unwrap_or(1.0);
             let wvm = app.state::<crate::webview_manager::WebviewManager>();
-            crate::webview_manager::set_zoom(wvm, tab_id.to_string(), f)?;
-            Ok(format!("zoom set to {}", f.clamp(0.25, 3.0)))
+            let applied =
+                crate::webview_manager::set_zoom(app.clone(), wvm, tab_id.to_string(), f)?;
+            Ok(format!("zoom set to {}", applied))
         }
         "resize_viewport" => {
             let w = args.get("width").and_then(|v| v.as_f64()).unwrap_or(0.0);

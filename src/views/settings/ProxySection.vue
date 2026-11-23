@@ -28,11 +28,10 @@ defineExpose({ collect });
 </script>
 
 <template>
-  <div class="mcp-server">
-    <div class="prov-head">
-      <strong>网络代理</strong>
-    </div>
-    <p class="hint">
+  <div>
+    <h3 class="section-title">网络代理</h3>
+    <div class="provider">
+      <p class="hint">
       为网页浏览（标签页）配置代理。代理在标签页创建时固定：<b>新开标签页生效</b>，
       已打开的标签页不受影响（可关闭后重开）。本地地址（127.0.0.1）自动绕过代理，
       远程控制服务不受影响。智能体 / 聊天的大模型请求不走此代理。
@@ -74,6 +73,7 @@ defineExpose({ collect });
       示例：<code>HTTP 127.0.0.1:7890</code>（Clash 默认）或 <code>SOCKS5 127.0.0.1:1080</code>。
       需要用户名/密码认证的代理暂不支持。
     </p>
+    </div>
   </div>
 </template>
 

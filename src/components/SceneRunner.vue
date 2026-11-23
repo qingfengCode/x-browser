@@ -14,6 +14,7 @@ import { OpenSettingsKey } from "../lib/injection-keys";
 import { useAgentDialogs } from "../composables/useAgentDialogs";
 import { useAgentStore } from "../stores/agent";
 import { useSettingsStore } from "../stores/settings";
+import Icon from "./Icon.vue";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
 const props = defineProps<{
@@ -81,6 +82,11 @@ const outcomeLabel = computed(() => {
  *  store's active task while they run). */
 function showRun(taskId?: string) {
   if (!taskId) return true; // legacy backend without task ids
+  // While OUR run is active, ONLY its events may land here: a foreign task
+  // (MCP/script) shares the same step numbering, and letting its events
+  // through used to overwrite our steps' action/result mid-run while its
+  // done event was dropped (foreignTaskId only updates when idle).
+  if (running.value) return taskId === jobId.value;
   return taskId === jobId.value || taskId === agentStore.taskId;
 }
 
@@ -90,7 +96,10 @@ const {
   pendingConfirm,
   pendingAsk,
   askState,
+  rememberAllow,
+  sessionAutoAllow,
   answerConfirm,
+  resetAutoAllow,
   skipAsk,
   toggleAsk,
   pickAsk,
@@ -268,7 +277,7 @@ defineExpose({ run });
       <span v-if="steps.length" class="progress">已完成 {{ steps.length }} 步</span>
       <span v-else-if="running || foreignActive" class="spacer"></span>
       <button v-if="running" class="stop-btn" :disabled="stopping" @click="stop" title="停止任务">
-        {{ stopping ? "⏳" : "⏹" }} 停止
+        <Icon :name="stopping ? 'clock' : 'stop'" :size="10" /> {{ stopping ? "停止中…" : "停止" }}
       </button>
       <select
         v-else
@@ -278,9 +287,9 @@ defineExpose({ run });
         title="执行模式：自动 = 场景默认（危险操作仍确认）；手动 = 所有改动操作逐个确认；白名单 = 白名单内工具直接执行，其余确认"
         @change="setExecMode(($event.target as HTMLSelectElement).value as api.ExecutionMode)"
       >
-        <option value="auto">⚙ 自动</option>
-        <option value="manual">✋ 手动</option>
-        <option value="whitelist">📋 白名单</option>
+        <option value="auto">自动</option>
+        <option value="manual">手动</option>
+        <option value="whitelist">白名单</option>
       </select>
     </div>
 
@@ -311,18 +320,29 @@ defineExpose({ run });
     <div v-if="error" class="err">{{ error }}</div>
 
     <div v-if="pendingConfirm" class="confirm">
-      <div class="confirm-title">⚠ 需要确认</div>
+      <div class="confirm-title"><Icon name="alert" :size="12" /> 需要确认</div>
       <div class="confirm-body">AI 想要{{ pendingConfirm.action === "click" ? "点击" : "操作" }}「{{ pendingConfirm.label || pendingConfirm.elementId }}」</div>
-      <div v-if="pendingConfirm.reason" class="confirm-reason">🔎 {{ pendingConfirm.reason }}</div>
+      <div v-if="pendingConfirm.reason" class="confirm-reason"><Icon name="search" :size="12" /> {{ pendingConfirm.reason }}</div>
+      <label class="confirm-remember" title="勾选后点击「允许」，本次会话后续的确认请求将自动通过，不再逐条询问">
+        <input v-model="rememberAllow" type="checkbox" />
+        <span>本会话默认允许</span>
+      </label>
       <div class="confirm-actions">
         <button class="danger" @click="answerConfirm(true)">允许</button>
         <button class="ghost" @click="answerConfirm(false)">拒绝</button>
       </div>
     </div>
+    <!-- Auto-allow armed: no more dialogs will show during this scene run —
+         surface the state with a one-click disarm. -->
+    <div v-else-if="sessionAutoAllow" class="confirm-notice">
+      <Icon name="alert" :size="12" />
+      <span>本次任务已默认允许后续确认操作</span>
+      <button class="ghost" @click="resetAutoAllow">撤销</button>
+    </div>
 
     <!-- ask_user_question dialog: the model asks the user (answers go back) -->
     <div v-if="pendingAsk" class="confirm ask">
-      <div class="confirm-title">❓ 智能体提问</div>
+      <div class="confirm-title"><Icon name="question" :size="12" /> 智能体提问</div>
       <div v-for="(q, qi) in pendingAsk.questions" :key="qi" class="ask-item">
         <div class="ask-question">
           <span v-if="q.header" class="ask-header">{{ q.header }}</span>{{ q.question }}
@@ -368,6 +388,7 @@ defineExpose({ run });
 .head {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: var(--space-2);
 }
 .scene {
@@ -387,8 +408,8 @@ defineExpose({ run });
   padding: 1px 8px;
   border-radius: var(--radius);
 }
-.outcome.completed { color: var(--success); background: rgba(52, 211, 153, 0.12); }
-.outcome.error { color: var(--danger); background: rgba(229, 104, 111, 0.12); }
+.outcome.completed { color: var(--success); background: rgba(var(--success-rgb) / 0.12); }
+.outcome.error { color: var(--danger); background: rgba(var(--danger-rgb) / 0.12); }
 .outcome.cancelled { color: var(--text-dim); background: var(--hover); }
 .progress {
   font-size: 11px;
@@ -396,21 +417,33 @@ defineExpose({ run });
   padding: 1px 8px;
   border-radius: var(--radius);
   background: var(--hover);
+}
+/* Native select in the toolbar — same compact silhouette as the pill badges. */
+.exec-mode {
   margin-left: auto;
+  font-size: 11px;
+  padding: 2px 24px 2px 9px;
+  border-radius: var(--radius-full);
+  background-color: var(--chrome-bg-2);
+  color: var(--text-dim);
 }
 .stop-btn {
-  margin-left: var(--space-1);
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   background: var(--danger);
   border: none;
-  color: #14161a;
+  color: var(--accent-ink);
   font-weight: 600;
   border-radius: var(--radius);
   padding: 4px 12px;
   font-size: 11px;
   cursor: pointer;
 }
-/* Spacer that pushes status group right when only the stop button is present. */
-.head .spacer { margin-left: auto; }
+/* The stop button already pushes itself right; the old spacer would split the
+   free space (two auto margins) and leave a gap before it. */
+.head .spacer { display: none; }
 .stop-btn:hover { opacity: 0.85; }
 .task {
   font-size: 12px;
@@ -438,11 +471,11 @@ defineExpose({ run });
 }
 .idx { font-size: 11px; color: var(--text-faint); }
 .action { font-size: 12px; color: var(--text); font-weight: 500; }
-.args { color: var(--text-faint); font-family: ui-monospace, monospace; font-size: 11px; }
+.args { color: var(--text-faint); font-family: var(--font-mono); font-size: 11px; }
 .thought { font-size: 12px; color: var(--text); line-height: 1.5; margin-top: 2px; white-space: pre-wrap; }
 .result {
   font-size: 11px; color: var(--text-dim); margin-top: 2px;
-  font-family: ui-monospace, monospace; white-space: pre-wrap; word-break: break-word;
+  font-family: var(--font-mono); white-space: pre-wrap; word-break: break-word;
 }
 .result.pass { color: var(--success); }
 .result.fail { color: var(--danger); }
@@ -457,7 +490,7 @@ defineExpose({ run });
 }
 /* Confirm / ask dialogs live in global.css (shared with AgentPanel). */
 .need-config {
-  background: rgba(230, 180, 85, 0.08); border: 1px solid rgba(230, 180, 85, 0.4);
+  background: rgba(var(--warn-rgb) / 0.08); border: 1px solid rgba(var(--warn-rgb) / 0.4);
   border-radius: var(--radius-lg); padding: var(--space-2); font-size: 12px; color: var(--text);
   display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap;
 }

@@ -4,8 +4,12 @@
 use rmcp::{
     handler::server::tool::ToolRouter,
     handler::server::wrapper::Parameters,
-    model::{CallToolResult, ContentBlock, ServerCapabilities, ServerInfo},
-    tool, tool_handler, tool_router, ErrorData, ServerHandler,
+    model::{
+        CacheScope, CallToolResult, ContentBlock, ListToolsResult, PaginatedRequestParams,
+        ProtocolVersion, ResultType, ServerCapabilities, ServerInfo,
+    },
+    service::RequestContext,
+    tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -85,12 +89,18 @@ impl BrowserMcp {
             "MCP 执行模式为「白名单」：该工具未在白名单中"
         };
         let controller = self.app.state::<crate::agent::AgentController>();
+        // Fresh per-call nonce for the step dimension of the confirmation
+        // req_id: everything else is constant here, so two concurrent calls
+        // to the SAME tool would register the same pending id — the second
+        // insert overwrites the first's sender, which surfaces to the first
+        // caller as a forged "user declined" verdict.
+        let nonce = uuid::Uuid::new_v4().as_u128() as u32;
         crate::agent::tools::util::maybe_confirm(
             &self.app,
             &controller,
             "mcp",
             "mcp",
-            0,
+            nonce,
             0,
             tool,
             &format!("MCP {tool} — {desc}"),
@@ -248,7 +258,8 @@ impl BrowserMcp {
         let state = self.app.state::<WebviewManager>();
         // JSON-encode so a string id becomes a quoted JS literal — a bare
         // splice like window.__xbr.click(abc) is a ReferenceError.
-        let eid = serde_json::to_string(&element_id).unwrap_or_else(|_| "\"\"".into());
+        let eid =
+            serde_json::to_string(&element_id.into_value()).unwrap_or_else(|_| "\"\"".into());
         // click + 300ms effect probe (urlChanged/targetGone/focused) + real-input
         // fallback when the synthetic click has no observable effect.
         match crate::webview_manager::click_with_probe(&state, &wv, &id, &eid).await {
@@ -276,7 +287,7 @@ impl BrowserMcp {
         match crate::webview_manager::fill_element(
             self.app.state::<WebviewManager>(),
             id,
-            element_id,
+            element_id.into_value(),
             value,
         )
         .await
@@ -475,7 +486,9 @@ impl BrowserMcp {
         }
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
-        match crate::webview_manager::select_option(state, id, element_id, value, label).await {
+        match crate::webview_manager::select_option(state, id, element_id.into_value(), value, label)
+            .await
+        {
             Ok(v) => Ok(Self::json(&v)),
             Err(e) => Ok(Self::err(e)),
         }
@@ -511,7 +524,7 @@ impl BrowserMcp {
         }
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
-        match crate::webview_manager::hover_element(state, id, element_id).await {
+        match crate::webview_manager::hover_element(state, id, element_id.into_value()).await {
             Ok(v) => Ok(Self::json(&v)),
             Err(e) => Ok(Self::err(e)),
         }
@@ -731,7 +744,7 @@ impl BrowserMcp {
         let state = self.app.state::<WebviewManager>();
         let opts = serde_json::json!({
             "selector": selector.unwrap_or_default(),
-            "fields": fields.unwrap_or(serde_json::json!({})),
+            "fields": serde_json::to_value(fields.unwrap_or_default()).unwrap_or_default(),
         });
         match crate::webview_manager::extract_all(state, id, opts).await {
             Ok(v) => Ok(Self::json(&v)),
@@ -754,7 +767,7 @@ impl BrowserMcp {
         let state = self.app.state::<WebviewManager>();
         let opts = serde_json::json!({
             "selector": selector.unwrap_or_default(),
-            "fields": fields.unwrap_or(serde_json::json!({})),
+            "fields": serde_json::to_value(fields.unwrap_or_default()).unwrap_or_default(),
         });
         match crate::webview_manager::extract_structured(state, id, opts).await {
             Ok(v) => Ok(Self::json(&v)),
@@ -989,7 +1002,14 @@ impl BrowserMcp {
         }
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
-        match crate::webview_manager::set_dialog_response(state, id, dialog_type, value).await {
+        match crate::webview_manager::set_dialog_response(
+            state,
+            id,
+            dialog_type,
+            value.map(DialogValue::into_value),
+        )
+        .await
+        {
             Ok(v) => Ok(Self::json(&v)),
             Err(e) => Ok(Self::err(e)),
         }
@@ -1033,7 +1053,7 @@ impl BrowserMcp {
         }
     }
 
-    #[tool(description = "Set the page zoom factor (0.25–3.0, 1.0 = 100%).")]
+    #[tool(description = "Set the page zoom factor (0.25–5.0, 1.0 = 100%).")]
     async fn set_zoom(
         &self,
         Parameters(ZoomParams { factor, tab_id }): Parameters<ZoomParams>,
@@ -1043,11 +1063,8 @@ impl BrowserMcp {
         }
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
-        match crate::webview_manager::set_zoom(state, id, factor) {
-            Ok(()) => Ok(Self::text(format!(
-                "Zoom set to {}",
-                factor.clamp(0.25, 3.0)
-            ))),
+        match crate::webview_manager::set_zoom(self.app.clone(), state, id, factor) {
+            Ok(f) => Ok(Self::text(format!("Zoom set to {}", f))),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1092,7 +1109,9 @@ impl BrowserMcp {
         }
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
-        match crate::webview_manager::double_click_element(state, id, element_id).await {
+        match crate::webview_manager::double_click_element(state, id, element_id.into_value())
+            .await
+        {
             Ok(v) => Ok(Self::json(&v)),
             Err(e) => Ok(Self::err(e)),
         }
@@ -1110,7 +1129,7 @@ impl BrowserMcp {
         }
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
-        match crate::webview_manager::focus_element(state, id, element_id).await {
+        match crate::webview_manager::focus_element(state, id, element_id.into_value()).await {
             Ok(v) => Ok(Self::json(&v)),
             Err(e) => Ok(Self::err(e)),
         }
@@ -1194,6 +1213,33 @@ impl BrowserMcp {
 // (default would be the unfiltered `Self::tool_router()`).
 #[tool_handler(router = self.exposed_router())]
 impl ServerHandler for BrowserMcp {
+    /// Hand-written to shadow the `#[tool_handler]`-generated one (the macro
+    /// skips methods the impl already defines). The generated version leaves
+    /// `ttl_ms`/`cache_scope` unset, but the 2026-07-28 spec (SEP-2549)
+    /// requires cache hints on every `tools/list` result, and strict clients
+    /// (the TS SDK's Zod validation) reject the whole response without them:
+    /// "Invalid result for tools/list: ttlMs expected number, cacheScope
+    /// expected \"public\"|\"private\"". Hints only go to peers on >=
+    /// 2026-07-28 — older revisions have no such fields. ttl 0 keeps the list
+    /// refetched on every use (exposure filtering differs per connection);
+    /// `public` because the list is identical for every caller.
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        let mut result = ListToolsResult {
+            result_type: Some(ResultType::COMPLETE),
+            tools: self.exposed_router().list_all(),
+            ..Default::default()
+        };
+        if cache_hints_required(context.protocol_version().as_ref()) {
+            result.ttl_ms = Some(0);
+            result.cache_scope = Some(CacheScope::Public);
+        }
+        Ok(result)
+    }
+
     fn get_info(&self) -> ServerInfo {
         let mut info = ServerInfo::default();
         info.server_info.name = "x-browser".into();
@@ -1220,6 +1266,15 @@ impl ServerHandler for BrowserMcp {
 /// Capabilities *must* include tools, or strict clients never call tools/list.
 fn server_capabilities() -> ServerCapabilities {
     ServerCapabilities::builder().enable_tools().build()
+}
+
+/// Whether the negotiated protocol version carries the SEP-2549 cache-hint
+/// fields on list results (2026-07-28+). ISO `YYYY-MM-DD` versions compare
+/// lexically the same as chronologically — the same trick rmcp's own dispatch
+/// uses to decide whether `resultType` stays on the wire, so the hints appear
+/// exactly when the discriminator does.
+fn cache_hints_required(version: Option<&ProtocolVersion>) -> bool {
+    version.is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str())
 }
 
 #[cfg(test)]
@@ -1258,5 +1313,46 @@ mod tests {
             "ServerInfo must declare capabilities.tools, got {:?}",
             caps
         );
+    }
+
+    /// 2026-07-28 clients reject a `tools/list` result without `ttlMs`/
+    /// `cacheScope` (SEP-2549 MUST — the TS SDK's Zod schema fails hard),
+    /// while older revisions must not receive the fields at all.
+    #[test]
+    fn cache_hints_required_tracks_protocol_version() {
+        assert!(cache_hints_required(Some(&ProtocolVersion::V_2026_07_28)));
+        assert!(!cache_hints_required(Some(&ProtocolVersion::V_2025_11_25)));
+        assert!(!cache_hints_required(Some(&ProtocolVersion::V_2025_06_18)));
+        assert!(!cache_hints_required(None));
+    }
+
+    /// No tool's input schema may contain a boolean subschema (`true`).
+    /// schemars compiles `serde_json::Value` params to the bare schema
+    /// `true` — spec-legal, but strict MCP clients (Claude Code / the
+    /// Anthropic API) reject the whole tool list with "True is not of type
+    /// 'object'". Guards the typed ElementId/DialogValue/FieldSpec params
+    /// in params.rs against regressing back to `Value`.
+    #[test]
+    fn tool_input_schemas_have_no_boolean_subschemas() {
+        let tools = BrowserMcp::tool_router().list_all();
+        assert!(!tools.is_empty(), "tool router registered no tools");
+        for t in tools {
+            let schema = serde_json::Value::Object(t.input_schema.as_ref().clone());
+            assert!(
+                !has_bool_subschema(&schema),
+                "tool `{}` advertises a boolean subschema — strict clients will drop the \
+                 tool list: {}",
+                t.name, schema
+            );
+        }
+    }
+
+    fn has_bool_subschema(v: &serde_json::Value) -> bool {
+        match v {
+            serde_json::Value::Bool(_) => true,
+            serde_json::Value::Array(a) => a.iter().any(has_bool_subschema),
+            serde_json::Value::Object(o) => o.values().any(has_bool_subschema),
+            _ => false,
+        }
     }
 }

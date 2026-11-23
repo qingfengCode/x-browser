@@ -189,10 +189,11 @@ async fn summarize_text(provider: &crate::storage::ProviderConfig, text: String)
 
 /// Auto-summarize the oldest plain-text history into a single
 /// `[此前对话摘要]` message once the estimated tokens exceed ~80% of the
-/// provider's context window, compacting it to ~60%. System prompt, tool
+/// effective context window, compacting it to ~60%. System prompt, tool
 /// call/result pairs and the most recent messages stay intact. Falls back to
-/// the input unchanged when the summarizer call fails. No-op when
-/// `context_length` is 0 (unset).
+/// the input unchanged when the summarizer call fails. A `context_length`
+/// of 0 (unset) means the built-in default window (`DEFAULT_CONTEXT_LENGTH`),
+/// NOT a no-op — the built-in threshold still applies.
 pub async fn summarize_to_context(
     provider: &crate::storage::ProviderConfig,
     messages: Vec<Message>,

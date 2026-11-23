@@ -50,10 +50,12 @@ fn tab_info_contract() {
         loading: false,
         is_newtab: true,
         pinned: false,
+        ua_mobile: false,
+        zoom: 1.0,
     };
     assert_eq!(
         keys(&t),
-        vec!["canGoBack", "canGoForward", "id", "isNewtab", "loading", "pinned", "title", "url"]
+        vec!["canGoBack", "canGoForward", "id", "isNewtab", "loading", "pinned", "title", "uaMobile", "url", "zoom"]
     );
 }
 

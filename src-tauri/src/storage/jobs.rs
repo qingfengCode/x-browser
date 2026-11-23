@@ -60,33 +60,87 @@ const CAP: usize = 200;
 
 /// Create (or update) a job. If a job with the same id exists it is replaced
 /// in place (keeping its list position); otherwise it becomes the list head.
+///
+/// Async + spawn_blocking (same rationale as history.rs): a sync command runs
+/// on the MAIN thread, and `save_job` serializes the whole job's steps/
+/// screenshots blobs through SQLite — enough to hitch the UI on a slow disk.
 #[tauri::command]
-pub fn save_job(app: AppHandle, job: Job) -> Result<(), crate::error::AppError> {
-    sqlite::with_conn(&app, |c| sqlite::save_job(c, &job, CAP)).map_err(crate::error::AppError::from)
+pub async fn save_job(app: AppHandle, job: Job) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || save_job_sync(&app, job))
+        .await
+        .map_err(crate::error::AppError::from)?
+        .map_err(crate::error::AppError::from)
+}
+
+/// Sync core, shared by the async command and Rust callers already running on
+/// a blocking thread (react_loop's job persistence).
+pub(crate) fn save_job_sync(app: &AppHandle, job: Job) -> Result<(), String> {
+    sqlite::with_conn(app, |c| sqlite::save_job(c, &job, CAP))
 }
 
 /// List jobs, optionally filtered by scene (most recent first).
 #[tauri::command]
-pub fn list_jobs(app: AppHandle, scene: Option<JobScene>) -> Vec<Job> {
-    sqlite::with_conn(&app, |c| sqlite::list_jobs(c, scene)).unwrap_or_default()
+pub async fn list_jobs(app: AppHandle, scene: Option<JobScene>) -> Vec<Job> {
+    tauri::async_runtime::spawn_blocking(move || list_jobs_sync(&app, scene))
+        .await
+        .unwrap_or_else(|e| {
+            log::error!("list_jobs task failed: {e}");
+            Vec::new()
+        })
+}
+
+fn list_jobs_sync(app: &AppHandle, scene: Option<JobScene>) -> Vec<Job> {
+    // Failure must not be indistinguishable from "no jobs": log it loudly so
+    // a broken database shows up in diagnostics instead of silently
+    // rendering an empty history view.
+    sqlite::with_conn(app, |c| sqlite::list_jobs(c, scene)).unwrap_or_else(|e| {
+        log::error!("list_jobs failed: {e}");
+        Vec::new()
+    })
 }
 
 /// Get a single job by id.
 #[tauri::command]
-pub fn get_job(app: AppHandle, id: String) -> Option<Job> {
-    sqlite::with_conn(&app, |c| sqlite::get_job(c, &id)).unwrap_or(None)
+pub async fn get_job(app: AppHandle, id: String) -> Option<Job> {
+    tauri::async_runtime::spawn_blocking(move || get_job_sync(&app, &id))
+        .await
+        .unwrap_or_else(|e| {
+            log::error!("get_job task failed: {e}");
+            None
+        })
+}
+
+fn get_job_sync(app: &AppHandle, id: &str) -> Option<Job> {
+    sqlite::with_conn(app, |c| sqlite::get_job(c, id)).unwrap_or_else(|e| {
+        log::error!("get_job({id}) failed: {e}");
+        None
+    })
 }
 
 /// Delete a job by id.
 #[tauri::command]
-pub fn delete_job(app: AppHandle, id: String) -> Result<(), crate::error::AppError> {
-    sqlite::with_conn(&app, |c| sqlite::delete_job(c, &id)).map_err(crate::error::AppError::from)
+pub async fn delete_job(app: AppHandle, id: String) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || delete_job_sync(&app, &id))
+        .await
+        .map_err(crate::error::AppError::from)?
+        .map_err(crate::error::AppError::from)
+}
+
+fn delete_job_sync(app: &AppHandle, id: &str) -> Result<(), String> {
+    sqlite::with_conn(app, |c| sqlite::delete_job(c, id))
 }
 
 /// Clear all jobs (optionally for a scene only).
 #[tauri::command]
-pub fn clear_jobs(app: AppHandle, scene: Option<JobScene>) -> Result<(), crate::error::AppError> {
-    sqlite::with_conn(&app, |c| sqlite::clear_jobs(c, scene)).map_err(crate::error::AppError::from)
+pub async fn clear_jobs(app: AppHandle, scene: Option<JobScene>) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || clear_jobs_sync(&app, scene))
+        .await
+        .map_err(crate::error::AppError::from)?
+        .map_err(crate::error::AppError::from)
+}
+
+fn clear_jobs_sync(app: &AppHandle, scene: Option<JobScene>) -> Result<(), String> {
+    sqlite::with_conn(app, |c| sqlite::clear_jobs(c, scene))
 }
 
 /// Helper for non-command callers to build a timestamp.

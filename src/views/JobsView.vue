@@ -7,6 +7,9 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { useJobsStore } from "../stores/jobs";
 import type { JobScene } from "../lib/tauri";
 import { RerunJobKey } from "../lib/injection-keys";
+import { fmtTime } from "../lib/format";
+import Icon from "../components/Icon.vue";
+import MarkdownText from "../components/MarkdownText.vue";
 
 const emit = defineEmits<{ (e: "close"): void }>();
 const jobs = useJobsStore();
@@ -14,12 +17,18 @@ const rerunJob = inject(RerunJobKey, () => {});
 
 const filter = ref<JobScene | "">("");
 const openId = ref<string | null>(null);
+const loading = ref(true);
 
 const sceneLabel = (s: JobScene) =>
   ({ test: "测试", security: "安全", crawler: "爬虫", analytics: "分析", generic: "任务", agent: "自主" } as Record<string, string>)[s] || s;
 
 async function refresh() {
-  await jobs.load(filter.value || undefined);
+  loading.value = true;
+  try {
+    await jobs.load(filter.value || undefined);
+  } finally {
+    loading.value = false;
+  }
 }
 
 function toggle(id: string) {
@@ -35,8 +44,8 @@ onMounted(refresh);
 </script>
 
 <template>
-  <div class="jobs-overlay" @click.self="emit('close')">
-    <div class="jobs-modal">
+  <div class="jobs-overlay modal-overlay" @click.self="emit('close')">
+    <div class="jobs-modal modal-card">
       <header>
         <h2>任务结果</h2>
         <div class="filters">
@@ -44,27 +53,37 @@ onMounted(refresh);
           <button v-for="s in (['test','security','crawler','analytics'] as JobScene[])" :key="s"
             :class="{ on: filter === s }" @click="(filter = s), refresh()">{{ sceneLabel(s) }}</button>
         </div>
-        <button class="close" @click="emit('close')">×</button>
+        <button class="close" aria-label="关闭" @click="emit('close')"><Icon name="close" :size="16" /></button>
       </header>
 
       <div class="list">
-        <div v-if="!jobs.jobs.length" class="empty">暂无任务结果</div>
+        <div v-if="loading && !jobs.jobs.length" class="skeleton-list">
+          <div v-for="i in 4" :key="i" class="skeleton-row"></div>
+        </div>
+        <div v-else-if="!jobs.jobs.length" class="empty">
+          <Icon name="list" :size="20" />
+          <span>暂无任务结果</span>
+        </div>
         <div
           v-for="j in jobs.jobs"
           :key="j.id"
           class="item"
           :class="{ open: openId === j.id }"
+          role="button"
+          tabindex="0"
           @click="toggle(j.id)"
+          @keydown.enter="toggle(j.id)"
+          @keydown.space.prevent="toggle(j.id)"
         >
           <div class="item-head">
             <span class="tag" :class="j.scene">{{ sceneLabel(j.scene) }}</span>
             <span class="task">{{ j.task }}</span>
-            <span class="time">{{ new Date(j.startedAt).toLocaleString() }}</span>
-            <button class="rerun" @click.stop="rerunJob(j.scene, j.task)" title="重跑">↻</button>
-            <button class="del" @click="remove(j.id, $event)" title="删除">✕</button>
+            <span class="time" :title="new Date(j.startedAt).toLocaleString()">{{ fmtTime(j.startedAt) }}</span>
+            <button class="rerun" @click.stop="rerunJob(j.scene, j.task)" @keydown.stop title="重跑" aria-label="重跑"><Icon name="refresh" :size="13" /></button>
+            <button class="del" @click="remove(j.id, $event)" @keydown.stop title="删除" aria-label="删除"><Icon name="close" :size="13" /></button>
           </div>
           <div v-if="openId === j.id" class="item-body">
-            <pre>{{ j.summary }}</pre>
+            <MarkdownText :text="j.summary" />
             <!-- Step replay: the agent stored each step's action/thought/result. -->
             <div v-if="j.data?.steps?.length" class="steps">
               <div v-for="s in j.data.steps" :key="s.index" class="step">
@@ -88,40 +107,55 @@ onMounted(refresh);
 
 <style scoped>
 .jobs-overlay {
-  position: fixed; inset: 0; background: var(--overlay);
-  display: flex; align-items: center; justify-content: center; z-index: 55;
+  position: fixed; inset: 0;
+  display: flex; align-items: center; justify-content: center; z-index: var(--z-overlay);
 }
 .jobs-modal {
   width: 560px; max-width: 92vw; max-height: 80vh; display: flex; flex-direction: column;
-  background: var(--chrome-bg); border: 1px solid var(--border); border-radius: var(--radius-lg); color: var(--text);
+  color: var(--text);
 }
 header { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--border); }
 h2 { margin: 0; font-size: 13px; font-weight: 600; }
 .filters { display: flex; gap: 2px; flex: 1; }
-.filters button { border: none; background: transparent; color: var(--text-dim); padding: 4px 8px; border-radius: var(--radius); cursor: pointer; font-size: 11.5px; }
+.filters button { border: none; background: transparent; color: var(--text-dim); padding: 5px 9px; border-radius: var(--radius); cursor: pointer; font-size: 11.5px; transition: background var(--dur-fast), color var(--dur-fast); }
 .filters button:hover:not(.on) { background: var(--hover); color: var(--text); }
-.filters button.on { background: var(--active); color: var(--text); }
-.close { border: none; background: transparent; color: var(--text-dim); font-size: 18px; cursor: pointer; width: 24px; height: 24px; border-radius: var(--radius); }
+.filters button.on { background: var(--active); color: var(--text); font-weight: 600; }
+.close { display: inline-flex; align-items: center; justify-content: center; border: none; background: transparent; color: var(--text-dim); cursor: pointer; width: 26px; height: 26px; border-radius: var(--radius); }
 .close:hover { background: var(--hover); color: var(--text); }
 .list { flex: 1 1 auto; overflow-y: auto; padding: var(--space-1); }
-.empty { color: var(--text-faint); text-align: center; padding: 36px; font-size: 12px; }
-.item { padding: var(--space-2); border-radius: var(--radius); cursor: pointer; }
+.empty {
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  color: var(--text-faint); text-align: center; padding: 40px 20px; font-size: 12px;
+}
+.empty svg { color: var(--text-ghost); }
+.skeleton-list { display: flex; flex-direction: column; gap: 6px; padding: var(--space-1); }
+.item { padding: 8px 10px; border-radius: var(--radius); cursor: pointer; transition: background var(--dur-fast); }
 .item:hover { background: var(--hover); }
 .item.open { background: var(--hover); }
-.item-head { display: flex; align-items: center; gap: var(--space-2); }
-.tag { font-size: 10px; padding: 1px 6px; border-radius: var(--radius); background: var(--chrome-bg-2); color: var(--text-dim); flex-shrink: 0; }
-.tag.test { color: var(--success); }
-.tag.security { color: var(--warn); }
-.tag.crawler { color: var(--accent); }
-.tag.analytics { color: #c9a0ff; }
+.item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.item-head { display: flex; align-items: center; gap: var(--space-2); min-height: 24px; }
+.tag {
+  font-size: 11px; padding: 1px 7px; border-radius: var(--radius-full);
+  background: var(--chrome-bg-2); border: 1px solid var(--border);
+  color: var(--text-dim); flex-shrink: 0;
+}
+.tag.test { color: var(--success); background: rgba(var(--success-rgb) / 0.12); border-color: rgba(var(--success-rgb) / 0.35); }
+.tag.security { color: var(--warn); background: rgba(var(--warn-rgb) / 0.12); border-color: rgba(var(--warn-rgb) / 0.35); }
+.tag.crawler { color: var(--accent); background: var(--accent-dim); border-color: rgba(var(--accent-rgb) / 0.35); }
+.tag.analytics { color: #c9a0ff; background: rgba(201, 160, 255, 0.12); border-color: rgba(201, 160, 255, 0.35); }
 .task { flex: 1; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.time { font-size: 10.5px; color: var(--text-faint); flex-shrink: 0; }
-.del { background: transparent; border: none; color: var(--text-faint); cursor: pointer; font-size: 12px; padding: 2px 6px; border-radius: var(--radius); }
-.rerun { background: transparent; border: none; color: var(--accent); cursor: pointer; font-size: 13px; padding: 2px 6px; border-radius: var(--radius); }
+.time { font-size: 11px; color: var(--text-faint); flex-shrink: 0; }
+.rerun, .del {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 24px; height: 24px; flex-shrink: 0;
+  background: transparent; border: none; color: var(--text-faint);
+  cursor: pointer; border-radius: var(--radius);
+  transition: background var(--dur-fast), color var(--dur-fast);
+}
+.rerun { color: var(--accent); }
 .rerun:hover { background: var(--accent-dim); }
-.del:hover { color: var(--danger); background: rgba(229, 104, 111, 0.14); }
-.item-body { margin-top: var(--space-2); }
-.item-body pre { margin: 0; font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; color: var(--text-dim); font-family: inherit; }
+.del:hover { color: var(--danger); background: rgba(var(--danger-rgb) / 0.14); }
+.item-body { margin-top: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--border); }
 .shots { display: flex; gap: var(--space-1); margin-top: var(--space-2); flex-wrap: wrap; }
 .shots img { width: 120px; border-radius: var(--radius); border: 1px solid var(--border); }
 .steps { display: flex; flex-direction: column; gap: var(--space-2); margin-top: var(--space-2); }
@@ -129,9 +163,9 @@ h2 { margin: 0; font-size: 13px; font-weight: 600; }
 .step-head { display: flex; gap: var(--space-2); align-items: baseline; flex-wrap: wrap; }
 .idx { font-size: 11px; color: var(--text-faint); }
 .action { font-size: 12px; color: var(--text); font-weight: 500; }
-.args { color: var(--text-faint); font-family: ui-monospace, monospace; font-size: 11px; }
+.args { color: var(--text-faint); font-family: var(--font-mono); font-size: 11px; }
 .thought { font-size: 12px; color: var(--text); line-height: 1.5; margin-top: 2px; white-space: pre-wrap; }
-.result { font-size: 11px; color: var(--text-dim); margin-top: 2px; font-family: ui-monospace, monospace; white-space: pre-wrap; word-break: break-word; }
+.result { font-size: 11px; color: var(--text-dim); margin-top: 2px; font-family: var(--font-mono); white-space: pre-wrap; word-break: break-word; }
 .result.pass { color: var(--success); }
 .result.fail { color: var(--danger); }
 </style>

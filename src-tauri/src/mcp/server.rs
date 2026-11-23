@@ -214,21 +214,21 @@ async fn auth_middleware(
 /// Constant-time `Bearer <token>` comparison. This endpoint can execute
 /// arbitrary JS and inject OS-level keystrokes — a plain `==` on the header
 /// is a timing side channel that can help an attacker recover the token byte
-/// by byte (LAN attacker model). Both sides are hashed to fixed-length
-/// digests first so the comparison cost doesn't leak the token length.
+/// by byte (LAN attacker model). The token's LENGTH is not treated as secret
+/// (it leaks via the early length check), but every byte position is always
+/// XORed regardless of where a mismatch occurred, so no per-byte timing
+/// signal survives.
 fn constant_time_bearer_eq(header: &str, token: &str) -> bool {
-    use std::hash::{Hash, Hasher};
     let expected = format!("Bearer {}", token);
-    let mut h1 = std::collections::hash_map::DefaultHasher::new();
-    let mut h2 = std::collections::hash_map::DefaultHasher::new();
-    header.hash(&mut h1);
-    expected.hash(&mut h2);
-    let (a, b) = (h1.finish().to_le_bytes(), h2.finish().to_le_bytes());
+    let (a, b) = (header.as_bytes(), expected.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
     let mut diff = 0u8;
-    for i in 0..8 {
+    for i in 0..a.len() {
         diff |= a[i] ^ b[i];
     }
-    diff == 0 && header.len() == expected.len()
+    diff == 0
 }
 
 /// Bind the listener and serve the MCP endpoint on the given port. Stores the
@@ -267,9 +267,17 @@ async fn start_server(app: AppHandle, cfg: McpServerSettings) -> Result<McpServe
         // Bearer Token 认证（auth_middleware），以 Token 作为唯一凭证，
         // 关闭 Host 过滤。
         let config = StreamableHttpServerConfig::default().disable_allowed_hosts();
+        // rmcp 默认 5 分钟无 JSON-RPC 消息即关闭会话（挂着的长连接不算活动），
+        // 客户端若不按规范在 404 后重新 initialize，之后每次调用都会持续报
+        // "Session not found"。本地桌面场景下两次工具调用间空闲超过 5 分钟
+        // 很常见，关闭空闲超时：会话只在客户端显式关闭或服务重启时终结。
+        // 代价是异常退出（未发 DELETE）的客户端会留下少量会话——本地单用户
+        // 场景可忽略。
+        let mut session_manager = LocalSessionManager::default();
+        session_manager.session_config.keep_alive = None;
         let service = StreamableHttpService::new(
             move || Ok(BrowserMcp::new(app3.clone())),
-            LocalSessionManager::default().into(),
+            session_manager.into(),
             config,
         );
         let router = axum::Router::new()
@@ -329,7 +337,19 @@ pub async fn apply_mcp_server(
     if settings.enabled && (regenerate_token || settings.api_key.is_empty()) {
         settings.api_key = generate_token();
     }
-    crate::storage::set_mcp_server_settings(&app, settings.clone())?;
+    // set_mcp_server_settings flushes the whole settings JSON to disk. This
+    // command is async (worker thread) — keep the blocking write off the
+    // tokio workers the same way the sync-command paths do (slow disk /
+    // antivirus scans otherwise stall every task sharing that worker).
+    {
+        let app2 = app.clone();
+        let s2 = settings.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::storage::set_mcp_server_settings(&app2, s2)
+        })
+        .await
+        .map_err(crate::error::AppError::from)??;
+    }
     // Stop any running server first. abort() is async — await the handle so
     // the old listener's socket is actually released before we rebind it
     // (otherwise the same port errors with "address already in use").

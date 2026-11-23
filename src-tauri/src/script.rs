@@ -264,8 +264,8 @@ pub async fn script_action(
         "setZoom" => {
             let factor = get_f64(&params, "factor").ok_or("缺少参数 factor")?;
             let id = resolve_tab(&state, &tab_id)?;
-            crate::webview_manager::set_zoom(state, id, factor)?;
-            Ok(json!({ "ok": true, "factor": factor.clamp(0.25, 3.0) }))
+            let applied = crate::webview_manager::set_zoom(app.clone(), state, id, factor)?;
+            Ok(json!({ "ok": true, "factor": applied }))
         }
         "setViewport" => {
             let width = get_f64(&params, "width").ok_or("缺少参数 width")?;

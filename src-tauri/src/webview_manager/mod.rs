@@ -45,6 +45,14 @@ pub struct TabInfo {
     pub is_newtab: bool,
     /// A pinned tab sorts first and hides its close button.
     pub pinned: bool,
+    /// Mobile page mode: the tab's webview sends an iPhone UA (and gets a
+    /// phone-width letterboxed viewport) so mobile-adapted sites serve their
+    /// real mobile version. See `set_tab_ua`.
+    pub ua_mobile: bool,
+    /// Page zoom factor (1.0 = 100%), mirrored from the webview so the chrome
+    /// UI and the zoom stepper agree; WebView2 keeps the factor across
+    /// navigations on the same webview. See `set_zoom` / `zoom_step`.
+    pub zoom: f64,
 }
 
 /// Internal record for a live tab webview.
@@ -93,6 +101,10 @@ struct Tab {
     /// every load event and SPA title change; only a *changed* URL gets a new
     /// history entry (see report_meta_inner).
     last_history_url: Option<String>,
+    /// Mobile page mode (iPhone UA + phone viewport). See `set_tab_ua`.
+    ua_mobile: bool,
+    /// Page zoom factor mirror (1.0 = 100%); the webview holds the truth.
+    zoom: f64,
 }
 
 /// Shared browser state managed by the app.
@@ -117,6 +129,11 @@ pub struct WebviewManager {
     /// agent's last click, so the system prompt's "you follow it" promise
     /// holds; tabs the user opened manually are NOT here and stay off-limits.
     page_opened: Mutex<HashSet<String>>,
+    /// The webviews' real desktop User-Agent, captured once from the chrome
+    /// webview (which is never UA-toggled) the first time any tab switches
+    /// modes — switching a tab BACK to desktop restores this instead of a
+    /// hardcoded string that would go stale as WebView2 updates.
+    default_ua: Mutex<Option<String>>,
 }
 
 impl Default for WebviewManager {
@@ -135,6 +152,7 @@ impl WebviewManager {
             linkage_enabled: Mutex::new(false),
             automation_depth: Mutex::new(0),
             page_opened: Mutex::new(HashSet::new()),
+            default_ua: Mutex::new(None),
         }
     }
 
@@ -162,6 +180,8 @@ impl WebviewManager {
                 loading: t.loading,
                 is_newtab: t.is_newtab,
                 pinned: t.pinned,
+                ua_mobile: t.ua_mobile,
+                zoom: t.zoom,
             })
             .collect()
     }
@@ -240,9 +260,17 @@ impl WebviewManager {
         } else {
             "window.__xbr && window.__xbr.setAutomation(false)"
         };
-        let tabs = self.tabs.lock();
-        for t in tabs.iter() {
-            let _ = t.webview.eval(call);
+        // Snapshot the webviews under the lock, eval OUTSIDE it: eval
+        // dispatches to the main thread, which may be waiting on the tabs
+        // lock (bridge reports, sync commands) — this runs on worker threads
+        // (agent runs, MCP), so holding the lock across the dispatch is the
+        // documented ABBA deadlock (see geometry.rs).
+        let webviews: Vec<Webview> = {
+            let tabs = self.tabs.lock();
+            tabs.iter().map(|t| t.webview.clone()).collect()
+        };
+        for wv in &webviews {
+            let _ = wv.eval(call);
         }
     }
 }
@@ -280,8 +308,14 @@ fn record_real_navigation(app: &AppHandle, state: &WebviewManager, webview_label
         if t.id == id {
             t.trusted_origin = Some(url_origin(&s));
             if s != t.url {
-                if let Some(delta) = t.pending_history_move.take() {
-                    t.history_pos = (t.history_pos + delta as i64).max(0);
+                if t.pending_history_move.take().is_some() {
+                    // The back/forward command already adjusted history_pos
+                    // when it set the pending flag — consuming the marker
+                    // here must NOT apply the delta a second time. The old
+                    // double-application left can_go_back wrong after one
+                    // back() and, on the next, truncated the forward ledger
+                    // (a boundary back() with no pending flag left drove the
+                    // engine while the bookkeeping counted a NEW entry).
                     // Don't touch history_len: back/forward moves WITHIN the
                     // existing history; truncating here would kill the
                     // forward stack the flags rely on.

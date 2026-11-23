@@ -88,6 +88,7 @@ async function removeProcedure(id: string) {
 
 <template>
   <div>
+    <h3 class="section-title">记忆与凭据</h3>
     <p class="hint">
       智能体的记忆与凭据：<b>凭据</b>存于系统凭据管理器（密码永不进入模型上下文）；
       <b>站点知识</b>与<b>固化流程</b>由智能体在任务中自动记录（remember_site / save_procedure），

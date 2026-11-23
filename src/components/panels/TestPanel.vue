@@ -4,6 +4,8 @@
 
 import SceneRunner from "../SceneRunner.vue";
 import InputBox from "../InputBox.vue";
+import ModelPicker from "../ModelPicker.vue";
+import Icon from "../Icon.vue";
 import { useSceneRun } from "../../composables/useSceneRun";
 
 const props = defineProps<{ tabId: string | null }>();
@@ -42,7 +44,7 @@ function useExample(e: string) {
         </template>
         <template #right>
           <ModelPicker borderless />
-          <button class="run" :disabled="!task.trim() || !props.tabId" title="运行测试" @click="run">▶</button>
+          <button class="run" :disabled="!task.trim() || !props.tabId" title="运行测试" @click="run"><Icon name="play" :size="12" /></button>
         </template>
       </InputBox>
     </div>

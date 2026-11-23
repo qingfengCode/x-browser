@@ -15,6 +15,7 @@ const ENGINE_PRESETS = [
 
 <template>
   <div>
+    <h3 class="section-title">搜索引擎</h3>
     <p class="hint">
       地址栏搜索使用的搜索引擎。留空则用 Bing；用 <code>{}</code> 或 <code>%s</code> 代表查询词。
     </p>

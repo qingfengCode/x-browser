@@ -133,11 +133,12 @@ defineExpose({ collect });
 
 <template>
   <div>
+    <h3 class="section-title">模型服务</h3>
     <p class="hint">
       配置至少一个模型服务。密钥仅保存在本地，不会上传。<br />
       支持 OpenAI / 智谱 GLM / DeepSeek / Ollama 等一切 OpenAI 兼容接口。
     </p>
-    <div v-for="(p, id) in providers" :key="id" class="provider">
+    <div v-for="(p, id) in providers" :key="id" class="provider" :class="{ active: active === id }">
       <div class="prov-head">
         <label class="radio"> <input type="radio" :value="id" v-model="active" /> 启用 </label>
         <strong>{{ p.name || id }}</strong>
@@ -154,7 +155,7 @@ defineExpose({ collect });
           }}</span
         >
         <button class="link test" :disabled="testBusy[id as string]" @click="testOne(id as string)">
-          {{ testBusy[id as string] ? "测试中…" : "🔌 测试连接" }}
+          {{ testBusy[id as string] ? "测试中…" : "测试连接" }}
         </button>
       </div>
       <div
@@ -272,32 +273,27 @@ defineExpose({ collect });
 
 <style scoped src="./shared.css"></style>
 <style scoped>
-/* Add/edit provider modal (nested popup) — overlays the whole settings
-   dialog, hence position: absolute relative to the modal. */
+/* Active provider card reads as selected instead of only via the radio. */
+.provider.active {
+  border-color: rgba(var(--accent-rgb) / 0.55);
+  box-shadow: inset 0 0 0 1px rgba(var(--accent-rgb) / 0.16);
+}
+/* Add/edit provider modal (nested popup) — the overlay/paint come from the
+   global .modal-overlay/.modal-card shell; only this dialog's size differs. */
 .modal-overlay {
-  position: fixed;
-  inset: 0;
-  background: var(--overlay);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 60;
+  z-index: var(--z-modal);
 }
 .modal-card {
   width: 440px;
   max-width: 90%;
-  background: var(--chrome-bg);
-  border: 1px solid var(--border-light);
-  border-radius: var(--radius-lg);
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
-  padding: var(--space-3);
+  padding: var(--space-4);
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
 }
 .modal-card h3 {
   margin: 0;
-  font-size: 13px;
+  font-size: 14px;
 }
 .modal-actions {
   display: flex;
@@ -313,6 +309,7 @@ defineExpose({ collect });
   padding: 6px 16px;
   font-size: 12px;
   cursor: pointer;
+  transition: background var(--dur-fast);
 }
 .modal-actions .ghost:hover {
   background: var(--hover);

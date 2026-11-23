@@ -97,7 +97,7 @@ defineExpose({ collect });
 
 <template>
   <section class="agent-exec">
-    <h3>执行模式</h3>
+    <h3 class="section-title">执行模式</h3>
     <p class="hint">
       智能体运行时如何确认会改动页面的操作。任务面板顶部的模式下拉框可对单次运行覆盖这里的默认值；只读工具（提取 /
       等待 / 截图等）任何模式下都不需要确认。
@@ -170,11 +170,11 @@ h3 {
   color: var(--text-dim);
 }
 .grid select {
-  background: var(--input-bg, var(--chrome-bg));
+  background-color: var(--chrome-bg);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   color: var(--text);
-  padding: 6px 8px;
+  padding: 6px 26px 6px 8px;
   font-size: 12px;
 }
 .link {

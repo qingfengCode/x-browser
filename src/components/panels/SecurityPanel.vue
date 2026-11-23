@@ -3,6 +3,8 @@
 
 import SceneRunner from "../SceneRunner.vue";
 import InputBox from "../InputBox.vue";
+import ModelPicker from "../ModelPicker.vue";
+import Icon from "../Icon.vue";
 import { useSceneRun } from "../../composables/useSceneRun";
 
 const props = defineProps<{ tabId: string | null }>();
@@ -35,7 +37,7 @@ const { task, runTask, runCount, run } = useSceneRun("security", {
         </template>
         <template #right>
           <ModelPicker borderless />
-          <button class="run" :disabled="!props.tabId" title="扫描" @click="run">🛡</button>
+          <button class="run" :disabled="!props.tabId" title="扫描" @click="run"><Icon name="shield" :size="14" /></button>
         </template>
       </InputBox>
     </div>

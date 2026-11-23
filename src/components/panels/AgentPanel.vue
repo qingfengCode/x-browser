@@ -64,6 +64,7 @@ import { onAgentScreenshot } from "../../lib/tauri";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import ThinkingBlock from "../ThinkingBlock.vue";
 import MarkdownText from "../MarkdownText.vue";
+import Icon from "../Icon.vue";
 import Dropdown from "../Dropdown.vue";
 import type { DropdownOption } from "../Dropdown.vue";
 
@@ -180,7 +181,10 @@ const {
   pendingConfirm,
   pendingAsk,
   askState,
+  rememberAllow,
+  sessionAutoAllow,
   answerConfirm,
+  resetAutoAllow,
   skipAsk,
   toggleAsk,
   pickAsk,
@@ -593,6 +597,9 @@ defineExpose({
     turns.value = saved.map(sanitizeTurn);
     expanded.value = {};
     rOpen.value = {};
+    // Switching to another session disarms its "本会话默认允许" — the choice
+    // was made in (and scoped to) the previous conversation's context.
+    resetAutoAllow();
     // Restore the checklist panel from the most recent turn that had a plan.
     const last = [...turns.value].reverse().find((t) => t.plan && t.plan.length);
     planItems.value = last?.plan ? [...last.plan] : [];
@@ -606,6 +613,7 @@ defineExpose({
     planItems.value = [];
     selectedSkill.value = null;
     modeNotice.value = "";
+    resetAutoAllow();
   },
   /** Snapshot the conversation as serializable JSON for saving. */
   getTurns(): Turn[] {
@@ -646,14 +654,17 @@ defineExpose({
     <!-- Messages -->
     <div class="messages" ref="listEl">
       <div v-if="!turns.length" class="empty">
-        🤖 自主智能体对话 — 像聊天一样和它交流，它会<strong>自动操作浏览器</strong>完成任务。<br /><br />
-        例如：<br />
-        • 打开百度搜索「今天天气」<br />
-        • 把这个表单填好并提交<br />
-        • 总结当前页面内容<br /><br />
-        <template v-if="!configured">
-          <button class="link-btn" @click="openSettings">⚙ 先配置 AI 模型</button>
-        </template>
+        <div class="empty-orb"><Icon name="sparkles" :size="22" /></div>
+        <div class="empty-title">自主智能体</div>
+        <p class="empty-sub">像聊天一样描述任务，它会自动操作浏览器完成。</p>
+        <div class="empty-examples">
+          <span>打开百度搜索「今天天气」</span>
+          <span>把这个表单填好并提交</span>
+          <span>总结当前页面内容</span>
+        </div>
+        <button v-if="settings.loaded && !configured" class="link-btn" @click="openSettings">
+          <Icon name="settings" :size="13" /> 先配置 AI 模型
+        </button>
       </div>
 
       <div v-for="(t, i) in turns" :key="i" class="turn">
@@ -663,8 +674,9 @@ defineExpose({
             v-if="!t.pending"
             class="turn-del"
             title="删除这条对话（任务及回复）"
+            aria-label="删除这条对话"
             @click="removeTurn(i)"
-          >🗑</button>
+          ><Icon name="trash" :size="11" /></button>
           <div class="bubble">{{ t.user }}</div>
         </div>
 
@@ -694,10 +706,10 @@ defineExpose({
               :class="{ ok: item.ok === true, fail: item.ok === false }"
             >
               <div class="action-head" @click="toggleExpand((item.round ?? 0) * 100 + j)">
-                <span class="action-icon">{{ item.pending ? "⏳" : item.ok === false ? "⚠️" : "✓" }}</span>
+                <span class="action-icon"><Icon :name="item.pending ? 'clock' : item.ok === false ? 'alert' : 'check'" :size="11" /></span>
                 <span class="action-name">{{ labelOf(item.name ?? "") }}</span>
                 <span v-if="argsOf(item)" class="action-args">{{ argsOf(item) }}</span>
-                <span v-if="item.result" class="action-expand">{{ expanded[(item.round ?? 0) * 100 + j] ? "▾" : "▸" }}</span>
+                <span v-if="item.result" class="action-expand"><Icon :name="expanded[(item.round ?? 0) * 100 + j] ? 'chevron-down' : 'chevron-right'" :size="10" /></span>
               </div>
               <div v-if="item.shot" class="action-shot">
                 <img :src="convertFileSrc(item.shot)" />
@@ -721,14 +733,14 @@ defineExpose({
          into the task on send). -->
     <div v-if="modeNotice || selectedSkill" class="ctx-chips">
       <span v-if="modeNotice" class="ctx-chip" :title="modeNotice">
-        <span class="ic">🎯</span>
+        <span class="ic"><Icon name="target" :size="11" /></span>
         <span class="lbl">模式：{{ modeNoticeShort }}</span>
-        <span class="x" title="关闭提示" @click="modeNotice = ''">✕</span>
+        <span class="x" title="关闭提示" @click="modeNotice = ''"><Icon name="close" :size="9" /></span>
       </span>
       <span v-if="selectedSkill" class="ctx-chip skill" :title="selectedSkill.name">
-        <span class="ic">✨</span>
+        <span class="ic"><Icon name="sparkles" :size="11" /></span>
         <span class="lbl">{{ selectedSkill.name }}</span>
-        <span class="x" title="移除技能" @click="selectedSkill = null">✕</span>
+        <span class="x" title="移除技能" @click="selectedSkill = null"><Icon name="close" :size="9" /></span>
       </span>
     </div>
 
@@ -806,11 +818,11 @@ defineExpose({
     <div v-if="planItems.length" class="plan-panel" :class="{ mini: !planOpen }">
       <button v-if="!planOpen" class="plan-chip" @click="planOpen = true"
         :title="planItems.map((p) => `${p.status === 'done' ? '✓' : p.status === 'in_progress' ? '◐' : '○'} ${p.content}`).join('\n')">
-        📋 {{ planDone }}/{{ planItems.length }}
+        <Icon name="list" :size="11" /> {{ planDone }}/{{ planItems.length }}
       </button>
       <template v-else>
         <div class="plan-head">
-          <span class="plan-title">📋 任务计划 {{ planDone }}/{{ planItems.length }}</span>
+          <span class="plan-title"><Icon name="list" :size="12" /> 任务计划 {{ planDone }}/{{ planItems.length }}</span>
           <button class="plan-toggle" @click="planOpen = false">收起</button>
         </div>
         <div class="plan-list">
@@ -838,7 +850,8 @@ defineExpose({
         >
           <span v-if="t.loading" class="chip-spinner"></span>
           <span v-else class="chip-dot">●</span>
-          <span class="pop-item-text">{{ t.pinned ? "📌 " : "" }}{{ t.title || t.url || "新标签页" }}</span>
+          <Icon v-if="t.pinned" name="bookmark" :size="10" class="pin-ic" />
+          <span class="pop-item-text">{{ t.title || t.url || "新标签页" }}</span>
         </button>
       </template>
       <div v-else class="pop-empty">暂无标签页</div>
@@ -846,20 +859,31 @@ defineExpose({
 
     <!-- Confirmation dialog for dangerous actions -->
     <div v-if="pendingConfirm" class="confirm">
-      <div class="confirm-title">⚠ 需要确认</div>
+      <div class="confirm-title"><Icon name="alert" :size="12" /> 需要确认</div>
       <div class="confirm-body">智能体想要{{ pendingConfirm.action === "click" ? "点击" : pendingConfirm.action === "navigate" ? "导航到" : pendingConfirm.action === "upload" ? "上传本地文件" : "操作" }}「{{ pendingConfirm.label || pendingConfirm.elementId }}」</div>
       <div v-if="pendingConfirm.reason" class="confirm-reason">
-        <span class="confirm-reason-icon">🔎</span>{{ pendingConfirm.reason }}
+        <Icon name="search" :size="12" />{{ pendingConfirm.reason }}
       </div>
+      <label class="confirm-remember" title="勾选后点击「允许」，本次会话后续的确认请求将自动通过，不再逐条询问">
+        <input v-model="rememberAllow" type="checkbox" />
+        <span>本会话默认允许</span>
+      </label>
       <div class="confirm-actions">
         <button class="danger" @click="answerConfirm(true)">允许</button>
         <button class="ghost" @click="answerConfirm(false)">拒绝</button>
       </div>
     </div>
+    <!-- Auto-allow armed for the session: no more dialogs will show — surface
+         the state and give the user a one-click way to disarm it. -->
+    <div v-else-if="sessionAutoAllow" class="confirm-notice">
+      <Icon name="alert" :size="12" />
+      <span>本会话已默认允许后续确认操作</span>
+      <button class="ghost" @click="resetAutoAllow">撤销</button>
+    </div>
 
     <!-- ask_user_question dialog: the model asks the user (answers go back) -->
     <div v-if="pendingAsk" class="confirm ask">
-      <div class="confirm-title">❓ 智能体提问</div>
+      <div class="confirm-title"><Icon name="question" :size="12" /> 智能体提问</div>
       <div v-for="(q, qi) in pendingAsk.questions" :key="qi" class="ask-item">
         <div class="ask-question">
           <span v-if="q.header" class="ask-header">{{ q.header }}</span>{{ q.question }}
@@ -910,16 +934,60 @@ defineExpose({
   padding: var(--space-1);
 }
 .empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  padding: 28px 12px 12px;
+  text-align: center;
   color: var(--text-faint);
   font-size: 12px;
-  line-height: 1.8;
-  margin-top: 24px;
 }
-.empty strong { color: var(--accent); }
+.empty-orb {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  margin-bottom: 4px;
+  border-radius: 14px;
+  background: var(--accent-grad);
+  color: var(--accent-ink);
+  box-shadow: 0 8px 24px rgba(var(--accent-rgb) / 0.35);
+}
+.empty-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+}
+.empty-sub {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--text-dim);
+}
+.empty-examples {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--text-faint);
+}
+.empty-examples span::before {
+  content: "·";
+  margin-right: 6px;
+  color: var(--accent);
+}
 .link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 6px;
   background: transparent; border: none; color: var(--accent);
-  cursor: pointer; font-size: 12px; padding: 0; text-decoration: underline;
+  cursor: pointer; font-size: 12px; padding: 0;
 }
+.link-btn:hover { text-decoration: underline; }
 .turn { display: flex; flex-direction: column; gap: 4px; }
 /* Message rows + user bubble base live in global.css (shared with ask mode). */
 .typing {
@@ -931,23 +999,30 @@ defineExpose({
 }
 /* Hover-revealed delete beside the user bubble */
 .turn-del {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   align-self: center;
   border: none;
   background: transparent;
   color: var(--text-faint);
   font-size: 11px;
   cursor: pointer;
-  padding: 2px 4px;
+  padding: 3px 5px;
   border-radius: var(--radius);
   opacity: 0;
-  transition: opacity 0.15s;
+  transition: opacity var(--dur-fast);
   flex-shrink: 0;
 }
-.msg.user:hover .turn-del {
+.msg.user:hover .turn-del,
+.msg.user:focus-within .turn-del {
   opacity: 1;
 }
+@media (pointer: coarse) {
+  .turn-del { opacity: 0.6; }
+}
 .turn-del:hover {
-  background: rgba(229, 115, 115, 0.18);
+  background: rgba(var(--danger-rgb) / 0.18);
   color: var(--danger);
 }
 .typing {
@@ -974,18 +1049,24 @@ defineExpose({
   font-size: 12.5px;
   line-height: 1.55;
   word-break: break-word;
+  box-shadow: var(--shadow-1);
 }
-/* Tool action chips — inline in the message stream at their call position */
+/* Tool action chips — inline in the message stream at their call position.
+   A distinct surface keeps the chip from disappearing into the reply box. */
 .action {
   align-self: flex-start;
   margin: 0;
-  background: var(--chrome-bg-2);
+  background: var(--chrome-bg-3);
   border: 1px solid var(--border);
-  border-left: 2px solid var(--accent-dim);
+  border-left: 2px solid var(--accent);
   border-radius: var(--radius);
   font-size: 11px;
 }
-.action.fail { border-color: rgba(229, 115, 115, 0.4); }
+.action.ok { border-left-color: var(--success); }
+.action.fail {
+  border-color: rgba(var(--danger-rgb) / 0.35);
+  border-left-color: var(--danger);
+}
 .action-head {
   display: flex;
   align-items: center;
@@ -995,17 +1076,28 @@ defineExpose({
   user-select: none;
 }
 .action-head:hover { background: var(--hover); }
-.action-icon { font-size: 11px; }
+.action-icon {
+  display: inline-flex;
+  align-items: center;
+  color: var(--accent);
+}
+.action.ok .action-icon { color: var(--success); }
+.action.fail .action-icon { color: var(--danger); }
 .action-name { color: var(--text); font-weight: 500; }
 .action-args {
   color: var(--text-faint);
-  font-family: ui-monospace, monospace;
+  font-family: var(--font-mono);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 180px;
 }
-.action-expand { margin-left: auto; color: var(--text-faint); }
+.action-expand {
+  display: inline-flex;
+  align-items: center;
+  margin-left: auto;
+  color: var(--text-faint);
+}
 .action-shot { padding: 0 6px 4px; }
 .action-shot img {
   max-width: 100%;
@@ -1015,8 +1107,8 @@ defineExpose({
 .action-result {
   padding: 4px 8px 6px;
   color: var(--text-dim);
-  font-family: ui-monospace, monospace;
-  font-size: 10.5px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
   white-space: pre-wrap;
   word-break: break-word;
   border-top: 1px solid var(--border);
@@ -1083,7 +1175,7 @@ defineExpose({
 }
 .ctx-chip.skill {
   color: var(--success);
-  background: rgba(52, 211, 153, 0.12);
+  background: rgba(var(--success-rgb) / 0.12);
 }
 .ctx-chip .x {
   flex-shrink: 0;
@@ -1110,18 +1202,19 @@ defineExpose({
   width: 260px;
   max-height: 60%;
   overflow-y: auto;
-  background: var(--chrome-bg-2);
+  background: var(--chrome-bg-3);
   border: 1px solid var(--border-light);
-  border-radius: var(--radius);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-menu);
   padding: 4px;
-  z-index: 60;
+  z-index: var(--z-popover);
   display: flex;
   flex-direction: column;
   gap: 2px;
+  animation: pop-in var(--dur-fast) var(--ease-out);
 }
 .pop-title {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-faint);
   padding: 3px 6px 5px;
   border-bottom: 1px solid var(--border);
@@ -1170,6 +1263,10 @@ defineExpose({
 .pop-item.on .chip-dot {
   color: var(--accent);
 }
+.pin-ic {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+}
 .chip-spinner {
   width: 10px;
   height: 10px;
@@ -1188,13 +1285,14 @@ defineExpose({
   width: 250px;
   max-height: 45%;
   overflow-y: auto;
-  background: var(--chrome-bg-2);
+  background: var(--chrome-bg-3);
   border: 1px solid var(--border-light);
-  border-radius: var(--radius);
-  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-menu);
   padding: 6px;
-  z-index: 60;
+  z-index: var(--z-popover);
   font-size: 11.5px;
+  animation: pop-in var(--dur-fast) var(--ease-out);
 }
 /* Collapsed: shrink to the chip itself — the card box (background, border,
    fixed width) would otherwise blanket the first message under it. */
@@ -1208,6 +1306,9 @@ defineExpose({
   padding: 0;
 }
 .plan-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   background: var(--accent-dim);
   border: none;
   color: var(--accent);
@@ -1225,12 +1326,18 @@ defineExpose({
   border-bottom: 1px solid var(--border);
   margin-bottom: 4px;
 }
-.plan-title { color: var(--text); font-weight: 600; }
+.plan-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text);
+  font-weight: 600;
+}
 .plan-toggle {
   background: transparent;
   border: none;
   color: var(--text-faint);
-  font-size: 10.5px;
+  font-size: 11px;
   cursor: pointer;
   padding: 0;
 }
@@ -1250,7 +1357,7 @@ defineExpose({
 }
 .plan-item.done { color: var(--text-faint); }
 .plan-item.done .plan-text { text-decoration: line-through; }
-.plan-mark { flex: 0 0 auto; font-size: 10px; line-height: 1.5; }
+.plan-mark { flex: 0 0 auto; font-size: 11px; line-height: 1.5; }
 .plan-spin { margin-top: 3px; border-color: var(--accent); border-top-color: transparent; }
 .plan-text { flex: 1; min-width: 0; word-break: break-word; line-height: 1.5; }
 </style>

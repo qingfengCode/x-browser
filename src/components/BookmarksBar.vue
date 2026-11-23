@@ -26,6 +26,17 @@ function open(b: Bookmark) {
   else tabs.newTab(b.url);
 }
 
+/** Leading letter chip: identifies the site without repeating one star icon
+ *  on every row. */
+function initial(b: Bookmark): string {
+  try {
+    const host = new URL(b.url).hostname.replace(/^www\./, "");
+    return (host[0] || "•").toUpperCase();
+  } catch {
+    return (b.title[0] || "•").toUpperCase();
+  }
+}
+
 function onContext(b: Bookmark, e: MouseEvent) {
   e.preventDefault();
   menu.value = {
@@ -36,7 +47,14 @@ function onContext(b: Bookmark, e: MouseEvent) {
       {
         label: "删除书签",
         action: async () => {
-          await api.removeBookmark(b.url);
+          try {
+            await api.removeBookmark(b.url);
+          } catch (e) {
+            // ContextMenu ignores the action's return value — an unhandled
+            // rejection here also skipped the refresh, leaving the bar
+            // showing a bookmark the backend no longer has.
+            console.error("[bookmarks] removeBookmark failed:", e);
+          }
           await refresh();
         },
         danger: true,
@@ -52,7 +70,7 @@ defineExpose({ refresh });
 </script>
 
 <template>
-  <div v-if="bookmarks.length" class="bmbar">
+  <div class="bmbar">
     <button
       v-for="b in bookmarks"
       :key="b.url"
@@ -61,12 +79,9 @@ defineExpose({ refresh });
       @click="open(b)"
       @contextmenu="onContext(b, $event)"
     >
-      <span class="bm-dot">
-        <svg viewBox="0 0 16 16" width="10" height="10" fill="currentColor">
-          <path d="M8 1.9l1.9 3.86 4.24.62-3.07 3 .72 4.22L8 11.6l-3.79 2 .72-4.22-3.07-3 4.24-.62z" />
-        </svg>
-      </span><span class="lbl">{{ b.title || b.url }}</span>
+      <span class="bm-dot">{{ initial(b) }}</span><span class="lbl">{{ b.title || b.url }}</span>
     </button>
+    <span v-if="!bookmarks.length" class="bm-empty">暂无书签 — 点击地址栏星标添加</span>
     <ContextMenu v-if="menu" :x="menu.x" :y="menu.y" :items="menu.items" @close="menu = null" />
   </div>
 </template>
@@ -100,7 +115,7 @@ defineExpose({ refresh });
   white-space: nowrap;
   max-width: 160px;
   overflow: hidden;
-  transition: background 0.12s, color 0.12s;
+  transition: background var(--dur-fast), color var(--dur-fast);
 }
 /* Ellipsis on the label span — text-overflow does nothing on the flex
    button itself, so long titles used to be hard-clipped with no "…". */
@@ -116,7 +131,21 @@ defineExpose({ refresh });
 .bm-dot {
   display: flex;
   align-items: center;
-  color: var(--warn);
-  font-size: 10px;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 14px;
+  height: 14px;
+  border-radius: var(--radius-xs);
+  background: var(--chrome-bg-3);
+  border: 1px solid var(--border);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+}
+.bm-empty {
+  color: var(--text-faint);
+  font-size: 11.5px;
+  padding: 0 8px;
+  white-space: nowrap;
 }
 </style>
