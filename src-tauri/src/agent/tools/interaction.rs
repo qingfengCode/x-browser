@@ -5,12 +5,11 @@
 //! [`super::execute_tool`] — only click keeps its bespoke danger-keyword flow
 //! here (and upload_file its always-confirm flow).
 
-use tauri::Emitter;
-
+use super::events::AgentConfirmEvent;
 use super::util::{
-    arg, clear_highlight, compact, confirm_reason, confirm_wait, eid_safe, flash_highlight,
-    fmt_action, highlight_on, is_dangerous, mime_for_name, read_target_info, refresh_on_stale,
-    with_probe, with_timeout, ConfirmOutcome, INPUT_TOOL_TIMEOUT_SECS,
+    arg, clear_highlight, click_is_dangerous, compact, confirm_reason, confirm_wait, eid_safe,
+    flash_highlight, fmt_action, highlight_on, mime_for_name, read_target_info,
+    refresh_on_stale, with_probe, with_timeout, ConfirmOutcome, INPUT_TOOL_TIMEOUT_SECS,
 };
 use super::ToolCtx;
 use crate::llm::ToolCall;
@@ -55,7 +54,7 @@ pub(super) async fn run(
                 );
             }
             let unverified = !exists;
-            if is_dangerous(&label) || is_dangerous(&href) || cfg.gate_required("click") {
+            if click_is_dangerous(&label, &href) || cfg.gate_required("click") {
                 // Highlight the target while the user decides — they should see
                 // exactly what they're approving (v8).
                 highlight_on(state, tab_id, &[&eid]).await;
@@ -64,18 +63,16 @@ pub(super) async fn run(
                 let req_id = format!("{}-{}-{}-{}", task_id, tab_id, step, tc_index);
                 let rx = controller.register(&req_id);
                 let (reason, dangerous) = confirm_reason(&label, &href, cfg.gate_required("click"));
-                let _ = app.emit(
-                    "xbr://agent-confirm",
-                    serde_json::json!({
-                        "requestId": req_id,
-                        "taskId": task_id,
-                        "elementId": eid.trim_matches('"'),
-                        "label": label,
-                        "action": "click",
-                        "reason": reason,
-                        "dangerous": dangerous,
-                    }),
-                );
+                AgentConfirmEvent {
+                    request_id: req_id.clone(),
+                    task_id: task_id.to_string(),
+                    element_id: eid.trim_matches('"').to_string(),
+                    label,
+                    action: "click".into(),
+                    reason,
+                    dangerous,
+                }
+                .emit(app);
                 // Await the verdict, but never longer than 120s and never past
                 // a user-initiated cancel (both leave the pending entry so a
                 // late verdict is a no-op, and drop it on the way out).
@@ -240,18 +237,16 @@ pub(super) async fn run(
             // scene's confirmation policy.
             let req_id = format!("{}-{}-{}-up-{}", task_id, tab_id, step, tc_index);
             let rx = controller.register(&req_id);
-            let _ = app.emit(
-                "xbr://agent-confirm",
-                serde_json::json!({
-                    "requestId": req_id,
-                    "taskId": task_id,
-                    "elementId": eid.trim_matches('"'),
-                    "label": path,
-                    "action": "upload",
-                    "reason": "读取本地文件并上传到当前页面",
-                    "dangerous": true,
-                }),
-            );
+            AgentConfirmEvent {
+                request_id: req_id.clone(),
+                task_id: task_id.to_string(),
+                element_id: eid.trim_matches('"').to_string(),
+                label: path.clone(),
+                action: "upload".into(),
+                reason: "读取本地文件并上传到当前页面".into(),
+                dangerous: true,
+            }
+            .emit(app);
             match confirm_wait(controller, task_id, &req_id, rx, 120).await {
                 ConfirmOutcome::Allowed => { /* user allowed — proceed */ }
                 ConfirmOutcome::Declined => {
@@ -363,7 +358,10 @@ pub(super) async fn run(
             // under blanket-confirmation scenes.
             let query = arg("query");
             let wv = state.tab_webview(tab_id)?;
-            let r = crate::webview_manager::eval_promise_poll(
+            // The submit flavour: a search form without page script is
+            // submitted natively and the page leaves — that IS the outcome,
+            // not a poll that times out on a slot that died with its document.
+            let r = crate::webview_manager::eval_promise_poll_submit(
                 &wv,
                 &format!(
                     "window.__xbr.intentSearch({})",

@@ -40,7 +40,9 @@ async function testMcp(id: string) {
   mcpTestBusy[id] = true;
   mcpTest[id] = { msg: "测试中…", ok: true, tools: [] };
   try {
-    const r = await api.testMcpServer(s.name, s.url, s.apiKey);
+    // The map key lets the backend test a SAVED server whose key the settings
+    // snapshot only shows as the "••••••" sentinel.
+    const r = await api.testMcpServer(s.name, s.url, s.apiKey, id);
     mcpTest[id] = {
       msg: r.ok ? `连接成功，该服务器提供 ${r.tools.length} 个工具` : (r.error ?? "连接失败"),
       ok: r.ok,

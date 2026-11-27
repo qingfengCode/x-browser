@@ -5,12 +5,14 @@
 
 import { computed } from "vue";
 import { useSettingsStore } from "../stores/settings";
+import { useToastStore } from "../stores/toast";
 import Dropdown from "./Dropdown.vue";
 import type { DropdownOption } from "./Dropdown.vue";
 
 withDefaults(defineProps<{ borderless?: boolean }>(), { borderless: false });
 
 const settings = useSettingsStore();
+const toast = useToastStore();
 
 const providerOptions = computed<DropdownOption[]>(() =>
   Object.entries(settings.providers).map(([id, p]) => ({
@@ -27,6 +29,7 @@ async function onPickModel(id: string) {
     // setActive rolls the store back; surface the failure instead of an
     // unhandled rejection with no feedback.
     console.error("[model] switch failed:", e);
+    toast.error("切换模型失败", e);
   }
 }
 </script>

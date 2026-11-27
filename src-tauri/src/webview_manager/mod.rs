@@ -89,14 +89,21 @@ struct Tab {
     /// `xbr-internal://meta?d=<spoofed json>` — so reported URLs are only
     /// trusted when they match this origin (address-bar spoofing guard).
     trusted_origin: Option<String>,
-    /// Viewport override (logical px) from `resize_viewport`: when set, the
-    /// webview is letterboxed to this size instead of filling the content rect.
-    viewport: Option<(f64, f64)>,
+    /// Viewport overrides: the user's responsive-testing size (`resize_viewport`)
+    /// and the phone-width letterbox of mobile page mode, kept apart so a
+    /// mobile round-trip gives the user's size back. What is on screen is
+    /// `viewports.active()` — see `Viewports` in session.rs.
+    viewports: Viewports,
     /// Whether automation mode (console/network/dialog capture) has been
     /// (re-)applied to this tab's *current* page. The bridge re-runs on every
-    /// navigation, so the flag is cleared on navigate/reload and re-applied
-    /// once the new page reports its meta.
+    /// navigation, so the flag is cleared on EVERY navigation — typed, reloaded
+    /// and page-driven alike — and re-applied once the new page reports its
+    /// meta.
     automation_applied: bool,
+    /// Whether page↔AI linkage (the "问 AI" selection bubble) has been enabled
+    /// on this tab's *current* page. Same lifecycle as `automation_applied`:
+    /// cleared on every navigation, re-applied on the new page's meta report.
+    linkage_applied: bool,
     /// The last URL this tab wrote to history. The bridge re-reports meta on
     /// every load event and SPA title change; only a *changed* URL gets a new
     /// history entry (see report_meta_inner).
@@ -134,6 +141,63 @@ pub struct WebviewManager {
     /// modes — switching a tab BACK to desktop restores this instead of a
     /// hardcoded string that would go stale as WebView2 updates.
     default_ua: Mutex<Option<String>>,
+    /// Automation reference held on behalf of the SCRIPT PANEL's
+    /// `setAutomation` action — see `ScriptLease`.
+    script_lease: Mutex<ScriptLease>,
+}
+
+/// Automation held for the script panel (`xbr.setAutomation({on:true})`).
+///
+/// Scripts have no run identity on the Rust side — the panel only forwards
+/// individual `script_action` calls — so a script that enabled capture and
+/// then stopped, crashed or simply forgot the matching `off` used to pin the
+/// process-wide reference count above zero for the rest of the session
+/// (wrappers + MutationObserver left installed on every tab). The lease
+/// therefore has three properties:
+///
+/// - **idempotent `on`**: repeated `true` takes ONE reference, never a stack;
+/// - **released by an explicit `off`** (the well-behaved script);
+/// - **released when the script goes idle**: no `script_action` in flight and
+///   none finished for `SCRIPT_LEASE_IDLE` — a stopped or crashed script stops
+///   issuing actions, which is the only end-of-run signal that reaches Rust.
+///   A long action (an `agentTask` can run for many minutes) counts as active
+///   for its whole duration, so it can never look like an abandoned script.
+#[derive(Debug, Default)]
+pub(crate) struct ScriptLease {
+    /// `script_action` calls currently executing.
+    inflight: u32,
+    /// When the last `script_action` started or finished.
+    last_active: Option<tokio::time::Instant>,
+    /// Whether the lease currently holds an automation reference.
+    held: bool,
+}
+
+/// How long a script may stay without any `script_action` before its
+/// automation lease counts as abandoned.
+const SCRIPT_LEASE_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// What a call to [`WebviewManager::script_automation_set`] changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScriptLeaseChange {
+    /// Nothing to do: the lease was already in the requested state.
+    Unchanged,
+    /// The lease just took the automation reference (start the idle sweeper).
+    Taken,
+    /// The lease just released its reference.
+    Released,
+}
+
+/// The timer loop behind [`WebviewManager::watch_script_lease`]: every
+/// [`SCRIPT_LEASE_IDLE`] / 4, release the lease once it has been abandoned —
+/// and stop as soon as the lease is gone, however it went (expired here, or
+/// switched off by the script itself).
+async fn sweep_script_lease(mut expire: impl FnMut() -> bool, mut held: impl FnMut() -> bool) {
+    loop {
+        tokio::time::sleep(SCRIPT_LEASE_IDLE / 4).await;
+        if expire() || !held() {
+            return;
+        }
+    }
 }
 
 impl Default for WebviewManager {
@@ -153,7 +217,96 @@ impl WebviewManager {
             automation_depth: Mutex::new(0),
             page_opened: Mutex::new(HashSet::new()),
             default_ua: Mutex::new(None),
+            script_lease: Mutex::new(ScriptLease::default()),
         }
+    }
+
+    // --- script-panel automation lease (see `ScriptLease`) --------------------
+
+    /// A `script_action` call started: the script is active for as long as
+    /// the call runs. Paired with [`Self::script_action_finished`] by a guard.
+    pub(crate) fn script_action_started(&self) {
+        let mut lease = self.script_lease.lock();
+        lease.inflight = lease.inflight.saturating_add(1);
+        lease.last_active = Some(tokio::time::Instant::now());
+    }
+
+    /// A `script_action` call finished (any exit path).
+    pub(crate) fn script_action_finished(&self) {
+        let mut lease = self.script_lease.lock();
+        lease.inflight = lease.inflight.saturating_sub(1);
+        lease.last_active = Some(tokio::time::Instant::now());
+    }
+
+    /// `xbr.setAutomation({on})` from the script panel. Idempotent in both
+    /// directions and scoped to scripts: it takes / releases exactly one
+    /// reference of the process-wide automation count, independent of agent
+    /// and MCP runs holding their own.
+    pub(crate) fn script_automation_set(&self, on: bool) -> ScriptLeaseChange {
+        let change = {
+            let mut lease = self.script_lease.lock();
+            match (on, lease.held) {
+                (true, true) | (false, false) => ScriptLeaseChange::Unchanged,
+                (true, false) => {
+                    lease.held = true;
+                    ScriptLeaseChange::Taken
+                }
+                (false, true) => {
+                    lease.held = false;
+                    ScriptLeaseChange::Released
+                }
+            }
+        };
+        // The page-side flip dispatches to the main thread — outside the lock.
+        match change {
+            ScriptLeaseChange::Unchanged => {}
+            ScriptLeaseChange::Taken => self.set_automation(true),
+            ScriptLeaseChange::Released => self.set_automation(false),
+        }
+        change
+    }
+
+    /// Whether the script lease is currently held.
+    pub(crate) fn script_automation_held(&self) -> bool {
+        self.script_lease.lock().held
+    }
+
+    /// Release an ABANDONED script lease: held, nothing in flight, and no
+    /// script activity for [`SCRIPT_LEASE_IDLE`]. Returns true when it
+    /// released one.
+    pub(crate) fn script_automation_expire(&self) -> bool {
+        let expired = {
+            let mut lease = self.script_lease.lock();
+            let abandoned = lease.held
+                && lease.inflight == 0
+                && lease.last_active.is_some_and(|t| t.elapsed() >= SCRIPT_LEASE_IDLE);
+            if abandoned {
+                lease.held = false;
+            }
+            abandoned
+        };
+        if expired {
+            self.set_automation(false);
+        }
+        expired
+    }
+
+    /// Watch a freshly taken script lease and release it once the script goes
+    /// idle. Nothing else would ever call [`Self::script_automation_expire`]:
+    /// the only end-of-run signal that reaches Rust is the ABSENCE of further
+    /// `script_action` calls, so the expiry has to be driven by a timer.
+    pub(crate) fn watch_script_lease(&self, app: &AppHandle) {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let Some(state) = app.try_state::<WebviewManager>() else {
+                return;
+            };
+            sweep_script_lease(
+                || state.script_automation_expire(),
+                || state.script_automation_held(),
+            )
+            .await;
+        });
     }
 
     /// Record that a tab was created by the page itself (window.open /
@@ -237,6 +390,20 @@ impl WebviewManager {
         *self.automation_depth.lock() > 0
     }
 
+    /// Whether a chrome-rendered modal overlay currently hides the page
+    /// content (see the `content_hidden` field). Every real-input path
+    /// refuses to inject mouse/keyboard events while this is true — the page
+    /// webviews are off-screen and the overlay's own controls sit where the
+    /// page used to be (`real_input_blocker` in probe.rs).
+    pub(crate) fn content_hidden(&self) -> bool {
+        *self.content_hidden.lock()
+    }
+
+    /// Whether page↔AI linkage mode is active on every tab.
+    pub(crate) fn linkage_enabled(&self) -> bool {
+        *self.linkage_enabled.lock()
+    }
+
     /// Enter/leave automation mode. Reference counted: nested runs keep it on
     /// until the last one ends, then capture is switched off everywhere.
     pub(crate) fn set_automation(&self, on: bool) {
@@ -289,6 +456,36 @@ fn url_origin(url: &str) -> String {
     }
 }
 
+/// What a real navigation to a DIFFERENT url does to the approximate history
+/// ledger. Pure (no tab, no app) so the decision is unit-tested;
+/// `record_real_navigation` applies it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryEffect {
+    /// A back/forward command already moved the position before asking the
+    /// engine to navigate — the arrival applies that move, it counts nothing.
+    AppliedMove,
+    /// A further URI of the navigation that is still loading: a redirect hop.
+    /// The entry was counted when the chain's first URI arrived.
+    SameNavigation,
+    /// A genuinely new entry.
+    NewEntry,
+}
+
+/// `pending_move`: a back/forward command is waiting for this arrival.
+/// `previous_still_loading`: the tab had not finished loading the previous
+/// URI when this one arrived — the signal that separates a redirect hop from
+/// a fresh navigation (WebView2 raises NavigationStarting once per URI of a
+/// redirect chain, and Tauri's handler only sees the URL, not `IsRedirect`).
+fn history_effect(pending_move: bool, previous_still_loading: bool) -> HistoryEffect {
+    if pending_move {
+        HistoryEffect::AppliedMove
+    } else if previous_still_loading {
+        HistoryEffect::SameNavigation
+    } else {
+        HistoryEffect::NewEntry
+    }
+}
+
 /// Record a REAL (non-xbr-internal) navigation — page-driven link clicks,
 /// form submits, redirects. Called from the per-webview `on_navigation`
 /// handler. This is the ground truth the bridge meta reports are validated
@@ -308,35 +505,63 @@ fn record_real_navigation(app: &AppHandle, state: &WebviewManager, webview_label
         if t.id == id {
             t.trusted_origin = Some(url_origin(&s));
             if s != t.url {
-                if t.pending_history_move.take().is_some() {
-                    // The back/forward command already adjusted history_pos
-                    // when it set the pending flag — consuming the marker
-                    // here must NOT apply the delta a second time. The old
-                    // double-application left can_go_back wrong after one
-                    // back() and, on the next, truncated the forward ledger
-                    // (a boundary back() with no pending flag left drove the
-                    // engine while the bookkeeping counted a NEW entry).
-                    // Don't touch history_len: back/forward moves WITHIN the
-                    // existing history; truncating here would kill the
-                    // forward stack the flags rely on.
-                } else {
-                    // Approximation: every distinct URL counts as one entry
-                    // (redirect chains can overcount — WebView2 exposes no real
-                    // history API — but the flags now track movement instead of
-                    // never updating).
-                    t.history_pos += 1;
-                    t.history_len = t.history_pos + 1;
+                // Position bookkeeping is a pure decision (see `history_effect`).
+                let pending = t.pending_history_move.take().is_some();
+                match history_effect(pending, t.loading) {
+                    HistoryEffect::AppliedMove => {
+                        // The back/forward command already adjusted history_pos
+                        // when it set the pending flag — consuming the marker
+                        // here must NOT apply the delta a second time. The old
+                        // double-application left can_go_back wrong after one
+                        // back() and, on the next, truncated the forward ledger
+                        // (a boundary back() with no pending flag left drove the
+                        // engine while the bookkeeping counted a NEW entry).
+                        // Don't touch history_len: back/forward moves WITHIN the
+                        // existing history; truncating here would kill the
+                        // forward stack the flags rely on.
+                    }
+                    HistoryEffect::SameNavigation => {
+                        // A redirect hop. WebView2 raises NavigationStarting
+                        // for EVERY URI of a redirect chain (later ones carry
+                        // IsRedirect), and the first one already counted the
+                        // entry — so the tab is still `loading`. Counting each
+                        // hop again left the ledger longer than the engine's
+                        // real history: after one bare-domain → www → https
+                        // chain the Back button needed several dead presses
+                        // (each a no-op `history.back()`), and the pending
+                        // marker those left behind corrupted the next real
+                        // navigation's bookkeeping. The residual error is the
+                        // opposite one and harmless: a second navigation
+                        // started before the previous one finished loading
+                        // undercounts by one.
+                    }
+                    HistoryEffect::NewEntry => {
+                        // Approximation: every distinct URL counts as one
+                        // entry (WebView2 exposes no real history API — but the
+                        // flags now track movement instead of never updating).
+                        t.history_pos += 1;
+                        t.history_len = t.history_pos + 1;
+                    }
                 }
                 t.url = s;
                 t.loading = true;
                 t.nav_gen += 1;
             } else {
-                // Same-URL navigation (a reload-like arrival, or back() onto
-                // an identical entry): a pending move wasn't consumed by a
-                // URL change — drop it so it can't corrupt the next real
-                // navigation's history bookkeeping.
+                // Same-URL navigation (a page-driven `location.reload()`, or
+                // back() onto an identical entry): a pending move wasn't
+                // consumed by a URL change — drop it so it can't corrupt the
+                // next real navigation's history bookkeeping.
                 t.pending_history_move = None;
             }
+            // Either way a NEW document is loading and the bridge re-installs
+            // on it: automation capture and the linkage bubble must be
+            // re-applied there once it reports its meta (see
+            // report_meta_inner). Only `navigate()` and reload cleared this —
+            // after a link click, a redirect, a back/forward or the page's
+            // own reload the NEW page silently ran without capture (and with
+            // native, blocking alert/confirm dialogs).
+            t.automation_applied = false;
+            t.linkage_applied = false;
             break;
         }
     }
@@ -473,7 +698,174 @@ pub use session::*;
 // (create_tab_inner / close_tab_inner are `pub fn` — the glob above carries them.)
 pub(crate) use geometry::activate_tab_inner;
 pub(crate) use probe::{
-    as_number_or_string, click_with_probe, double_click_with_probe, eval_promise_poll,
-    eval_webview, hover_with_probe, unwrap_json_string,
+    as_number_or_string, click_with_probe, content_hidden_blocker, double_click_with_probe,
+    eval_promise_poll, eval_promise_poll_submit, eval_promise_poll_wait, eval_webview,
+    hover_with_probe, real_input_blocker, unwrap_json_string,
 };
 pub(crate) use session::clear_site_data_inner;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // --- history ledger -------------------------------------------------------
+
+    #[test]
+    fn redirect_hops_of_a_loading_navigation_are_not_new_entries() {
+        // First URI of a navigation started from an idle page: a new entry.
+        assert_eq!(history_effect(false, false), HistoryEffect::NewEntry);
+        // Next URI while that navigation is still loading: a redirect hop.
+        assert_eq!(history_effect(false, true), HistoryEffect::SameNavigation);
+        // A back/forward move wins over both — the command already moved.
+        assert_eq!(history_effect(true, false), HistoryEffect::AppliedMove);
+        assert_eq!(history_effect(true, true), HistoryEffect::AppliedMove);
+    }
+
+    /// Walk NAVIGATIONS through the ledger the way `record_real_navigation`
+    /// does, and return the resulting position / length (pure bookkeeping, so
+    /// no tab or app is needed). Each navigation is its list of URIs — one,
+    /// or the hops of a redirect chain — and the page finishes loading
+    /// between navigations (the bridge's meta report clears `loading`).
+    fn ledger_after(navigations: &[&[&str]], starts_loading: bool) -> (i64, i64) {
+        let (mut pos, mut len) = (0i64, 1i64);
+        let mut loading = starts_loading;
+        for uris in navigations {
+            for _ in *uris {
+                if history_effect(false, loading) == HistoryEffect::NewEntry {
+                    pos += 1;
+                    len = pos + 1;
+                }
+                loading = true;
+            }
+            loading = false;
+        }
+        (pos, len)
+    }
+
+    #[test]
+    fn a_redirect_chain_counts_as_one_history_entry() {
+        // A bare-domain → www → https chain from a page-driven link: ONE new
+        // entry. (It used to be three, which made Back need three presses —
+        // two of them dead.)
+        let chain: [&[&str]; 1] =
+            [&["https://t.cn/abc", "https://www.example.com/", "https://example.com/"]];
+        assert_eq!(ledger_after(&chain, false), (1, 2));
+        // The same chain typed in the address bar: `navigate()` counts the
+        // entry itself and marks the tab loading, so every hop is a hop.
+        assert_eq!(ledger_after(&chain, true), (0, 1));
+        // Two separate navigations from idle pages are still two entries —
+        // only a navigation that starts while the previous one is still
+        // loading counts as one of its hops.
+        let separate: [&[&str]; 2] = [&["https://a.example/"], &["https://b.example/"]];
+        assert_eq!(ledger_after(&separate, false), (2, 3));
+        // A chain AFTER a finished page: one more entry, not three.
+        let chain_after: [&[&str]; 2] = [
+            &["https://start.example/"],
+            &["https://t.cn/abc", "https://www.example.com/", "https://example.com/"],
+        ];
+        assert_eq!(ledger_after(&chain_after, false), (2, 3));
+    }
+
+    // --- script-panel automation lease ---------------------------------------
+
+    #[test]
+    fn script_automation_is_idempotent_in_both_directions() {
+        let state = WebviewManager::new();
+        // Repeated `on: true` takes ONE reference — the old refcount grew with
+        // every call and leaked each one when the script ended.
+        assert_eq!(state.script_automation_set(true), ScriptLeaseChange::Taken);
+        assert_eq!(state.script_automation_set(true), ScriptLeaseChange::Unchanged);
+        assert_eq!(state.script_automation_set(true), ScriptLeaseChange::Unchanged);
+        assert_eq!(*state.automation_depth.lock(), 1);
+        assert_eq!(state.script_automation_set(false), ScriptLeaseChange::Released);
+        assert_eq!(state.script_automation_set(false), ScriptLeaseChange::Unchanged);
+        assert_eq!(*state.automation_depth.lock(), 0);
+    }
+
+    #[test]
+    fn script_lease_is_independent_of_agent_runs() {
+        let state = WebviewManager::new();
+        state.set_automation(true); // an agent run starts
+        state.script_automation_set(true);
+        state.script_automation_set(false); // the script ends cleanly
+        assert_eq!(*state.automation_depth.lock(), 1, "the agent run keeps capture on");
+        assert!(state.automation_active());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_script_lease_expires_once_the_script_goes_idle() {
+        let state = WebviewManager::new();
+        state.script_action_started();
+        assert_eq!(state.script_automation_set(true), ScriptLeaseChange::Taken);
+        state.script_action_finished();
+
+        tokio::time::advance(SCRIPT_LEASE_IDLE - std::time::Duration::from_secs(1)).await;
+        assert!(!state.script_automation_expire(), "not idle long enough yet");
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        assert!(state.script_automation_expire(), "idle past the limit → released");
+        assert!(!state.script_automation_held());
+        assert_eq!(*state.automation_depth.lock(), 0);
+        // Nothing left to release.
+        assert!(!state.script_automation_expire());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_running_action_keeps_the_script_lease_alive() {
+        let state = WebviewManager::new();
+        state.script_action_started();
+        state.script_automation_set(true);
+        // An `agentTask` runs for a long time: the action is still in flight.
+        tokio::time::advance(SCRIPT_LEASE_IDLE * 10).await;
+        assert!(!state.script_automation_expire(), "in-flight action ≠ abandoned script");
+        state.script_action_finished();
+        tokio::time::advance(SCRIPT_LEASE_IDLE + std::time::Duration::from_secs(1)).await;
+        assert!(state.script_automation_expire());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_lease_sweeper_releases_an_abandoned_script_and_then_stops() {
+        let state = WebviewManager::new();
+        state.script_action_started();
+        assert_eq!(state.script_automation_set(true), ScriptLeaseChange::Taken);
+        state.script_action_finished();
+        let ticks = std::cell::Cell::new(0u32);
+        let mut sweeper = Box::pin(sweep_script_lease(
+            || {
+                ticks.set(ticks.get() + 1);
+                state.script_automation_expire()
+            },
+            || state.script_automation_held(),
+        ));
+        // The sweeper's timer only starts once it is first polled.
+        assert!(futures_util::poll!(sweeper.as_mut()).is_pending());
+        // A tick before the idle limit: still watching, lease untouched.
+        tokio::time::advance(SCRIPT_LEASE_IDLE / 4).await;
+        assert!(
+            futures_util::poll!(sweeper.as_mut()).is_pending(),
+            "not idle long enough yet"
+        );
+        assert!(state.script_automation_held());
+        assert_eq!(*state.automation_depth.lock(), 1);
+        // Past the idle limit: released, and the sweeper is finished — it does
+        // not linger to release an agent run's reference later.
+        tokio::time::advance(SCRIPT_LEASE_IDLE).await;
+        assert!(futures_util::poll!(sweeper.as_mut()).is_ready());
+        assert!(!state.script_automation_held());
+        assert_eq!(*state.automation_depth.lock(), 0);
+        assert_eq!(ticks.get(), 2, "one check per tick, then done");
+
+        // Switched off by the script before the first tick: the sweeper stops
+        // at that tick without expiring anything.
+        state.script_automation_set(true);
+        state.set_automation(true); // an agent run starts meanwhile
+        let mut sweeper = Box::pin(sweep_script_lease(
+            || state.script_automation_expire(),
+            || state.script_automation_held(),
+        ));
+        assert!(futures_util::poll!(sweeper.as_mut()).is_pending());
+        assert_eq!(state.script_automation_set(false), ScriptLeaseChange::Released);
+        tokio::time::advance(SCRIPT_LEASE_IDLE * 4).await;
+        assert!(futures_util::poll!(sweeper.as_mut()).is_ready());
+        assert_eq!(*state.automation_depth.lock(), 1, "the agent run keeps capture on");
+    }
+}

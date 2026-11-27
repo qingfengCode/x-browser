@@ -4,8 +4,9 @@
 //! model plus an evidence file).
 
 use serde_json::json;
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
+use super::events::AgentScreenshotEvent;
 use super::util::{arg, arg_u64, compact, truncate_json};
 use super::ToolCtx;
 use crate::webview_manager::WebviewManager;
@@ -14,6 +15,38 @@ use crate::webview_manager::WebviewManager;
 /// `timeout` argument; without a clamp a single wait_for_selector call could
 /// stall the run for hours with no cancellation check in between.
 const MAX_WAIT_TIMEOUT_MS: u64 = 120_000;
+
+/// The wait tools' poll: the stop-responsive, navigation-proof flavour (see
+/// `eval_promise_poll_wait`). The run's cancel flag is checked on every tick,
+/// so "stop" ends a wait right there instead of after its full timeout — the
+/// cap above still bounds a single wait, but only this makes it abortable.
+async fn wait_poll(
+    wv: &tauri::Webview,
+    promise_expr: String,
+    timeout_ms: u64,
+    controller: &crate::agent::AgentController,
+    task_id: &str,
+) -> Result<serde_json::Value, String> {
+    crate::webview_manager::eval_promise_poll_wait(wv, &promise_expr, timeout_ms, || {
+        controller.is_cancelled(task_id)
+    })
+    .await
+}
+
+/// A wait poll's value for the model. A stop that ended the wait is an
+/// INTERRUPTION, never an observation: the poll reports it as
+/// `{cancelled: true, error}`, which printed like a result would read as a
+/// failed lookup on a page that was never looked at.
+fn wait_observation(label: &str, r: &serde_json::Value) -> String {
+    if wait_was_cancelled(r) {
+        return format!("{label} interrupted (task cancelled)");
+    }
+    format!("{label}: {}", compact(r))
+}
+
+fn wait_was_cancelled(r: &serde_json::Value) -> bool {
+    r.get("cancelled").and_then(|v| v.as_bool()) == Some(true)
+}
 
 pub(super) async fn run(
     ctx: &ToolCtx<'_>,
@@ -72,29 +105,39 @@ pub(super) async fn run(
             let st = arg("state");
             let st = if st.is_empty() { "visible".to_string() } else { st };
             let wv = state.tab_webview(tab_id)?;
-            let r = crate::webview_manager::eval_promise_poll(
+            let r = wait_poll(
                 &wv,
-                &format!(
+                format!(
                     "window.__xbr.waitForSelector({}, {}, {})",
                     serde_json::to_string(&sel).unwrap_or_else(|_| "''".into()), to,
                     serde_json::to_string(&st).unwrap_or_else(|_| "\"visible\"".into())
                 ),
                 to,
+                controller,
+                task_id,
             )
             .await?;
-            Ok(format!("wait_for_selector {} ({}): {}", sel, st, compact(&r)))
+            Ok(wait_observation(
+                &format!("wait_for_selector {} ({})", sel, st),
+                &r,
+            ))
         }
         "wait_for_load" => {
             let to = arg_u64(args, "timeout")
                 .unwrap_or(15000)
                 .min(MAX_WAIT_TIMEOUT_MS);
             let wv = state.tab_webview(tab_id)?;
-            let r = crate::webview_manager::eval_promise_poll(
+            let r = wait_poll(
                 &wv,
-                &format!("window.__xbr.waitForLoad({})", to),
+                format!("window.__xbr.waitForLoad({})", to),
                 to,
+                controller,
+                task_id,
             )
             .await?;
+            if wait_was_cancelled(&r) {
+                return Ok("wait_for_load interrupted (task cancelled)".into());
+            }
             // Two distinct timeout shapes: the poll deadline expiring yields
             // `{"error": ...}`, while the bridge resolving `{ready: false}`
             // (load never fired — infinite spinners, slow resources, error
@@ -115,16 +158,18 @@ pub(super) async fn run(
                 .unwrap_or(10000)
                 .min(MAX_WAIT_TIMEOUT_MS);
             let wv = state.tab_webview(tab_id)?;
-            let r = crate::webview_manager::eval_promise_poll(
+            let r = wait_poll(
                 &wv,
-                &format!(
+                format!(
                     "window.__xbr.waitForUrl({}, {})",
                     serde_json::to_string(&sub).unwrap_or_else(|_| "''".into()), to
                 ),
                 to,
+                controller,
+                task_id,
             )
             .await?;
-            Ok(format!("wait_for_url {}: {}", sub, compact(&r)))
+            Ok(wait_observation(&format!("wait_for_url {}", sub), &r))
         }
         "locate_element" => {
             // Resolve targets from a description instead of a stale element
@@ -156,17 +201,19 @@ pub(super) async fn run(
                 .unwrap_or(10000)
                 .min(MAX_WAIT_TIMEOUT_MS);
             let wv = state.tab_webview(tab_id)?;
-            let r = crate::webview_manager::eval_promise_poll(
+            let r = wait_poll(
                 &wv,
-                &format!(
+                format!(
                     "window.__xbr.waitForText({}, {})",
                     serde_json::to_string(&text).unwrap_or_else(|_| "''".into()),
                     to
                 ),
                 to,
+                controller,
+                task_id,
             )
             .await?;
-            Ok(format!("wait_for_text {}: {}", text, compact(&r)))
+            Ok(wait_observation(&format!("wait_for_text {}", text), &r))
         }
         "wait_for_network_idle" => {
             let to = arg_u64(args, "timeout")
@@ -176,29 +223,27 @@ pub(super) async fn run(
                 .unwrap_or(800)
                 .min(5000);
             let wv = state.tab_webview(tab_id)?;
-            let r = crate::webview_manager::eval_promise_poll(
+            let r = wait_poll(
                 &wv,
-                &format!("window.__xbr.waitForNetworkIdle({}, {})", to, quiet),
+                format!("window.__xbr.waitForNetworkIdle({}, {})", to, quiet),
                 to,
+                controller,
+                task_id,
             )
             .await?;
-            Ok(format!("wait_for_network_idle: {}", compact(&r)))
+            Ok(wait_observation("wait_for_network_idle", &r))
         }
         "assert" => {
-            // Record an assertion. We can't fully evaluate natural-language
-            // conditions, so we capture them for the report and do a best-effort
-            // check when `actual`/`expected` are both present.
+            // Record an assertion. Natural-language conditions cannot be
+            // evaluated, so an assertion without BOTH `expected` and `actual`
+            // is UNVERIFIED — it used to be reported as PASS, filling the
+            // test report with passes nothing had checked.
             let cond = arg("condition");
             let expected = arg("expected");
             let actual = arg("actual");
-            let passed = if !expected.is_empty() && !actual.is_empty() {
-                actual.contains(&expected)
-            } else {
-                true // can't auto-evaluate; assume the agent verified it
-            };
             Ok(format!(
                 "ASSERT [{}] {}: expected={:?} actual={:?}",
-                if passed { "PASS" } else { "FAIL" },
+                assert_verdict(&expected, &actual),
                 cond,
                 expected,
                 actual
@@ -284,13 +329,20 @@ pub(super) async fn run(
         }
         "get_network_requests" => {
             let u = arg("url");
-            let s = arg_u64(args, "status").unwrap_or(0);
+            // No `status` argument = no filter; 0 is the documented
+            // "failed / unfinished" filter and must not travel as `status: 0`
+            // (what "no filter" looks like to the page).
+            let s = arg_u64(args, "status");
             let lim = arg_u64(args, "limit").unwrap_or(50);
             let wv = state.tab_webview(tab_id)?;
-            let r = crate::webview_manager::unwrap_json_string(crate::webview_manager::eval_webview(&wv, &format!(
-                "JSON.stringify(window.__xbr.getNetworkRequests({{url:{}, status:{}, limit:{}}}))",
-                serde_json::to_string(&u).unwrap_or_else(|_| "\"\"".into()), s, lim
-            )).await?);
+            let url = serde_json::to_string(&u).unwrap_or_else(|_| "\"\"".into());
+            let r = crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(
+                    &wv,
+                    &crate::webview_manager::network_requests_script(&url, s, lim),
+                )
+                .await?,
+            );
             Ok(truncate_json(&serde_json::to_string(&r).unwrap_or_default(), 6000))
         }
         "get_aria_snapshot" => {
@@ -442,10 +494,12 @@ async fn screenshot_tool(
         Ok((bytes, path)) => {
             if let Some(p) = path {
                 screenshots.push(p.clone());
-                let _ = app.emit(
-                    "xbr://agent-screenshot",
-                    json!({ "taskId": task_id, "step": step, "path": p }),
-                );
+                AgentScreenshotEvent {
+                    task_id: task_id.to_string(),
+                    step,
+                    path: p,
+                }
+                .emit(app);
             }
             let data_uri = format!("data:image/png;base64,{}", crate::agent::react_loop::base64_encode(&bytes));
             pending_images.push(data_uri);
@@ -460,4 +514,35 @@ async fn screenshot_tool(
 /// normal one without exposing the secret itself.
 fn redacted_cookie_value(value: &str) -> String {
     format!("<redacted:{} chars>", value.chars().count())
+}
+
+/// `assert`'s verdict. PASS / FAIL only when both sides are there to
+/// compare; an assertion that carries only a natural-language condition is
+/// UNVERIFIED — it used to be reported as PASS ("assume the agent verified
+/// it"), so a test report filled up with passes nothing had checked.
+fn assert_verdict(expected: &str, actual: &str) -> &'static str {
+    if expected.is_empty() || actual.is_empty() {
+        "UNVERIFIED"
+    } else if actual.contains(expected) {
+        "PASS"
+    } else {
+        "FAIL"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::assert_verdict;
+
+    /// Without both `expected` and `actual` there is nothing to compare: the
+    /// assertion is unverified, never a pass.
+    #[test]
+    fn assert_is_unverified_without_both_sides() {
+        assert_eq!(assert_verdict("", ""), "UNVERIFIED");
+        assert_eq!(assert_verdict("3 items", ""), "UNVERIFIED");
+        assert_eq!(assert_verdict("", "3 items"), "UNVERIFIED");
+        // Comparable pairs.
+        assert_eq!(assert_verdict("3 items", "Cart: 3 items"), "PASS");
+        assert_eq!(assert_verdict("3 items", "Cart: 2 items"), "FAIL");
+    }
 }

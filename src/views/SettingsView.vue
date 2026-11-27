@@ -14,6 +14,7 @@ import { onMounted, ref } from "vue";
 import { errorMessage } from "../lib/errors";
 import { useSettingsStore } from "../stores/settings";
 import type {
+  AgentExecSettings,
   McpServerConfig,
   McpServerSettings,
   ProviderConfig,
@@ -51,7 +52,7 @@ const snapshot = ref<{
   mcpServers: Record<string, McpServerConfig>;
   proxy: ProxySettings;
   mcpServer: McpServerSettings;
-  agentExec: { mode?: import("../lib/tauri").ExecutionMode; autoApprove?: string[] };
+  agentExec: AgentExecSettings;
 } | null>(null);
 
 // Set when the initial load fails: the form then shows the backend's raw
@@ -107,6 +108,9 @@ async function save() {
     searchEngineUrl: settings.searchEngineUrl,
     mcpServer: settings.mcpServer,
     proxy: settings.proxy,
+    // The 执行模式 section is saved through this same call — a failed save
+    // must roll its draft back too, not leave the unsaved mode in the store.
+    agentExec: settings.agentExec,
   };
   try {
     const model = modelRef.value?.collect();

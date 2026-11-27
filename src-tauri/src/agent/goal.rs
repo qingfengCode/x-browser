@@ -220,25 +220,39 @@ pub fn round_driver(task_id: &str, success: bool) -> GoalDecision {
 
 /// Disarm the goal (e.g. the model hit its output token limit — harness
 /// disarms on max-tokens so a truncated turn doesn't re-trigger rounds).
-pub fn disarm(task_id: &str) {
-    if let Some(state) = STATE.lock().get_mut(task_id) {
-        if state.phase == Phase::Active {
+/// Returns true when an ACTIVE goal was paused: the caller must then tell
+/// the model, because a paused goal silently turns its next `done()` into
+/// the end of the run instead of another round.
+pub fn disarm(task_id: &str) -> bool {
+    match STATE.lock().get_mut(task_id) {
+        Some(state) if state.phase == Phase::Active => {
             state.phase = Phase::Paused;
+            true
         }
+        _ => false,
     }
 }
 
-/// Block an active goal externally (step-limit reached) and return a wrap-up
-/// prompt for the model, if any.
-pub fn block_external(task_id: &str, reason: &str) -> Option<String> {
+/// The run is ending while its goal is still ACTIVE — the model replied in
+/// plain text instead of finishing the objective, or the hard step cap cut
+/// the run off. Nothing can continue the goal after that, so the goal is
+/// marked blocked and a USER-facing line is returned for the final report.
+/// (The step-limit path used to append the model-facing `<goal_blocked>`
+/// wrap-up — "summarize … then call done()" — to the result: an instruction
+/// to a model whose loop had already ended, shown to the user.) None when
+/// there is no active goal.
+pub fn abandon_active(task_id: &str, how_ended: &str) -> Option<String> {
     let mut guard = STATE.lock();
     let state = guard.get_mut(task_id)?;
     if state.phase != Phase::Active {
         return None;
     }
     state.phase = Phase::Blocked;
-    state.blocked_reason = Some(reason.to_string());
-    Some(wrapup_blocked(state))
+    state.blocked_reason = Some(how_ended.to_string());
+    Some(format!(
+        "注意：目标「{}」未被标记为完成——{}（已启动 {}/{} 轮）。",
+        state.objective, how_ended, state.rounds_started, state.max_rounds
+    ))
 }
 
 /// Release the task's goal when its run ends.
@@ -373,14 +387,29 @@ mod tests {
     }
 
     #[test]
-    fn disarm_and_external_block() {
+    fn disarm_and_abandon() {
         create("g7", "t", 5).unwrap();
-        disarm("g7");
+        assert!(disarm("g7"), "an active goal is disarmed");
+        assert!(!disarm("g7"), "already paused — nothing to disarm");
         assert_eq!(round_driver("g7", true), GoalDecision::Finish);
         update("g7", "resume", None, None).unwrap();
-        let prompt = block_external("g7", "step limit reached").unwrap();
-        assert!(prompt.contains("step limit reached"));
-        assert_eq!(round_driver("g7", true), GoalDecision::Finish);
+        // The run ends with the goal active → a user-facing notice, and the
+        // goal is left blocked (never "active" on a finished run).
+        let notice = abandon_active("g7", "达到步数上限").unwrap();
+        assert!(notice.contains("达到步数上限"));
+        assert!(notice.contains("「t」"), "names the objective: {notice}");
+        assert!(
+            !notice.contains("done()"),
+            "addresses the user, not the model"
+        );
+        assert!(get("g7").contains("blocked"));
+        assert!(abandon_active("g7", "x").is_none(), "no longer active");
         clear("g7");
+        // Completed and absent goals produce no notice.
+        create("g8", "t", 5).unwrap();
+        update("g8", "complete", None, None).unwrap();
+        assert!(abandon_active("g8", "x").is_none());
+        clear("g8");
+        assert!(abandon_active("nobody", "x").is_none());
     }
 }

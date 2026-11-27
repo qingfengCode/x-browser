@@ -4,9 +4,25 @@
 
 use tauri::{Emitter, Manager};
 
-use super::util::{arg, confirm_reason, confirm_wait, is_dangerous_url, ConfirmOutcome};
+use super::events::AgentConfirmEvent;
+use super::util::{
+    arg, confirm_wait, is_file_url, nav_confirm_reason, ConfirmOutcome, FILE_URL_REASON,
+};
 use super::ToolCtx;
 use crate::llm::ToolCall;
+
+/// The tab reference a tab tool should act on, or `None` when the model
+/// omitted it (or sent only whitespace).
+///
+/// `close_tab` documents "omit or empty = the current tab", but the shared
+/// resolver cannot express that: `resolve_tab_ref("")` falls through to its
+/// title-prefix match and hands back the FIRST tab with a title — an omitted
+/// id used to close the user's first tab instead of the run's current one.
+/// So callers resolve the current tab themselves in the `None` case.
+pub(crate) fn explicit_tab_ref(raw: &str) -> Option<&str> {
+    let t = raw.trim();
+    (!t.is_empty()).then_some(t)
+}
 
 /// Wait for a history navigation (back/forward) to actually settle.
 /// history.go() is fire-and-forget in the page, and the old fixed 500ms
@@ -46,25 +62,25 @@ pub(super) async fn run(
             let input = arg("input");
             let target = crate::webview_manager::resolve_input(&input, &crate::storage::search_template(app));
             // Safety: navigating to payment/transfer/destructive endpoints asks
-            // for confirmation, just like a dangerous click.
-            if is_dangerous_url(&target) || cfg.gate_required("navigate") {
+            // for confirmation, just like a dangerous click — and so does a
+            // `file:` target: a page loaded from disk lets every later extract /
+            // get_state read local files.
+            let (reason, dangerous) = nav_confirm_reason(&target, cfg.gate_required("navigate"));
+            if dangerous {
                 // Include tc_index like the click branch: parallel tool calls
                 // in one turn must never collide on the same dialog id.
                 let req_id = format!("{}-{}-{}-nav-{}", task_id, tab_id, step, tc_index);
                 let rx = controller.register(&req_id);
-                let (reason, dangerous) = confirm_reason(&target, "", cfg.gate_required("navigate"));
-                let _ = app.emit(
-                    "xbr://agent-confirm",
-                    serde_json::json!({
-                        "requestId": req_id,
-                        "taskId": task_id,
-                        "elementId": "",
-                        "label": target,
-                        "action": "navigate",
-                        "reason": reason,
-                        "dangerous": dangerous,
-                    }),
-                );
+                AgentConfirmEvent {
+                    request_id: req_id.clone(),
+                    task_id: task_id.to_string(),
+                    element_id: String::new(),
+                    label: target.clone(),
+                    action: "navigate".into(),
+                    reason,
+                    dangerous: true,
+                }
+                .emit(app);
                 match confirm_wait(controller, task_id, &req_id, rx, 120).await {
                     ConfirmOutcome::Allowed => { /* user allowed — proceed */ }
                     ConfirmOutcome::Declined => {
@@ -172,8 +188,22 @@ pub(super) async fn run(
         "new_tab" => {
             let url_val = arg("url");
             let wvm = app.state::<crate::webview_manager::WebviewManager>();
-            if cfg.gate_required("new_tab") {
-                if let Err(msg) = super::util::maybe_confirm(app, controller, task_id, tab_id, step, tc_index, "new_tab", &format!("打开新标签页 {}", if url_val.is_empty() { "(空白)" } else { &url_val }), "场景/执行模式要求所有操作需确认").await {
+            // A `file:` URL opens a LOCAL file in the new tab — confirm it like
+            // a `file:` navigation, whatever the scene's policy. Checked on the
+            // resolved target because that is what create_tab_inner loads.
+            let file_target = is_file_url(&crate::webview_manager::resolve_input(
+                &url_val,
+                &crate::storage::search_template(app),
+            ));
+            let reason = if cfg.gate_required("new_tab") {
+                Some("场景/执行模式要求所有操作需确认")
+            } else if file_target {
+                Some(FILE_URL_REASON)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                if let Err(msg) = super::util::maybe_confirm(app, controller, task_id, tab_id, step, tc_index, "new_tab", &format!("打开新标签页 {}", if url_val.is_empty() { "(空白)" } else { &url_val }), reason).await {
                     return Ok(msg);
                 }
             }
@@ -199,10 +229,16 @@ pub(super) async fn run(
         "close_tab" => {
             let tid = arg("tab_id");
             let wvm = app.state::<crate::webview_manager::WebviewManager>();
-            // Resolve the reference (id / index / title prefix) like switch_tab.
-            let real = match crate::webview_manager::resolve_tab_ref(&wvm, &tid) {
-                Ok(r) => r,
-                Err(e) => return Ok(format!("error: {}", e)),
+            // Resolve the reference (id / index / title prefix) like switch_tab
+            // — except that an omitted / blank id means the CURRENT tab (the
+            // schema's contract), which must bypass the resolver (see
+            // `explicit_tab_ref`).
+            let real = match explicit_tab_ref(&tid) {
+                Some(r) => match crate::webview_manager::resolve_tab_ref(&wvm, r) {
+                    Ok(r) => r,
+                    Err(e) => return Ok(format!("error: {}", e)),
+                },
+                None => tab_id.to_string(),
             };
             // Closing a tab destroys the page (and could target a tab the user
             // is working in) — honor the confirmation contract.
@@ -244,5 +280,41 @@ pub(super) async fn run(
             }
         }
         other => Err(format!("tabs: unknown tool {}", other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{explicit_tab_ref, is_file_url};
+
+    /// An omitted / blank `tab_id` must read as "not specified" — handing it
+    /// to the resolver instead matched the first tab with a title.
+    #[test]
+    fn omitted_tab_refs_are_none_not_the_first_tab() {
+        assert_eq!(explicit_tab_ref(""), None);
+        assert_eq!(explicit_tab_ref("  \n\t"), None);
+        assert_eq!(explicit_tab_ref(" tab-3 "), Some("tab-3"));
+        assert_eq!(explicit_tab_ref("0"), Some("0"));
+    }
+
+    /// The `file:` gate runs on the RESOLVED navigation target (what the tab
+    /// really loads): only a real `file://` URL is a local-file open.
+    #[test]
+    fn file_targets_survive_input_resolution() {
+        let resolve = |input: &str| {
+            is_file_url(&crate::webview_manager::resolve_input(
+                input,
+                "https://www.bing.com/search?q={q}",
+            ))
+        };
+        assert!(resolve("file:///C:/Users/me/secret.txt"));
+        assert!(resolve("FILE:///C:/secret.txt"));
+        // Everything else resolves to an ordinary web navigation: the
+        // non-`//` spelling and a bare word become a search query, and the
+        // keyword "file:" inside an https URL stays https.
+        assert!(!resolve("file:C:/secret.txt"));
+        assert!(!resolve("https://example.com/file:/x"));
+        assert!(!resolve(""));
+        assert!(!resolve("file"));
     }
 }

@@ -25,21 +25,10 @@ const CAP: usize = 100;
 /// calls can't overwrite each other (tauri-plugin-store has no locking).
 use super::STORE_WRITE_LOCK;
 
-fn load(app: &AppHandle) -> Vec<TaskTemplate> {
-    let Some(store) = open_store(app) else {
-        return Vec::new();
-    };
-    let Some(raw) = store.get(KEY) else {
-        return Vec::new();
-    };
-    match serde_json::from_value::<Vec<TaskTemplate>>(raw.clone()) {
-        Ok(items) => items,
-        Err(e) => {
-            super::backup_corrupt_value(&store, KEY, raw, "templates");
-            log::error!("templates parse failed: {e}");
-            Vec::new()
-        }
-    }
+/// All templates; `Err` when the stored list is unreadable (it is backed up
+/// first, see `storage::load_collection`).
+fn load(app: &AppHandle) -> Result<Vec<TaskTemplate>, String> {
+    super::load_collection(app, KEY, "templates")
 }
 
 fn save(app: &AppHandle, items: &[TaskTemplate]) -> Result<(), String> {
@@ -49,11 +38,12 @@ fn save(app: &AppHandle, items: &[TaskTemplate]) -> Result<(), String> {
     Ok(())
 }
 
-/// Save a template (upsert by id).
+/// Save a template (upsert by id). Refused while the stored list is
+/// unreadable: saving over it would replace every template with this one.
 #[tauri::command]
 pub fn save_template(app: AppHandle, template: TaskTemplate) -> Result<(), crate::error::AppError> {
     let _guard = STORE_WRITE_LOCK.lock();
-    let mut items = load(&app);
+    let mut items = load(&app).map_err(crate::error::AppError::io)?;
     if let Some(pos) = items.iter().position(|t| t.id == template.id) {
         items[pos] = template;
     } else {
@@ -65,19 +55,27 @@ pub fn save_template(app: AppHandle, template: TaskTemplate) -> Result<(), crate
     save(&app, &items).map_err(crate::error::AppError::from)
 }
 
-/// List templates, optionally filtered by scene.
+/// List templates, optionally filtered by scene. An unreadable list is
+/// reported rather than shown as "no templates".
 #[tauri::command]
-pub fn list_templates(app: AppHandle, scene: Option<String>) -> Vec<TaskTemplate> {
-    load(&app)
+pub fn list_templates(app: AppHandle, scene: Option<String>) -> Result<Vec<TaskTemplate>, crate::error::AppError> {
+    let templates = load(&app).map_err(crate::error::AppError::io)?;
+    Ok(templates
         .into_iter()
         .filter(|t| scene.as_ref().map(|s| &t.scene == s).unwrap_or(true))
-        .collect()
+        .collect())
 }
 
-/// Delete a template by id.
+/// Delete a template by id. Refused while the stored list is unreadable —
+/// deleting one entry used to save the empty result of that failed read over
+/// the whole list.
 #[tauri::command]
 pub fn delete_template(app: AppHandle, id: String) -> Result<(), crate::error::AppError> {
     let _guard = STORE_WRITE_LOCK.lock();
-    let items: Vec<TaskTemplate> = load(&app).into_iter().filter(|t| t.id != id).collect();
+    let items: Vec<TaskTemplate> = load(&app)
+        .map_err(crate::error::AppError::io)?
+        .into_iter()
+        .filter(|t| t.id != id)
+        .collect();
     save(&app, &items).map_err(crate::error::AppError::from)
 }

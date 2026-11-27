@@ -32,8 +32,26 @@ pub async fn chat(
         temperature: 0.7,
     };
     match super::chat(&app, &req).await {
-        Ok(resp) => Ok(resp.content),
-        Err(e) => Err(crate::error::AppError::from(e.to_string())),
+        Ok(resp) => Ok(with_truncation_hint(resp.content, resp.truncated, false)),
+        Err(e) => Err(crate::error::AppError::from(e)),
+    }
+}
+
+/// Appended to a non-streamed reply the provider cut off at its output limit.
+/// Wording follows the sidebar's own notice for streamed replies.
+const TRUNCATED_HINT: &str =
+    "\n\n> 回复因达到输出长度上限被截断，可能不完整。可在设置中调大该模型的「最大输出 tokens」。";
+
+/// A non-streamed reply the provider cut off says so at its end: the
+/// streaming path carries the flag on its `Done` event, but a plain string
+/// has nowhere else to put it, and a silently cut-off answer reads as a
+/// complete one. Skipped for JSON output — anything appended after the
+/// (already incomplete) document only gets in the way of the parse.
+fn with_truncation_hint(content: String, truncated: bool, json: bool) -> String {
+    if truncated && !json {
+        format!("{content}{TRUNCATED_HINT}")
+    } else {
+        content
     }
 }
 
@@ -118,12 +136,16 @@ pub async fn chat_stream(
             Ok(task_id)
         }
         Err(e) => {
+            // The same condensed text the command error carries: a provider's
+            // raw `Api` body can be a whole HTML error page, and the frontend
+            // renders the stream's Error message verbatim.
+            let err = crate::error::AppError::from(e);
             let _ = on_event.send(StreamEvent::Error {
-                message: e.to_string(),
+                message: err.message.clone(),
             });
             app.state::<crate::agent::AgentController>()
                 .clear_cancel(&task_id);
-            Err(crate::error::AppError::from(e.to_string()))
+            Err(err)
         }
     }
 }
@@ -164,12 +186,13 @@ pub async fn analyze(
 ) -> Result<String, crate::error::AppError> {
     let pretty = serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string());
     let truncated = truncate(&pretty, 60000);
+    let wants_json = format.as_deref() == Some("json");
     let mut sys = String::from(
         "You are a meticulous data analyst. You are given data (JSON or text) extracted from a \
          web page and an analysis instruction. Clean, summarize, compute, and reason about the \
          data. Be precise with numbers. If the data is insufficient, say so. ",
     );
-    if format.as_deref() == Some("json") {
+    if wants_json {
         sys.push_str("Respond with valid JSON only, no prose.");
     } else {
         sys.push_str("Respond in clear, structured prose (use bullet points and tables).");
@@ -187,8 +210,8 @@ pub async fn analyze(
         temperature: 0.3,
     };
     match super::chat(&app, &req).await {
-        Ok(resp) => Ok(resp.content),
-        Err(e) => Err(crate::error::AppError::from(e.to_string())),
+        Ok(resp) => Ok(with_truncation_hint(resp.content, resp.truncated, wants_json)),
+        Err(e) => Err(crate::error::AppError::from(e)),
     }
 }
 
@@ -233,6 +256,38 @@ pub async fn test_provider(
                 format!("连接成功：{}", truncate(snippet, 40))
             })
         }
-        Err(e) => Err(crate::error::AppError::from(format!("连接失败：{}", e))),
+        Err(e) => {
+            // Keep the category (auth refusal vs. bad URL vs. timeout) the
+            // frontend can branch on; only the text gets the prefix.
+            let mut err = crate::error::AppError::from(e);
+            err.message = format!("连接失败：{}", err.message);
+            Err(err)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncation_hint_is_appended_once_and_only_when_cut_off() {
+        let full = with_truncation_hint("done".into(), false, false);
+        assert_eq!(full, "done");
+        let cut = with_truncation_hint("half an ans".into(), true, false);
+        assert!(cut.starts_with("half an ans"));
+        assert_eq!(cut.matches(TRUNCATED_HINT).count(), 1);
+        // JSON output must stay exactly what the model produced.
+        assert_eq!(
+            with_truncation_hint("{\"a\":1".into(), true, true),
+            "{\"a\":1"
+        );
+    }
+
+    #[test]
+    fn truncation_cuts_on_a_char_boundary() {
+        let cjk = "中".repeat(10);
+        assert_eq!(truncate(&cjk, 7), "中中…");
+        assert_eq!(truncate(&cjk, 30), cjk);
     }
 }

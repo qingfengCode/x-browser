@@ -24,3 +24,7 @@ export const RefreshBookmarksKey: InjectionKey<() => void> = Symbol("refreshBook
 
 /** Bump to signal bookmark changes to AddressBar / NewTabView. */
 export const BookmarkVersionKey: InjectionKey<Ref<number>> = Symbol("bookmarkVersion");
+
+/** The generic scene panel's current task text (GenericPanel writes it; the
+ *  sidebar's ⋯ menu greys out 存为模板 while it is empty). */
+export const GenericTaskKey: InjectionKey<Ref<string>> = Symbol("genericTask");

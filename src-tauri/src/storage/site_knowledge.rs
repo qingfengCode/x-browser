@@ -35,21 +35,10 @@ pub struct SiteKnowledge {
     pub notes: Vec<SiteNote>,
 }
 
-fn load(app: &AppHandle) -> Vec<SiteKnowledge> {
-    let Some(store) = open_store(app) else {
-        return Vec::new();
-    };
-    let Some(raw) = store.get(KEY) else {
-        return Vec::new();
-    };
-    match serde_json::from_value::<Vec<SiteKnowledge>>(raw.clone()) {
-        Ok(items) => items,
-        Err(e) => {
-            super::backup_corrupt_value(&store, KEY, raw, "site_knowledge");
-            log::error!("site_knowledge parse failed: {e}");
-            Vec::new()
-        }
-    }
+/// All site knowledge; `Err` when the stored list is unreadable (it is backed
+/// up first, see `storage::load_collection`).
+fn load(app: &AppHandle) -> Result<Vec<SiteKnowledge>, String> {
+    super::load_collection(app, KEY, "site_knowledge")
 }
 
 fn save(app: &AppHandle, items: &[SiteKnowledge]) -> Result<(), String> {
@@ -62,31 +51,60 @@ fn save(app: &AppHandle, items: &[SiteKnowledge]) -> Result<(), String> {
     store.save().map_err(|e| e.to_string())
 }
 
-/// All knowledge entries (UI listing).
+/// All knowledge entries (UI listing). An unreadable list is reported rather
+/// than shown as "nothing remembered".
 #[tauri::command]
 pub fn list_site_knowledge(app: AppHandle) -> Result<Vec<SiteKnowledge>, crate::error::AppError> {
-    Ok(load(&app))
+    load(&app).map_err(crate::error::AppError::io)
 }
 
-/// Delete one host's knowledge entry.
+/// Delete one host's knowledge entry. Refused while the stored list is
+/// unreadable — removing one host used to save the empty result of that
+/// failed read over every host's notes.
 #[tauri::command]
 pub fn delete_site_knowledge(app: AppHandle, host: String) -> Result<(), crate::error::AppError> {
     let _guard = STORE_WRITE_LOCK.lock();
-    let items = load(&app);
-    let filtered: Vec<_> = items.into_iter().filter(|k| k.host != host).collect();
+    let filtered: Vec<_> = load(&app)
+        .map_err(crate::error::AppError::io)?
+        .into_iter()
+        .filter(|k| k.host != host)
+        .collect();
     save(&app, &filtered).map_err(crate::error::AppError::from)
 }
 
-/// Upsert one note for a host (engine-side; called by the remember_site tool).
-pub fn save_note(app: &AppHandle, host: &str, key: &str, value: &str) -> Result<(), String> {
-    let host = host.trim().to_lowercase();
+/// A note as it may be stored: `(key, value)`, both trimmed and capped.
+///
+/// Notes are injected into the system prompt of EVERY later task on the host,
+/// and so into every provider request — a remembered password would leave the
+/// machine for good. A key that names a credential (`password`, `token`, …)
+/// therefore hides its value whatever it looks like, and both parts lose the
+/// secret query parameters of any URL in them (magic-login links) — the two
+/// rules the procedure recorder applies when it saves tool args, with the
+/// helpers from `procedures`.
+fn sanitized_note(key: &str, value: &str) -> (String, String) {
     let key = crate::truncate_utf8(key.trim(), NOTE_MAX_CHARS).to_string();
     let value = crate::truncate_utf8(value.trim(), NOTE_MAX_CHARS).to_string();
+    let value = if super::procedures::key_is_secret(&key) {
+        "***".to_string()
+    } else {
+        value
+    };
+    (
+        super::procedures::scrub_url_secrets(&key),
+        super::procedures::scrub_url_secrets(&value),
+    )
+}
+
+/// Upsert one note for a host (engine-side; called by the remember_site tool).
+/// Refused while the stored list is unreadable.
+pub fn save_note(app: &AppHandle, host: &str, key: &str, value: &str) -> Result<(), String> {
+    let host = host.trim().to_lowercase();
+    let (key, value) = sanitized_note(key, value);
     if host.is_empty() || key.is_empty() {
         return Err("host and key are required".into());
     }
     let _guard = STORE_WRITE_LOCK.lock();
-    let mut items = load(app);
+    let mut items = load(app)?;
     // Move-to-front: the host being written is by definition the most recently
     // used one, so it must survive the LRU cap below. The existing entry is
     // REMOVED WITH ITS NOTES and re-inserted at index 0 — replacing it with a
@@ -128,7 +146,10 @@ pub fn prompt_for_host(app: &AppHandle, host: &str) -> String {
     if host.is_empty() {
         return String::new();
     }
-    let items = load(app);
+    // Unreadable notes are nothing to inject; the listing reports them.
+    let Ok(items) = load(app) else {
+        return String::new();
+    };
     let Some(entry) = items.iter().find(|k| k.host == host) else {
         return String::new();
     };
@@ -145,4 +166,54 @@ pub fn prompt_for_host(app: &AppHandle, host: &str) -> String {
         entry.host,
         lines.join("\n")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_credential_named_key_hides_its_value() {
+        // Common passwords and OTP codes have no "secret" shape at all: the
+        // key alone decides.
+        for key in [
+            "password",
+            "login 密码",
+            "api token",
+            "github 验证码",
+            "API_KEY",
+        ] {
+            let (key, value) = sanitized_note(key, "summer2024");
+            assert_eq!(value, "***", "key {key:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_notes_are_kept_trimmed_and_capped() {
+        let (key, value) = sanitized_note("  login button  ", "  top-right, opens a modal  ");
+        assert_eq!(
+            (key.as_str(), value.as_str()),
+            ("login button", "top-right, opens a modal")
+        );
+        let long = "x".repeat(NOTE_MAX_CHARS * 2);
+        let (_, value) = sanitized_note("note", &long);
+        assert_eq!(value.chars().count(), NOTE_MAX_CHARS);
+    }
+
+    #[test]
+    fn secret_url_params_are_scrubbed_from_notes() {
+        // A magic-login link in the value, and one in the key — both end up
+        // in the system prompt of every later task on the host. (`auth` is a
+        // scrubbed param but not a credential-naming key, so the value of
+        // this key is kept and scrubbed rather than hidden.)
+        let (key, value) = sanitized_note(
+            "magic link https://x.test/m?auth=abc123XY&next=/home",
+            "open https://x.test/login?token=abc123XY#top",
+        );
+        assert_eq!(key, "magic link https://x.test/m?auth=***&next=/home");
+        assert_eq!(value, "open https://x.test/login?token=***#top");
+        // A URL without secret params is left alone.
+        let (_, value) = sanitized_note("list url", "https://x.test/list?page=2&sort=top");
+        assert_eq!(value, "https://x.test/list?page=2&sort=top");
+    }
 }

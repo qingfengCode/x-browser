@@ -106,7 +106,7 @@ pub(super) struct FindScanParams {
     pub(super) query: String,
     #[schemars(description = "Match mode: text (default) / role / selector")]
     pub(super) by: Option<String>,
-    #[schemars(description = "Scan budget in ms (default 10000, max 20000)")]
+    #[schemars(description = "Scan budget in ms, default 10000 (max 120000)")]
     pub(super) timeout_ms: Option<u64>,
     #[schemars(description = "Tab id; omit to use the active tab")]
     pub(super) tab_id: Option<String>,
@@ -254,7 +254,7 @@ pub(super) struct SwitchTabParams {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub(super) struct CloseTabParams {
-    #[schemars(description = "Tab id; omit to use the active tab")]
+    #[schemars(description = "Tab id; omit or leave empty to close the active tab")]
     pub(super) tab_id: Option<String>,
 }
 

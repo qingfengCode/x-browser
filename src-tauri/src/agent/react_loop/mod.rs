@@ -490,9 +490,13 @@ pub(crate) async fn run_agent_loop(
         // policy must be visible to (or removed from) the next model turn.
         sync_plan_system(&mut messages, &base_system, &task_id);
         // 1. Follow the browser's active tab: clicking a link may open a new
-        // tab (which becomes active). Rebind before reading state so the loop
-        // operates where its own navigation landed.
-        follow_active_tab(state, &mut current_tab, &agent_tabs);
+        //    tab (which becomes active). Rebind before reading state so the loop
+        //    operates where its own navigation landed. Tell the model when it
+        //    happened: the observation that follows is a different page than
+        //    the one its last action ran on, and the rebind used to be silent.
+        if let Some(title) = follow_active_tab(state, &mut current_tab, &agent_tabs) {
+            messages.push(Message::user(tab_follow_note(&title)));
+        }
 
         // 2. Get current page state and supersede the loop's observation
         //    message with it (one authoritative snapshot, not a growing pile).
@@ -648,8 +652,10 @@ pub(crate) async fn run_agent_loop(
         // broken calls and ask for a plain-text next step instead.
         if resp.truncated && !resp.tool_calls.is_empty() {
             // Disarm BEFORE the continue below — a truncated turn must never
-            // leave the goal armed (harness disarms on max-tokens).
-            crate::agent::goal::disarm(&task_id);
+            // leave the goal armed (harness disarms on max-tokens). The model
+            // has to be TOLD: a paused goal turns its next done() into the end
+            // of the run, so the pause used to end automatic rounds silently.
+            let goal_paused = crate::agent::goal::disarm(&task_id);
             emit_step(
                 app,
                 Some(&task_id),
@@ -659,24 +665,10 @@ pub(crate) async fn run_agent_loop(
                 "",
                 false,
             );
-            messages.push(Message::assistant(
-                if resp.content.is_empty() {
-                    None
-                } else {
-                    Some(resp.content.clone())
-                },
-                vec![],
-            ));
-            messages.push(Message::user(
-                "你的上一条回复在输出中途被截断（达到输出长度上限），其中的工具调用参数不完整，已丢弃且未执行。请改用纯文本说明下一步该怎么做，或拆分步骤、缩短输出后重试。",
-            ));
+            // The partial text may be empty — the helper keeps the turn legal.
+            messages.push(truncated_turn_message(&resp.content));
+            messages.push(Message::user(truncated_calls_nudge(goal_paused)));
             continue;
-        }
-        // Output-limit cut: a truncated turn is not a finished round — disarm
-        // the goal so the round-driver stops auto-continuing on half-a-reply
-        // (deepseek-harness round-driver disarms on max-tokens).
-        if resp.truncated {
-            crate::agent::goal::disarm(&task_id);
         }
         messages.push(Message::assistant(
             if resp.content.is_empty() {
@@ -691,23 +683,34 @@ pub(crate) async fn run_agent_loop(
             // No tool call: the model's plain text IS the final result. Whether
             // that means success is for the caller to judge — the engine just
             // hands the content back.
+            let mut summary = if resp.content.is_empty() {
+                "Agent stopped without an action.".to_string()
+            } else {
+                resp.content
+            };
+            // A goal still ACTIVE here used to be dropped on the floor: the
+            // reply ends the run, so the objective was never marked complete
+            // (or blocked) and nobody was told. Same report as the step limit.
+            // This is also where a reply the output limit cut short ends the
+            // run (its tool calls, if any, were dropped above) — so the goal is
+            // reported here rather than disarmed just before: disarming left it
+            // Paused, this check skips paused goals, and the run finished
+            // "completed" on half a reply with nobody told.
+            if let Some(notice) =
+                crate::agent::goal::abandon_active(&task_id, text_reply_end_reason(resp.truncated))
+            {
+                summary.push_str(&format!("\n\n{}", notice));
+            }
             emit_step(
                 app,
                 Some(&task_id),
                 step_index,
                 &page_state,
                 "no action (text reply)",
-                &resp.content,
+                &summary,
                 true,
             );
-            return Ok(AgentRunResult::completed(
-                if resp.content.is_empty() {
-                    "Agent stopped without an action.".into()
-                } else {
-                    resp.content
-                },
-                step_index,
-            ));
+            return Ok(AgentRunResult::completed(summary, step_index));
         }
 
         // 3. Execute EVERY tool call the model returned (models may emit several
@@ -728,19 +731,13 @@ pub(crate) async fn run_agent_loop(
         // concurrently: N reads finish in ~one read's latency instead of N
         // sequential webview round-trips. Any non-read call (interaction,
         // dialog, capture, MCP, done) or unparseable argument falls back to
-        // the sequential loop below.
-        let parallel = resp.tool_calls.len() > 1
-            && resp.tool_calls.iter().all(|tc| {
-                let name = tc.function.name.as_str();
-                let args_ok = tc.function.arguments.trim().is_empty()
-                    || serde_json::from_str::<serde_json::Value>(&tc.function.arguments).is_ok();
-                name != "done"
-                    && args_ok
-                    && crate::agent::tools::is_parallel_safe(name)
-                    // Only tools actually offered this scene may run — a
-                    // batched call bypasses execute_tool's whitelist.
-                    && tool_names.contains(&name)
-            });
+        // the sequential loop below. The admission rules live in
+        // `readonly_batch_allowed`.
+        let parallel = readonly_batch_allowed(
+            &resp.tool_calls,
+            &tool_names,
+            crate::agent::plan::is_active(&task_id),
+        );
         if parallel {
             let batch: Vec<(usize, serde_json::Value, ToolCall)> = resp
                 .tool_calls
@@ -1020,11 +1017,14 @@ pub(crate) async fn run_agent_loop(
     }
 
     // A still-active goal at the hard step cap can't be honored — block it and
-    // surface the wrap-up in the final report (harness round-driver: limits
-    // disarm/block rather than silently end).
+    // say so in the final report (harness round-driver: limits disarm/block
+    // rather than silently end). The line addresses the USER: the loop is over,
+    // so the model-facing "call done()" wrap-up that used to land here was an
+    // instruction nobody could act on.
     let mut limit_msg = "Agent reached the step limit without finishing.".to_string();
-    if let Some(wrapup) = crate::agent::goal::block_external(&task_id, "step limit reached") {
-        limit_msg.push_str(&format!("\n{}", wrapup));
+    let how_ended = "运行已达到步数上限";
+    if let Some(notice) = crate::agent::goal::abandon_active(&task_id, how_ended) {
+        limit_msg.push_str(&format!("\n{}", notice));
     }
     emit_step(
         app,
@@ -1038,32 +1038,212 @@ pub(crate) async fn run_agent_loop(
     Ok(AgentRunResult::error(limit_msg, max_steps))
 }
 
+/// Admission for the parallel read-only fast path: EVERY call must be a
+/// parseable read the scene actually offers — and `done` never qualifies (it
+/// ends the run). The batch dispatcher skips `execute_tool`, so every gate
+/// that lives there has to be repeated here: the scene whitelist, and plan
+/// mode's read-only allowlist (`list_procedures` / `read_procedure` are
+/// parallel-safe storage reads that plan mode refuses — a batch of the two
+/// used to run in the planning phase). `plan_active` is passed in rather than
+/// read, so the rule stays a pure function.
+pub(crate) fn readonly_batch_allowed(
+    calls: &[ToolCall],
+    offered: &[&str],
+    plan_active: bool,
+) -> bool {
+    calls.len() > 1
+        && calls.iter().all(|tc| {
+            let name = tc.function.name.as_str();
+            let args_ok = tc.function.arguments.trim().is_empty()
+                || serde_json::from_str::<serde_json::Value>(&tc.function.arguments).is_ok();
+            name != "done"
+                && args_ok
+                && crate::agent::tools::is_parallel_safe(name)
+                && (!plan_active || crate::agent::tools::is_plan_readonly_tool(name))
+                && offered.contains(&name)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::llm::{Content, FunctionCall, Role};
 
+    /// The round prompt belongs AFTER the round it comments on: each new one
+    /// drops the previous and lands at the tail. (An in-place supersede put
+    /// "Round N+1" — and the "no progress, change strategy" variant — before
+    /// the very round being judged, with the history ending on a bare tool
+    /// result that pointed at "the next message".)
     #[test]
-    fn goal_round_prompt_supersedes_in_place() {
+    fn goal_round_prompt_lands_after_the_latest_round() {
         let mut messages = vec![Message::system("s"), Message::user("Begin.")];
         // First round: appended at the end.
         push_goal_round_prompt(&mut messages, "<goal_round>\nRound: 1/8");
         assert_eq!(messages.len(), 3);
-        let idx = messages
-            .iter()
-            .position(
-                |m| matches!(&m.content, Some(Content::Text(t)) if t.starts_with("<goal_round>")),
-            )
-            .unwrap();
-        // Later turns land after it; the next round prompt must REPLACE the
-        // old one at the same index (no pile-up, tracked indices stable).
-        messages.push(Message::user("later turn"));
+
+        // The round's work lands after its prompt, then the next verdict.
+        messages.push(Message::assistant(
+            None,
+            vec![ToolCall {
+                id: "c1".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "click".into(),
+                    arguments: "{}".into(),
+                },
+            }],
+        ));
+        messages.push(Message::tool_result("c1", "ok"));
         push_goal_round_prompt(&mut messages, "<goal_round>\nRound: 2/8");
-        assert_eq!(messages.len(), 4, "supersede must not grow the list");
-        match &messages[idx].content {
+        assert_eq!(
+            messages.len(),
+            5,
+            "the old prompt is dropped, not accumulated"
+        );
+        let prompt_idx: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| is_goal_prompt(m))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(prompt_idx, vec![4], "exactly one prompt, at the very end");
+        match &messages[4].content {
             Some(Content::Text(t)) => assert!(t.contains("Round: 2/8")),
             other => panic!("unexpected content: {:?}", other.is_some()),
         }
+        assert_eq!(
+            messages[3].role,
+            Role::Tool,
+            "the round's results precede its verdict"
+        );
+
+        // The blocked wrap-up takes the round prompt's place the same way.
+        push_goal_round_prompt(&mut messages, "<goal_blocked>\nThe goal was marked blocked");
+        assert_eq!(messages.len(), 5);
+        assert!(is_goal_prompt(&messages[4]));
+        assert!(
+            !matches!(&messages[4].content, Some(Content::Text(t)) if t.starts_with("<goal_round>")),
+            "the stale 'keep going' prompt is gone"
+        );
+    }
+
+    #[test]
+    fn goal_prompt_between_turns_survives_compaction_balanced() {
+        // [sys, turn A, prompt, turn B]: dropping the older turn must leave
+        // the prompt and the newer turn intact and in order.
+        let mut msgs = vec![Message::system("s")];
+        let turn = |id: &str| {
+            vec![
+                Message::assistant(
+                    None,
+                    vec![ToolCall {
+                        id: id.into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "click".into(),
+                            arguments: "{}".into(),
+                        },
+                    }],
+                ),
+                Message::tool_result(id, "ok"),
+            ]
+        };
+        msgs.extend(turn("a1"));
+        push_goal_round_prompt(&mut msgs, "<goal_round>\nRound: 3/8");
+        msgs.extend(turn("b1"));
+        compact_messages(&mut msgs, 1);
+
+        let prompt_at = msgs.iter().position(is_goal_prompt).unwrap();
+        let b_at = msgs
+            .iter()
+            .position(|m| m.tool_calls.first().is_some_and(|t| t.id == "b1"))
+            .unwrap();
+        assert!(prompt_at < b_at, "prompt stays ahead of the newer turn");
+        let has = |id: &str| {
+            msgs.iter()
+                .any(|m| m.tool_calls.first().is_some_and(|t| t.id == id))
+        };
+        assert!(!has("a1"), "oldest turn dropped");
+        assert!(has("b1"), "newest turn kept");
+        for m in msgs.iter().filter(|m| !m.tool_calls.is_empty()) {
+            let id = &m.tool_calls[0].id;
+            assert!(
+                msgs.iter()
+                    .any(|r| r.role == Role::Tool && r.tool_call_id == *id),
+                "tool result survives with its call"
+            );
+        }
+    }
+
+    fn batch_call(name: &str, args: &str) -> ToolCall {
+        ToolCall {
+            id: name.into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: args.into(),
+            },
+        }
+    }
+
+    /// The batch dispatcher skips `execute_tool`, so its gates are repeated
+    /// in the admission rule — including plan mode's allowlist, which two
+    /// parallel-safe storage reads used to slip past while planning.
+    #[test]
+    fn readonly_batch_admission_mirrors_the_sequential_gates() {
+        let offered: Vec<&str> = vec![
+            "get_state",
+            "extract",
+            "list_procedures",
+            "read_procedure",
+            "done",
+        ];
+        // Plain reads batch.
+        assert!(readonly_batch_allowed(
+            &[batch_call("get_state", ""), batch_call("extract", "{}")],
+            &offered,
+            false
+        ));
+        // A single call, `done`, a non-read, an unoffered tool, or broken
+        // JSON all take the sequential path.
+        assert!(!readonly_batch_allowed(
+            &[batch_call("get_state", "")],
+            &offered,
+            false
+        ));
+        assert!(!readonly_batch_allowed(
+            &[batch_call("get_state", ""), batch_call("done", "")],
+            &offered,
+            false
+        ));
+        assert!(!readonly_batch_allowed(
+            &[batch_call("get_state", ""), batch_call("click", "{}")],
+            &offered,
+            false
+        ));
+        assert!(!readonly_batch_allowed(
+            &[batch_call("get_state", ""), batch_call("curl", "{}")],
+            &offered,
+            false
+        ));
+        assert!(!readonly_batch_allowed(
+            &[batch_call("get_state", ""), batch_call("extract", "{oops")],
+            &offered,
+            false
+        ));
+        // Plan mode narrows the batch to its read-only allowlist…
+        let procs = [
+            batch_call("list_procedures", ""),
+            batch_call("read_procedure", "{}"),
+        ];
+        assert!(readonly_batch_allowed(&procs, &offered, false));
+        assert!(
+            !readonly_batch_allowed(&procs, &offered, true),
+            "plan mode refuses these two — also when they arrive as a batch"
+        );
+        // …while the reads it allows still batch.
+        let reads = [batch_call("get_state", ""), batch_call("extract", "{}")];
+        assert!(readonly_batch_allowed(&reads, &offered, true));
     }
 
     #[test]
@@ -1235,7 +1415,7 @@ mod tests {
     fn format_observation_caps_oversized_state() {
         let big = json!({ "elements": vec![json!({ "x": "y".repeat(20_000) })] });
         let text = format_observation("Current page", &big);
-        assert!(text.len() <= OBS_MAX_CHARS + 128, "state json is capped");
+        assert!(text.len() <= OBS_MAX_BYTES + 128, "state json is capped");
         assert!(text.starts_with("Current page:"));
     }
 

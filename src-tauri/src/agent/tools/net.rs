@@ -5,7 +5,11 @@ use futures_util::StreamExt;
 use serde_json::json;
 use tauri::{Emitter, Manager};
 
-use super::util::{arg, confirm_reason, confirm_wait, is_dangerous_url, truncate_json, ConfirmOutcome};
+use super::events::AgentConfirmEvent;
+use super::util::{
+    arg, confirm_reason, confirm_wait, is_dangerous_url, maybe_confirm, truncate_json,
+    ConfirmOutcome,
+};
 use super::ToolCtx;
 use crate::llm::ToolCall;
 
@@ -15,7 +19,7 @@ pub(super) async fn run(
     tc: &ToolCall,
     args: &serde_json::Value,
 ) -> Result<String, String> {
-    let ToolCtx { app, state, controller, task_id, step, tc_index, .. } = ctx;
+    let ToolCtx { app, state, controller, task_id, step, tc_index, cfg, .. } = ctx;
     let (step, tc_index) = (*step, *tc_index);
     let arg = |k: &str| arg(args, k);
 
@@ -27,24 +31,22 @@ pub(super) async fn run(
                 return Err("download: url is required".into());
             }
             // The download carries the tab's cookies to the target URL (same
-            // channel curl's use_cookies opens). A danger-keyword target asks
-            // for confirmation like a dangerous navigation does.
-            if is_dangerous_url(&url) {
+            // channel curl's use_cookies opens), so it asks like a dangerous
+            // navigation does (see `download_needs_confirm`).
+            if download_needs_confirm(is_dangerous_url(&url), cfg.gate_required("download")) {
                 let req_id = format!("{}-{}-{}-dl-{}", task_id, tab_id, step, tc_index);
                 let rx = controller.register(&req_id);
-                let (reason, _) = confirm_reason(&url, "", false);
-                let _ = app.emit(
-                    "xbr://agent-confirm",
-                    serde_json::json!({
-                        "requestId": req_id,
-                        "taskId": task_id,
-                        "elementId": "",
-                        "label": url,
-                        "action": "download",
-                        "reason": reason,
-                        "dangerous": true,
-                    }),
-                );
+                let (reason, _) = confirm_reason(&url, "", cfg.gate_required("download"));
+                AgentConfirmEvent {
+                    request_id: req_id.clone(),
+                    task_id: task_id.to_string(),
+                    element_id: String::new(),
+                    label: url.clone(),
+                    action: "download".into(),
+                    reason,
+                    dangerous: true,
+                }
+                .emit(app);
                 match confirm_wait(controller, task_id, &req_id, rx, 120).await {
                     ConfirmOutcome::Allowed => { /* user allowed — proceed */ }
                     ConfirmOutcome::Declined => {
@@ -123,7 +125,28 @@ pub(super) async fn run(
                 tokio::fs::File::create(&path).await.map_err(|e| format!("create {}: {}", path.display(), e))?,
             );
             let mut total: u64 = 0;
-            while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+            loop {
+                // "stop" must reach a download in progress. The check rides on
+                // a timer, not on the stream: a stalled server leaves
+                // `chunk()` pending until the request times out, and data
+                // arriving was the only moment a stop could be noticed.
+                let chunk = tokio::select! {
+                    chunk = resp.chunk() => chunk,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+                        if controller.is_cancelled(task_id) {
+                            // A truncated file is not a download: close and
+                            // remove it before reporting the stop.
+                            let _ = tokio::io::AsyncWriteExt::shutdown(&mut file).await;
+                            drop(file);
+                            let _ = tokio::fs::remove_file(&path).await;
+                            return Ok("用户已停止任务。".into());
+                        }
+                        continue;
+                    }
+                };
+                let Some(chunk) = chunk.map_err(|e| e.to_string())? else {
+                    break;
+                };
                 total += chunk.len() as u64;
                 if total > 512 * 1024 * 1024 {
                     return Err("download too large (max 512MB)".into());
@@ -152,23 +175,20 @@ pub(super) async fn run(
                 .app_data_dir()
                 .map_err(|e| format!("app data dir: {}", e))?
                 .join("downloads");
-            let mut lines: Vec<String> = Vec::new();
+            let mut items: Vec<DownloadEntry> = Vec::new();
             if let Ok(entries) = std::fs::read_dir(&dir) {
-                let mut items: Vec<_> = entries
-                    .filter_map(|e| e.ok())
-                    .filter_map(|e| {
-                        let meta = e.metadata().ok()?;
-                        if !meta.is_file() {
-                            return None;
-                        }
-                        Some((e.file_name().to_string_lossy().into_owned(), meta.len()))
-                    })
-                    .collect();
-                items.sort();
-                for (n, size) in items.iter().take(60) {
-                    lines.push(format!("{} ({} B)", n, size));
+                for e in entries.flatten() {
+                    let Ok(meta) = e.metadata() else { continue };
+                    if meta.is_file() {
+                        items.push(DownloadEntry {
+                            name: e.file_name().to_string_lossy().into_owned(),
+                            size: meta.len(),
+                            modified: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                        });
+                    }
                 }
             }
+            let lines = newest_downloads(&mut items, 60);
             Ok(if lines.is_empty() {
                 format!("no downloads yet (dir: {})", dir.display())
             } else {
@@ -177,51 +197,60 @@ pub(super) async fn run(
         }
         // --- HTTP (curl mode) -------------------------------------------------
         "curl" => {
-            let method = arg("method").to_uppercase();
+            let method = curl_method(&arg("method"))?;
             let url = arg("url");
+            if url.trim().is_empty() {
+                return Err("curl: url is required".into());
+            }
             let use_cookies = args
                 .get("use_cookies")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let mut headers = args
-                .get("headers")
-                .and_then(|v| v.as_object())
-                .cloned()
-                .unwrap_or_default();
-            // use_cookies ships the page's session to an ARBITRARY URL — the
-            // strongest exfiltration channel in the toolset (a prompt-injected
-            // page can steer the model to POST data + cookies anywhere). Gate
-            // it behind a user confirmation regardless of the scene policy,
-            // like upload_file. A manual Cookie/Authorization header is the
-            // same channel: get_cookies used to expose raw values, so the
-            // model could hand-build the header and bypass this gate entirely.
-            // Both must prompt.
-            let carries_credentials = headers.keys().any(|k| is_credential_header(k));
-            if use_cookies || carries_credentials {
+            let body = arg("body");
+            curl_body_allowed(&method, &body)?;
+            // Header values must be strings — non-string values used to be
+            // skipped silently, dropping the header the model meant to send.
+            let mut headers: Vec<(String, String)> = Vec::new();
+            if let Some(map) = args.get("headers").and_then(|v| v.as_object()) {
+                for (k, v) in map {
+                    let value = v.as_str().map(str::to_string).ok_or_else(|| {
+                        format!(
+                            "curl: header `{k}` must have a string value (got {}); the request was not sent.",
+                            json_type_name(v)
+                        )
+                    })?;
+                    headers.push((k.clone(), value));
+                }
+            }
+            // use_cookies ships a session to an ARBITRARY URL — the strongest
+            // exfiltration channel in the toolset (a prompt-injected page can
+            // steer the model to POST data + cookies anywhere). Gate it behind
+            // a user confirmation regardless of the scene policy, like
+            // upload_file. A manual Cookie/Authorization header is the same
+            // channel: get_cookies used to expose raw values, so the model
+            // could hand-build the header and bypass this gate entirely. Both
+            // must prompt — and so does the blanket 手动/白名单 policy (see
+            // `curl_needs_confirm`).
+            let carries_credentials = headers.iter().any(|(k, _)| is_credential_header(k));
+            if curl_needs_confirm(use_cookies, carries_credentials, cfg.gate_required("curl")) {
                 let req_id = format!("{}-{}-{}-curl-{}", task_id, tab_id, step, tc_index);
                 let rx = controller.register(&req_id);
-                let reason = if use_cookies {
-                    "携带当前页面 Cookie 发起请求（会话将发送到该地址）"
-                } else {
-                    "请求中手工携带 Cookie/Authorization 头（登录凭证将发送到该地址）"
-                };
-                let _ = app.emit(
-                    "xbr://agent-confirm",
-                    serde_json::json!({
-                        "requestId": req_id,
-                        "taskId": task_id,
-                        "elementId": "",
-                        "label": format!("{} {}", method, url),
-                        "action": "curl",
-                        "reason": reason,
-                        "dangerous": true,
-                    }),
-                );
+                let reason = curl_confirm_reason(use_cookies, carries_credentials);
+                AgentConfirmEvent {
+                    request_id: req_id.clone(),
+                    task_id: task_id.to_string(),
+                    element_id: String::new(),
+                    label: format!("{} {}", method, url),
+                    action: "curl".into(),
+                    reason: reason.into(),
+                    dangerous: true,
+                }
+                .emit(app);
                 match confirm_wait(controller, task_id, &req_id, rx, 120).await {
                     ConfirmOutcome::Allowed => { /* user allowed — proceed */ }
                     ConfirmOutcome::Declined => {
                         return Ok(
-                            "User declined this request (cookies were not sent). Retry with use_cookies=false, or ask the user."
+                            "User declined this request; nothing was sent. Do not retry the same request on your own — ask the user or choose a different approach."
                                 .into(),
                         );
                     }
@@ -231,33 +260,46 @@ pub(super) async fn run(
                     }
                 }
             }
+            // How many jar cookies rode along — reported in the status line so
+            // the model can tell a cookie-less request from an authenticated one.
+            let mut cookie_note = String::new();
             if use_cookies {
+                // The browser's REAL cookie jar for the request URL (HttpOnly
+                // and Secure included) — not the current page's
+                // `document.cookie`, which sees neither and holds the page's
+                // cookies rather than the target URL's.
                 let wv = state.tab_webview(tab_id)?;
-                if let Ok(c) = crate::webview_manager::eval_webview(&wv, "document.cookie").await {
-                    if let Some(cookie) = c.as_str() {
-                        if !cookie.is_empty() {
-                            headers.insert("Cookie".into(), json!(cookie));
-                        }
-                    }
+                let parsed = url::Url::parse(&url)
+                    .map_err(|e| format!("curl: invalid url {}: {}", url, e))?;
+                let cookies = wv
+                    .cookies_for_url(parsed.clone())
+                    .map_err(|e| format!("curl: reading cookies: {}", e))?;
+                let count = cookies.len();
+                if count > 0 {
+                    let jar: Vec<String> =
+                        cookies.iter().map(|c| format!("{}={}", c.name(), c.value())).collect();
+                    // The jar supersedes a manual Cookie header: it is the
+                    // superset the user just approved.
+                    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+                    headers.push(("Cookie".into(), jar.join("; ")));
                 }
+                cookie_note = format!(
+                    " · sent {} cookie(s) from the browser jar for {}",
+                    count,
+                    parsed.host_str().unwrap_or("?")
+                );
             }
-            let body = arg("body");
-            let method = reqwest::Method::from_bytes(method.as_bytes())
-                .unwrap_or(reqwest::Method::GET);
             // Pooled client (loopback targets bypass any system/env proxy —
             // a proxy cannot reach the local machine's own services); the
             // per-request budget rides on the request builder.
             let mut req = crate::net::client_for(&url)
                 .request(method.clone(), &url)
                 .timeout(std::time::Duration::from_secs(30));
-            for (k, v) in headers.iter() {
-                if let Some(s) = v.as_str() {
-                    req = req.header(k, s);
-                }
+            for (k, v) in &headers {
+                req = req.header(k.as_str(), v.as_str());
             }
-            if !body.is_empty() && method != reqwest::Method::GET && method != reqwest::Method::HEAD
-            {
-                req = req.body(body.clone());
+            if !body.is_empty() {
+                req = req.body(body);
             }
             let resp = req.send().await.map_err(|e| format!("curl {}: {}", url, e))?;
             let status = resp.status().as_u16();
@@ -274,7 +316,10 @@ pub(super) async fn run(
             } else {
                 text
             };
-            Ok(format!("HTTP {}\n{}\n\n{}", status, headers_txt, body_part))
+            Ok(format!(
+                "HTTP {}{}\n{}\n\n{}",
+                status, cookie_note, headers_txt, body_part
+            ))
         }
         // --- front-end / back-end source analysis (enhanced mode) -------------
         "page_source" => {
@@ -312,25 +357,7 @@ pub(super) async fn run(
                         }
                     }
                 }
-                for (i, url) in urls.iter().take(6).enumerate() {
-                    let body = match crate::net::client_for(url)
-                        .get(url)
-                        .timeout(std::time::Duration::from_secs(15))
-                        .send()
-                        .await
-                    {
-                        Ok(resp) => resp.text().await.unwrap_or_default(),
-                        Err(_) => String::new(),
-                    };
-                    let body = if body.is_empty() {
-                        "(unavailable)".into()
-                    } else if body.len() > 15000 {
-                        format!("{}…(truncated)", crate::truncate_utf8(&body, 15000))
-                    } else {
-                        body
-                    };
-                    text.push_str(&format!("\n\n--- resource {}: {} ---\n{}", i + 1, url, body));
-                }
+                text.push_str(&fetch_page_resources(&urls).await);
             }
             Ok(truncate_json(&text, 90000))
         }
@@ -339,6 +366,29 @@ pub(super) async fn run(
             // re-tests from scratch — the "Clear site data" panel equivalent.
             let url = arg("url");
             let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            // `all: true` wipes the WHOLE profile — every site's cookies and
+            // storage, the user is logged out everywhere. `Confirm::Scene`
+            // only asks under the blanket 手动/白名单 policy (whose generic
+            // gate in execute_tool already showed the dialog), so under the
+            // default Auto policy it ran unasked. Confirm it here
+            // unconditionally, like upload_file (see `wipe_needs_own_confirm`).
+            if wipe_needs_own_confirm(all, cfg.gate_required("clear_site_data")) {
+                if let Err(msg) = maybe_confirm(
+                    app,
+                    controller,
+                    task_id,
+                    tab_id,
+                    step,
+                    tc_index,
+                    "clear_site_data",
+                    "清空整个浏览器数据（HTTP 缓存 / 所有站点存储 / 全部 Cookie）",
+                    "将删除所有站点的 Cookie 与本地存储（全部站点退出登录），无法恢复",
+                )
+                .await
+                {
+                    return Ok(msg);
+                }
+            }
             let wv = state.tab_webview(tab_id)?;
             let r = crate::webview_manager::clear_site_data_inner(
                 &wv,
@@ -350,6 +400,189 @@ pub(super) async fn run(
         }
         other => Err(format!("net: unknown tool {}", other)),
     }
+}
+
+/// One file in the downloads folder, for `list_downloads`.
+struct DownloadEntry {
+    name: String,
+    size: u64,
+    modified: std::time::SystemTime,
+}
+
+/// Render the newest `limit` downloads first. The tool promises "most recent
+/// first", but the listing used to sort by NAME and keep the first 60
+/// alphabetically — so the file a `download` had just saved was invisible
+/// once 60 alphabetically-earlier ones existed, and nothing in the output
+/// said when a file had landed.
+///
+/// Same-mtime entries are ordered by NAME: the directory enumeration order
+/// differs between file systems, and the listing must not.
+fn newest_downloads(items: &mut [DownloadEntry], limit: usize) -> Vec<String> {
+    items.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name)));
+    let (shown, hidden) = items.split_at(limit.min(items.len()));
+    let mut lines: Vec<String> = shown
+        .iter()
+        .map(|e| format!("{} ({} B, {} UTC)", e.name, e.size, format_utc(e.modified)))
+        .collect();
+    // The cut is announced, or the model reads the list as complete.
+    if !hidden.is_empty() {
+        lines.push(format!("… ({} older file(s) not shown)", hidden.len()));
+    }
+    lines
+}
+
+/// `YYYY-MM-DD HH:MM:SS` for a `SystemTime`, in UTC. No chrono dependency
+/// (the crate has none): the civil-from-days inverse below does the calendar
+/// part, and an explicit UTC suffix keeps the stamp unambiguous.
+fn format_utc(t: std::time::SystemTime) -> String {
+    let secs = match t.duration_since(std::time::SystemTime::UNIX_EPOCH) {
+        Ok(after) => after.as_secs() as i64,
+        // Before the epoch, floored to whole seconds: -1s is 23:59:59 on the
+        // 31st, not midnight of the 1st. (Clamping to 0 dated such a stamp
+        // exactly one day late.)
+        Err(before) => {
+            let d = before.duration();
+            -(d.as_secs() as i64) - i64::from(d.subsec_nanos() > 0)
+        }
+    };
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Days since 1970-01-01 → (year, month, day) of the proleptic Gregorian
+/// calendar (Howard Hinnant's `civil_from_days`).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097); // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
+}
+
+/// JSON type of a value, for "expected a string" error messages.
+fn json_type_name(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "a boolean",
+        serde_json::Value::Number(_) => "a number",
+        serde_json::Value::String(_) => "a string",
+        serde_json::Value::Array(_) => "an array",
+        serde_json::Value::Object(_) => "an object",
+    }
+}
+
+/// The methods `curl`'s schema advertises. A bare token check is not enough:
+/// "PSOT" is a legal HTTP extension token, so only the enum catches the typo.
+const CURL_METHODS: &[&str] = &["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"];
+
+/// `curl`'s `method` argument: empty is the documented default (GET);
+/// anything else must be one of the schema's methods. It used to fall back
+/// to GET silently, so a typo'd "PSOT" turned a write into a read and the
+/// model read the 200 as success.
+fn curl_method(raw: &str) -> Result<reqwest::Method, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(reqwest::Method::GET);
+    }
+    let upper = raw.to_ascii_uppercase();
+    CURL_METHODS
+        .iter()
+        .find(|m| **m == upper)
+        .map(|m| reqwest::Method::from_bytes(m.as_bytes()).expect("schema-listed method"))
+        .ok_or_else(|| {
+            format!(
+                "curl: unsupported HTTP method '{raw}'. Use one of GET, POST, PUT, DELETE, PATCH, HEAD."
+            )
+        })
+}
+
+/// A body on GET/HEAD would be dropped by every HTTP stack — refuse it
+/// instead. The old code ignored it, so `method: "get", body: {...}`
+/// produced a 200 for a request that never carried its data.
+fn curl_body_allowed(method: &reqwest::Method, body: &str) -> Result<(), String> {
+    if !body.is_empty() && (method == reqwest::Method::GET || method == reqwest::Method::HEAD) {
+        return Err(
+            "curl: `body` is not allowed with GET/HEAD (it would be dropped). Use POST/PUT/PATCH, or remove `body`."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// How many external scripts/styles `page_source` fetches.
+const PAGE_SOURCE_MAX_RESOURCES: usize = 6;
+/// One budget for the WHOLE resource-fetch pass of `page_source`. Each
+/// request used to allow 15s on its own — up to 90s of external network I/O
+/// for one tool call, with no cancellation check in between.
+const PAGE_SOURCE_FETCH_BUDGET_SECS: u64 = 20;
+/// Per-resource read cap. `Response::text()` buffered the WHOLE body before
+/// the 15k cut, so a huge (or hostile) bundle was read into memory first.
+const PAGE_SOURCE_RESOURCE_MAX_BYTES: usize = 64 * 1024;
+/// Chars kept per resource.
+const PAGE_SOURCE_RESOURCE_MAX_CHARS: usize = 15_000;
+
+/// `page_source` with `scripts: true` — fetch the page's external
+/// scripts/styles from the engine and render them as appended sections.
+/// Sequential requests share one deadline: once it is used up, the remaining
+/// resources are listed as skipped instead of each waiting its own timeout,
+/// so whatever arrived before the budget ran out is still returned.
+async fn fetch_page_resources(urls: &[String]) -> String {
+    fetch_page_resources_within(
+        urls,
+        std::time::Duration::from_secs(PAGE_SOURCE_FETCH_BUDGET_SECS),
+    )
+    .await
+}
+
+/// [`fetch_page_resources`] under an explicit budget, so the deadline logic
+/// is testable without a 20s wait.
+async fn fetch_page_resources_within(urls: &[String], budget: std::time::Duration) -> String {
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut out = String::new();
+    for (i, url) in urls.iter().take(PAGE_SOURCE_MAX_RESOURCES).enumerate() {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            out.push_str(&format!(
+                "\n\n--- resource {}: {} ---\n(skipped: the {}s fetch budget was used up)",
+                i + 1,
+                url,
+                budget.as_secs_f64()
+            ));
+            continue;
+        }
+        let body = match crate::net::client_for(url)
+            .get(url)
+            .timeout(left.min(std::time::Duration::from_secs(15)))
+            .send()
+            .await
+        {
+            Ok(resp) => read_body_capped(resp, PAGE_SOURCE_RESOURCE_MAX_BYTES).await,
+            Err(_) => String::new(),
+        };
+        let body = if body.is_empty() {
+            "(unavailable)".into()
+        } else if body.len() > PAGE_SOURCE_RESOURCE_MAX_CHARS {
+            format!(
+                "{}…(truncated)",
+                crate::truncate_utf8(&body, PAGE_SOURCE_RESOURCE_MAX_CHARS)
+            )
+        } else {
+            body
+        };
+        out.push_str(&format!("\n\n--- resource {}: {} ---\n{}", i + 1, url, body));
+    }
+    out
 }
 
 /// Pick a non-existing path instead of truncating an existing file with
@@ -412,9 +645,146 @@ fn is_credential_header(name: &str) -> bool {
     )
 }
 
+/// When `download` asks before it runs. It is a `Custom` tool, so
+/// execute_tool's generic gate skips it and the blanket 手动/白名单 policy
+/// (`gate`) has to be honored here — it was the one state-changing tool that
+/// ran unasked under 手动 mode. A danger-keyword target asks in every mode.
+fn download_needs_confirm(dangerous_url: bool, gate: bool) -> bool {
+    dangerous_url || gate
+}
+
+/// When `curl` asks before it runs: it ships a session (see
+/// [`curl_confirm_reason`]), or the blanket 手动/白名单 policy requires it —
+/// `curl` is a `Custom` tool exactly like `download`.
+fn curl_needs_confirm(use_cookies: bool, carries_credentials: bool, gate: bool) -> bool {
+    use_cookies || carries_credentials || gate
+}
+
+/// Why `curl` asks. The strongest channel is named first, so a request that
+/// both carries the browser's jar and a hand-built credential header is
+/// described by the former.
+fn curl_confirm_reason(use_cookies: bool, carries_credentials: bool) -> &'static str {
+    if use_cookies {
+        "携带浏览器中该地址的 Cookie 发起请求（登录会话将发送到该地址）"
+    } else if carries_credentials {
+        "请求中手工携带 Cookie/Authorization 头（登录凭证将发送到该地址）"
+    } else {
+        "场景/执行模式要求所有操作需确认"
+    }
+}
+
+/// Whether `clear_site_data` must ask on its own: only for `all: true`, and
+/// only when the blanket 手动/白名单 policy has not asked already (its
+/// generic gate ran before dispatch — one prompt, never two).
+fn wipe_needs_own_confirm(all: bool, already_gated: bool) -> bool {
+    all && !already_gated
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_credential_header, unique_download_path};
+    use super::{
+        civil_from_days, curl_body_allowed, curl_confirm_reason, curl_method, curl_needs_confirm,
+        download_needs_confirm, fetch_page_resources_within, format_utc, is_credential_header,
+        json_type_name, newest_downloads, read_body_capped, unique_download_path,
+        wipe_needs_own_confirm, DownloadEntry, PAGE_SOURCE_FETCH_BUDGET_SECS,
+        PAGE_SOURCE_MAX_RESOURCES, PAGE_SOURCE_RESOURCE_MAX_BYTES, PAGE_SOURCE_RESOURCE_MAX_CHARS,
+    };
+
+    /// The listing promises "most recent first": newest on top, the oldest
+    /// dropped past the limit (it used to be name-sorted, so the file a
+    /// `download` had just saved vanished behind 60 alphabetically-earlier
+    /// ones), and every line carries a timestamp.
+    #[test]
+    fn downloads_are_listed_newest_first_with_a_timestamp() {
+        let t = |secs: u64| std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let mut items = vec![
+            DownloadEntry { name: "a-old.csv".into(), size: 10, modified: t(1000) },
+            DownloadEntry { name: "zz-newest.zip".into(), size: 20, modified: t(5000) },
+            DownloadEntry { name: "mid.txt".into(), size: 30, modified: t(3000) },
+            // Same mtime: the tie is broken by NAME, whatever order the
+            // directory happened to be enumerated in ("-" sorts before ".").
+            DownloadEntry { name: "mid-2.txt".into(), size: 31, modified: t(3000) },
+        ];
+        let lines = newest_downloads(&mut items, 60);
+        let names: Vec<&str> = lines.iter().map(|l| l.split(' ').next().unwrap()).collect();
+        assert_eq!(names, ["zz-newest.zip", "mid-2.txt", "mid.txt", "a-old.csv"]);
+        assert!(lines[0].contains("20 B"), "{}", lines[0]);
+        assert!(lines[0].contains("1970-01-01 01:23:20 UTC"), "{}", lines[0]);
+        // Enumerating the same-mtime pair the other way round changes nothing.
+        let mut swapped = vec![
+            DownloadEntry { name: "mid-2.txt".into(), size: 31, modified: t(3000) },
+            DownloadEntry { name: "mid.txt".into(), size: 30, modified: t(3000) },
+        ];
+        let lines = newest_downloads(&mut swapped, 60);
+        let names: Vec<&str> = lines.iter().map(|l| l.split(' ').next().unwrap()).collect();
+        assert_eq!(names, ["mid-2.txt", "mid.txt"]);
+        // The limit keeps the NEWEST entries, not the alphabetically first,
+        // and says how many older ones it dropped.
+        let mut items = vec![
+            DownloadEntry { name: "a.csv".into(), size: 1, modified: t(1) },
+            DownloadEntry { name: "m.csv".into(), size: 1, modified: t(5) },
+            DownloadEntry { name: "z.csv".into(), size: 1, modified: t(9) },
+        ];
+        let lines = newest_downloads(&mut items, 1);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("z.csv"));
+        assert!(lines[1].contains("2 older file(s) not shown"), "{}", lines[1]);
+        assert!(newest_downloads(&mut [], 60).is_empty());
+    }
+
+    /// The hand-rolled UTC formatter has no library behind it — pin known
+    /// instants, including a leap day and the 400-year rule.
+    #[test]
+    fn utc_timestamps_are_correct() {
+        let t = |secs: i64| {
+            if secs >= 0 {
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64)
+            } else {
+                std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(-secs as u64)
+            }
+        };
+        assert_eq!(format_utc(t(0)), "1970-01-01 00:00:00");
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(11_017), (2000, 3, 1)); // 2000 IS a leap year
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(civil_from_days(20_783), (2026, 11, 26));
+        assert_eq!(format_utc(t(20_783 * 86_400 + 13 * 3600 + 45 * 60 + 7)), "2026-11-26 13:45:07");
+        assert_eq!(format_utc(t(86_399)), "1970-01-01 23:59:59");
+        assert_eq!(format_utc(t(-1)), "1969-12-31 23:59:59");
+        assert_eq!(format_utc(t(365 * 86_400)), "1971-01-01 00:00:00");
+    }
+
+    /// Bad curl input is an error, never a silent downgrade.
+    #[test]
+    fn curl_refuses_broken_input_instead_of_defaulting() {
+        // Empty method = the documented GET default.
+        assert_eq!(curl_method("").unwrap(), reqwest::Method::GET);
+        assert_eq!(curl_method("  ").unwrap(), reqwest::Method::GET);
+        assert_eq!(curl_method("post").unwrap(), reqwest::Method::POST);
+        assert_eq!(curl_method("Patch").unwrap(), reqwest::Method::PATCH);
+        // A typo used to become GET — a write silently turned into a read.
+        // ("PSOT" is a legal extension token, so the check is against the
+        // schema's list, not token validity.)
+        for bad in ["PSOT", "FETCH", "get post"] {
+            let err = curl_method(bad).unwrap_err();
+            assert!(err.contains("unsupported HTTP method"), "{bad}: {err}");
+            assert!(err.contains(bad), "names the bad method: {err}");
+        }
+        // Body on GET/HEAD is refused; on the body-carrying methods it is fine.
+        assert!(curl_body_allowed(&reqwest::Method::POST, "{\"a\":1}").is_ok());
+        assert!(curl_body_allowed(&reqwest::Method::GET, "").is_ok());
+        for m in [reqwest::Method::GET, reqwest::Method::HEAD] {
+            let err = curl_body_allowed(&m, "{\"a\":1}").unwrap_err();
+            assert!(err.contains("not allowed with GET/HEAD"), "{err}");
+        }
+        // Non-string header values name their type in the error.
+        assert_eq!(json_type_name(&serde_json::json!(5)), "a number");
+        assert_eq!(json_type_name(&serde_json::json!(true)), "a boolean");
+        assert_eq!(json_type_name(&serde_json::json!(null)), "null");
+        assert_eq!(json_type_name(&serde_json::json!(["x"])), "an array");
+        assert_eq!(json_type_name(&serde_json::json!({"a":1})), "an object");
+        assert_eq!(json_type_name(&serde_json::json!("x")), "a string");
+    }
 
     #[test]
     fn credential_headers_are_case_insensitive() {
@@ -447,5 +817,157 @@ mod tests {
         assert_eq!(third.file_name().unwrap().to_str().unwrap(), "report (2).csv");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `curl` / `download` are `Custom` tools: execute_tool's generic gate
+    /// skips them, so the blanket 手动/白名单 policy has to reach them here.
+    #[test]
+    fn custom_net_tools_honor_the_execution_mode_gate() {
+        // An ordinary download / curl runs unasked under Auto…
+        assert!(!download_needs_confirm(false, false));
+        assert!(!curl_needs_confirm(false, false, false));
+        // …but not under 手动, or a whitelist that leaves it out.
+        assert!(download_needs_confirm(false, true));
+        assert!(curl_needs_confirm(false, false, true));
+        assert_eq!(
+            curl_confirm_reason(false, false),
+            "场景/执行模式要求所有操作需确认"
+        );
+        // Standing dangers confirm in every mode, each with its own reason.
+        assert!(download_needs_confirm(true, false));
+        assert!(curl_needs_confirm(true, false, false));
+        assert!(curl_confirm_reason(true, false).contains("Cookie"));
+        assert!(curl_needs_confirm(false, true, false));
+        assert!(curl_confirm_reason(false, true).contains("Authorization"));
+        // Both channels at once: the jar is the stronger one, and it is named.
+        assert!(curl_needs_confirm(true, true, false));
+        assert_eq!(curl_confirm_reason(true, true), curl_confirm_reason(true, false));
+    }
+
+    /// A whole-profile wipe asks in EVERY mode — and never twice.
+    #[test]
+    fn whole_profile_wipe_asks_once_in_every_mode() {
+        // A single-site clear follows the scene policy alone.
+        assert!(!wipe_needs_own_confirm(false, false));
+        assert!(!wipe_needs_own_confirm(false, true));
+        // Auto: the generic gate stayed silent, so the tool asks itself.
+        assert!(wipe_needs_own_confirm(true, false));
+        // 手动 / whitelist: the generic gate already asked — no second dialog.
+        assert!(!wipe_needs_own_confirm(true, true));
+    }
+
+    /// The limits `page_source`'s description advertises (6 resources, 15k
+    /// chars each, ~20s for the whole pass).
+    #[test]
+    fn page_source_limits_match_the_description() {
+        assert_eq!(PAGE_SOURCE_MAX_RESOURCES, 6);
+        assert_eq!(PAGE_SOURCE_FETCH_BUDGET_SECS, 20);
+        assert_eq!(PAGE_SOURCE_RESOURCE_MAX_CHARS, 15_000);
+        // The byte cap sits above the char budget's worst case (4 bytes per
+        // char), so the char cut is always the one that fires and the model
+        // always gets the "(truncated)" marker, never a silent byte cut.
+        const { assert!(PAGE_SOURCE_RESOURCE_MAX_BYTES > PAGE_SOURCE_RESOURCE_MAX_CHARS * 4) };
+    }
+
+    /// A loopback HTTP server for the fetch tests. Every connection gets
+    /// `head`, then `body`, and is then HELD OPEN until the client goes away
+    /// — so a response can be made to stall before it is complete.
+    async fn stalling_server(head: &'static str, body: &'static [u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    // One read is enough to consume the request head; the
+                    // client sends nothing after it.
+                    let mut scratch = [0u8; 1024];
+                    let _ = socket.read(&mut scratch).await;
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    // A body larger than the socket buffers blocks HERE —
+                    // exactly the stall the tests need.
+                    let _ = socket.write_all(body).await;
+                    // Hold the connection until the client closes it.
+                    let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+                });
+            }
+        });
+        base
+    }
+
+    /// `page_source`'s resource fetch runs on ONE deadline. A target that
+    /// never answers uses up the budget; the resources behind it are reported
+    /// as skipped instead of each waiting out a timeout of its own (it used
+    /// to be up to 6 × 15s of network I/O for one tool call), and the list
+    /// is cut at the documented resource count.
+    #[tokio::test]
+    async fn page_source_fetches_share_one_budget() {
+        let base = stalling_server("", b"").await;
+        let urls: Vec<String> = (0..PAGE_SOURCE_MAX_RESOURCES + 1)
+            .map(|i| format!("{base}/r{i}.js"))
+            .collect();
+        let started = std::time::Instant::now();
+        let out = fetch_page_resources_within(&urls, std::time::Duration::from_millis(400)).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            out.matches("--- resource ").count(),
+            PAGE_SOURCE_MAX_RESOURCES,
+            "only the documented resource count is considered: {out}"
+        );
+        // The first request ate the whole budget and came back empty…
+        assert_eq!(out.matches("(unavailable)").count(), 1, "{out}");
+        // …so every resource behind it is skipped outright, not tried in turn.
+        assert_eq!(
+            out.matches("fetch budget was used up").count(),
+            PAGE_SOURCE_MAX_RESOURCES - 1,
+            "{out}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the whole pass must stop at the budget, took {elapsed:?}"
+        );
+    }
+
+    /// A response body is read as a STREAM and cut at the cap: a body that
+    /// keeps coming must not be buffered whole before the truncation (a huge
+    /// or hostile bundle used to be read into memory first).
+    #[tokio::test]
+    async fn response_bodies_are_read_up_to_the_cap() {
+        // 128 KiB sent under a 256 KiB Content-Length, then the connection
+        // stalls — a whole-body read would never return.
+        let url = stalling_server(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: 262144\r\n\r\n",
+            &[b'x'; 128 * 1024],
+        )
+        .await;
+        let resp = crate::net::client_for(&url).get(&url).send().await.unwrap();
+        let started = std::time::Instant::now();
+        let body = read_body_capped(resp, PAGE_SOURCE_RESOURCE_MAX_BYTES).await;
+        assert_eq!(body.len(), PAGE_SOURCE_RESOURCE_MAX_BYTES);
+        assert!(body.bytes().all(|b| b == b'x'));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the cap must end the read, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A resource that does arrive is rendered under its section header and
+    /// cut to the per-resource char budget, with the marker.
+    #[tokio::test]
+    async fn fetched_resources_are_rendered_and_truncated() {
+        let url = stalling_server(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: 20000\r\n\r\n",
+            &[b'y'; 20_000],
+        )
+        .await;
+        let out =
+            fetch_page_resources_within(std::slice::from_ref(&url), std::time::Duration::from_secs(5))
+                .await;
+        let head = format!("\n\n--- resource 1: {url} ---\ny");
+        assert!(out.starts_with(head.as_str()), "{out}");
+        assert!(out.ends_with("…(truncated)"), "{out}");
+        assert_eq!(out.matches('y').count(), PAGE_SOURCE_RESOURCE_MAX_CHARS);
     }
 }

@@ -9,6 +9,10 @@
 //! specta-typescript@0.0.12).
 
 use serde::Serialize;
+use x_browser_lib::agent::tools::events::{
+    AgentAskEvent, AgentConfirmEvent, AgentScreenshotEvent, AGENT_ASK_EVENT, AGENT_CONFIRM_EVENT,
+    AGENT_SCREENSHOT_EVENT,
+};
 use x_browser_lib::storage::{HistoryEntry, McpServerSettings, ProxySettings};
 use x_browser_lib::webview_manager::TabInfo;
 use x_browser_lib::workspace::WorkspaceEntry;
@@ -35,6 +39,34 @@ fn settings_family_contract() {
     assert_eq!(
         keys(&ProxySettings::default()),
         vec!["host", "mode", "port", "scheme"]
+    );
+    // `get_settings`' payload: the agent execution-mode defaults ride along
+    // under the camelCase key `agentExec` (shape `{ mode, autoApprove }`), the
+    // same style as `mcpServer`.
+    let view = x_browser_lib::storage::SettingsView {
+        active: None,
+        providers: Default::default(),
+        search_engine_url: None,
+        mcp_servers: Default::default(),
+        mcp_server: McpServerSettings::default(),
+        proxy: ProxySettings::default(),
+        agent_exec: x_browser_lib::storage::AgentExecSettings::default(),
+    };
+    assert_eq!(
+        keys(&view),
+        vec![
+            "active",
+            "agentExec",
+            "mcpServer",
+            "mcpServers",
+            "providers",
+            "proxy",
+            "searchEngineUrl"
+        ]
+    );
+    assert_eq!(
+        keys(&x_browser_lib::storage::AgentExecSettings::default()),
+        vec!["autoApprove", "mode"]
     );
 }
 
@@ -67,4 +99,80 @@ fn storage_payloads_contract() {
 
     let w = WorkspaceEntry { path: "a/b".into(), name: "b".into(), is_dir: false, size: 1 };
     assert_eq!(keys(&w), vec!["isDir", "name", "path", "size"]);
+}
+
+/// The mid-run dialog events. `src/composables/useAgentDialogs.ts` registers
+/// the listeners (`onAgentConfirm` / `onAgentAsk` / `onAgentScreenshot` in
+/// `src/lib/api/agent.ts`) and SceneRunner / AgentPanel render
+/// `pendingConfirm.{action,label,elementId,reason}` and
+/// `pendingAsk.questions`; the verdict goes back through
+/// `resolveAgentAction(c.requestId, …)`. The TS interfaces (`AgentConfirm`,
+/// `AgentAsk`, `AgentScreenshot`) are hand-written mirrors of these payloads.
+#[test]
+fn agent_dialog_event_contract() {
+    // Event names — exactly what the frontend's `listen(...)` uses.
+    assert_eq!(AGENT_CONFIRM_EVENT, "xbr://agent-confirm");
+    assert_eq!(AGENT_ASK_EVENT, "xbr://agent-ask-user");
+    assert_eq!(AGENT_SCREENSHOT_EVENT, "xbr://agent-screenshot");
+
+    assert_eq!(
+        keys(&AgentConfirmEvent {
+            request_id: "req".into(),
+            task_id: "task".into(),
+            element_id: "12".into(),
+            label: "Pay now".into(),
+            action: "click".into(),
+            reason: "命中危险关键词「pay」".into(),
+            dangerous: true,
+        }),
+        vec![
+            "action",
+            "dangerous",
+            "elementId",
+            "label",
+            "reason",
+            "requestId",
+            "taskId"
+        ]
+    );
+    assert_eq!(
+        keys(&AgentAskEvent {
+            request_id: "req".into(),
+            task_id: "task".into(),
+            questions: serde_json::json!([{ "question": "q", "header": "h" }]),
+        }),
+        vec!["questions", "requestId", "taskId"]
+    );
+    assert_eq!(
+        keys(&AgentScreenshotEvent {
+            task_id: "task".into(),
+            step: 3,
+            path: "shot.png".into(),
+        }),
+        vec!["path", "step", "taskId"]
+    );
+}
+
+/// The question objects inside `questions` are the model's own argument and
+/// are rendered field by field (`q.header`, `q.options[].label`,
+/// `q.options[].description`, `q.multi_select`) — the schema the model is
+/// offered must keep advertising exactly those names.
+#[test]
+fn ask_question_schema_matches_the_dialog_fields() {
+    let ask = x_browser_lib::llm::tools::all_tools()
+        .into_iter()
+        .find(|t| t.function.name == "ask_user_question")
+        .expect("ask_user_question is cataloged");
+    let question = ask.function.parameters["properties"]["questions"]["items"]["properties"]
+        .as_object()
+        .expect("questions[].properties is an object");
+    let mut fields: Vec<&str> = question.keys().map(|k| k.as_str()).collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["header", "multi_select", "options", "question"]);
+    let option = question["options"]["items"]["properties"]
+        .as_object()
+        .expect("options[].properties is an object");
+    let mut fields: Vec<&str> = option.keys().map(|k| k.as_str()).collect();
+    fields.sort_unstable();
+    assert_eq!(fields, ["description", "label"]);
 }

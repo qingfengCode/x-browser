@@ -107,6 +107,72 @@ impl From<String> for AppError {
     }
 }
 
+/// Longest `Api` error body kept in an IPC error message. Providers answer
+/// with anything from a one-line JSON error to a whole HTML error page.
+const LLM_BODY_MAX_CHARS: usize = 500;
+
+/// Condense a provider error body for display: a JSON error's `message` when
+/// there is one (OpenAI `{"error":{"message":…}}`, gateways that put it at the
+/// top level, FastAPI's `detail`), else the raw body — cut to
+/// [`LLM_BODY_MAX_CHARS`] in either case.
+fn llm_error_body(body: &str) -> String {
+    let message = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            let e = v.get("error");
+            e.and_then(|e| e.get("message"))
+                .or_else(|| e.filter(|e| e.is_string()))
+                .or_else(|| v.get("message"))
+                .or_else(|| v.get("detail"))
+                .and_then(|m| m.as_str())
+                .filter(|m| !m.trim().is_empty())
+                .map(str::to_string)
+        });
+    let text = message.as_deref().unwrap_or(body);
+    if text.chars().count() <= LLM_BODY_MAX_CHARS {
+        text.to_string()
+    } else {
+        let mut cut: String = text.chars().take(LLM_BODY_MAX_CHARS).collect();
+        cut.push('…');
+        cut
+    }
+}
+
+/// Provider-layer failures keep their Display message (the frontend's
+/// `friendlyError` hints match on its wording — "network error", the `(401)`
+/// status, "no active provider") and gain a category the UI can branch on:
+/// auth refusals are permission errors, rate limiting a not-ready state,
+/// timeouts timeouts; a bad base URL or an unfixable context overflow is
+/// invalid input, since no retry will change it.
+impl From<crate::llm::LlmError> for AppError {
+    fn from(e: crate::llm::LlmError) -> Self {
+        use crate::llm::LlmError;
+        // Every branch keeps the Display message.
+        let text = e.to_string();
+        match e {
+            LlmError::NoProvider => Self::from(text),
+            LlmError::Network(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("timed out") || lower.contains("timeout") {
+                    Self::timeout(text)
+                } else {
+                    Self::from(text)
+                }
+            }
+            LlmError::Api { status, body } => {
+                let message = format!("provider returned error ({status}): {}", llm_error_body(&body));
+                match status {
+                    401 | 403 => Self::permission(message),
+                    429 => Self::not_ready(message),
+                    _ => Self::from(message),
+                }
+            }
+            LlmError::Parse(_) => Self::from(text),
+            LlmError::InvalidRequest(_) | LlmError::ContextOverflow(_) => Self::invalid(text),
+        }
+    }
+}
+
 /// spawn_blocking join failures (task panicked / runtime dropped).
 impl From<tauri::Error> for AppError {
     fn from(e: tauri::Error) -> Self {
@@ -149,5 +215,62 @@ mod tests {
         // Reverse direction keeps code + message for the model-facing text.
         let s: String = AppError::timeout("wait 10s").into();
         assert_eq!(s, "timeout: wait 10s");
+    }
+
+    #[test]
+    fn llm_errors_map_to_codes_and_keep_their_display_wording() {
+        use crate::llm::LlmError;
+        // Auth / rate limit / the rest of the HTTP errors.
+        let e: AppError = LlmError::Api {
+            status: 401,
+            body: r#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error"}}"#.into(),
+        }
+        .into();
+        assert_eq!(e.code, AppErrorCode::Permission);
+        assert_eq!(e.message, "provider returned error (401): Incorrect API key provided");
+        let e: AppError = LlmError::Api { status: 429, body: "slow down".into() }.into();
+        assert_eq!(e.code, AppErrorCode::NotReady);
+        let e: AppError = LlmError::Api { status: 500, body: "boom".into() }.into();
+        assert_eq!(e.code, AppErrorCode::Unknown);
+
+        // Timeouts are timeouts; other transport failures and the remaining
+        // variants stay `unknown` — and every message still carries the
+        // wording the frontend's `friendlyError` matches on.
+        let e: AppError = LlmError::Network("operation timed out".into()).into();
+        assert_eq!(e.code, AppErrorCode::Timeout);
+        assert!(e.message.starts_with("network error: "));
+        let e: AppError = LlmError::Network("dns error".into()).into();
+        assert_eq!(e.code, AppErrorCode::Unknown);
+        let e: AppError = LlmError::NoProvider.into();
+        assert_eq!(e.code, AppErrorCode::Unknown);
+        assert_eq!(e.message, "no active provider configured");
+
+        // Configuration-shaped failures: no retry changes them.
+        let e: AppError = LlmError::InvalidRequest("bad base url".into()).into();
+        assert_eq!(e.code, AppErrorCode::InvalidInput);
+        let e: AppError = LlmError::ContextOverflow("too big".into()).into();
+        assert_eq!(e.code, AppErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn llm_error_bodies_are_condensed_and_bounded() {
+        // JSON shapes: OpenAI's nested error, a bare string, top-level message.
+        assert_eq!(
+            llm_error_body(r#"{"error":{"message":"quota exhausted","code":"x"}}"#),
+            "quota exhausted"
+        );
+        assert_eq!(llm_error_body(r#"{"error":"quota exhausted"}"#), "quota exhausted");
+        assert_eq!(llm_error_body(r#"{"message":"upstream said no"}"#), "upstream said no");
+        assert_eq!(llm_error_body(r#"{"detail":"not found"}"#), "not found");
+        // Not JSON (an HTML error page) passes through, cut to 500 chars.
+        assert_eq!(llm_error_body("<html>502</html>"), "<html>502</html>");
+        let page = "x".repeat(LLM_BODY_MAX_CHARS + 50);
+        let cut = llm_error_body(&page);
+        assert_eq!(cut.chars().count(), LLM_BODY_MAX_CHARS + 1);
+        assert!(cut.ends_with('…'));
+        // A long JSON message is cut too (on a char boundary: CJK-safe).
+        let long = "错".repeat(LLM_BODY_MAX_CHARS + 10);
+        let cut = llm_error_body(&format!(r#"{{"error":{{"message":"{long}"}}}}"#));
+        assert_eq!(cut.chars().count(), LLM_BODY_MAX_CHARS + 1);
     }
 }

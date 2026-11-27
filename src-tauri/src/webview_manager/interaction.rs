@@ -205,6 +205,31 @@ pub async fn extract_links(
 
 // --- Waiting primitives -----------------------------------------------------
 
+/// Upper bound on the `timeout` of a wait (ms). The wait commands are
+/// reachable from an external MCP client and from scripts, which may pass
+/// anything up to `u32::MAX` — one such call used to hang for ~49 days.
+pub(crate) const MAX_WAIT_TIMEOUT_MS: u64 = 120_000;
+
+/// A wait command's timeout: the caller's, capped.
+fn wait_timeout(requested: Option<u64>, default_ms: u64) -> u64 {
+    requested.unwrap_or(default_ms).min(MAX_WAIT_TIMEOUT_MS)
+}
+
+/// The wait commands have no cancel source of their own: an external MCP
+/// client, the script panel and the sidebar UI issue them outside any run
+/// the user can stop. Their polls are nevertheless the stop-responsive,
+/// navigation-proof flavour — a wait armed on document A is re-armed on
+/// document B when the page navigates mid-wait, where the plain action poll
+/// could only time out on a slot that died with its document (see
+/// `eval_promise_poll_wait`).
+async fn wait_poll(
+    webview: &Webview,
+    promise_expr: String,
+    timeout_ms: u64,
+) -> Result<serde_json::Value, String> {
+    eval_promise_poll_wait(webview, &promise_expr, timeout_ms, || false).await
+}
+
 /// Wait until a CSS selector reaches a given state (returns {found}).
 /// `state_` ∈ attached / visible (default) / hidden / detached. Uses a
 /// Promise-backed MutationObserver in the page; the eval waits for it.
@@ -218,14 +243,14 @@ pub async fn wait_for_selector(
 ) -> Result<serde_json::Value, crate::error::AppError> {
     let tab = state.tab_webview(&id)?;
     let sel = serde_json::to_string(&selector).unwrap_or_else(|_| "''".into());
-    let to = timeout.unwrap_or(8000);
+    let to = wait_timeout(timeout, 8000);
     let st = serde_json::to_string(&state_.unwrap_or_else(|| "visible".into()))
         .unwrap_or_else(|_| "\"visible\"".into());
     // The bridge resolves the wait async; poll its promise result
     // (ExecuteScript doesn't await promises — see eval_promise_poll).
-    eval_promise_poll(
+    wait_poll(
         &tab,
-        &format!("window.__xbr.waitForSelector({}, {}, {})", sel, to, st),
+        format!("window.__xbr.waitForSelector({}, {}, {})", sel, to, st),
         to,
     )
     .await.map_err(crate::error::AppError::from)
@@ -239,8 +264,8 @@ pub async fn wait_for_load(
     timeout: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     let tab = state.tab_webview(&id)?;
-    let to = timeout.unwrap_or(15000);
-    eval_promise_poll(&tab, &format!("window.__xbr.waitForLoad({})", to), to).await
+    let to = wait_timeout(timeout, 15000);
+    wait_poll(&tab, format!("window.__xbr.waitForLoad({})", to), to).await
 }
 
 /// Wait until the page's visible body text contains `text` (case-insensitive).
@@ -255,8 +280,8 @@ pub async fn wait_for_text(
 ) -> Result<serde_json::Value, crate::error::AppError> {
     let tab = state.tab_webview(&id)?;
     let t = serde_json::to_string(&text).unwrap_or_else(|_| "''".into());
-    let to = timeout.unwrap_or(10000);
-    eval_promise_poll(&tab, &format!("window.__xbr.waitForText({}, {})", t, to), to).await.map_err(crate::error::AppError::from)
+    let to = wait_timeout(timeout, 10000);
+    wait_poll(&tab, format!("window.__xbr.waitForText({}, {})", t, to), to).await.map_err(crate::error::AppError::from)
 }
 
 /// Wait until network activity settles: no requests in flight and none
@@ -270,11 +295,11 @@ pub async fn wait_for_network_idle(
     quiet_ms: Option<u64>,
 ) -> Result<serde_json::Value, crate::error::AppError> {
     let tab = state.tab_webview(&id)?;
-    let to = timeout.unwrap_or(15000);
+    let to = wait_timeout(timeout, 15000);
     let quiet = quiet_ms.unwrap_or(800);
-    eval_promise_poll(
+    wait_poll(
         &tab,
-        &format!("window.__xbr.waitForNetworkIdle({}, {})", to, quiet),
+        format!("window.__xbr.waitForNetworkIdle({}, {})", to, quiet),
         to,
     )
     .await.map_err(crate::error::AppError::from)
@@ -387,10 +412,12 @@ pub async fn find_element(
     let q = serde_json::to_string(&query).unwrap_or_else(|_| "''".into());
     let b = serde_json::to_string(&by.unwrap_or_else(|| "text".into()))
         .unwrap_or_else(|_| "\"text\"".into());
-    let to = timeout_ms.unwrap_or(10000).clamp(1000, 20000);
-    eval_promise_poll(
+    // Same ceiling as the wait commands: the tool is documented as
+    // "default 10000 (max 120000)" for the agent and MCP alike.
+    let to = timeout_ms.unwrap_or(10000).clamp(1000, MAX_WAIT_TIMEOUT_MS);
+    wait_poll(
         &tab,
-        &format!(
+        format!(
             "window.__xbr.findElement({}, {{by: {}, timeout: {}}})",
             q, b, to
         ),
@@ -450,7 +477,10 @@ pub async fn search_page(
 ) -> Result<serde_json::Value, crate::error::AppError> {
     let tab = state.tab_webview(&id)?;
     let q = serde_json::to_string(&query).unwrap_or_else(|_| "''".into());
-    eval_promise_poll(&tab, &format!("window.__xbr.intentSearch({})", q), 15000).await.map_err(crate::error::AppError::from)
+    // The submit flavour: a search form without page script is submitted
+    // natively and the page leaves — that IS the outcome (see
+    // `eval_promise_poll_submit`).
+    eval_promise_poll_submit(&tab, &format!("window.__xbr.intentSearch({})", q), 15000).await.map_err(crate::error::AppError::from)
 }
 
 /// Move keyboard focus to an indexed element without clicking it.
@@ -495,6 +525,34 @@ pub async fn get_console_messages(
     ))
 }
 
+/// The `getNetworkRequests` options for a status filter, as the text between
+/// the object's other fields: `Some(0)` is the documented "failed /
+/// unfinished" filter — it must not travel as `status: 0`, which is also what
+/// "no filter" looks like to the page (and Resource Timing entries —
+/// img/css/script, no HTTP status exposed for those — are recorded with
+/// status 0 while being fine). `failed: true` matches the flag the page sets
+/// on a request that actually errored.
+pub(crate) fn network_filter(status: Option<u64>) -> String {
+    match status {
+        Some(0) => "failed: true, ".to_string(),
+        Some(s) => format!("status: {s}, "),
+        None => String::new(),
+    }
+}
+
+/// The page call of `get_network_requests`. `url` is already a JS string
+/// literal; the status filter is spelled out by [`network_filter`]. Shared
+/// with the agent's `get_network_requests` tool, which must describe the
+/// "failed" filter the same way.
+pub(crate) fn network_requests_script(url: &str, status: Option<u64>, limit: u64) -> String {
+    format!(
+        "JSON.stringify(window.__xbr.getNetworkRequests({{url:{}, {}limit:{}}}))",
+        url,
+        network_filter(status),
+        limit
+    )
+}
+
 /// Most recent network requests (optionally filtered by URL substring / status;
 /// status 0 = failed or unfinished).
 #[tauri::command]
@@ -507,17 +565,8 @@ pub async fn get_network_requests(
 ) -> Result<serde_json::Value, crate::error::AppError> {
     let tab = state.tab_webview(&id)?;
     let u = serde_json::to_string(&url.unwrap_or_default()).unwrap_or_else(|_| "\"\"".into());
-    let s = status.unwrap_or(0);
-    let lim = limit.unwrap_or(50);
     Ok(unwrap_json_string(
-        eval_webview(
-            &tab,
-            &format!(
-                "JSON.stringify(window.__xbr.getNetworkRequests({{url:{}, status:{}, limit:{}}}))",
-                u, s, lim
-            ),
-        )
-        .await?,
+        eval_webview(&tab, &network_requests_script(&u, status, limit.unwrap_or(50))).await?,
     ))
 }
 
@@ -591,4 +640,43 @@ pub async fn set_dialog_response(
 pub fn set_automation(state: State<'_, WebviewManager>, on: bool) -> Result<(), crate::error::AppError> {
     state.set_automation(on);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_timeouts_are_capped_for_external_callers() {
+        // An MCP client or a script may pass anything up to `u32::MAX`; one
+        // wait must not hang for days. Ordinary timeouts pass through
+        // untouched, and the default is the command's own.
+        assert_eq!(wait_timeout(Some(u64::MAX), 8000), MAX_WAIT_TIMEOUT_MS);
+        assert_eq!(wait_timeout(Some(u32::MAX as u64), 8000), MAX_WAIT_TIMEOUT_MS);
+        assert_eq!(wait_timeout(Some(MAX_WAIT_TIMEOUT_MS + 1), 8000), MAX_WAIT_TIMEOUT_MS);
+        assert_eq!(wait_timeout(Some(MAX_WAIT_TIMEOUT_MS), 8000), MAX_WAIT_TIMEOUT_MS);
+        assert_eq!(wait_timeout(Some(5000), 8000), 5000);
+        assert_eq!(wait_timeout(None, 8000), 8000);
+        assert_eq!(wait_timeout(None, 15000), 15000);
+    }
+
+    #[test]
+    fn network_requests_script_keeps_failed_apart_from_unfiltered() {
+        // `Some(0)` is the failed-request filter and `None` is "all": both
+        // used to compile to the same `status: 0` in the page call, so
+        // failed requests could not be selected.
+        let script = |status| network_requests_script("\"\"", status, 50);
+        assert_eq!(
+            script(Some(0)),
+            r#"JSON.stringify(window.__xbr.getNetworkRequests({url:"", failed: true, limit:50}))"#
+        );
+        assert_eq!(
+            script(Some(404)),
+            r#"JSON.stringify(window.__xbr.getNetworkRequests({url:"", status: 404, limit:50}))"#
+        );
+        assert_eq!(
+            script(None),
+            r#"JSON.stringify(window.__xbr.getNetworkRequests({url:"", limit:50}))"#
+        );
+    }
 }

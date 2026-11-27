@@ -18,8 +18,14 @@ pub(crate) const COMPACT_TARGET_PCT: usize = 60;
 /// Harder budget for the context-overflow retry path (the provider refused the
 /// request — drop far enough that the retry actually fits).
 pub(crate) const FORCE_COMPACT_TARGET_PCT: usize = 30;
-/// Cap on the serialized page state inside the live observation message.
-pub(crate) const OBS_MAX_CHARS: usize = 12_000;
+/// Cap on the serialized page state inside the live observation message, in
+/// BYTES (cut on a char boundary — see [`cap_state_json`]). Bytes keep the
+/// token cost roughly script-neutral: 12k bytes is ~3k tokens of ASCII and
+/// ~4k CJK chars, whereas a 12k-CHAR cap would let a Chinese-heavy state cost
+/// four times its ASCII counterpart. Renamed from `OBS_MAX_CHARS`: the old
+/// name read as a char budget while this path always cut by bytes, and the
+/// chat turn's copy really did count chars — the two "same" caps disagreed.
+pub(crate) const OBS_MAX_BYTES: usize = 12_000;
 /// Model-free pruner: messages with more chars than this get head+tail cut.
 pub(crate) const PRUNE_MAX_CHARS: usize = 12_000;
 pub(crate) const PRUNE_HEAD_CHARS: usize = 9_000;
@@ -30,10 +36,10 @@ pub(crate) const PRUNE_TAIL_CHARS: usize = 3_000;
 pub(crate) const PRUNE_MARKER: &str = "…(中间省略)…";
 
 /// Context compaction (deepseek-harness 'pressure' trigger): when the
-/// estimated token total crosses ~80% of the provider's context window, drop
-/// the oldest complete assistant-tool-call turns (a call and its results
-/// always stay paired — the balanced cut) and prune oversized messages until
-/// the total fits ~60% of the window. The live page observation is superseded
+/// estimated token total crosses ~80% of the provider's context window, prune
+/// oversized messages and drop the oldest complete assistant-tool-call turns
+/// (a call and its results always stay paired — the balanced cut) until the
+/// total fits ~60% of the window. The live page observation is superseded
 /// in place (never accumulated) and always survives; a short note is inserted
 /// so the model knows older content is gone and can re-read the page on
 /// demand. No-op below the pressure threshold.
@@ -54,10 +60,18 @@ pub(crate) fn force_compact(messages: &mut Vec<Message>, context_window: u32) ->
     compact_to_budget(messages, context_window, FORCE_COMPACT_TARGET_PCT)
 }
 
-/// Drop the oldest complete tool turns (balanced cut — `drop_oldest_tool_turn`
-/// never splits a call from its results and always keeps the most recent
-/// turn), then prune oversized messages, until the total fits `target_pct` of
-/// the window. Inserts a note when anything was removed.
+/// Prune oversized messages first, then drop the oldest complete tool turns
+/// (balanced cut — `drop_oldest_tool_turn` never splits a call from its
+/// results and always keeps the most recent turn), until the total fits
+/// `target_pct` of the window. Inserts a note when anything was removed.
+///
+/// The order matters: one oversized tool result is the usual reason the total
+/// is over budget, and it typically sits in the LAST turn — the one turn that
+/// can never be dropped. Dropping first ran the whole history out of the
+/// window before pruning even started, so a single huge result cost the model
+/// every earlier turn it had remembered. Pruning is idempotent (a pruned
+/// message is under the prune cap for good), so repeated compactions don't
+/// re-flag it.
 pub(crate) fn compact_to_budget(
     messages: &mut Vec<Message>,
     context_window: u32,
@@ -66,12 +80,13 @@ pub(crate) fn compact_to_budget(
     let target = effective_context_length(context_window) as usize * target_pct / 100;
     let mut changed = false;
     let mut total: usize = messages.iter().map(Message::est_tokens).sum();
+    if total > target {
+        changed |= prune_oversized(messages);
+        total = messages.iter().map(Message::est_tokens).sum();
+    }
     while total > target && drop_oldest_tool_turn(messages) {
         changed = true;
         total = messages.iter().map(Message::est_tokens).sum();
-    }
-    if total > target {
-        changed |= prune_oversized(messages);
     }
     if changed {
         let note = "（较早的工具操作记录已省略以节省上下文。当前页面状态始终是最新的；如需重新读取页面，请调用 get_state() 或 screenshot()。）";
@@ -215,20 +230,28 @@ pub(crate) fn upsert_image_attachment(
     *slot = Some(messages.len() - 1);
 }
 
+/// Cap a serialized page state at [`OBS_MAX_BYTES`], cutting on a char
+/// boundary; `marker` is stamped after the cut, and only then. The ONE
+/// observation cap shared by the react loop and the chat turn (each used to
+/// carry its own, and they disagreed on the unit).
+pub(crate) fn cap_state_json(json: &str, marker: &str) -> String {
+    if json.len() > OBS_MAX_BYTES {
+        format!("{}{}", crate::truncate_utf8(json, OBS_MAX_BYTES), marker)
+    } else {
+        json.to_string()
+    }
+}
+
 /// Build the "Current page" observation text, capping the serialized state so
 /// a huge element tree can't blow the prompt budget (the model re-reads via
 /// get_state() if it needs more detail).
 pub(crate) fn format_observation(header: &str, page_state: &serde_json::Value) -> String {
     let json = serde_json::to_string_pretty(page_state).unwrap_or_default();
-    let json = if json.len() > OBS_MAX_CHARS {
-        format!(
-            "{}…(state truncated)",
-            crate::truncate_utf8(&json, OBS_MAX_CHARS)
-        )
-    } else {
-        json
-    };
-    format!("{}:\n```json\n{}\n```", header, json)
+    format!(
+        "{}:\n```json\n{}\n```",
+        header,
+        cap_state_json(&json, "…(state truncated)")
+    )
 }
 
 /// Remove the oldest complete "assistant tool call + its tool results" turn.
@@ -259,4 +282,208 @@ fn drop_oldest_tool_turn(messages: &mut Vec<Message>) -> bool {
         idx = end;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::{FunctionCall, ToolCall};
+    use serde_json::json;
+
+    fn tool_turn(id: &str, name: &str, result: &str) -> Vec<Message> {
+        vec![
+            Message::assistant(
+                None,
+                vec![ToolCall {
+                    id: id.into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: name.into(),
+                        arguments: "{}".into(),
+                    },
+                }],
+            ),
+            Message::tool_result(id, result),
+        ]
+    }
+
+    fn turn_names(messages: &[Message]) -> Vec<&str> {
+        messages
+            .iter()
+            .flat_map(|m| m.tool_calls.iter().map(|t| t.function.name.as_str()))
+            .collect()
+    }
+
+    /// A single oversized result in the LAST turn (the one turn compaction
+    /// can never drop) must not cost the model every earlier turn: pruning
+    /// alone brings the total back under budget.
+    #[test]
+    fn compaction_prunes_oversized_before_dropping_turns() {
+        let mut msgs = vec![
+            Message::system("s"),
+            Message::user(format_observation("Current page", &json!({}))),
+        ];
+        msgs.extend(tool_turn("t1", "click", "ok"));
+        msgs.extend(tool_turn("t2", "scroll", &"x".repeat(30_000)));
+        // ~7.5k tokens before pruning: over 80% of an 8k window, while the
+        // pruned result alone (~3k tokens) fits comfortably under 60%.
+        let before: usize = msgs.iter().map(Message::est_tokens).sum();
+        assert!(before > 8_000 * COMPACT_PRESSURE_PCT / 100);
+
+        compact_messages(&mut msgs, 8_000);
+
+        assert_eq!(
+            turn_names(&msgs),
+            vec!["click", "scroll"],
+            "the earlier turn survives — the oversized result is what shrinks"
+        );
+        let pruned = match &msgs.last().unwrap().content {
+            Some(Content::Text(t)) => t.clone(),
+            other => panic!("unexpected content: {:?}", other.is_some()),
+        };
+        assert!(pruned.contains(PRUNE_MARKER), "the huge result is pruned");
+        assert!(pruned.chars().count() <= PRUNE_MAX_CHARS);
+        let after: usize = msgs.iter().map(Message::est_tokens).sum();
+        assert!(after <= 8_000 * COMPACT_TARGET_PCT / 100);
+    }
+
+    /// Pruning can't shrink turns that are merely large, so dropping must
+    /// still carry the rest: oldest turn out, most recent kept, pairs intact.
+    #[test]
+    fn compaction_still_drops_turns_when_pruning_is_not_enough() {
+        let mut msgs = vec![
+            Message::system("s"),
+            Message::user(format_observation("Current page", &json!({}))),
+        ];
+        // Each result is well under the prune cap, but 16 of them (~8k tokens)
+        // blow an 8k window; ~500 tokens per turn means only 9 fit its 60% target.
+        for i in 0..16 {
+            msgs.extend(tool_turn(
+                &format!("t{}", i),
+                "get_state",
+                &"y".repeat(2_000),
+            ));
+        }
+        compact_messages(&mut msgs, 8_000);
+
+        let names = turn_names(&msgs);
+        assert_eq!(
+            names.len(),
+            9,
+            "oldest turns dropped: kept {:?}",
+            names.len()
+        );
+        // The survivors are the NEWEST nine (t7..t15), in order.
+        let ids: Vec<&str> = msgs
+            .iter()
+            .flat_map(|m| m.tool_calls.iter().map(|t| t.id.as_str()))
+            .collect();
+        assert_eq!(ids.first().copied(), Some("t7"));
+        assert_eq!(ids.last().copied(), Some("t15"));
+        assert!(
+            !msgs
+                .iter()
+                .any(|m| matches!(&m.content, Some(Content::Text(t)) if t.contains(PRUNE_MARKER))),
+            "nothing was oversized, so nothing was pruned"
+        );
+        for m in msgs.iter().filter(|m| !m.tool_calls.is_empty()) {
+            let id = &m.tool_calls[0].id;
+            assert!(
+                msgs.iter()
+                    .any(|r| r.role == Role::Tool && r.tool_call_id == *id),
+                "tool result survives with its call"
+            );
+        }
+    }
+
+    fn turn_ids(messages: &[Message]) -> Vec<&str> {
+        messages
+            .iter()
+            .flat_map(|m| m.tool_calls.iter().map(|t| t.id.as_str()))
+            .collect()
+    }
+
+    fn last_result_was_pruned(messages: &[Message]) -> bool {
+        matches!(&messages.last().unwrap().content, Some(Content::Text(t)) if t.contains(PRUNE_MARKER))
+    }
+
+    /// The context-overflow retry compacts to a far smaller budget (30%) and
+    /// keeps the same order: the oversized result shrinks first, so when
+    /// pruning alone gets back under budget it costs the model no earlier turn.
+    #[test]
+    fn overflow_retry_prunes_before_dropping_turns() {
+        let mut msgs = vec![
+            Message::system("s"),
+            Message::user(format_observation("Current page", &json!({}))),
+        ];
+        msgs.extend(tool_turn("t1", "click", "ok"));
+        msgs.extend(tool_turn("t2", "scroll", &"x".repeat(30_000)));
+        // A 16k window puts the 30% target at 4_800 tokens: the raw result
+        // alone is ~7_500, its pruned form ~3_000.
+        assert!(force_compact(&mut msgs, 16_000));
+
+        assert_eq!(
+            turn_ids(&msgs),
+            vec!["t1", "t2"],
+            "under budget by pruning alone — the earlier turn survives"
+        );
+        assert!(last_result_was_pruned(&msgs));
+        let after: usize = msgs.iter().map(Message::est_tokens).sum();
+        assert!(after <= 16_000 * FORCE_COMPACT_TARGET_PCT / 100, "{after}");
+    }
+
+    /// …and when the pruned total is STILL over that budget, only the turns it
+    /// still needs go: oldest first, the pruned (latest) turn kept. Dropping
+    /// first emptied the history down to that one turn before pruning at all.
+    #[test]
+    fn overflow_retry_drops_only_what_pruning_leaves_over_budget() {
+        let mut msgs = vec![
+            Message::system("s"),
+            Message::user(format_observation("Current page", &json!({}))),
+        ];
+        for i in 1..=3 {
+            msgs.extend(tool_turn(&format!("t{i}"), "get_state", &"y".repeat(2_000)));
+        }
+        msgs.extend(tool_turn("t4", "page_source", &"x".repeat(30_000)));
+        // 14k window → 4_200 target. Pruned, the last turn is ~3_000 tokens
+        // and each small one ~500: dropping the oldest single turn lands
+        // under budget, so the other two must still be there.
+        assert!(force_compact(&mut msgs, 14_000));
+
+        assert_eq!(turn_ids(&msgs), vec!["t2", "t3", "t4"]);
+        assert!(last_result_was_pruned(&msgs));
+        let after: usize = msgs.iter().map(Message::est_tokens).sum();
+        assert!(after <= 14_000 * FORCE_COMPACT_TARGET_PCT / 100, "{after}");
+    }
+
+    /// The cap counts BYTES and cuts on a char boundary (the constant's unit).
+    #[test]
+    fn state_cap_counts_bytes_and_cuts_on_a_char_boundary() {
+        // 5_000 CJK chars = 15_000 bytes > the byte cap, though only 5_000 chars.
+        let cjk = json!({ "text": "中".repeat(5_000) });
+        let text = format_observation("Current page", &cjk);
+        assert!(text.contains("…(state truncated)"));
+        let body = text
+            .trim_start_matches("Current page:\n```json\n")
+            .trim_end_matches("\n```")
+            .trim_end_matches("…(state truncated)");
+        assert!(body.len() <= OBS_MAX_BYTES, "cut is byte-bounded");
+        assert!(
+            body.len() >= OBS_MAX_BYTES - 2,
+            "cut goes right up to the byte cap"
+        );
+        assert!(body.ends_with('中'), "cut lands on a char boundary");
+
+        // Under the cap: untouched, and NO truncated marker.
+        let small = json!({ "text": "ok" });
+        let text = format_observation("Current page", &small);
+        assert!(!text.contains("state truncated"));
+
+        // The shared cap helper stamps whatever marker the caller chose.
+        assert_eq!(
+            cap_state_json(&"a".repeat(OBS_MAX_BYTES + 5), "…(cut)"),
+            format!("{}…(cut)", "a".repeat(OBS_MAX_BYTES))
+        );
+        assert_eq!(cap_state_json("short", "…(cut)"), "short");
+    }
 }

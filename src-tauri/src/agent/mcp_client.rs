@@ -109,41 +109,174 @@ pub async fn connected_count(app: &AppHandle) -> usize {
     app.state::<McpClientState>().0.lock().await.len()
 }
 
-/// All merged MCP tools as LLM tool schemas (names prefixed). Callers should
-/// have run [`ensure_connected`] first.
+/// All merged MCP tools as LLM tool schemas, under their wire names (see
+/// [`merged_names`]). Callers should have run [`ensure_connected`] first.
 pub async fn tool_schemas(app: &AppHandle) -> Vec<Tool> {
     let Some(state) = app.try_state::<McpClientState>() else {
         return vec![];
     };
-    let mut out = Vec::new();
     let guard = state.0.lock().await;
-    let slugs = slug_assignments(&guard.keys().cloned().collect::<Vec<_>>());
-    for (id, conn) in guard.iter() {
-        let prefix = format!("{}{}_", MCP_TOOL_PREFIX, slugs[id]);
-        for t in &conn.tools {
-            out.push(Tool {
+    merged_names(&registry_snapshot(&guard))
+        .into_iter()
+        .map(|merged| {
+            let conn = guard
+                .get(&merged.server)
+                .expect("the name table is built from this registry");
+            let tool = conn
+                .tools
+                .iter()
+                .find(|t| t.name == merged.tool)
+                .expect("the name table lists advertised tools only");
+            Tool {
                 kind: "function".into(),
                 function: ToolFunction {
-                    name: format!("{}{}", prefix, t.name),
-                    description: t
+                    name: merged.name,
+                    description: tool
                         .description
                         .as_deref()
                         .unwrap_or("(no description)")
                         .into(),
-                    parameters: serde_json::Value::Object((*t.input_schema).clone()),
+                    parameters: serde_json::Value::Object((*tool.input_schema).clone()),
                 },
+            }
+        })
+        .collect()
+}
+
+/// The registry's contents as the name table's input: `(server id, its
+/// advertised tool names)`, servers sorted by id so the table is
+/// deterministic however the HashMap iterates.
+fn registry_snapshot(reg: &HashMap<String, McpConnection>) -> Vec<(String, Vec<String>)> {
+    let mut servers: Vec<(String, Vec<String>)> = reg
+        .iter()
+        .map(|(id, conn)| {
+            (
+                id.clone(),
+                conn.tools.iter().map(|t| t.name.to_string()).collect(),
+            )
+        })
+        .collect();
+    servers.sort_by(|a, b| a.0.cmp(&b.0));
+    servers
+}
+
+/// Longest tool name OpenAI-compatible providers accept; beyond it the whole
+/// request is rejected (the allowed alphabet is `[A-Za-z0-9_-]`).
+const MAX_TOOL_NAME_LEN: usize = 64;
+
+/// One external tool's wire identity: the settings id of the server that
+/// advertises it, its name on that server, and the unique provider-safe name
+/// the model sees.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergedTool {
+    pub server: String,
+    pub tool: String,
+    pub name: String,
+}
+
+/// Build the wire-name table for the given servers — the ONE place a
+/// `mcp_<server>_<tool>` name is minted. `tool_schemas` and `call_tool` both
+/// rebuild it from the same registry contents, so a name the model was
+/// offered can only resolve back to its own server and tool.
+///
+/// The table guarantees three things `mcp_<slug>_<tool>` alone did not:
+/// - **unique across ALL servers**: slugs are unique, but
+///   `mcp_<a>_<b_c>` and `mcp_<a_b>_<c>` are the same string — two servers
+///   could advertise the same name (a duplicate-tool 400, and the old
+///   prefix-strip resolution routed the call to whichever server the HashMap
+///   happened to yield first);
+/// - **within the 64-char provider limit** (overlong names are cut and get a
+///   short stable hash);
+/// - **only `[A-Za-z0-9_-]`** (a `.` or a space in a server's tool name used
+///   to fail the whole request).
+fn merged_names(servers: &[(String, Vec<String>)]) -> Vec<MergedTool> {
+    let ids: Vec<String> = servers.iter().map(|(id, _)| id.clone()).collect();
+    let slugs = slug_assignments(&ids);
+    // Input order is part of the contract (sorted ids, advertised tool
+    // order) — re-sort defensively so a caller cannot make it random.
+    let mut ordered: Vec<&(String, Vec<String>)> = servers.iter().collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut taken = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (id, tools) in ordered {
+        let prefix = format!("{}{}_", MCP_TOOL_PREFIX, slugs[id.as_str()]);
+        for tool in tools {
+            let base = format!("{}{}", prefix, sanitize_tool_name(tool));
+            let hash = name_hash(&format!("{id}\0{tool}"));
+            out.push(MergedTool {
+                server: id.clone(),
+                tool: tool.clone(),
+                name: unique_name(base, &hash, &mut taken),
             });
         }
     }
     out
 }
 
+/// Resolve the exact wire name a model called back to its server + tool.
+/// Exact equality only: one name being a prefix of another (a server whose
+/// id ends like another's `id + "_" + tool-head`) must not make it match.
+fn resolve_merged_name<'a>(table: &'a [MergedTool], full_name: &str) -> Option<&'a MergedTool> {
+    table.iter().find(|m| m.name == full_name)
+}
+
+/// Keep only the characters providers allow in a tool name; everything else
+/// (`.`, spaces, CJK…) becomes `_`.
+fn sanitize_tool_name(tool: &str) -> String {
+    tool.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Stable, dependency-free 64-bit FNV-1a, folded to 6 hex chars (bits
+/// 24..48 — well mixed even for short names). Deliberately NOT
+/// `DefaultHasher`: its output may change between Rust versions, and wire
+/// names are persisted in chat history and the user's whitelist, so they must
+/// resolve to the same server/tool after an upgrade. Not cryptographic — the
+/// `taken` set in [`unique_name`] guarantees uniqueness whatever it returns.
+fn name_hash(s: &str) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:06x}", (h >> 24) & 0x00ff_ffff)
+}
+
+/// `base` when it fits the length cap and is untaken; otherwise the stem cut
+/// to fit plus `_<hash>` (and a counter on a hash clash). The `taken` set is
+/// what makes the result unique — the hash only keeps it readable.
+fn unique_name(base: String, hash: &str, taken: &mut std::collections::HashSet<String>) -> String {
+    let mut candidate = base.clone();
+    let mut attempt = 0u32;
+    // `||` short-circuits: an overlong candidate is never inserted.
+    while candidate.len() > MAX_TOOL_NAME_LEN || !taken.insert(candidate.clone()) {
+        attempt += 1;
+        let suffix = if attempt == 1 {
+            hash.to_string()
+        } else {
+            format!("{hash}{attempt}")
+        };
+        let keep = MAX_TOOL_NAME_LEN - 1 - suffix.len();
+        candidate = format!("{}_{}", &base[..base.len().min(keep)], suffix);
+    }
+    candidate
+}
+
 /// Deterministic, collision-free id→slug assignment over the CURRENT set of
-/// connected servers. Both `tool_schemas` (name generation) and `call_tool`
-/// (name resolution) rebuild this map from the same registry contents, so the
-/// names always agree even though nothing is persisted. Without it, two ids
-/// that sanitize identically (`web-search` vs `web_search`) used to produce
-/// DUPLICATE tool names (an OpenAI 400) and nondeterministic routing.
+/// connected servers. `merged_names` (the one place wire names are minted,
+/// for both `tool_schemas` and `call_tool`) rebuilds this map from the same
+/// registry contents, so the names always agree even though nothing is
+/// persisted. Without it, two ids that sanitize identically (`web-search` vs
+/// `web_search`) used to produce DUPLICATE tool names (an OpenAI 400) and
+/// nondeterministic routing. Slugs are unique among SERVERS; uniqueness of
+/// the full `mcp_<slug>_<tool>` name is the name table's job.
 fn slug_assignments(ids: &[String]) -> std::collections::HashMap<String, String> {
     let mut sorted: Vec<&String> = ids.iter().collect();
     sorted.sort();
@@ -212,32 +345,25 @@ pub async fn call_tool(
     full_name: &str,
     args: serde_json::Value,
 ) -> Result<String, String> {
-    // Resolve the full name against the registry of live connections: match
-    // `mcp_<slug(id)>_` plus an exact advertised tool name (tool names may
-    // themselves contain underscores, so the split is done by lookup, not by
-    // string position). The slug map is rebuilt exactly like tool_schemas
-    // does, so a collision-free name can only resolve to its own server.
+    // Resolve the exact wire name through the same table `tool_schemas` built
+    // the names from (see `merged_names`), so the call reaches the server
+    // and tool the name was minted for.
     let state = app.state::<McpClientState>();
     let (tool_name, running) = {
         let guard = state.0.lock().await;
-        let slugs = slug_assignments(&guard.keys().cloned().collect::<Vec<_>>());
-        let mut target: Option<(String, String)> = None;
-        for (id, conn) in guard.iter() {
-            let prefix = format!("{}{}_", MCP_TOOL_PREFIX, slugs[id]);
-            if let Some(rest) = full_name.strip_prefix(&prefix) {
-                if conn.tools.iter().any(|t| t.name == rest) {
-                    target = Some((id.clone(), rest.to_string()));
-                    break;
-                }
-            }
-        }
-        let (id, tool_name) = target
+        let snapshot = registry_snapshot(&guard);
+        let table = merged_names(&snapshot);
+        let target = resolve_merged_name(&table, full_name)
             .ok_or_else(|| format!("未知的 MCP 工具: {}", full_name))?;
         // Clone the running handle and DROP the registry lock before awaiting:
         // holding it across the network round-trip serialized EVERY MCP tool
         // call in the app (including calls to unrelated servers).
-        let running = guard.get(&id).expect("resolved from registry").running.clone();
-        (tool_name, running)
+        let running = guard
+            .get(&target.server)
+            .expect("resolved from registry")
+            .running
+            .clone();
+        (target.tool.clone(), running)
     };
     let params = match args {
         serde_json::Value::Object(map) => {
@@ -266,12 +392,27 @@ pub async fn call_tool(
 
 /// Test-connect to a server (used by the settings UI). Does not persist or
 /// cache the connection.
+///
+/// The settings UI only ever sees the scrubbed key sentinel ("••••••") — a
+/// test on an already-saved server must resolve it back to the stored key by
+/// the server's settings `id`, otherwise the handshake goes out WITH the
+/// sentinel and fails auth (same contract as `test_provider`). Before the
+/// `id` parameter existed every re-test of a saved server failed.
 #[tauri::command]
-pub async fn test_mcp_server(params: TestMcpParams) -> TestMcpResult {
+pub async fn test_mcp_server(app: AppHandle, params: TestMcpParams) -> TestMcpResult {
+    let key = resolve_test_key(&params.api_key, params.id.as_deref(), |id| {
+        crate::storage::mcp_servers(&app)
+            .into_iter()
+            .find(|(sid, _)| sid == id)
+            .map(|(_, cfg)| cfg.api_key)
+    });
     let cfg = McpServerConfig {
         name: params.name,
         url: params.url,
-        api_key: params.api_key,
+        api_key: match key {
+            Ok(k) => k,
+            Err(e) => return TestMcpResult { ok: false, tools: vec![], error: Some(e) },
+        },
     };
     match connect(&cfg).await {
         Ok(conn) => TestMcpResult {
@@ -283,6 +424,23 @@ pub async fn test_mcp_server(params: TestMcpParams) -> TestMcpResult {
     }
 }
 
+/// The API key a connection test must send: the typed one, or — when the UI
+/// sent the scrubbed sentinel it shows for stored keys — the stored key of
+/// the server with settings id `id` (`lookup`). A sentinel with no (or an
+/// unknown) id is an error, not a request that goes out with "••••••".
+fn resolve_test_key(
+    typed: &str,
+    id: Option<&str>,
+    lookup: impl FnOnce(&str) -> Option<String>,
+) -> Result<String, String> {
+    if typed != crate::storage::KEY_SENTINEL {
+        return Ok(typed.to_string());
+    }
+    id.and_then(lookup).ok_or_else(|| {
+        "API Key 已打码，无法直接测试：请重新输入密钥并保存后再试。".into()
+    })
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TestMcpParams {
@@ -290,6 +448,11 @@ pub struct TestMcpParams {
     pub url: String,
     #[serde(default)]
     pub api_key: String,
+    /// Settings id of an already-saved server. When `api_key` is the scrubbed
+    /// sentinel the UI shows for stored keys, the real key is looked up by it
+    /// (optional: a not-yet-saved server has no id and must send its key).
+    #[serde(default)]
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -384,7 +547,26 @@ fn render_call_result(result: &rmcp::model::CallToolResult) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::slug_assignments;
+    use super::{
+        merged_names, name_hash, resolve_merged_name, resolve_test_key, slug_assignments,
+        TestMcpParams, MAX_TOOL_NAME_LEN, MCP_TOOL_PREFIX,
+    };
+    use std::collections::HashSet;
+
+    fn servers(list: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
+        list.iter()
+            .map(|(id, tools)| {
+                (
+                    id.to_string(),
+                    tools.iter().map(|t| t.to_string()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn names_of(list: &[(&str, &[&str])]) -> Vec<String> {
+        merged_names(&servers(list)).into_iter().map(|m| m.name).collect()
+    }
 
     #[test]
     fn colliding_and_overlong_ids_get_distinct_bounded_slugs() {
@@ -408,5 +590,157 @@ mod tests {
         // Deterministic: schemas and call_tool rebuild this map independently
         // and must agree.
         assert_eq!(map, slug_assignments(&ids));
+    }
+
+    /// Ordinary servers keep their readable `mcp_<slug>_<tool>` names.
+    #[test]
+    fn ordinary_names_stay_readable() {
+        assert_eq!(
+            names_of(&[("web-search", &["search", "fetch"])]),
+            ["mcp_web_search_search", "mcp_web_search_fetch"]
+        );
+    }
+
+    /// Slugs are unique, but `mcp_<a>_<b_c>` and `mcp_<a_b>_<c>` are the SAME
+    /// string: two servers used to advertise one name (a duplicate-tool 400)
+    /// and the prefix-strip resolution routed the call to whichever server the
+    /// HashMap yielded first.
+    #[test]
+    fn wire_names_never_collide_across_servers() {
+        let input = [("a", &["b_c"][..]), ("a_b", &["c"][..])];
+        let table = merged_names(&servers(&input));
+        let names: Vec<&str> = table.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names.len(), 2, "one entry per server/tool");
+        assert_ne!(names[0], names[1], "the two names must differ: {names:?}");
+        // The server that sorts first keeps the readable name.
+        assert!(names.contains(&"mcp_a_b_c"), "{names:?}");
+        // Each name resolves back to exactly its own server/tool, and the
+        // assignment does not depend on HashMap order (rebuild and compare).
+        for m in &table {
+            let snapshot = servers(&input);
+            let table = merged_names(&snapshot);
+            let again = resolve_merged_name(&table, &m.name).unwrap();
+            assert_eq!(again, m);
+        }
+        let (first, second) = (&table[0], &table[1]);
+        assert_eq!((first.server.as_str(), first.tool.as_str()), ("a", "b_c"));
+        assert_eq!((second.server.as_str(), second.tool.as_str()), ("a_b", "c"));
+        // Input order must not matter.
+        let mut reversed = servers(&input);
+        reversed.swap(0, 1);
+        assert_eq!(merged_names(&reversed), table);
+    }
+
+    /// Every OpenAI-compatible provider caps tool names at 64 chars of
+    /// `[A-Za-z0-9_-]`; a longer or dirtier name failed the WHOLE request.
+    #[test]
+    fn overlong_and_dirty_names_fit_the_provider_limits() {
+        let long_id = "s".repeat(120);
+        let tools = [
+            "a_very_long_tool_name_that_alone_would_exceed_the_sixty_four_character_limit",
+            "another_tool",
+        ];
+        // Tool names with `.`, spaces and CJK — two of which sanitize alike.
+        let dirty = ["search.web", "search_web", "web search", "搜索", "-dash-", "OK_name-9"];
+        let table = merged_names(&servers(&[(long_id.as_str(), &tools), ("tools", &dirty)]));
+        assert_eq!(table.len(), tools.len() + dirty.len(), "nothing is dropped");
+        let mut seen = HashSet::new();
+        for m in &table {
+            assert!(
+                m.name.starts_with(MCP_TOOL_PREFIX),
+                "{} lost its mcp_ prefix",
+                m.name
+            );
+            assert!(m.name.len() <= MAX_TOOL_NAME_LEN, "{} is {} chars", m.name, m.name.len());
+            assert!(
+                m.name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                "{} has a character providers reject",
+                m.name
+            );
+            assert!(seen.insert(m.name.clone()), "duplicate wire name {}", m.name);
+            assert_eq!(resolve_merged_name(&table, &m.name), Some(m));
+        }
+        // A clean, short tool on a short id is still the plain name.
+        assert!(seen.contains("mcp_tools_OK_name-9"));
+        assert!(seen.contains("mcp_tools_-dash-"));
+        // The two names that sanitize alike are still distinguishable.
+        assert!(seen.contains("mcp_tools_search_web"));
+        let second_search: Vec<&String> = seen
+            .iter()
+            .filter(|n| n.starts_with("mcp_tools_search_web_"))
+            .collect();
+        assert_eq!(second_search.len(), 1, "{seen:?}");
+    }
+
+    /// One name being a prefix of another must not make a call match both.
+    #[test]
+    fn resolution_is_exact_not_prefix_based() {
+        let table = merged_names(&servers(&[("a", &["b"]), ("a_b", &["c"])]));
+        let pair = |n: &str| {
+            resolve_merged_name(&table, n)
+                .map(|m| (m.server.as_str(), m.tool.as_str()))
+        };
+        // "mcp_a_b" (server a / tool b) is a strict prefix of
+        // "mcp_a_b_c" (server a_b / tool c).
+        assert_eq!(pair("mcp_a_b"), Some(("a", "b")));
+        assert_eq!(pair("mcp_a_b_c"), Some(("a_b", "c")));
+        assert_eq!(pair("mcp_a_b_"), None);
+        assert_eq!(pair("mcp_a_bc"), None);
+        assert_eq!(pair("mcp_"), None);
+        assert_eq!(pair(""), None);
+        assert_eq!(pair("click"), None);
+    }
+
+    /// The name hash is what keeps a cut / deduplicated name recognizable
+    /// across restarts (names live in chat history and whitelists).
+    #[test]
+    fn name_hash_is_stable_short_and_lowercase_hex() {
+        assert_eq!(name_hash("a\0search"), name_hash("a\0search"));
+        assert_ne!(name_hash("a\0search"), name_hash("a_b\0search"));
+        assert_ne!(name_hash("srv\0search"), name_hash("srv\0fetch"));
+        for s in ["", "a", "web-search\0search", "搜索"] {
+            let h = name_hash(s);
+            assert_eq!(h.len(), 6, "{s:?} → {h}");
+            assert!(h.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()), "{h}");
+        }
+    }
+
+    /// The settings UI only ever sees the scrubbed sentinel for a saved key.
+    #[test]
+    fn test_connection_resolves_the_scrubbed_key_by_settings_id() {
+        // A typed key is used as-is, with or without an id.
+        assert_eq!(resolve_test_key("k", None, |_| unreachable!()), Ok("k".into()));
+        assert_eq!(resolve_test_key("", Some("s1"), |_| unreachable!()), Ok(String::new()));
+        // The sentinel is swapped for the stored key of that id…
+        assert_eq!(
+            resolve_test_key(crate::storage::KEY_SENTINEL, Some("s1"), |id| {
+                (id == "s1").then(|| "real-key".to_string())
+            }),
+            Ok("real-key".into())
+        );
+        // …and without an id (or for an unknown one) it is an error rather
+        // than a request carrying "••••••".
+        let err = resolve_test_key(crate::storage::KEY_SENTINEL, None, |_| unreachable!()).unwrap_err();
+        assert!(err.contains("已打码"), "{err}");
+        let err = resolve_test_key(crate::storage::KEY_SENTINEL, Some("gone"), |_| None).unwrap_err();
+        assert!(err.contains("已打码"), "{err}");
+    }
+
+    /// `id` is optional on the wire: a not-yet-saved server sends no id.
+    #[test]
+    fn test_params_accept_an_optional_settings_id() {
+        let p: TestMcpParams =
+            serde_json::from_value(serde_json::json!({ "name": "n", "url": "http://127.0.0.1:1/mcp" }))
+                .unwrap();
+        assert_eq!(p.api_key, "");
+        assert!(p.id.is_none());
+        let p: TestMcpParams = serde_json::from_value(serde_json::json!({
+            "name": "n", "url": "u", "apiKey": "••••••", "id": "srv-1"
+        }))
+        .unwrap();
+        assert_eq!(p.api_key, crate::storage::KEY_SENTINEL);
+        assert_eq!(p.id.as_deref(), Some("srv-1"));
     }
 }

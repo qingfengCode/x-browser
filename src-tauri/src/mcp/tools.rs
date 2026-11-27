@@ -13,10 +13,26 @@ use rmcp::{
 };
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::agent::tools::{
+    tabs::explicit_tab_ref,
+    util::{
+        click_is_dangerous, confirm_reason, is_file_url, nav_confirm_reason, read_target_info,
+        FILE_URL_REASON,
+    },
+};
 use crate::storage::SettingsState;
 use crate::webview_manager::WebviewManager;
 
 use super::params::*;
+
+/// The tab an MCP `tab_id` argument names, or `None` when it means "the
+/// active tab" — omitted, or blank (some clients send `""` for an unset
+/// optional). A blank must never reach `resolve_tab_ref`: its title-prefix
+/// fallback matches the FIRST tab with a title, so `close_tab {tab_id: ""}`
+/// would close the user's first tab instead of the active one.
+fn named_tab(tab_id: &Option<String>) -> Option<&str> {
+    tab_id.as_deref().and_then(explicit_tab_ref)
+}
 
 /// The MCP server handler. Holds an AppHandle to reach WebviewManager state.
 #[derive(Clone)]
@@ -57,14 +73,17 @@ impl BrowserMcp {
     /// Execution-mode gate (自动/手动/白名单) for mutating tools — the MCP
     /// counterpart of the agent's confirmation gate, closing the gap where an
     /// external client could click a pay button with no dialog while the
-    /// built-in agent would have asked. Auto = today's behavior (no gate);
-    /// Manual asks for every mutating tool; Whitelist asks unless the tool is
-    /// in `auto_approve_tools`. Mutating classification comes from the tool
-    /// registry (`registry::mcp_is_mutating`). Confirmation reuses the
-    /// agent's dialog flow (frontend `xbr://agent-confirm` +
-    /// `resolve_agent_action`) under the synthetic task id "mcp" — unknown to
-    /// the cancel map, so only the 120s dialog timeout bounds the external
-    /// client's wait.
+    /// built-in agent would have asked. Auto = no blanket gate (the danger
+    /// keywords below still confirm); Manual asks for every mutating tool;
+    /// Whitelist asks unless the tool is in `auto_approve_tools`. Mutating
+    /// classification comes from the tool registry
+    /// (`registry::mcp_is_mutating`).
+    ///
+    /// Standing dangers — a click whose text/href or a navigation URL matching
+    /// 支付/删除/转账…, a `file:` target, a whole-profile wipe — confirm in
+    /// EVERY mode, exactly like the agent's own tools; they used to be skipped
+    /// entirely under Auto. When one applies the callers show THAT dialog
+    /// instead of this one (one prompt, with the specific reason).
     async fn exec_gate(&self, tool: &str, desc: &str) -> Result<(), CallToolResult> {
         use crate::agent::exec_mode::ExecutionMode;
         let (mode, auto) = {
@@ -88,6 +107,18 @@ impl BrowserMcp {
         } else {
             "MCP 执行模式为「白名单」：该工具未在白名单中"
         };
+        self.ask_user(tool, format!("MCP {tool} — {desc}"), reason).await
+    }
+
+    /// Pop the agent's confirm dialog for one MCP call and await the verdict.
+    /// `label` is what the user is approving, `reason` why it was asked. The
+    /// `Err` is the decline / timeout / cancel message for the client.
+    ///
+    /// Confirmation reuses the agent's dialog flow (frontend
+    /// `xbr://agent-confirm` + `resolve_agent_action`) under the synthetic
+    /// task id "mcp" — unknown to the cancel map, so only the 120s dialog
+    /// timeout bounds the external client's wait.
+    async fn ask_user(&self, tool: &str, label: String, reason: &str) -> Result<(), CallToolResult> {
         let controller = self.app.state::<crate::agent::AgentController>();
         // Fresh per-call nonce for the step dimension of the confirmation
         // req_id: everything else is constant here, so two concurrent calls
@@ -103,7 +134,7 @@ impl BrowserMcp {
             nonce,
             0,
             tool,
-            &format!("MCP {tool} — {desc}"),
+            &label,
             reason,
         )
         .await
@@ -113,12 +144,16 @@ impl BrowserMcp {
     /// Resolve a tab id, falling back to the active tab. Accepts ids, numeric
     /// indices ("0" = first tab) and title/url prefixes; errors list the
     /// available tabs so the caller can correct itself.
+    ///
+    /// An omitted argument and a BLANK string both mean "the active tab"
+    /// ([`named_tab`]) — the contract `close_tab` documents, and the
+    /// agent-side tools' too.
     fn resolve_tab(&self, tab_id: &Option<String>) -> Result<String, ErrorData> {
         let state = self.app.state::<WebviewManager>();
-        match tab_id {
-            Some(id) if !id.is_empty() => crate::webview_manager::resolve_tab_ref(&state, id)
+        match named_tab(tab_id) {
+            Some(id) => crate::webview_manager::resolve_tab_ref(&state, id)
                 .map_err(|e| ErrorData::invalid_params(e, None)),
-            _ => state
+            None => state
                 .active_id()
                 .ok_or_else(|| ErrorData::invalid_params("no active tab", None)),
         }
@@ -177,7 +212,19 @@ impl BrowserMcp {
         &self,
         Parameters(NavigateParams { url, tab_id }): Parameters<NavigateParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if let Err(r) = self.exec_gate("navigate", "跳转页面").await {
+        // The agent's navigate tool confirms payment / destructive URLs and
+        // `file:` targets in EVERY mode (the page could then read local
+        // files through every later extract) — the MCP surface skipped both.
+        let target = crate::webview_manager::resolve_input(
+            &url,
+            &crate::storage::search_template(&self.app),
+        );
+        let (reason, dangerous) = nav_confirm_reason(&target, false);
+        if dangerous {
+            if let Err(r) = self.ask_user("navigate", url.clone(), &reason).await {
+                return Ok(r);
+            }
+        } else if let Err(r) = self.exec_gate("navigate", "跳转页面").await {
             return Ok(r);
         }
         let id = self.resolve_tab(&tab_id)?;
@@ -197,13 +244,28 @@ impl BrowserMcp {
     }
 
     #[tool(
-        description = "Clear a site's stored data (like the DevTools Storage panel's 'Clear site data'): localStorage, sessionStorage, IndexedDB, Cache Storage, service workers, and the site's cookies. Use to reset a site before re-testing flows that must start clean. With `all: true`, clears the WHOLE profile — HTTP cache, every origin's storage, and all cookies (logs you out of every site)."
+        description = "Clear a site's stored data (like the DevTools Storage panel's 'Clear site data'): localStorage, sessionStorage, IndexedDB, Cache Storage, service workers, and the site's cookies. Use to reset a site before re-testing flows that must start clean. With `all: true`, clears the WHOLE profile — HTTP cache, every origin's storage, and all cookies (logs you out of every site); `all: true` always asks the user to confirm in the browser, whatever the execution mode."
     )]
     async fn clear_site_data(
         &self,
         Parameters(ClearSiteDataParams { url, tab_id, all }): Parameters<ClearSiteDataParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if let Err(r) = self.exec_gate("clear_site_data", "清空站点数据").await {
+        // `all: true` wipes the WHOLE profile — every site's cookies and
+        // storage, the user is logged out everywhere. Confirm it in EVERY
+        // exec mode like the agent's tool (under Auto it ran unasked); a
+        // single-site clear follows the execution mode as usual.
+        if all == Some(true) {
+            if let Err(r) = self
+                .ask_user(
+                    "clear_site_data",
+                    "清空整个浏览器数据（HTTP 缓存 / 所有站点存储 / 全部 Cookie）".into(),
+                    "将删除所有站点的 Cookie 与本地存储（全部站点退出登录），无法恢复",
+                )
+                .await
+            {
+                return Ok(r);
+            }
+        } else if let Err(r) = self.exec_gate("clear_site_data", "清空站点数据").await {
             return Ok(r);
         }
         let wv = match self.webview_for(&tab_id).await {
@@ -244,9 +306,6 @@ impl BrowserMcp {
         &self,
         Parameters(ElementParams { element_id, tab_id }): Parameters<ElementParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if let Err(r) = self.exec_gate("click_element", "点击页面元素").await {
-            return Ok(r);
-        }
         let id = match self.resolve_tab(&tab_id) {
             Ok(id) => id,
             Err(e) => return Err(e),
@@ -256,6 +315,35 @@ impl BrowserMcp {
             Err(r) => return Ok(r),
         };
         let state = self.app.state::<WebviewManager>();
+        // Danger keywords (支付/删除/转账…) in the target's text OR href
+        // confirm in EVERY exec mode — the agent's own click contract, which
+        // the MCP surface skipped under Auto. The target is inspected first
+        // so a dangerous click gets ONE dialog (the specific one) instead of
+        // two; when the bridge cannot be reached the blanket gate still
+        // applies.
+        let eid_text = match &element_id {
+            ElementId::Num(n) => n.to_string(),
+            ElementId::Str(s) => s.clone(),
+        };
+        let danger = match read_target_info(&state, &id, &eid_text).await {
+            Ok((label, href, _)) if click_is_dangerous(&label, &href) => {
+                let (reason, _) = confirm_reason(&label, &href, false);
+                Some((label, reason))
+            }
+            _ => None,
+        };
+        match danger {
+            Some((label, reason)) => {
+                if let Err(r) = self.ask_user("click_element", label, &reason).await {
+                    return Ok(r);
+                }
+            }
+            None => {
+                if let Err(r) = self.exec_gate("click_element", "点击页面元素").await {
+                    return Ok(r);
+                }
+            }
+        }
         // JSON-encode so a string id becomes a quoted JS literal — a bare
         // splice like window.__xbr.click(abc) is a ReferenceError.
         let eid =
@@ -531,13 +619,24 @@ impl BrowserMcp {
     }
 
     #[tool(
-        description = "Capture a screenshot of the current page. Returns the image as base64 PNG (you can see it)."
+        description = "Capture a screenshot of a tab. Returns the image as base64 PNG (you can see it). The tab must be the ACTIVE one — a background tab cannot be captured reliably (switch_tab first)."
     )]
     async fn screenshot(
         &self,
         Parameters(TabIdParams { tab_id }): Parameters<TabIdParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let state = self.app.state::<WebviewManager>();
+        let resolved = self.resolve_tab(&tab_id)?;
+        // Only the ACTIVE tab is reliably capturable: a background tab's
+        // webview is parked off-screen, so the capture silently returns the
+        // ACTIVE tab's pixels — annotated with the background tab's element
+        // frames, i.e. a picture of one page labelled as another. The agent's
+        // screenshot tool already refuses this; the MCP one did not.
+        if state.active_id().as_deref() != Some(resolved.as_str()) {
+            return Ok(Self::err(
+                "screenshot unavailable: 目标标签页不在前台（后台标签页无法可靠截图，坐标会错位）。请先 switch_tab 切换到该标签页再截图。",
+            ));
+        }
         let wv = match self.webview_for(&tab_id).await {
             Ok(w) => w,
             Err(r) => return Ok(r),
@@ -552,7 +651,6 @@ impl BrowserMcp {
         );
         // Crop to the tab's effective webview rect (letterboxed viewport when
         // resize_viewport is active), so pixels ↔ element coordinates align.
-        let resolved = self.resolve_tab(&tab_id)?;
         let rect = state
             .webview_rect(&resolved)
             .unwrap_or_else(|_| state.content_rect());
@@ -635,13 +733,25 @@ impl BrowserMcp {
     }
 
     #[tool(
-        description = "Open a new browser tab. Optionally navigate it to a URL; the new tab becomes active."
+        description = "Open a new browser tab. Optionally navigate it to a URL; the new tab becomes active. A file: URL (a local file) always asks the user to confirm in the browser."
     )]
     async fn new_tab(
         &self,
         Parameters(NewTabParams { url }): Parameters<NewTabParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if let Err(r) = self.exec_gate("new_tab", "打开新标签页").await {
+        // A `file:` URL opens a LOCAL file in the new tab — confirm it in
+        // EVERY exec mode, like the agent's new_tab. Checked on the resolved
+        // target: that is what the tab really loads.
+        let target = crate::webview_manager::resolve_input(
+            url.as_deref().unwrap_or(""),
+            &crate::storage::search_template(&self.app),
+        );
+        if is_file_url(&target) {
+            let label = format!("打开新标签页 {}", url.as_deref().unwrap_or(""));
+            if let Err(r) = self.ask_user("new_tab", label, FILE_URL_REASON).await {
+                return Ok(r);
+            }
+        } else if let Err(r) = self.exec_gate("new_tab", "打开新标签页").await {
             return Ok(r);
         }
         let state = self.app.state::<WebviewManager>();
@@ -683,7 +793,7 @@ impl BrowserMcp {
     }
 
     #[tool(
-        description = "Close a browser tab. If it was active, the most recent remaining tab becomes active."
+        description = "Close a browser tab. Omit tab_id (or pass an empty one) to close the active tab; otherwise pass its id, numeric index, or title/url prefix. If the closed tab was active, the most recent remaining tab becomes active."
     )]
     async fn close_tab(
         &self,
@@ -693,6 +803,8 @@ impl BrowserMcp {
             return Ok(r);
         }
         let state = self.app.state::<WebviewManager>();
+        // "omit or empty = the active tab": `resolve_tab` folds a blank id
+        // into "omitted" instead of matching it as a title prefix.
         let id = match self.resolve_tab(&tab_id) {
             Ok(id) => id,
             Err(e) => return Ok(Self::err(e.to_string())),
@@ -1354,5 +1466,18 @@ mod tests {
             serde_json::Value::Object(o) => o.values().any(has_bool_subschema),
             _ => false,
         }
+    }
+
+    /// A blank `tab_id` is "the active tab", never a title prefix: every
+    /// tool that takes a tab goes through `resolve_tab`, and `close_tab`
+    /// documents the blank form explicitly.
+    #[test]
+    fn blank_tab_ids_mean_the_active_tab() {
+        let id = |s: &str| Some(s.to_string());
+        assert_eq!(named_tab(&None), None);
+        assert_eq!(named_tab(&Some(String::new())), None);
+        assert_eq!(named_tab(&id("  \t")), None);
+        assert_eq!(named_tab(&id(" tab-3 ")), Some("tab-3"));
+        assert_eq!(named_tab(&id("0")), Some("0"));
     }
 }

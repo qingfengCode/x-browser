@@ -9,6 +9,7 @@ import * as api from "../lib/tauri";
 import { onAgentConfirm, onAgentAsk } from "../lib/tauri";
 import type { AgentAsk, AgentConfirm } from "../lib/tauri";
 import type { UnlistenFn } from "@tauri-apps/api/event";
+import { useToastStore } from "../stores/toast";
 
 export function useAgentDialogs(opts: {
   /** True when a dialog belongs to the run this UI is showing. */
@@ -29,44 +30,62 @@ export function useAgentDialogs(opts: {
   const askState = ref<{ selected: string[]; custom: string }[]>([]);
 
   let unlisten: UnlistenFn[] = [];
+
+  /** Register one backend listener on its own. A failed registration is
+   *  reported (the dialog it drives will simply never show) and never
+   *  rejects, so the setup promise always settles. The toast store is looked
+   *  up lazily — only this failure path needs it. */
+  async function register<T>(
+    listen: (cb: (payload: T) => void) => Promise<UnlistenFn>,
+    cb: (payload: T) => void,
+    label: string,
+  ) {
+    try {
+      unlisten.push(await listen(cb));
+    } catch (e) {
+      console.error(`[agent-dialogs] ${label} listener failed:`, e);
+      useToastStore().error(`${label}监听注册失败`, e);
+    }
+  }
+
   // Keep the setup promise: `listen()` resolves on an IPC round-trip, and a
   // listener resolving AFTER the component unmounted used to leak forever.
-  // The unmount hook awaits it before draining the array.
+  // The unmount hook awaits it before draining the array. Each listener
+  // registers on its own — one failing used to reject the whole setup and
+  // leave every LATER listener unregistered, so without the ask listener no
+  // question ever showed and the backend waited out its full timeout.
   const setupPromise = (async () => {
-    unlisten.push(
-      await onAgentConfirm((c) => {
-        if (!opts.isCurrent(c.taskId)) return;
-        // Auto-allow armed: answer immediately, dialog never shows. The
-        // backend gate is bypassed exactly as if the user had clicked 允许.
-        if (sessionAutoAllow.value) {
-          api.resolveAgentAction(c.requestId, true).catch(() => {});
-          return;
-        }
-        // A second confirm while one is still showing: answer the OLD request
-        // with "deny" so its backend one-shot resolves instead of dangling for
-        // the full 120s timeout (the old dialog's verdict would be lost anyway).
-        const prev = pendingConfirm.value;
-        if (prev && prev.requestId !== c.requestId) {
-          api.resolveAgentAction(prev.requestId, false).catch(() => {});
-        }
-        rememberAllow.value = false;
-        pendingConfirm.value = c;
-      }),
-    );
-    unlisten.push(
-      await onAgentAsk((a) => {
-        if (!opts.isCurrent(a.taskId)) return;
-        // Same takeover as confirm: a newer ask resolves the OLD one with
-        // empty answers so it doesn't dangle for 120s.
-        const prev = pendingAsk.value;
-        if (prev && prev.requestId !== a.requestId) {
-          api.resolveAgentAsk(prev.requestId, []).catch(() => {});
-        }
-        pendingAsk.value = a;
-        askState.value = a.questions.map(() => ({ selected: [], custom: "" }));
-      }),
-    );
-  })().catch(() => {});
+    await register(onAgentConfirm, (c: AgentConfirm) => {
+      if (!opts.isCurrent(c.taskId)) return;
+      // Auto-allow armed: answer immediately, dialog never shows. The
+      // backend gate is bypassed exactly as if the user had clicked 允许.
+      if (sessionAutoAllow.value) {
+        api.resolveAgentAction(c.requestId, true).catch(() => {});
+        return;
+      }
+      // A second confirm while one is still showing: answer the OLD request
+      // with "deny" so its backend one-shot resolves instead of dangling for
+      // the full 120s timeout (the old dialog's verdict would be lost anyway).
+      const prev = pendingConfirm.value;
+      if (prev && prev.requestId !== c.requestId) {
+        api.resolveAgentAction(prev.requestId, false).catch(() => {});
+      }
+      rememberAllow.value = false;
+      pendingConfirm.value = c;
+    }, "确认对话框");
+
+    await register(onAgentAsk, (a: AgentAsk) => {
+      if (!opts.isCurrent(a.taskId)) return;
+      // Same takeover as confirm: a newer ask resolves the OLD one with
+      // empty answers so it doesn't dangle for 120s.
+      const prev = pendingAsk.value;
+      if (prev && prev.requestId !== a.requestId) {
+        api.resolveAgentAsk(prev.requestId, []).catch(() => {});
+      }
+      pendingAsk.value = a;
+      askState.value = a.questions.map(() => ({ selected: [], custom: "" }));
+    }, "提问对话框");
+  })();
 
   /** Answer the showing confirm (allow/deny) and clear it. Allowing with the
    *  "本会话默认允许" checkbox checked arms auto-allow for the session. */

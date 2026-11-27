@@ -335,16 +335,23 @@ function stop() {
 }
 
 /** Load a past run from the session history: code into the editor, output
- *  replayed into the panel, and the file selected if still in the workspace. */
-function loadSnapshot(snap: ScriptRunSnapshot) {
+ *  replayed into the panel, and the file selected if still in the workspace.
+ *  Returns a promise — the caller dispatches it right after the panel mounts,
+ *  when the file list is still loading (see refreshWorkspace). */
+async function loadSnapshot(snap: ScriptRunSnapshot) {
+  // A file read still in flight (a switch just before opening history) must
+  // not land on top of the restored code.
+  loadSeq++;
+  workspaceError.value = "";
+  // Wait for the file list first: matching against the still-empty list
+  // always failed on the first restore, and re-picking the file by hand then
+  // reloaded the DISK content over the snapshot code. Programmatic selection
+  // here does not fire the select's @change, so nothing reloads the editor.
+  await refreshWorkspace();
   script.value = snap.code ?? "";
   output.value = snap.output ? [...snap.output] : [];
-  workspaceError.value = "";
-  if (snap.file && files.value.some((f) => f.path === snap.file)) {
-    currentFile.value = snap.file;
-  } else {
-    currentFile.value = null;
-  }
+  currentFile.value =
+    snap.file && files.value.some((f) => f.path === snap.file) ? snap.file : null;
 }
 
 defineExpose({

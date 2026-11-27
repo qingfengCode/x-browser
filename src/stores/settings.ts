@@ -7,6 +7,7 @@
 import { defineStore } from "pinia";
 import * as api from "../lib/tauri";
 import type {
+  AgentExecSettings,
   McpServerConfig,
   McpServerSettings,
   ProviderConfig,
@@ -24,7 +25,7 @@ interface State {
   /** Proxy for browser tabs (applies to new tabs). */
   proxy: ProxySettings;
   /** Agent execution-mode defaults (default mode + whitelist). */
-  agentExec: { mode?: api.ExecutionMode; autoApprove?: string[] };
+  agentExec: AgentExecSettings;
   loaded: boolean;
 }
 

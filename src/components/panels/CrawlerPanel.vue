@@ -24,6 +24,12 @@ const { task, runTask, runCount, run: runAgent } = useSceneRun("crawler", {
 // --- direct mode ---
 interface FieldDef { name: string; selector: string; attr: string; }
 const fields = ref<FieldDef[]>([{ name: "title", selector: "h2", attr: "" }]);
+/** Per-record container: every match is one row, and each field is looked up
+ *  INSIDE it (that is how the backend's extractAll reads `schema.selector`).
+ *  Empty = body, i.e. one record per URL — the shape for detail pages. It
+ *  used to borrow the FIRST field's selector, which put every other field's
+ *  lookup inside that field's own element and left it empty. */
+const itemSelector = ref("");
 const urlsText = ref("");
 const batchResult = ref<BatchCrawlOutput | null>(null);
 const batchBusy = ref(false);
@@ -69,7 +75,7 @@ async function runBatch() {
   try {
     batchResult.value = await api.batchCrawl({
       urls,
-      schema: { selector: fields.value[0]?.selector || "body", fields: schemaFields },
+      schema: { selector: itemSelector.value.trim() || "body", fields: schemaFields },
       concurrency: 3,
       delayMs: 500,
     });
@@ -158,6 +164,9 @@ function exportData(fmt: "json" | "csv") {
       <div class="direct">
         <label class="blk">URL 列表（每行一个）
           <textarea v-model="urlsText" rows="3" placeholder="https://example.com/page1&#10;https://example.com/page2"></textarea>
+        </label>
+        <label class="blk">条目选择器（每条记录的容器，字段在它内部查找）
+          <input v-model="itemSelector" placeholder="如 .item — 留空则按 body 整页提取一条（适合详情页）" />
         </label>
         <div class="blk">
           <div class="blk-head"><span>字段映射</span><button class="link" @click="addField">+ 添加字段</button></div>

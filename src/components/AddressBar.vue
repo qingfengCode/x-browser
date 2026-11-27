@@ -4,6 +4,7 @@ import { useTabsStore } from "../stores/tabs";
 import { useSettingsStore } from "../stores/settings";
 import * as api from "../lib/tauri";
 import { RefreshBookmarksKey, BookmarkVersionKey } from "../lib/injection-keys";
+import { useToastStore } from "../stores/toast";
 
 const emit = defineEmits<{
   (e: "openLibrary"): void;
@@ -15,6 +16,7 @@ defineProps<{ assistantOn: boolean; bookmarksBarOn: boolean }>();
 
 const tabs = useTabsStore();
 const settings = useSettingsStore();
+const toast = useToastStore();
 const refreshBookmarks = inject(RefreshBookmarksKey, () => {});
 const bookmarkVersion = inject(BookmarkVersionKey, ref(0));
 
@@ -59,8 +61,9 @@ watch(
 async function toggleBookmark() {
   const tab = tabs.active;
   if (!tab || !tab.url.startsWith("http")) return;
+  const wasStarred = starred.value;
   try {
-    if (starred.value) {
+    if (wasStarred) {
       await api.removeBookmark(tab.url);
       starred.value = false;
     } else {
@@ -72,6 +75,9 @@ async function toggleBookmark() {
     // On failure the star used to keep the optimistic value while the
     // backend disagreed. Re-read the truth instead.
     console.error("[address] toggleBookmark failed:", e);
+    // Say why: an unreadable bookmark store makes the backend refuse every
+    // save, and the star simply not moving looks like a dead button.
+    toast.error(wasStarred ? "取消收藏失败" : "添加书签失败", e);
     try {
       starred.value = await api.isBookmarked(tab.url);
     } catch {

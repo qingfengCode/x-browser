@@ -13,6 +13,7 @@
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 /// A pending confirmation awaiting a user verdict.
@@ -20,14 +21,22 @@ pub struct PendingConfirm {
     pub tx: oneshot::Sender<bool>,
 }
 
+/// How long an unconsumed cancel flag is kept before it expires. Generous on
+/// purpose: a stop that lands BEFORE its target starts (a queued run, an IPC
+/// reorder) must still be there when the run does.
+pub const CANCEL_FLAG_TTL: Duration = Duration::from_secs(60 * 60);
+
 /// App-wide store of pending confirmations. Keyed by request id.
 pub struct AgentController {
     pending: Mutex<HashMap<String, PendingConfirm>>,
     /// Pending `ask_user_question` requests (the answer payload, not a bool).
     pending_asks: Mutex<HashMap<String, oneshot::Sender<serde_json::Value>>>,
-    /// Set of task ids the user has asked to cancel. The agent loop checks this
-    /// at each step boundary and stops cooperatively.
-    cancelled: Mutex<HashMap<String, ()>>,
+    /// Task ids the user has asked to cancel (with the time of the request).
+    /// The loops check this at each step boundary and stop cooperatively,
+    /// and the run's own RunGuard clears its flag when it ends — so a flag
+    /// nobody clears belongs to a task that already finished (or never ran).
+    /// Those expire after [`CANCEL_FLAG_TTL`] instead of piling up forever.
+    cancelled: Mutex<HashMap<String, Instant>>,
     /// Task ids of runs currently executing (agent loops + chat turns).
     /// Caps total concurrency across EVERY entry point (UI / MCP / script /
     /// autonomous / chat) — unbounded concurrent runs used to interleave page
@@ -141,10 +150,18 @@ impl AgentController {
         self.pending_asks.lock().remove(id);
     }
 
-    /// Mark a running task as cancelled. The loop notices at the next step
+    /// Mark a task as cancelled. The loop notices at the next step
     /// boundary and stops.
+    ///
+    /// Ids are deliberately NOT filtered against `active_runs`: a stop may
+    /// legitimately arrive before its target starts (a queued run, an IPC
+    /// reorder), and the plain chat stream never registers there at all. A
+    /// flag no run consumes (the task had already ended, or never ran) is
+    /// pruned by age instead — see [`CANCEL_FLAG_TTL`].
     pub fn cancel(&self, task_id: &str) {
-        self.cancelled.lock().insert(task_id.to_string(), ());
+        let mut flags = self.cancelled.lock();
+        purge_expired(&mut flags, Instant::now());
+        flags.insert(task_id.to_string(), Instant::now());
     }
 
     /// True if the task has been cancelled since it started.
@@ -156,6 +173,12 @@ impl AgentController {
     pub fn clear_cancel(&self, task_id: &str) {
         self.cancelled.lock().remove(task_id);
     }
+}
+
+/// Drop cancel flags older than [`CANCEL_FLAG_TTL`] (nothing is left to
+/// consume them).
+fn purge_expired(flags: &mut HashMap<String, Instant>, now: Instant) {
+    flags.retain(|_, at| now.saturating_duration_since(*at) < CANCEL_FLAG_TTL);
 }
 
 /// Tauri command: the frontend calls this with the user's decision.
@@ -259,5 +282,43 @@ mod run_registry_tests {
         // end_run is idempotent (RunGuard drops can repeat).
         c.end_run(&ids[1]);
         assert_eq!(c.active_run_count(), MAX_CONCURRENT_RUNS);
+    }
+
+    /// A stop for a task that already ended (or never ran) has no run left to
+    /// clear its flag: it used to sit in the map forever. Such flags now
+    /// expire — while a stop that lands BEFORE its target starts still has a
+    /// full TTL to be honored.
+    #[test]
+    fn unconsumed_cancel_flags_expire() {
+        let c = AgentController::new();
+        c.cancel("finished-job");
+        assert!(c.is_cancelled("finished-job"));
+        // Not filtered against the run registry: the plain chat stream and
+        // queued runs cancel by ids that never appear in `active_runs`.
+        assert_eq!(c.active_run_count(), 0);
+
+        // Age the flag past the TTL (only reachable from this module).
+        *c.cancelled.lock().get_mut("finished-job").unwrap() =
+            Instant::now() - CANCEL_FLAG_TTL - Duration::from_secs(1);
+        assert!(
+            c.is_cancelled("finished-job"),
+            "still honored until something prunes"
+        );
+
+        // The next stop prunes it; fresh flags are untouched.
+        c.cancel("other-job");
+        c.cancel("third-job");
+        assert!(!c.is_cancelled("finished-job"), "expired flag purged");
+        assert!(c.is_cancelled("other-job") && c.is_cancelled("third-job"));
+
+        // A run that starts and ends normally still clears its own flag.
+        assert!(c.try_begin_run("other-job").is_ok());
+        assert!(
+            c.is_cancelled("other-job"),
+            "a pre-start stop is seen by the run"
+        );
+        c.clear_cancel("other-job");
+        c.end_run("other-job");
+        assert!(!c.is_cancelled("other-job"));
     }
 }

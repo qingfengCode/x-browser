@@ -53,6 +53,7 @@ import * as api from "../../lib/tauri";
 import type { AgentChatEvent, AgentChatMessage, AgentOpMode } from "../../lib/tauri";
 import { useSettingsStore } from "../../stores/settings";
 import { useTabsStore } from "../../stores/tabs";
+import { useToastStore } from "../../stores/toast";
 import { useInputHistory } from "../../composables/useInputHistory";
 import { useDragResize } from "../../composables/useDragResize";
 import { useSceneRun } from "../../composables/useSceneRun";
@@ -77,6 +78,7 @@ const emit = defineEmits<{
 }>();
 const settings = useSettingsStore();
 const tabs = useTabsStore();
+const toast = useToastStore();
 const openSettings = inject(OpenSettingsKey, () => {});
 const configured = computed(() => settings.loaded && !!settings.active);
 
@@ -135,6 +137,9 @@ async function onModeChange() {
     return;
   }
   const dir = await api.getWorkspaceDir().catch(() => null);
+  // The user may have picked another mode while the workspace lookup was in
+  // flight — a stale reply must not paint the 增强 notice over that mode.
+  if (mode.value !== "enhanced") return;
   modeNotice.value = dir
     ? `已连接工作区：${dir} — 前后端联合分析`
     : "未设置工作区：仅前端源码分析（后端代码不可用，可在脚本面板配置）";
@@ -496,7 +501,12 @@ async function setupListeners() {
 // Keep the setup promise: `listen()` resolves on an IPC round-trip, and a
 // listener that resolves AFTER this component unmounted used to leak forever
 // (pushed into an array nothing ever drains). The unmount hook awaits it.
-const setupPromise = setupListeners().catch(() => {});
+const setupPromise = setupListeners().catch((e: unknown) => {
+  // Turns still run without this listener — only the screenshots attached to
+  // the 截图 action chips go missing. Say so instead of failing silently.
+  console.error("[agent] screenshot listener failed:", e);
+  toast.error("截图监听注册失败", e);
+});
 
 // Rerun from the JobsView history (relayed by AiSidebar): fire the stored
 // task as a new message to the agent.
@@ -631,6 +641,8 @@ defineExpose({
       }),
       reasoning: t.reasoning,
       plan: t.plan,
+      // Without it the per-turn token line vanished on a restored session.
+      usage: t.usage,
     }));
   },
   /** Toggle the skill chip above the task input (called by the sidebar's "+"

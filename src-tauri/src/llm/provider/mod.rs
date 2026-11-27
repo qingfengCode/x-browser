@@ -15,7 +15,7 @@ pub use context::{
 };
 pub use stream::{
     assemble_stream_tool_calls, chat_stream, chat_stream_with_provider, find_sse_frame_sep,
-    StreamEvent,
+    find_sse_frame_sep_from, SseFramer, StreamEvent,
 };
 pub use types::*;
 
@@ -42,7 +42,7 @@ pub async fn chat_with_provider(
     provider: &crate::storage::ProviderConfig,
     req: &ChatRequest,
 ) -> Result<ChatResponse, LlmError> {
-    let req = trim_request(provider, req).await;
+    let req = trim_request(provider, req).await?;
     let mut attempt = 0u32;
     loop {
         let result = openai::chat(provider, &req).await;

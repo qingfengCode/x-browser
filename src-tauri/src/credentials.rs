@@ -26,20 +26,30 @@ fn entry(name: &str) -> Result<Entry, String> {
     Entry::new(SERVICE, name).map_err(|e| format!("open credential store: {}", e))
 }
 
-fn load_index(app: &AppHandle) -> Vec<String> {
-    let Some(store) = crate::storage::open_store(app) else {
-        return Vec::new();
-    };
-    store
-        .get(INDEX_KEY)
-        .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
-        .unwrap_or_default()
+/// The stored index of credential names. `Err` when the stored value failed
+/// to parse: the raw value has been backed up to `credential_names.corrupt`
+/// and nothing may be written over it. It used to read as an empty list, and
+/// the next delete saved that empty list back — every secret in the OS vault
+/// became an orphan: still there, listed by nothing, deletable by nothing.
+fn load_index(app: &AppHandle) -> Result<Vec<String>, String> {
+    crate::storage::load_collection(app, INDEX_KEY, "credential index")
+}
+
+/// Whether the index may be written over the value currently stored: only
+/// over one that read back, or over nothing. The callers never get here with
+/// an unreadable index ([`load_index`] fails first); this is the backstop for
+/// a caller that builds its list without reading. A list saved over an
+/// unreadable index — an empty one, as a failed read used to produce, most of
+/// all — orphans every secret the old index named.
+fn write_refusal(stored: Option<&serde_json::Value>) -> Result<(), String> {
+    crate::storage::parse_collection::<String>(stored).map(|_| ())
 }
 
 fn save_index(app: &AppHandle, names: &[String]) -> Result<(), String> {
     let store = crate::storage::open_store(app).ok_or("store unavailable")?;
-    store
-        .set(INDEX_KEY, serde_json::to_value(names).unwrap_or_default());
+    write_refusal(store.get(INDEX_KEY).as_ref())
+        .map_err(|reason| crate::storage::unreadable_data_message(INDEX_KEY, &reason))?;
+    store.set(INDEX_KEY, serde_json::to_value(names).map_err(|e| e.to_string())?);
     store.save().map_err(|e| e.to_string())
 }
 
@@ -54,7 +64,15 @@ pub fn save_credential(app: AppHandle, name: String, secret: String) -> Result<S
         .set_password(&secret)
         .map_err(|e| format!("save credential: {}", e))?;
     let _guard = STORE_WRITE_LOCK.lock();
-    let mut names = load_index(&app);
+    let mut names = match load_index(&app) {
+        Ok(names) => names,
+        Err(e) => {
+            // Same as a failed index write below: the secret is in the OS
+            // vault already, but an index that cannot be read cannot list it.
+            let _ = entry(&name).map(|en| en.delete_credential());
+            return Err(crate::error::AppError::io(e));
+        }
+    };
     if !names.contains(&name) {
         names.push(name.clone());
         if let Err(e) = save_index(&app, &names) {
@@ -67,16 +85,18 @@ pub fn save_credential(app: AppHandle, name: String, secret: String) -> Result<S
     Ok(name)
 }
 
-/// Delete a credential. Missing entries count as deleted (idempotent).
+/// Delete a credential. Missing entries count as deleted (idempotent). The
+/// secret is removed from the OS vault whatever state the index is in; an
+/// unreadable index is reported and left untouched.
 #[tauri::command]
 pub fn delete_credential(app: AppHandle, name: String) -> Result<(), crate::error::AppError> {
+    let name = name.trim().to_string();
     match entry(&name)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => {}
         Err(e) => return Err(crate::error::AppError::from(format!("delete credential: {}", e))),
     }
     let _guard = STORE_WRITE_LOCK.lock();
-    let names = load_index(&app);
-    let name = name.trim().to_string();
+    let names = load_index(&app).map_err(crate::error::AppError::io)?;
     let filtered: Vec<String> = names.into_iter().filter(|n| *n != name).collect();
     save_index(&app, &filtered).map_err(crate::error::AppError::from)
 }
@@ -84,7 +104,8 @@ pub fn delete_credential(app: AppHandle, name: String) -> Result<(), crate::erro
 /// Names only — secret material never leaves the OS vault through IPC.
 #[tauri::command]
 pub fn list_credentials(app: AppHandle) -> Result<Vec<String>, crate::error::AppError> {
-    Ok(load_index(&app))
+    // An unreadable index is reported, not shown as "no credentials saved".
+    load_index(&app).map_err(crate::error::AppError::io)
 }
 
 /// Read a credential's secret — used ONLY by the engine-side fill_secret
@@ -99,4 +120,24 @@ pub(crate) fn get_secret(name: &str) -> Result<String, String> {
             ),
             other => format!("read credential: {}", other),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_index_is_only_written_over_one_that_read_back() {
+        // Nothing stored yet, the `null` an older build could leave, and a
+        // readable index (the last credential being deleted): all writable.
+        assert_eq!(write_refusal(None), Ok(()));
+        assert_eq!(write_refusal(Some(&json!(null))), Ok(()));
+        assert_eq!(write_refusal(Some(&json!(["a", "b"]))), Ok(()));
+        // Garbled or wrongly shaped: refused — an empty list over it used to
+        // orphan every secret in the OS vault.
+        for stored in [json!("garbled"), json!({"a": 1}), json!(["a", 1])] {
+            assert!(write_refusal(Some(&stored)).is_err(), "{stored}");
+        }
+    }
 }

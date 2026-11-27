@@ -42,6 +42,39 @@ fn resolve_tab(state: &WebviewManager, tab_id: &Option<String>) -> Result<String
     }
 }
 
+/// A `script_action` call in flight. The script counts as active for the
+/// whole call, however it exits — that is what keeps its automation lease
+/// alive while an `agentTask` runs for minutes, and what tells the lease it
+/// was abandoned once the calls stop coming (see `ScriptLease` in
+/// webview_manager).
+struct ScriptAction<'a>(&'a WebviewManager);
+
+impl<'a> ScriptAction<'a> {
+    fn start(state: &'a WebviewManager) -> Self {
+        state.script_action_started();
+        Self(state)
+    }
+}
+
+impl Drop for ScriptAction<'_> {
+    fn drop(&mut self) {
+        self.0.script_action_finished();
+    }
+}
+
+/// Real (OS-level) keyboard input from a script: refused unless it can only
+/// reach the page the script named — real keystrokes go to whatever webview
+/// is focused, over whatever is on screen. A background `tabId` used to send
+/// the keys into the active page (or the chrome) instead, and with a settings
+/// / library dialog open they landed on that dialog's own buttons.
+fn real_input_target(state: &WebviewManager, tab_id: &Option<String>) -> Result<tauri::Webview, String> {
+    let id = resolve_tab(state, tab_id)?;
+    if let Some(why) = crate::webview_manager::real_input_blocker(state, &id) {
+        return Err(why);
+    }
+    state.tab_webview(&id).map_err(|e| e.to_string())
+}
+
 /// Execute a script action. Errors are returned as Err (→ invoke rejection)
 /// so the frontend can reject the awaiting xbr call in the script.
 #[tauri::command]
@@ -51,6 +84,10 @@ pub async fn script_action(
     params: Value,
 ) -> Result<Value, String> {
     let state = app.state::<WebviewManager>();
+    // `inner()` (not `&state`): the guard borrows the manager for the whole
+    // call while the `State` handle itself is still handed to the sibling
+    // commands below, by value.
+    let _inflight = ScriptAction::start(state.inner());
     let tab_id = get_str(&params, "tabId");
     match action.as_str() {
         "navigate" => {
@@ -182,11 +219,13 @@ pub async fn script_action(
         }
         "waitForLoad" => {
             let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
-            let to = get_u64(&params, "timeout").unwrap_or(15000);
+            let to = get_u64(&params, "timeout")
+                .unwrap_or(15000)
+                .min(crate::webview_manager::MAX_WAIT_TIMEOUT_MS);
             // Promise polled by eval_promise_poll (ExecuteScript doesn't
             // await promises; the helper stashes in its own per-call slot).
             let promise = format!("window.__xbr.waitForLoad({})", to);
-            Ok(crate::webview_manager::eval_promise_poll(&wv, &promise, to).await?)
+            Ok(crate::webview_manager::eval_promise_poll_wait(&wv, &promise, to, || false).await?)
         }
         "screenshot" => {
             let id = resolve_tab(&state, &tab_id)?;
@@ -276,23 +315,30 @@ pub async fn script_action(
         }
         "typeText" => {
             let text = get_str(&params, "text").ok_or("缺少参数 text")?;
-            let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
+            let wv = real_input_target(&state, &tab_id)?;
             crate::agent::input::ensure_foreground(&wv)?;
             // Real keystrokes must be bounded: script stop flags are only
             // checked BETWEEN actions, so an unbounded typeText kept injecting
             // keys for minutes after a stop request.
             let chars = text.chars().count();
-            tokio::time::timeout(
-                std::time::Duration::from_secs(30),
-                crate::agent::input::type_text_async(text.clone()),
-            )
-            .await
-            .map_err(|_| "typeText 超时（30s），已放弃等待（部分按键可能已注入）".to_string())??;
+            let seq = crate::agent::input::InputSeq::new();
+            let typing = crate::agent::input::type_text_with(seq.clone(), text);
+            match tokio::time::timeout(std::time::Duration::from_secs(30), typing).await {
+                Ok(typed) => typed?,
+                Err(_) => {
+                    // Giving up the wait is not giving up the typing: the
+                    // blocking thread runs on, into whatever is focused by
+                    // then. Abort the sequence itself — it stops at its next
+                    // keystroke.
+                    seq.abort();
+                    return Err("typeText 超时（30s），已中止输入（超时前的按键可能已注入）".to_string());
+                }
+            }
             Ok(json!({ "ok": true, "chars": chars }))
         }
         "pressKey" => {
             let key = get_str(&params, "key").ok_or("缺少参数 key")?;
-            let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
+            let wv = real_input_target(&state, &tab_id)?;
             crate::agent::input::ensure_foreground(&wv)?;
             tokio::time::timeout(
                 std::time::Duration::from_secs(10),
@@ -304,8 +350,15 @@ pub async fn script_action(
         }
         "setAutomation" => {
             let on = get_bool(&params, "on").unwrap_or(false);
-            state.set_automation(on);
-            Ok(json!({ "ok": true, "on": on }))
+            // Scoped to the script panel as a lease: ONE reference while the
+            // script is active, gone when the script switches it off or stops
+            // issuing actions. The bare reference count let a script that
+            // enabled capture and never disabled it pin capture on for the
+            // rest of the session.
+            if state.script_automation_set(on) == crate::webview_manager::ScriptLeaseChange::Taken {
+                state.watch_script_lease(&app);
+            }
+            Ok(json!({ "ok": true, "on": state.script_automation_held() }))
         }
         "getConsoleMessages" => {
             let id = resolve_tab(&state, &tab_id)?;

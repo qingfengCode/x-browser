@@ -14,7 +14,7 @@ pub(super) fn place(webview: &Webview, x: f64, y: f64, w: f64, h: f64) {
 pub(super) fn effective_rect(t: &Tab, rect: &ContentRect) -> (f64, f64, f64, f64) {
     let w = rect.width.max(1.0);
     let h = rect.height.max(1.0);
-    match t.viewport {
+    match t.viewports.active() {
         Some((vw, vh)) => {
             // f64::clamp panics when min > max, so never let the lower bound
             // exceed the actual content size (tiny windows + viewport override

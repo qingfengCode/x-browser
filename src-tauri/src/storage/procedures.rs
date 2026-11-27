@@ -39,21 +39,17 @@ pub struct Procedure {
     pub created_at: i64,
 }
 
+/// All procedures. An unreadable list reads as empty HERE: this is the
+/// agent's read-only `list_procedures` / `read_procedure` surface, which has
+/// nowhere to report an error. Everything that writes goes through
+/// [`load_checked`] instead, so nothing is ever saved over the unreadable
+/// value (see `storage::load_collection`).
 pub fn load(app: &AppHandle) -> Vec<Procedure> {
-    let Some(store) = open_store(app) else {
-        return Vec::new();
-    };
-    let Some(raw) = store.get(KEY) else {
-        return Vec::new();
-    };
-    match serde_json::from_value::<Vec<Procedure>>(raw.clone()) {
-        Ok(items) => items,
-        Err(e) => {
-            super::backup_corrupt_value(&store, KEY, raw, "procedures");
-            log::error!("procedures parse failed: {e}");
-            Vec::new()
-        }
-    }
+    load_checked(app).unwrap_or_default()
+}
+
+fn load_checked(app: &AppHandle) -> Result<Vec<Procedure>, String> {
+    super::load_collection(app, KEY, "procedures")
 }
 
 fn save(app: &AppHandle, items: &[Procedure]) -> Result<(), String> {
@@ -66,32 +62,57 @@ fn save(app: &AppHandle, items: &[Procedure]) -> Result<(), String> {
     store.save().map_err(|e| e.to_string())
 }
 
-/// Upsert a procedure by name (engine-side; called by the save_procedure tool).
-pub fn upsert(app: &AppHandle, proc_: Procedure) -> Result<(), String> {
-    let name = proc_.name.trim().to_string();
-    if name.is_empty() {
+/// Whether `stored` is the procedure `next` replaces: same name AND same
+/// host. The name compares trimmed — entries saved before this could carry
+/// surrounding whitespace, and the agent's `read_procedure` looks names up
+/// trimmed. The host is part of the identity: a "login" learned on one site
+/// used to overwrite the "login" of every other.
+fn replaced_by(stored: &Procedure, next: &Procedure) -> bool {
+    stored.name.trim() == next.name.trim()
+        && stored.host.trim().eq_ignore_ascii_case(next.host.trim())
+}
+
+/// Put `next` at the front of `items`, replacing the same-named procedure of
+/// the same host. Names are stored trimmed for the lookups above.
+fn upsert_into(items: &mut Vec<Procedure>, mut next: Procedure) -> Result<(), String> {
+    next.name = next.name.trim().to_string();
+    next.host = next.host.trim().to_string();
+    if next.name.is_empty() {
         return Err("procedure name is required".into());
     }
-    let _guard = STORE_WRITE_LOCK.lock();
-    let mut items = load(app);
-    items.retain(|p| p.name != name);
-    items.insert(0, proc_);
+    items.retain(|p| !replaced_by(p, &next));
+    items.insert(0, next);
     items.truncate(CAP);
+    Ok(())
+}
+
+/// Upsert a procedure by name within its host (engine-side; called by the
+/// save_procedure tool). Refused while the stored list is unreadable.
+pub fn upsert(app: &AppHandle, proc_: Procedure) -> Result<(), String> {
+    let _guard = STORE_WRITE_LOCK.lock();
+    let mut items = load_checked(app)?;
+    upsert_into(&mut items, proc_)?;
     save(app, &items)
 }
 
-/// All procedures (UI listing).
+/// All procedures (UI listing). An unreadable list is reported rather than
+/// shown as "no procedures".
 #[tauri::command]
 pub fn list_procedures(app: AppHandle) -> Result<Vec<Procedure>, crate::error::AppError> {
-    Ok(load(&app))
+    load_checked(&app).map_err(crate::error::AppError::io)
 }
 
-/// Delete a procedure by id.
+/// Delete a procedure by id. Refused while the stored list is unreadable —
+/// deleting one entry used to save the empty result of that failed read over
+/// the whole list.
 #[tauri::command]
 pub fn delete_procedure(app: AppHandle, id: String) -> Result<(), crate::error::AppError> {
     let _guard = STORE_WRITE_LOCK.lock();
-    let items = load(&app);
-    let filtered: Vec<_> = items.into_iter().filter(|p| p.id != id).collect();
+    let filtered: Vec<_> = load_checked(&app)
+        .map_err(crate::error::AppError::io)?
+        .into_iter()
+        .filter(|p| p.id != id)
+        .collect();
     save(&app, &filtered).map_err(crate::error::AppError::from)
 }
 
@@ -120,7 +141,7 @@ fn looks_like_secret(v: &str) -> bool {
 }
 
 /// Keys that name a secret even when the value itself doesn't look like one.
-fn key_is_secret(k: &str) -> bool {
+pub(super) fn key_is_secret(k: &str) -> bool {
     let kl = k.to_ascii_lowercase();
     [
         "password",
@@ -179,9 +200,14 @@ fn mask_value(v: &serde_json::Value, force: bool) -> Option<serde_json::Value> {
 ///   shape or type;
 /// - `url`/`href` values lose query params that name secrets (magic-login
 ///   links like `.../reset?token=abc123` persisted verbatim leak the token).
-fn mask_args(action: &str, args: &mut serde_json::Value) {
+///
+/// Returns the string values it replaced wholesale with `***`, so a caller
+/// can keep them out of other text derived from the same args — the step
+/// result echoes what was typed (see `from_run_steps`).
+fn mask_args(action: &str, args: &mut serde_json::Value) -> Vec<String> {
+    let mut hidden = Vec::new();
     let Some(obj) = args.as_object_mut() else {
-        return;
+        return hidden;
     };
     if matches!(action, "fill" | "type") {
         let target = obj
@@ -194,34 +220,45 @@ fn mask_args(action: &str, args: &mut serde_json::Value) {
             .get("value")
             .and_then(|v| mask_value(v, credential_field))
         {
+            // Never an empty string: there is nothing to hide, and text
+            // replacement with an empty needle matches everywhere.
+            hidden.extend(
+                obj.get("value")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            );
             obj.insert("value".into(), masked);
         }
     }
     // Defensive RECURSIVE sweep (nested objects included) for any secret-named
     // key a tool introduces, plus URL query-param scrubbing.
-    mask_secret_keys(args);
+    mask_secret_keys(args, &mut hidden);
+    hidden
 }
 
-/// Walk a JSON value: keys that name a secret are replaced WHOLE with ***,
-/// and `url`/`href` strings have secret-named query params scrubbed.
-fn mask_secret_keys(v: &mut serde_json::Value) {
+/// Walk a JSON value: keys that name a secret are replaced WHOLE with ***
+/// (their string value appended to `hidden`), and `url`/`href` strings have
+/// secret-named query params scrubbed.
+fn mask_secret_keys(v: &mut serde_json::Value, hidden: &mut Vec<String>) {
     match v {
         serde_json::Value::Object(obj) => {
             for (k, val) in obj.iter_mut() {
                 if key_is_secret(k) {
+                    hidden.extend(val.as_str().filter(|s| !s.is_empty()).map(str::to_string));
                     *val = serde_json::json!("***");
                 } else if k == "url" || k == "href" {
                     if let Some(s) = val.as_str().map(|s| s.to_string()) {
                         *val = serde_json::Value::String(scrub_url_secrets(&s));
                     }
                 } else {
-                    mask_secret_keys(val);
+                    mask_secret_keys(val, hidden);
                 }
             }
         }
         serde_json::Value::Array(items) => {
             for it in items.iter_mut() {
-                mask_secret_keys(it);
+                mask_secret_keys(it, hidden);
             }
         }
         _ => {}
@@ -229,7 +266,7 @@ fn mask_secret_keys(v: &mut serde_json::Value) {
 }
 
 /// Replace the value of secret-named query parameters in a URL with ***.
-fn scrub_url_secrets(url: &str) -> String {
+pub(super) fn scrub_url_secrets(url: &str) -> String {
     if !url.contains('?') && !url.contains('#') {
         return url.to_string();
     }
@@ -283,6 +320,24 @@ fn scrub_url_secrets(url: &str) -> String {
     out
 }
 
+/// The first line of a step's result, with everything the args masking hid
+/// taken out of it too. The result mirrors the args: the fill/type summary
+/// reports the field's new value (`值=…`) and a navigation echoes its URL, so
+/// masking the args alone just moved the secret into the result — which is
+/// replayed into the model's context exactly like the args are. Scrubbed
+/// BEFORE the line is cut, so a value longer than the cut cannot survive as
+/// a visible prefix.
+fn scrub_result(result: &str, hidden: &[String]) -> String {
+    let mut line = result.lines().next().unwrap_or("").to_string();
+    for secret in hidden {
+        line = line.replace(secret.as_str(), "***");
+    }
+    scrub_url_secrets(&line).chars().take(RESULT_MAX_CHARS).collect()
+}
+
+/// Longest kept step result, in characters.
+const RESULT_MAX_CHARS: usize = 120;
+
 /// Compact the run's step records into procedure steps: only real actions with
 /// their args; wait/get_state style observation steps are kept (they encode
 /// the flow's synchronization points), `done` is dropped.
@@ -295,19 +350,14 @@ pub fn from_run_steps(steps: &[serde_json::Value]) -> Vec<ProcedureStep> {
         if action == "done" {
             continue;
         }
-        // One-line the result so a replayed procedure stays prompt-sized.
+        let mut args = s.get("args").cloned().unwrap_or(serde_json::Value::Null);
+        let hidden = mask_args(action, &mut args);
+        // One line so a replayed procedure stays prompt-sized.
         let result = s
             .get("result")
             .and_then(|r| r.as_str())
-            .unwrap_or("")
-            .lines()
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(120)
-            .collect::<String>();
-        let mut args = s.get("args").cloned().unwrap_or(serde_json::Value::Null);
-        mask_args(action, &mut args);
+            .map(|r| scrub_result(r, &hidden))
+            .unwrap_or_default();
         out.push(ProcedureStep {
             action: action.to_string(),
             args,
@@ -407,5 +457,131 @@ mod tests {
             args["url"],
             json!("https://x.test/?token=***&token=***")
         );
+    }
+
+    // --- the result line mirrors what the args masking hid ------------------
+
+    #[test]
+    fn a_masked_fill_value_is_masked_in_the_result_too() {
+        // The action summary reports the field's new value; masking the args
+        // alone left the password in the result, which is replayed into the
+        // model's context just the same.
+        let out = from_run_steps(&[json!({
+            "action": "fill",
+            "args": {"element_id": "input#login-password", "value": "summer2024"},
+            "result": "ok（DOM 变化，值=summer2024，真实点击）\nfresh ids: 12, 13"
+        })]);
+        assert_eq!(out[0].args["value"], json!("***"));
+        assert_eq!(out[0].result, "ok（DOM 变化，值=***，真实点击）");
+    }
+
+    #[test]
+    fn a_masked_value_is_scrubbed_before_the_result_is_cut() {
+        // A value longer than the kept line: cut first, its visible prefix
+        // would have stayed in the result.
+        let long = "S3cret".repeat(30);
+        let out = from_run_steps(&[json!({
+            "action": "type",
+            "args": {"selector": "#otp", "value": long},
+            "result": format!("ok（值={long}）")
+        })]);
+        assert!(!out[0].result.contains("S3cret"), "{}", out[0].result);
+        assert!(out[0].result.chars().count() <= 120);
+    }
+
+    #[test]
+    fn unmasked_values_and_secret_named_keys_in_results() {
+        // A plain value that stays in the args stays in the result.
+        let out = from_run_steps(&[json!({
+            "action": "fill",
+            "args": {"element_id": "3", "value": "hello"},
+            "result": "ok（值=hello）"
+        })]);
+        assert_eq!(out[0].result, "ok（值=hello）");
+
+        // A secret-named key is masked whole in the args — and wherever its
+        // value shows up in the result.
+        let out = from_run_steps(&[json!({
+            "action": "evaluate",
+            "args": {"password": "hunter2hunter"},
+            "result": "error: auth failed for hunter2hunter"
+        })]);
+        assert_eq!(out[0].args["password"], json!("***"));
+        assert_eq!(out[0].result, "error: auth failed for ***");
+    }
+
+    #[test]
+    fn a_result_echoing_a_scrubbed_url_is_scrubbed() {
+        let out = from_run_steps(&[json!({
+            "action": "navigate",
+            "args": {"url": "https://x.test/reset?token=abc123XY&next=/home"},
+            "result": "ok（页面跳转）→ https://x.test/reset?token=abc123XY&next=/home"
+        })]);
+        assert_eq!(
+            out[0].args["url"],
+            json!("https://x.test/reset?token=***&next=/home")
+        );
+        assert_eq!(
+            out[0].result,
+            "ok（页面跳转）→ https://x.test/reset?token=***&next=/home"
+        );
+    }
+
+    #[test]
+    fn an_empty_masked_value_cannot_wreck_the_result() {
+        // An empty `value` on a credential field is masked like any other;
+        // used as a replacement needle it would match between every char.
+        let out = from_run_steps(&[json!({
+            "action": "fill",
+            "args": {"selector": "#password", "value": ""},
+            "result": "ok（值=）"
+        })]);
+        assert_eq!(out[0].args["value"], json!("***"));
+        assert_eq!(out[0].result, "ok（值=）");
+    }
+
+    // --- upsert identity -----------------------------------------------------
+
+    fn procedure(id: &str, name: &str, host: &str) -> Procedure {
+        Procedure {
+            id: id.into(),
+            name: name.into(),
+            host: host.into(),
+            description: String::new(),
+            steps: Vec::new(),
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn upsert_replaces_the_same_name_on_the_same_host_only() {
+        // Two sites each learned a "login": saving one again must not delete
+        // the other (it used to be replaced by every same-named procedure).
+        let mut items = vec![
+            procedure("a", "login", "a.test"),
+            procedure("b", "login", "b.test"),
+            procedure("c", "export", "a.test"),
+        ];
+        upsert_into(&mut items, procedure("a2", "login", "a.test")).expect("valid name");
+        let ids: Vec<&str> = items.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["a2", "b", "c"], "newest first, only a's login replaced");
+
+        // Stored names may carry whitespace from before, and lookups are
+        // trimmed: the comparison must be too, or " login " is a second one.
+        let mut items = vec![
+            procedure("old", "  login  ", "a.test"),
+            procedure("b", "login", "b.test"),
+        ];
+        upsert_into(&mut items, procedure("new", " login ", " A.TEST ")).expect("valid name");
+        let ids: Vec<&str> = items.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["new", "b"]);
+        assert_eq!(items[0].name, "login", "stored trimmed, as read_procedure looks it up");
+    }
+
+    #[test]
+    fn upsert_without_a_name_adds_nothing() {
+        let mut items = vec![procedure("a", "login", "a.test")];
+        assert!(upsert_into(&mut items, procedure("x", "   ", "a.test")).is_err());
+        assert_eq!(items.len(), 1);
     }
 }

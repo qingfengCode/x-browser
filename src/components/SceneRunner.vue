@@ -14,6 +14,7 @@ import { OpenSettingsKey } from "../lib/injection-keys";
 import { useAgentDialogs } from "../composables/useAgentDialogs";
 import { useAgentStore } from "../stores/agent";
 import { useSettingsStore } from "../stores/settings";
+import { useToastStore } from "../stores/toast";
 import Icon from "./Icon.vue";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
@@ -26,6 +27,7 @@ const props = defineProps<{
 
 const agentStore = useAgentStore();
 const settings = useSettingsStore();
+const toast = useToastStore();
 const openSettings = inject(OpenSettingsKey, () => {});
 const configured = computed(() => settings.loaded && !!settings.active);
 const needConfig = ref(false);
@@ -132,58 +134,69 @@ const sceneLabel = computed(() => {
   }
 });
 
+/** Register one backend listener on its own: a failed registration used to
+ *  reject the whole setup and leave every LATER listener unregistered
+ *  (same policy as App.vue) — without the step/action listeners the run
+ *  shows nothing while it still drives the browser. `register` never
+ *  rejects, so the setup promise always settles and the unmount hook
+ *  drains whatever did register. */
+async function register<T>(
+  listen: (cb: (payload: T) => void) => Promise<UnlistenFn>,
+  cb: (payload: T) => void,
+  label: string,
+) {
+  try {
+    unlisten.push(await listen(cb));
+  } catch (e) {
+    console.error(`[runner] ${label} listener failed:`, e);
+    toast.error(`${label}监听注册失败`, e);
+  }
+}
+
 async function ensureList() {
-  unlisten.push(
-    await api.onAgentStep((s) => {
-      // Ignore events from other runs. `taskId` may be absent on old builds.
-      if (!showRun(s.taskId)) return;
-      const ex = steps.value.find((x) => x.index === s.index);
-      if (ex) {
-        ex.result = s.result;
-        ex.thought = s.thought;
-        ex.done = s.done;
-      } else {
-        steps.value.push({ index: s.index, result: s.result, thought: s.thought, done: s.done });
-      }
-    })
-  );
-  unlisten.push(
-    await api.onAgentAction((a) => {
-      if (!showRun(a.taskId)) return;
-      const ex = steps.value.find((x) => x.index === a.step);
-      if (ex) {
-        ex.action = a.name;
-        ex.args = a.args;
-      } else {
-        steps.value.push({ index: a.step, action: a.name, args: a.args });
-      }
-    })
-  );
-  unlisten.push(
-    await api.onAgentScreenshot((s) => {
-      if (!showRun(s.taskId)) return;
-      shots.value[s.step] = s.path;
-    })
-  );
+  await register(api.onAgentStep, (s) => {
+    // Ignore events from other runs. `taskId` may be absent on old builds.
+    if (!showRun(s.taskId)) return;
+    const ex = steps.value.find((x) => x.index === s.index);
+    if (ex) {
+      ex.result = s.result;
+      ex.thought = s.thought;
+      ex.done = s.done;
+    } else {
+      steps.value.push({ index: s.index, result: s.result, thought: s.thought, done: s.done });
+    }
+  }, "任务步骤");
+  await register(api.onAgentAction, (a) => {
+    if (!showRun(a.taskId)) return;
+    const ex = steps.value.find((x) => x.index === a.step);
+    if (ex) {
+      ex.action = a.name;
+      ex.args = a.args;
+    } else {
+      steps.value.push({ index: a.step, action: a.name, args: a.args });
+    }
+  }, "任务动作");
+  await register(api.onAgentScreenshot, (s) => {
+    if (!showRun(s.taskId)) return;
+    shots.value[s.step] = s.path;
+  }, "任务截图");
   // confirm / ask dialogs are handled by useAgentDialogs (shared takeover
   // logic with AgentPanel — a newer request resolves the old one).
   // A displayed run ended without us starting it (MCP/script): the backend
   // already persisted the job — just surface the final summary + outcome.
   // Our own runs are handled by the run() return value.
-  unlisten.push(
-    await api.onAgentDone((d) => {
-      if (d.taskId && d.taskId !== jobId.value && d.taskId === foreignTaskId) {
-        result.value = d.summary;
-        outcome.value = d.outcome;
-        foreignTaskId = "";
-      }
-    })
-  );
+  await register(api.onAgentDone, (d) => {
+    if (d.taskId && d.taskId !== jobId.value && d.taskId === foreignTaskId) {
+      result.value = d.summary;
+      outcome.value = d.outcome;
+      foreignTaskId = "";
+    }
+  }, "任务结束");
 }
 // Keep the setup promise: `listen()` resolves on an IPC round-trip, and a
 // listener resolving AFTER this component unmounted used to leak forever
 // (pushed into an array nothing ever drains). The unmount hook awaits it.
-const setupPromise = ensureList().catch(() => {});
+const setupPromise = ensureList();
 
 async function run() {
   if (!props.tabId || !props.task || running.value) return;
@@ -234,6 +247,20 @@ async function stop() {
   await api.cancelAgentTask(jobId.value).catch(() => {});
 }
 
+/** Status pill. How the last run ENDED wins over "there is a summary" — an
+ *  errored or cancelled run has a summary too and used to read as 已完成. */
+const statusLabel = computed(() => {
+  if (foreignActive.value) return "外部任务运行中…";
+  if (stopping.value) return "正在停止…";
+  if (running.value) return "运行中…";
+  switch (outcome.value) {
+    case "completed": return "已完成";
+    case "cancelled": return "已取消";
+    case "error": return "执行出错";
+    default: return "待运行";
+  }
+});
+
 // Re-run when the task changes. immediate: true — the parent mounts this
 // component with `v-if="runTask"`, so by the time the watcher is created the
 // task value is already final; without `immediate` the first run never fired.
@@ -270,9 +297,7 @@ defineExpose({ run });
   <div class="runner">
     <div class="head">
       <span class="scene">{{ sceneLabel }}</span>
-      <span class="status" :class="{ on: running || foreignActive }">
-        {{ foreignActive ? "外部任务运行中…" : stopping ? "正在停止…" : running ? "运行中…" : result ? "已完成" : "待运行" }}
-      </span>
+      <span class="status" :class="{ on: running || foreignActive }">{{ statusLabel }}</span>
       <span v-if="outcome" class="outcome" :class="outcome">{{ outcomeLabel }}</span>
       <span v-if="steps.length" class="progress">已完成 {{ steps.length }} 步</span>
       <span v-else-if="running || foreignActive" class="spacer"></span>

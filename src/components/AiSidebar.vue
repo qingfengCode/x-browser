@@ -4,18 +4,23 @@
 // scene (generic/test/security/crawler/analytics); "agent" is the autonomous
 // vision agent.
 
-import { computed, inject, nextTick, onBeforeUnmount, reactive, ref, watch } from "vue";
+import { computed, inject, nextTick, onBeforeUnmount, provide, reactive, ref, watch } from "vue";
 import { useTabsStore } from "../stores/tabs";
 import { useSettingsStore } from "../stores/settings";
 import { useInputHistory } from "../composables/useInputHistory";
 import { useDragResize } from "../composables/useDragResize";
-import { newId, useSessionHistory, type SavedSession } from "../composables/useSessionHistory";
+import { newId, IMAGE_ONLY_CONTENT, useSessionHistory, type SavedSession } from "../composables/useSessionHistory";
 import { parseSkill, useSkills } from "../composables/useSkills";
+import { useToastStore } from "../stores/toast";
 import SkillManager from "./SkillManager.vue";
 import { fmtTime } from "../lib/format";
 import * as api from "../lib/tauri";
 import { errorMessage, friendlyError } from "../lib/errors";
-import { PendingRerunKey, PendingPageAskKey } from "../lib/injection-keys";
+import {
+  GenericTaskKey,
+  PendingRerunKey,
+  PendingPageAskKey,
+} from "../lib/injection-keys";
 import type { DropdownOption } from "./Dropdown.vue";
 import ModeModelPicker from "./ModeModelPicker.vue";
 import ModelPicker from "./ModelPicker.vue";
@@ -43,6 +48,7 @@ const emit = defineEmits<{
 
 const tabs = useTabsStore();
 const settings = useSettingsStore();
+const toast = useToastStore();
 
 interface UIMsg {
   /** Stable identity for the render loop key (index-based keys rebuilt every
@@ -56,6 +62,10 @@ interface UIMsg {
   images?: string[]; // data URIs for multimodal display
   /** User hit stop mid-stream — ignore subsequent events. */
   cancelled?: boolean;
+  /** The app wrote this bubble (config notice, "填入失败", 出错了, 已终止…) —
+   *  the model never said it, so it is kept out of the request history and
+   *  out of the archived session. */
+  kind?: "hint";
 }
 
 const messages = ref<UIMsg[]>([]);
@@ -107,6 +117,11 @@ function openMoreMenu(e: MouseEvent) {
   moreMenu.value = { x: r.left, y: r.bottom + 4 };
 }
 
+/** The generic scene panel's task text (published through GenericTaskKey) —
+ *  the ⋯ menu's 存为模板 has nothing to save while it is empty. */
+const genericTask = ref("");
+provide(GenericTaskKey, genericTask);
+
 /** Session actions that used to be bare icon buttons in the header — as
  *  labeled menu items they are self-describing again. No 设置 entry: the main
  *  window's title bar keeps a settings button one click away while the
@@ -127,7 +142,13 @@ function moreItems(): MenuItem[] {
     });
   }
   if (mode.value === "auto" && scene.value === "generic") {
-    items.push({ label: "把当前任务存为模板", action: saveTaskTemplate });
+    // Greyed (not hidden) with an empty task — the item still shows the
+    // feature exists instead of silently doing nothing when clicked.
+    items.push({
+      label: "把当前任务存为模板",
+      action: saveTaskTemplate,
+      disabled: !genericTask.value.trim(),
+    });
   }
   return items;
 }
@@ -142,9 +163,10 @@ function saveCurrent(m?: Mode) {
   if (cm === "ask") {
     // Exclude in-flight/cancelled placeholders: a snapshot taken mid-stream
     // (mode switch / new conversation) used to archive the half-received
-    // placeholder as a "complete" message.
+    // placeholder as a "complete" message. Hints are the app's own bubbles —
+    // archived, they would come back as ordinary replies after a restore.
     const msgs = messages.value.filter(
-      (m) => (m.content || m.images?.length) && !m.pending && !m.cancelled
+      (m) => (m.content || m.images?.length) && !m.pending && !m.cancelled && !m.kind
     );
     if (!msgs.length) return;
     snap = {
@@ -281,6 +303,14 @@ function openSession(s: SavedSession) {
 }
 
 function deleteSession(id: string) {
+  // The archive of the OPEN conversation: start a fresh one too. Its live
+  // messages would otherwise be re-archived under the same id on the next
+  // turn, silently undoing the delete.
+  if (id !== currentId.value) {
+    removeSession(id);
+    return;
+  }
+  newConversation();
   removeSession(id);
 }
 
@@ -346,7 +376,9 @@ ${text.slice(0, 12000)}
     skillSaved.value = true;
     setTimeout(() => (skillSaved.value = false), 2000);
   } catch (e) {
+    // The button just stops spinning otherwise — no trace of a failure.
     console.error("[skill] 总结失败:", e);
+    toast.error("总结技能失败", e);
   } finally {
     skillBusy.value = false;
   }
@@ -513,7 +545,13 @@ watch(pendingPageAsk, (v) => {
 
 // --- AI→Page quick actions ---
 async function copyMsg(text: string) {
-  await navigator.clipboard.writeText(text);
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (e) {
+    // Clipboard access is denied unless the document is focused / trusted.
+    console.error("[chat] copy failed:", e);
+    toast.error("复制失败", e);
+  }
 }
 
 async function insertMsgToPage(text: string) {
@@ -522,11 +560,11 @@ async function insertMsgToPage(text: string) {
   try {
     const res = await api.insertToPage(id, text);
     if (!res.ok) {
-      messages.value.push({ id: newId(), role: "assistant", content: "⚠ 无法填入页面：" + (res.error || "请先点击页面上的输入框") });
+      messages.value.push({ id: newId(), role: "assistant", kind: "hint", content: "⚠ 无法填入页面：" + (res.error || "请先点击页面上的输入框") });
       scrollToBottom();
     }
   } catch (e) {
-    messages.value.push({ id: newId(), role: "assistant", content: "⚠ 填入失败：" + errorMessage(e) });
+    messages.value.push({ id: newId(), role: "assistant", kind: "hint", content: "⚠ 填入失败：" + errorMessage(e) });
     scrollToBottom();
   }
 }
@@ -583,7 +621,7 @@ async function regenerate(i: number) {
   const u = messages.value[i - 1];
   if (!u || u.role !== "user") return;
   messages.value.splice(i - 1, 2);
-  input.value = u.content === "(图片)" ? "" : u.content;
+  input.value = u.content === IMAGE_ONLY_CONTENT ? "" : u.content;
   attachedImages.value = u.images ? [...u.images] : [];
   await nextTick();
   void send();
@@ -704,12 +742,13 @@ async function send() {
       messages.value.push({
         id: newId(),
         role: "assistant",
+        kind: "hint",
         content: "尚未配置 AI 模型。请打开浏览器窗口右上角的设置（⚙）配置模型服务。",
       });
       return;
     }
 
-    messages.value.push({ id: newId(), role: "user", content: text || "(图片)", images: imgs.length ? imgs : undefined });
+    messages.value.push({ id: newId(), role: "user", content: text || IMAGE_ONLY_CONTENT, images: imgs.length ? imgs : undefined });
     if (text) pushHistory(text);
     input.value = "";
     attachedImages.value = [];
@@ -741,8 +780,10 @@ async function send() {
       return;
     }
 
+    // Hints are the app's own notices (config prompt, 填入失败, 已终止, 出错了) —
+    // as assistant turns they would put words in the model's mouth.
     const history = messages.value
-      .filter((m) => !m.pending)
+      .filter((m) => !m.pending && !m.kind)
       .map((m) => {
         if (m.images && m.images.length) {
           const parts: api.ContentPart[] = [];
@@ -801,19 +842,27 @@ async function send() {
         } else if (e.kind === "done") {
           // Land any buffered deltas first, then the canonical full text.
           flushNow();
-          placeholder.content = e.full || placeholder.content || "(空回复)";
+          const streamed = placeholder.content;
+          placeholder.content = e.full || streamed || "(空回复)";
+          // "(空回复)" is our placeholder, not a reply.
+          if (!e.full && !streamed) placeholder.kind = "hint";
           if (e.truncated) {
             placeholder.content += "\n\n⚠️ 回复因达到输出长度上限被截断，可能不完整。";
           }
         } else if (e.kind === "error") {
           flushNow();
           placeholder.content = "出错了：" + friendlyError(e.message || "");
+          placeholder.kind = "hint";
         }
       }, jobId);
-      if (!placeholder.content) placeholder.content = "(空回复)";
+      if (!placeholder.content) {
+        placeholder.content = "(空回复)";
+        placeholder.kind = "hint";
+      }
     } catch (e) {
       flushNow();
       placeholder.content = "出错了：" + friendlyError(errorMessage(e));
+      placeholder.kind = "hint";
     } finally {
       // Apply trailing buffered deltas BEFORE the final (markdown) render.
       flushNow();
@@ -844,7 +893,11 @@ function cancelTask() {
     .find((m) => m.role === "assistant" && m.pending);
   if (last) {
     last.cancelled = true;
-    if (!last.content) last.content = "⏹ 已终止";
+    // A reply stopped before its first token only shows our placeholder.
+    if (!last.content) {
+      last.content = "⏹ 已终止";
+      last.kind = "hint";
+    }
   }
   api.cancelAgentTask(id).catch(() => {});
   currentJob.value = null; // release the input immediately; backend drains in background

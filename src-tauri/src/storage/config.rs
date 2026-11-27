@@ -65,16 +65,27 @@ pub enum ThinkingMode {
 #[serde(rename_all = "camelCase")]
 pub struct ProviderConfig {
     /// Display name, e.g. "智谱 GLM".
+    ///
+    /// `name` / `base_url` / `api_key` / `model` default when absent: a
+    /// provider saved without one of them (an older build, a hand-edited
+    /// file) must not fail the WHOLE Settings parse — a parse failure drops
+    /// every setting, keys included, on the next save (the documented
+    /// ApiFormat / ThinkingMode incident).
+    #[serde(default)]
     pub name: String,
     /// Which wire protocol to use.
     pub format: ApiFormat,
     /// Base URL up to (not including) the chat path, e.g.
     /// `https://open.bigmodel.cn/api/paas/v4` for GLM or
-    /// `https://api.openai.com/v1`.
+    /// `https://api.openai.com/v1`. Normalized + validated on save (see
+    /// [`normalize_base_url`]).
+    #[serde(default)]
     pub base_url: String,
     /// API key (kept server-side).
+    #[serde(default)]
     pub api_key: String,
     /// Default model id, e.g. `glm-4-plus` / `gpt-4o`.
+    #[serde(default)]
     pub model: String,
     /// Max tool-call rounds per user message in agent chat (also overrides the
     /// auto/autonomous step limits when set). 0 = use the built-in default.
@@ -219,12 +230,16 @@ impl Default for McpServerSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProxyMode {
-    /// Follow the OS / WebView2 default (no extra browser args).
-    System,
     /// Direct connection, ignores system proxy settings.
     Off,
     /// Use the manual proxy server below.
     Manual,
+    /// Follow the OS / WebView2 default (no extra browser args). LAST variant
+    /// on purpose: it carries `serde(other)`, so an unknown saved value (a
+    /// downgrade, a hand-edited file) falls back here instead of failing the
+    /// whole Settings parse.
+    #[serde(other)]
+    System,
 }
 
 /// Proxy configuration for browser tabs. Only applies to *newly created*
@@ -294,12 +309,20 @@ pub struct Settings {
     /// Unset until the user picks a folder in the script panel.
     #[serde(default)]
     pub workspace_dir: Option<String>,
-    /// Agent execution-mode defaults (mode + whitelist).
+    /// Agent execution-mode defaults (mode + whitelist). Written by
+    /// `save_settings` (the frontend has always sent it), read back through
+    /// `get_settings`.
     #[serde(default)]
     pub agent_exec: AgentExecSettings,
 }
 
 const SETTINGS_KEY: &str = "llm";
+
+/// How many `settings-corrupt-*.json` snapshots to keep (see
+/// [`write_corrupt_backup`]).
+const CORRUPT_BACKUPS_KEEP: usize = 5;
+const CORRUPT_BACKUP_PREFIX: &str = "settings-corrupt-";
+const CORRUPT_BACKUP_SUFFIX: &str = ".json";
 
 fn load_raw(app: &AppHandle) -> Settings {
     let store = match open_store(app) {
@@ -326,6 +349,16 @@ fn load_raw(app: &AppHandle) -> Settings {
 
 /// Dump an unparseable `llm` value to `settings-corrupt-<ts>.json` in the
 /// app's config dir (best-effort — a backup failure must not block startup).
+///
+/// Retention: a value that stays corrupt is re-backed-up on EVERY launch, and
+/// each file holds the whole unparseable settings object — API keys in
+/// plaintext, same as the store it came from. So the same content is never
+/// written twice and only the newest [`CORRUPT_BACKUPS_KEEP`] DISTINCT
+/// snapshots are kept (older ones are deleted). The trade-off: a user who
+/// needs to recover gets the last few corrupt states, not an unbounded pile
+/// of per-launch duplicates; nothing is deleted while a snapshot is the only
+/// copy of its content unless [`CORRUPT_BACKUPS_KEEP`] newer distinct ones
+/// exist.
 fn backup_corrupt_value(app: &AppHandle, v: &serde_json::Value, reason: &str) {
     eprintln!(
         "[settings] llm value failed to parse ({}); backed up before reset",
@@ -339,9 +372,52 @@ fn backup_corrupt_value(app: &AppHandle, v: &serde_json::Value, reason: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let path = dir.join(format!("settings-corrupt-{}.json", ts));
     let body = serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string());
-    let _ = std::fs::write(&path, body);
+    write_corrupt_backup(&dir, ts as i64, &body);
+}
+
+/// The `settings-corrupt-<secs>.json` snapshots in `dir`, newest first.
+/// Only regular files with exactly that name shape are listed — the prune
+/// below deletes nothing else.
+fn corrupt_backups(dir: &std::path::Path) -> Vec<(i64, std::path::PathBuf)> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(i64, std::path::PathBuf)> = read
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            let secs = name
+                .strip_prefix(CORRUPT_BACKUP_PREFIX)?
+                .strip_suffix(CORRUPT_BACKUP_SUFFIX)?
+                .parse()
+                .ok()?;
+            entry.file_type().ok()?.is_file().then(|| (secs, entry.path()))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    found
+}
+
+/// Write one snapshot (unless one of the kept ones already holds the same
+/// content) and drop everything past [`CORRUPT_BACKUPS_KEEP`].
+fn write_corrupt_backup(dir: &std::path::Path, secs: i64, body: &str) {
+    let existing = corrupt_backups(dir);
+    let already_saved = existing
+        .iter()
+        .take(CORRUPT_BACKUPS_KEEP)
+        .any(|(_, path)| std::fs::read_to_string(path).is_ok_and(|text| text == body));
+    if !already_saved {
+        let _ = std::fs::write(
+            dir.join(format!("{CORRUPT_BACKUP_PREFIX}{secs}{CORRUPT_BACKUP_SUFFIX}")),
+            body,
+        );
+    }
+    // Prune even on a skipped write: older builds accumulated one file per launch.
+    for (_, path) in corrupt_backups(dir).into_iter().skip(CORRUPT_BACKUPS_KEEP) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn save_raw(app: &AppHandle, settings: &Settings) -> Result<(), String> {
@@ -382,7 +458,12 @@ pub fn init_settings(app: &AppHandle) {
 /// the frontend UI; keys are only ever used server-side.
 #[tauri::command]
 pub fn get_settings(state: State<'_, SettingsState>) -> SettingsView {
-    let s = state.0.lock();
+    settings_view(&state.0.lock())
+}
+
+/// The frontend-facing copy of `s`: API keys replaced by the sentinel, every
+/// non-secret section included.
+fn settings_view(s: &Settings) -> SettingsView {
     let mut providers = std::collections::BTreeMap::new();
     for (k, v) in s.providers.iter() {
         let mut scrubbed = v.clone();
@@ -408,6 +489,9 @@ pub fn get_settings(state: State<'_, SettingsState>) -> SettingsView {
     // UI shows it in plaintext so it can be copied into the client config
     // template (it is already visible in the generated configJson anyway).
     let mcp_server = s.mcp_server.clone();
+    // Agent execution-mode defaults carry no secrets: sent back as stored,
+    // so the settings page edits the real values instead of its own defaults.
+    let agent_exec = s.agent_exec.clone();
     SettingsView {
         active: s.active.clone(),
         providers,
@@ -415,6 +499,7 @@ pub fn get_settings(state: State<'_, SettingsState>) -> SettingsView {
         mcp_servers,
         mcp_server,
         proxy: s.proxy.clone(),
+        agent_exec,
     }
 }
 
@@ -432,6 +517,9 @@ pub struct SettingsView {
     pub mcp_servers: std::collections::BTreeMap<String, McpServerConfig>,
     pub mcp_server: McpServerSettings,
     pub proxy: ProxySettings,
+    /// Wire name `agentExec` (shape `{ mode, autoApprove }`) — the camelCase
+    /// mirror of the Rust field, like every other key of this struct.
+    pub agent_exec: AgentExecSettings,
 }
 
 /// The agent execution-mode defaults (mode + whitelist), read by run entry
@@ -480,6 +568,8 @@ pub fn set_workspace_dir(app: &AppHandle, dir: String) -> Result<(), String> {
 
 /// Save the full settings object from the frontend. API keys: if a provider's
 /// key is the scrubbed sentinel ("••••••"), keep the existing one on disk.
+/// Invalid values (unusable base URL, manual proxy without a usable
+/// host/port) are rejected with `invalid_input` and change nothing.
 ///
 /// Async + spawn_blocking: this rewrites the whole settings JSON, and as a
 /// sync command it ran on the MAIN thread — a slow/antivirus-scanned disk
@@ -489,13 +579,120 @@ pub async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), cra
     tauri::async_runtime::spawn_blocking(move || save_settings_inner(&app, settings))
         .await
         .map_err(crate::error::AppError::from)?
-        .map_err(crate::error::AppError::from)
 }
 
-fn save_settings_inner(app: &AppHandle, settings: Settings) -> Result<(), String> {
+fn save_settings_inner(app: &AppHandle, settings: Settings) -> Result<(), crate::error::AppError> {
     let state = app.state::<SettingsState>();
     let _guard = STORE_WRITE_LOCK.lock();
-    let mut current = state.0.lock();
+    let next = merged_settings(&state.0.lock(), settings, |merged| save_raw(app, merged))?;
+    // The mirror follows the disk, not the other way round: a failed write
+    // used to leave the new settings live until the next launch, where they
+    // were gone again.
+    *state.0.lock() = next;
+    // The sidebar (and any other window) keeps its own store snapshot — tell
+    // every window to reload so a provider/model/proxy change applies
+    // everywhere, not just in the window that saved it.
+    let _ = app.emit("xbr://settings-changed", ());
+    Ok(())
+}
+
+/// The save path without the app handle, so its order can be tested: what the
+/// page sent is validated, normalized and merged onto a COPY of `current`
+/// (the mirror), that copy is handed to `save`, and only then returned as the
+/// new mirror. A rejected merge never reaches `save`; a failed save yields no
+/// new mirror. Merging into the mirror directly relied on every fallible step
+/// of [`merge_settings`] staying ahead of its writes — one moved after them
+/// and a rejected save left half of it applied.
+fn merged_settings(
+    current: &Settings,
+    settings: Settings,
+    save: impl FnOnce(&Settings) -> Result<(), String>,
+) -> Result<Settings, crate::error::AppError> {
+    let mut next = current.clone();
+    merge_settings(&mut next, settings)?;
+    save(&next).map_err(crate::error::AppError::from)?;
+    Ok(next)
+}
+
+/// A provider as the settings page refers to it in an error: its display name,
+/// plus the list key when the two differ — names are free text and two
+/// providers can share one, the key is what tells them apart.
+fn provider_label(id: &str, p: &ProviderConfig) -> String {
+    let name = p.name.trim();
+    if name.is_empty() || name == id {
+        format!("「{id}」")
+    } else {
+        format!("「{name}」({id})")
+    }
+}
+
+/// Normalize a provider base URL for storage: surrounding whitespace and
+/// trailing slashes go, and a pasted full endpoint (`…/v1/chat/completions`)
+/// is cut back to the API root the request builder appends the endpoint to —
+/// kept verbatim it used to produce `…/chat/completions/chat/completions`.
+/// What remains must be an http(s) URL with a host. The URL itself is never
+/// echoed in the error: gateways sometimes carry a key in its query string.
+pub(crate) fn normalize_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    // The endpoint suffix ends the path; a query string or fragment comes
+    // after it and stays as written.
+    let split = trimmed.find(['?', '#']).unwrap_or(trimmed.len());
+    let mut url = trimmed[..split].trim_end_matches('/').to_string();
+    const ENDPOINT: &str = "/chat/completions";
+    if url.to_ascii_lowercase().ends_with(ENDPOINT) {
+        url.truncate(url.len() - ENDPOINT.len());
+        url = url.trim_end_matches('/').to_string();
+    }
+    if url.is_empty() {
+        return Err("不能为空".into());
+    }
+    let parsed = url::Url::parse(&url)
+        .map_err(|_| "不是合法的 URL（应形如 https://api.openai.com/v1）".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().unwrap_or("").is_empty() {
+        return Err("仅支持 http / https 地址".into());
+    }
+    Ok(format!("{url}{}", &trimmed[split..]))
+}
+
+/// The manual-proxy precondition of `proxy::webview_args`: there an unusable
+/// host/port silently falls back to the system proxy, while the UI kept
+/// showing "manual". Rejecting it here means what the page shows is what the
+/// next tab uses.
+fn validate_proxy(proxy: &ProxySettings) -> Result<(), crate::error::AppError> {
+    if proxy.mode != ProxyMode::Manual {
+        return Ok(());
+    }
+    let usable = !proxy.host.trim().is_empty()
+        && proxy.port != 0
+        && url::Host::parse(proxy.host.trim()).is_ok();
+    if usable {
+        Ok(())
+    } else {
+        Err(crate::error::AppError::invalid(
+            "手动代理的主机或端口无效（主机须是 IP 或域名，端口 1-65535）",
+        ))
+    }
+}
+
+/// Fold the settings the frontend sent onto `current` (the in-memory mirror
+/// of what is on disk): everything the page owns is overwritten, what it
+/// must never carry is preserved. Every invalid value is rejected BEFORE
+/// anything is written. Called on a copy by [`merged_settings`] — a rejected
+/// save must leave the mirror exactly as it was.
+fn merge_settings(
+    current: &mut Settings,
+    mut settings: Settings,
+) -> Result<(), crate::error::AppError> {
+    for (id, p) in settings.providers.iter_mut() {
+        p.base_url = normalize_base_url(&p.base_url).map_err(|e| {
+            crate::error::AppError::invalid(format!(
+                "模型配置{} 的 Base URL 无效：{e}",
+                provider_label(id, p)
+            ))
+        })?;
+    }
+    validate_proxy(&settings.proxy)?;
+
     // Preserve API keys that the UI scrubbed.
     for (k, v) in settings.providers.iter() {
         if v.api_key == KEY_SENTINEL {
@@ -535,6 +732,11 @@ fn save_settings_inner(app: &AppHandle, settings: Settings) -> Result<(), String
     // but never took effect.
     current.search_engine_url = settings.search_engine_url.clone();
     current.proxy = settings.proxy.clone();
+    // Same for the agent execution-mode defaults (default mode + whitelist).
+    // The frontend has sent them all along; they were never written, so the
+    // settings page's choice had no effect and came back as the default after
+    // every reload.
+    current.agent_exec = settings.agent_exec.clone();
     // Same key-preservation for the local MCP server token. Validate host/port
     // here too: the dedicated set_mcp_server_settings command rejects invalid
     // values, but this bulk path used to write them through — a port 0 would
@@ -561,13 +763,6 @@ fn save_settings_inner(app: &AppHandle, settings: Settings) -> Result<(), String
         next_mcp.api_key = current.mcp_server.api_key.clone();
     }
     current.mcp_server = next_mcp;
-    let to_save = current.clone();
-    drop(current);
-    save_raw(app, &to_save)?;
-    // The sidebar (and any other window) keeps its own store snapshot — tell
-    // every window to reload so a provider/model/proxy change applies
-    // everywhere, not just in the window that saved it.
-    let _ = app.emit("xbr://settings-changed", ());
     Ok(())
 }
 
@@ -604,4 +799,371 @@ pub fn mcp_servers(app: &AppHandle) -> Vec<(String, McpServerConfig)> {
         .unwrap_or_default()
         .into_iter()
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::exec_mode::ExecutionMode;
+    use crate::error::AppErrorCode;
+
+    fn provider(base_url: &str) -> ProviderConfig {
+        ProviderConfig {
+            name: "p".into(),
+            format: ApiFormat::Openai,
+            base_url: base_url.into(),
+            api_key: String::new(),
+            model: "m".into(),
+            max_rounds: 0,
+            max_output_tokens: 0,
+            context_length: 0,
+            request_timeout: 0,
+            multimodal: false,
+            thinking: ThinkingMode::Auto,
+        }
+    }
+
+    fn incoming(providers: &[(&str, &str)]) -> Settings {
+        Settings {
+            providers: providers
+                .iter()
+                .map(|(id, url)| (id.to_string(), provider(url)))
+                .collect(),
+            ..Settings::default()
+        }
+    }
+
+    fn json_of(s: &Settings) -> serde_json::Value {
+        serde_json::to_value(s).expect("settings serialize")
+    }
+
+    // --- agent execution-mode settings (#11) -----------------------------------
+
+    #[test]
+    fn settings_view_carries_agent_exec_under_its_camel_case_key() {
+        let s = Settings {
+            agent_exec: AgentExecSettings {
+                mode: ExecutionMode::Whitelist,
+                auto_approve: vec!["click".into(), "fill".into()],
+            },
+            ..Settings::default()
+        };
+        let v = serde_json::to_value(settings_view(&s)).expect("view serializes");
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert!(keys.contains(&"agentExec"), "wire key is agentExec: {keys:?}");
+        assert!(v.get("agent_exec").is_none(), "no snake_case key on the wire");
+        assert_eq!(v["agentExec"]["mode"], "whitelist");
+        assert_eq!(v["agentExec"]["autoApprove"], serde_json::json!(["click", "fill"]));
+        assert!(v["agentExec"].get("auto_approve").is_none());
+    }
+
+    #[test]
+    fn agent_exec_round_trips_through_the_saved_shape() {
+        // What the settings page sends (camelCase, like every other key).
+        let sent: Settings = serde_json::from_value(serde_json::json!({
+            "active": "p1",
+            "agentExec": { "mode": "manual", "autoApprove": ["click", " fill"] }
+        }))
+        .expect("frontend payload parses");
+        assert_eq!(sent.agent_exec.mode, ExecutionMode::Manual);
+        assert_eq!(sent.agent_exec.auto_approve, ["click", " fill"]);
+
+        // Saving writes it through; the disk shape is the same camelCase, so
+        // the next launch reads the user's choice back.
+        let mut current = Settings::default();
+        merge_settings(&mut current, sent).expect("valid settings merge");
+        assert_eq!(current.agent_exec.mode, ExecutionMode::Manual);
+        assert_eq!(current.agent_exec.auto_approve, ["click", " fill"]);
+        let on_disk = json_of(&current);
+        assert_eq!(on_disk["agentExec"]["mode"], "manual");
+        assert_eq!(on_disk["agentExec"]["autoApprove"], serde_json::json!(["click", " fill"]));
+        let reloaded: Settings = serde_json::from_value(on_disk).expect("disk shape parses");
+        assert_eq!(reloaded.agent_exec.auto_approve, ["click", " fill"]);
+        assert_eq!(reloaded.agent_exec.mode, ExecutionMode::Manual);
+    }
+
+    #[test]
+    fn unknown_agent_exec_mode_falls_back_to_auto() {
+        let s: Settings = serde_json::from_value(serde_json::json!({
+            "agentExec": { "mode": "yolo", "autoApprove": [] }
+        }))
+        .expect("an unknown mode must not fail the whole Settings parse");
+        assert_eq!(s.agent_exec.mode, ExecutionMode::Auto);
+    }
+
+    #[test]
+    fn merge_preserves_scrubbed_keys() {
+        let mut current = Settings::default();
+        current.providers.insert(
+            "p1".into(),
+            ProviderConfig { api_key: "sk-real".into(), ..provider("https://api.openai.com/v1") },
+        );
+        current.mcp_servers.insert(
+            "m1".into(),
+            McpServerConfig { name: "m".into(), url: "http://127.0.0.1/mcp".into(), api_key: "tok".into() },
+        );
+        let sent = Settings {
+            providers: [(
+                "p1".to_string(),
+                ProviderConfig {
+                    api_key: KEY_SENTINEL.into(),
+                    ..provider("https://api.openai.com/v1/")
+                },
+            )]
+            .into_iter()
+            .collect(),
+            mcp_servers: [(
+                "m1".to_string(),
+                McpServerConfig {
+                    name: "m".into(),
+                    url: "http://127.0.0.1/mcp".into(),
+                    api_key: KEY_SENTINEL.into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Settings::default()
+        };
+        merge_settings(&mut current, sent).expect("valid settings merge");
+        assert_eq!(current.providers["p1"].api_key, "sk-real");
+        assert_eq!(current.mcp_servers["m1"].api_key, "tok");
+    }
+
+    // --- base URL (#63) ---------------------------------------------------------
+
+    #[test]
+    fn base_url_is_normalized_to_the_api_root() {
+        assert_eq!(
+            normalize_base_url("https://api.openai.com/v1").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_base_url(" https://open.bigmodel.cn/api/paas/v4/ ").unwrap(),
+            "https://open.bigmodel.cn/api/paas/v4"
+        );
+        // A pasted full endpoint is cut back to the root instead of being
+        // doubled into `…/chat/completions/chat/completions` at request time.
+        assert_eq!(
+            normalize_base_url("https://api.openai.com/v1/chat/completions").unwrap(),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_base_url("http://localhost:11434/CHAT/COMPLETIONS/").unwrap(),
+            "http://localhost:11434"
+        );
+        // A whole pasted endpoint with its query string: the suffix goes, the
+        // query stays.
+        assert_eq!(
+            normalize_base_url(
+                "https://res.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-06-01"
+            )
+            .unwrap(),
+            "https://res.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-06-01"
+        );
+        // The suffix is cut from the path only — a query that merely mentions
+        // it is left alone.
+        assert_eq!(
+            normalize_base_url("https://x.test/v1?next=/chat/completions/").unwrap(),
+            "https://x.test/v1?next=/chat/completions/"
+        );
+        for bad in ["", "  ", "api.openai.com/v1", "ftp://api.openai.com/v1", "chat/completions"] {
+            assert!(normalize_base_url(bad).is_err(), "{bad:?} must be rejected");
+        }
+        // The rejected URL may carry a key in its query — never echo it.
+        let err = normalize_base_url("api.openai.com/v1?key=sk-secret").unwrap_err();
+        assert!(!err.contains("sk-secret"), "{err}");
+    }
+
+    #[test]
+    fn merge_normalizes_base_urls_in_place() {
+        let mut current = Settings::default();
+        merge_settings(
+            &mut current,
+            incoming(&[("p1", " https://api.openai.com/v1/chat/completions/ ")]),
+        )
+        .expect("valid settings merge");
+        assert_eq!(current.providers["p1"].base_url, "https://api.openai.com/v1");
+    }
+
+    #[test]
+    fn rejected_save_leaves_the_mirror_untouched() {
+        let mut current = Settings::default();
+        merge_settings(&mut current, incoming(&[("p1", "https://api.openai.com/v1")]))
+            .expect("valid settings merge");
+        let before = json_of(&current);
+
+        // p1 is a valid edit, p2 the invalid one: the valid part must not land
+        // either — a save is all or nothing.
+        let err = merge_settings(
+            &mut current,
+            incoming(&[
+                ("p1", "https://open.bigmodel.cn/api/paas/v4"),
+                ("p2", "api.openai.com/v1"),
+            ]),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, AppErrorCode::InvalidInput);
+        // The key names the provider: every test provider's display name is
+        // the same "p", so only the key tells the user which entry to fix.
+        assert!(err.message.contains("p2"), "names the offending provider: {}", err.message);
+        assert_eq!(json_of(&current), before, "a rejected save changes nothing");
+    }
+
+    #[test]
+    fn rejected_provider_is_named_by_key_when_the_name_cannot() {
+        let renamed = ProviderConfig { name: "智谱 GLM".into(), ..provider("bad") };
+        assert_eq!(provider_label("glm", &renamed), "「智谱 GLM」(glm)");
+        // No name at all: the key alone.
+        let unnamed = ProviderConfig { name: String::new(), ..provider("bad") };
+        assert_eq!(provider_label("glm", &unnamed), "「glm」");
+        // A new provider is named after its key: "「glm」(glm)" would repeat it.
+        let keyed = ProviderConfig { name: "glm".into(), ..provider("bad") };
+        assert_eq!(provider_label("glm", &keyed), "「glm」");
+    }
+
+    #[test]
+    fn the_save_path_writes_the_merged_copy_before_it_becomes_the_mirror() {
+        let current = incoming(&[("p1", "https://api.openai.com/v1")]);
+        let sent = incoming(&[
+            ("p1", "https://api.openai.com/v1"),
+            ("p2", "https://api.openai.com/v1"),
+        ]);
+
+        // Happy path: exactly the merged value is persisted and comes back.
+        let mut persisted: Option<serde_json::Value> = None;
+        let next = merged_settings(&current, sent.clone(), |merged| {
+            persisted = Some(json_of(merged));
+            Ok(())
+        })
+        .expect("valid settings merge");
+        assert_eq!(persisted, Some(json_of(&next)));
+        assert_eq!(next.providers.len(), 2);
+        assert_eq!(current.providers.len(), 1, "the caller's mirror is only replaced by the result");
+
+        // A rejected save never reaches the disk.
+        let mut wrote = false;
+        let err = merged_settings(&current, incoming(&[("p2", "api.openai.com/v1")]), |_| {
+            wrote = true;
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.code, AppErrorCode::InvalidInput);
+        assert!(!wrote, "nothing is persisted for a rejected save");
+
+        // A failed write yields no new mirror, so the settings in use keep
+        // matching what is on disk.
+        let err = merged_settings(&current, sent, |_| Err("disk full".into())).unwrap_err();
+        assert_eq!(err.message, "disk full");
+    }
+
+    // --- proxy (#63) ------------------------------------------------------------
+
+    #[test]
+    fn manual_proxy_needs_a_usable_host_and_port() {
+        let mut manual = ProxySettings {
+            mode: ProxyMode::Manual,
+            host: "127.0.0.1".into(),
+            port: 7890,
+            ..ProxySettings::default()
+        };
+        assert!(validate_proxy(&manual).is_ok());
+        manual.host = "[::1]".into();
+        assert!(validate_proxy(&manual).is_ok());
+
+        for (host, port) in [("127.0.0.1", 0), ("   ", 7890), ("not a host", 7890)] {
+            manual.host = host.into();
+            manual.port = port;
+            let err = validate_proxy(&manual).unwrap_err();
+            assert_eq!(err.code, AppErrorCode::InvalidInput);
+        }
+
+        // System / Off need no host or port: the form sends 0 for an empty port.
+        for mode in [ProxyMode::System, ProxyMode::Off] {
+            let loose = ProxySettings { mode, host: String::new(), port: 0, ..ProxySettings::default() };
+            assert!(validate_proxy(&loose).is_ok());
+        }
+    }
+
+    #[test]
+    fn merge_rejects_an_unusable_manual_proxy() {
+        let mut current = Settings::default();
+        let mut sent = incoming(&[]);
+        sent.proxy.mode = ProxyMode::Manual;
+        sent.proxy.host = String::new();
+        let err = merge_settings(&mut current, sent).unwrap_err();
+        assert_eq!(err.code, AppErrorCode::InvalidInput);
+        assert_eq!(current.proxy.mode, ProxyMode::System, "nothing was written");
+    }
+
+    // --- lenient parsing of older / hand-edited configs (#63) ------------------
+
+    #[test]
+    fn sparse_providers_and_unknown_proxy_modes_still_parse() {
+        let s: Settings = serde_json::from_value(serde_json::json!({
+            "providers": { "p": { "format": "openai" } },
+            "proxy": { "mode": "vpn", "host": "", "port": 0 }
+        }))
+        .expect("must not fail the whole Settings parse");
+        let p = &s.providers["p"];
+        assert!(p.name.is_empty() && p.base_url.is_empty() && p.api_key.is_empty() && p.model.is_empty());
+        assert_eq!(s.proxy.mode, ProxyMode::System);
+    }
+
+    // --- corrupt-settings backups (#63) ----------------------------------------
+
+    #[test]
+    fn corrupt_backups_keep_the_newest_distinct_snapshots() {
+        let dir = std::env::temp_dir().join(format!(
+            "xbrowser-settings-backup-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        // Look-alikes the prune must never touch.
+        std::fs::write(dir.join("settings-corrupt-x.json"), "keep").unwrap();
+        std::fs::write(dir.join("notes-settings-corrupt-1.json"), "keep").unwrap();
+
+        for (secs, body) in [(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e"), (6, "f"), (7, "g")] {
+            write_corrupt_backup(&dir, secs, body);
+        }
+        let names: Vec<String> = corrupt_backups(&dir)
+            .into_iter()
+            .map(|(_, p)| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "settings-corrupt-7.json",
+                "settings-corrupt-6.json",
+                "settings-corrupt-5.json",
+                "settings-corrupt-4.json",
+                "settings-corrupt-3.json",
+            ],
+            "only the newest {} distinct snapshots survive",
+            CORRUPT_BACKUPS_KEEP
+        );
+
+        // The every-launch case: the same corrupt value again writes nothing.
+        write_corrupt_backup(&dir, 8, "g");
+        assert!(!dir.join("settings-corrupt-8.json").exists());
+        assert_eq!(corrupt_backups(&dir).len(), CORRUPT_BACKUPS_KEEP);
+
+        // A genuinely new corrupt state is saved and pushes the oldest out.
+        write_corrupt_backup(&dir, 9, "h");
+        assert!(dir.join("settings-corrupt-9.json").exists());
+        assert_eq!(corrupt_backups(&dir).len(), CORRUPT_BACKUPS_KEEP);
+        assert!(!dir.join("settings-corrupt-3.json").exists());
+
+        // The look-alikes are still there.
+        assert_eq!(std::fs::read_to_string(dir.join("settings-corrupt-x.json")).unwrap(), "keep");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("notes-settings-corrupt-1.json")).unwrap(),
+            "keep"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

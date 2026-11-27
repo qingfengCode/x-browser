@@ -5,6 +5,7 @@
 import { ref, watch } from "vue";
 import { errorMessage } from "../lib/errors";
 import { useTabsStore } from "../stores/tabs";
+import { useToastStore } from "../stores/toast";
 import * as api from "../lib/tauri";
 import type { FindResult } from "../lib/tauri";
 import Icon from "./Icon.vue";
@@ -13,6 +14,7 @@ defineProps<{ visible: boolean }>();
 const emit = defineEmits<{ (e: "close"): void }>();
 
 const tabs = useTabsStore();
+const toast = useToastStore();
 const query = ref("");
 const status = ref("");
 // Monotonic token so a slow findInPage reply can't overwrite the status of a
@@ -36,7 +38,11 @@ async function run(forward: boolean) {
   }
   if (!q.trim()) {
     status.value = "";
-    await api.clearFind(id);
+    // An unhandled rejection here (tab closed in a race) escaped the watcher.
+    await api.clearFind(id).catch((e) => {
+      console.error("[find] clearFind failed:", e);
+      toast.error("清除页内高亮失败", e);
+    });
     return;
   }
   searchTabId = id;

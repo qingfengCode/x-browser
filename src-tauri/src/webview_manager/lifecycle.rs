@@ -125,32 +125,8 @@ pub fn create_tab_inner(
         .add_child(builder, LogicalPosition::new(OFFSCREEN_X, 0.0), LogicalSize::new(1.0, 1.0))
         .map_err(|e| e.to_string())?;
 
-    // If linkage mode is active, enable it on the new tab after the bridge
-    // loads. Read the flag through the guard FIRST: the temporary lock guard
-    // in the `if` condition lives to the end of the statement (including the
-    // eval body), and eval dispatches to the main thread — holding the lock
-    // across it can deadlock against a main-thread get/set_linkage_mode.
-    let linkage = *state.linkage_enabled.lock();
-    if linkage {
-        let wv = webview.clone();
-        let _ = wv.eval("setTimeout(function(){ window.__xbr && window.__xbr.enableLinkage() }, 600)");
-    }
-
     let rect = *state.content_rect.lock();
     let make_active = active.unwrap_or(true);
-    // While a modal overlay hides the content, NO tab is placed on-screen —
-    // same guard as activate_tab_inner: a page's window.open creates a tab
-    // with make_active=true, and placing it here would cover the overlay
-    // again (the overlay's close restores the active tab).
-    let content_hidden = *state.content_hidden.lock();
-    // A new-tab page stays off-screen so the start-page overlay (in the main
-    // webview, below this native tab window) is visible.
-    if make_active && !is_newtab && !content_hidden {
-        place(&webview, rect.x, rect.y, rect.width.max(1.0), rect.height.max(1.0));
-    } else {
-        place(&webview, OFFSCREEN_X, rect.y, rect.width.max(1.0), rect.height.max(1.0));
-    }
-
     // A new-tab page loads about:blank (no real page, no bridge meta report),
     // so mark it as NOT loading — otherwise its spinner spins forever. A real
     // navigation sets loading=true and the bridge/meta safety-net clears it.
@@ -185,14 +161,30 @@ pub fn create_tab_inner(
         is_newtab,
         pinned: false,
         trusted_origin,
-        viewport: None,
+        viewports: Viewports::default(),
         automation_applied: false,
+        linkage_applied: false,
         last_history_url: None,
         ua_mobile: false,
         zoom: 1.0,
     });
+    // Placement happens AFTER the ledger entry exists, because an ACTIVE new
+    // tab is a full re-placement of every tab, not just the newcomer's own
+    // slot: the previously active tab's webview has to LEAVE the content
+    // rect. Only the newcomer used to be placed, so Ctrl+T left the old page
+    // covering the start-page overlay (which paints in the main webview,
+    // BELOW the tab webviews) — the new tab looked as if it never opened.
+    // activate_tab_inner applies the rules of a tab switch: an active real
+    // page covers the content rect (or its letterboxed viewport), an active
+    // new-tab page and every other tab stay off-screen, and nothing is placed
+    // on-screen while a chrome modal overlay hides the content (a page's
+    // window.open creates a tab with make_active=true).
     if make_active {
+        activate_tab_inner(state, &id);
         *state.active_id.lock() = Some(id.clone());
+    } else {
+        // Background tab: parked off-screen, the active tab keeps its rect.
+        place(&webview, OFFSCREEN_X, rect.y, rect.width.max(1.0), rect.height.max(1.0));
     }
 
     // Notify frontend a tab was added/updated. `active-changed` only fires when

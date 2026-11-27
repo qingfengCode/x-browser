@@ -14,6 +14,7 @@ import SettingsView from "./views/SettingsView.vue";
 import LibraryView from "./views/LibraryView.vue";
 import NewTabView from "./views/NewTabView.vue";
 import AboutDialog from "./components/AboutDialog.vue";
+import ToastHost from "./components/ToastHost.vue";
 import { useTabsStore } from "./stores/tabs";
 import { useSettingsStore } from "./stores/settings";
 import { useAgentStore } from "./stores/agent";
@@ -352,6 +353,10 @@ onBeforeUnmount(() => {
     <LibraryView v-if="showLibrary" @close="showLibrary = false" />
 
     <AboutDialog v-if="showAbout" @close="showAbout = false" />
+
+    <!-- Error / info notices. The free middle of the title bar: the only strip
+         a notice can occupy and still be seen over the tab webviews. -->
+    <ToastHost :top="4" :left="100" :right="210" single-line />
   </div>
 </template>
 

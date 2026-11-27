@@ -7,6 +7,7 @@
 import { onBeforeUnmount, onMounted, provide, ref } from "vue";
 import AiSidebar from "./components/AiSidebar.vue";
 import JobsView from "./views/JobsView.vue";
+import ToastHost from "./components/ToastHost.vue";
 import { useTabsStore } from "./stores/tabs";
 import { useSettingsStore } from "./stores/settings";
 import { useAgentStore } from "./stores/agent";
@@ -138,6 +139,10 @@ function onResizeDown(e: MouseEvent) {
     />
 
     <JobsView v-if="showJobs" @close="showJobs = false" />
+
+    <!-- Error / info notices, just under the conversation header (clear of
+         the header's button cluster). -->
+    <ToastHost :top="36" :left="8" :right="8" />
 
     <!-- Divider between the browser and this window: drag to resize the MAIN
          window (this window keeps its fixed width and follows). -->

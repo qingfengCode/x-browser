@@ -88,6 +88,16 @@ export interface ProxySettings {
   port: number;
 }
 
+/** Agent execution-mode defaults — the backend's `AgentExecSettings` (kept in
+ *  `Settings.agent_exec`; camelCase on the wire like every other settings
+ *  field). `mode` is the default confirmation policy of a run (the picker in
+ *  each panel overrides it); `autoApprove` lists the tools that run without
+ *  confirmation under whitelist mode (agent tool names: click, fill, …). */
+export interface AgentExecSettings {
+  mode: ExecutionMode;
+  autoApprove: string[];
+}
+
 /** Settings wire shape — identical in both directions: what get_settings
  *  returns (API keys scrubbed to the "••••••" sentinel) and what save_settings
  *  accepts (sentinel keys preserved server-side). */
@@ -99,7 +109,7 @@ export interface Settings {
   mcpServer?: McpServerSettings;
   proxy?: ProxySettings;
   /** Agent execution-mode defaults (default mode + whitelist). */
-  agentExec?: { mode?: ExecutionMode; autoApprove?: string[] };
+  agentExec?: AgentExecSettings;
 }
 
 export const getSettings = () => invoke<Settings>("get_settings");
@@ -119,10 +129,12 @@ export interface TestMcpResult {
 }
 
 /** Test-connect to an MCP server (unsaved form values). Returns the tool list
- *  it exposes on success, or a readable error. */
-export const testMcpServer = (name: string, url: string, apiKey: string) =>
+ *  it exposes on success, or a readable error. `id` is the server's
+ *  settings-map key — the backend resolves a scrubbed "••••••" api key back to
+ *  the stored one before testing (same as testProvider). */
+export const testMcpServer = (name: string, url: string, apiKey: string, id?: string) =>
   invoke<TestMcpResult>("test_mcp_server", {
-    params: { name, url, apiKey },
+    params: { name, url, apiKey, id },
   });
 
 // --- Local MCP server (this browser as an MCP server) -----------------------

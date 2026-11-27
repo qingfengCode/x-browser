@@ -24,8 +24,9 @@ use crate::storage::provider_by_id;
 use crate::webview_manager::WebviewManager;
 
 use super::react_loop::{
-    base64_encode, compact_messages, emit_step, eval_webview, follow_active_tab,
-    get_state, upsert_observation,
+    base64_encode, cap_state_json, compact_messages, emit_step, eval_webview, follow_active_tab,
+    get_state, tab_follow_note, truncated_turn_message, upsert_observation,
+    TRUNCATED_TOOL_CALLS_NUDGE,
 };
 use super::tools::execute_tool;
 
@@ -274,7 +275,10 @@ pub async fn agent_chat(
         match get_state(&state, &params.tab_id).await {
             Ok(ps) => messages.push(Message::user(format!(
                 "Initial page context (snapshot taken at turn start; call get_state() for the live state after any action):\n```json\n{}\n```",
-                cap_observation(serde_json::to_string_pretty(&ps).unwrap_or_default())
+                cap_state_json(
+                    &serde_json::to_string_pretty(&ps).unwrap_or_default(),
+                    "…(page state truncated)"
+                )
             ))),
             Err(_) => { /* no tab / bridge not ready — proceed without context */ }
         }
@@ -307,6 +311,9 @@ pub async fn agent_chat(
     // Set once we've nudged an empty (textless + actionless) model response;
     // we retry at most once so a pathological model can't loop forever.
     let mut nudged = false;
+    // The last round the loop actually entered — equals the budget exactly
+    // when the round limit ran out (see `empty_reply_error`).
+    let mut last_round_started = 0u32;
     // Per-provider tool-call budget (0 in the config = built-in default).
     let max_rounds = if provider.max_rounds > 0 {
         provider.max_rounds
@@ -330,6 +337,7 @@ pub async fn agent_chat(
     let mut usage_total = crate::llm::Usage::default();
 
     for round in 1..=max_rounds {
+        last_round_started = round;
         if controller.is_cancelled(&task_id) {
             _status.finish("用户已停止任务。", "cancelled");
             on_event
@@ -344,8 +352,11 @@ pub async fn agent_chat(
 
         // Follow the browser's active tab when the agent's own navigation
         // moved focus (e.g. clicking a link that opened a new tab) — never on
-        // a manual user tab switch.
-        follow_active_tab(&state, &mut current_tab, &agent_tabs);
+        // a manual user tab switch. Tell the model when it happened: the
+        // observation below is a different page than its last action ran on.
+        if let Some(title) = follow_active_tab(&state, &mut current_tab, &agent_tabs) {
+            messages.push(Message::user(tab_follow_note(&title)));
+        }
 
         // Trim old tool turns so long multi-tool turns stay inside the context
         // window (react_loop/autonomous compact the same way; the chat loop
@@ -399,13 +410,9 @@ pub async fn agent_chat(
         // (already streamed out), drop the tool calls, and ask the model to
         // retry without them.
         if resp.truncated && !resp.tool_calls.is_empty() {
-            messages.push(Message::assistant(
-                if resp.content.is_empty() { None } else { Some(resp.content.clone()) },
-                vec![],
-            ));
-            messages.push(Message::user(
-                "你的上一条回复在输出中途被截断（达到输出长度上限），其中的工具调用参数不完整，已丢弃且未执行。请改用纯文本说明下一步该怎么做，或拆分步骤、缩短输出后重试。",
-            ));
+            // The partial text may be empty — the helper keeps the turn legal.
+            messages.push(truncated_turn_message(&resp.content));
+            messages.push(Message::user(TRUNCATED_TOOL_CALLS_NUDGE));
             continue;
         }
 
@@ -648,14 +655,13 @@ pub async fn agent_chat(
         return Ok(task_id);
     }
 
-    // Reached the round budget without a final reply. Reporting "completed"
-    // with empty text used to leave the user with a silent, empty success
-    // after a full budget of tool work — surface it as an error instead.
+    // The turn ended without a final reply. Reporting "completed" with empty
+    // text used to leave the user with a silent, empty success after a full
+    // budget of tool work — surface it as an error instead, and say WHICH
+    // dead end it was: the round budget really ran out, or the model kept
+    // answering with nothing at all long before that.
     if final_text.is_empty() {
-        let msg = format!(
-            "已达到轮次上限（{} 轮），模型仍未给出最终回复。已执行的操作见上方记录。",
-            max_rounds
-        );
+        let msg = empty_reply_error(last_round_started >= max_rounds, max_rounds);
         _status.finish(&msg, "error");
         on_event
             .send(AgentChatEvent::Error { message: msg.clone() })
@@ -764,12 +770,6 @@ async fn stream_chat_turn(
     outcome.map_err(crate::llm::LlmError::Parse)
 }
 
-/// Bound one page observation. Element-dense pages serialize to tens of KB;
-/// the autonomous loop has the same cap (react_loop's OBS_MAX_CHARS), but chat
-/// injected its snapshot unbounded — every round re-sent it until context
-/// pressure pruning kicked in.
-const OBS_MAX_CHARS: usize = 12_000;
-
 /// First history message to retain. A truncated window must start at a legal
 /// boundary: a leading `tool` result whose assistant tool_call fell outside
 /// the window is a hard 400 on strict OpenAI-compatible servers — every later
@@ -782,14 +782,19 @@ fn history_window_start(history: &[Message], max: usize) -> usize {
     start
 }
 
-fn cap_observation(text: String) -> String {
-    if text.chars().count() > OBS_MAX_CHARS {
+/// The error for a turn that ended without a final reply. Only an exhausted
+/// round budget is a "round limit": a model that answers with nothing at all
+/// (after the one nudge) ends the turn long before that, and it used to be
+/// reported as the limit too.
+fn empty_reply_error(round_limit_hit: bool, max_rounds: u32) -> String {
+    if round_limit_hit {
         format!(
-            "{}…(page state truncated)",
-            crate::truncate_utf8(&text, OBS_MAX_CHARS)
+            "已达到轮次上限（{} 轮），模型仍未给出最终回复。已执行的操作见上方记录。",
+            max_rounds
         )
     } else {
-        text
+        "模型连续返回空回复（既无文本也未调用工具），本轮对话已结束。已执行的操作见上方记录。"
+            .to_string()
     }
 }
 
@@ -800,9 +805,15 @@ async fn build_vision_observation(
     tab_id: &str,
 ) -> Option<Message> {
     let page_state = get_state(state, tab_id).await.ok()?;
+    // Element-dense pages serialize to tens of KB; the state is capped by the
+    // shared `cap_state_json` (react_loop's observation cap) so one snapshot
+    // can't eat the context before pressure compaction even kicks in.
     let text = format!(
         "Current page (element ids + coordinates):\n```json\n{}\n```",
-        cap_observation(serde_json::to_string_pretty(&page_state).unwrap_or_default())
+        cap_state_json(
+            &serde_json::to_string_pretty(&page_state).unwrap_or_default(),
+            "…(page state truncated)"
+        )
     );
     // Only the ACTIVE tab captures reliably: a background tab's webview is
     // parked off-screen and its "screenshot" is really the ACTIVE tab's
@@ -833,8 +844,25 @@ async fn build_vision_observation(
 
 #[cfg(test)]
 mod history_tests {
-    use super::history_window_start;
+    use super::{empty_reply_error, history_window_start};
     use crate::llm::Message;
+
+    /// A model that keeps answering with nothing ends the turn early — that
+    /// must not be reported as "round limit reached" when it wasn't.
+    #[test]
+    fn empty_turn_error_distinguishes_round_limit_from_silent_model() {
+        let early = empty_reply_error(false, 200);
+        assert!(
+            !early.contains("轮次上限"),
+            "no budget was exhausted: {early}"
+        );
+        assert!(early.contains("空回复"));
+        assert!(early.contains("已执行的操作见上方记录"));
+
+        let limit = empty_reply_error(true, 200);
+        assert!(limit.contains("轮次上限（200 轮）"), "{limit}");
+        assert!(!limit.contains("空回复"), "{limit}");
+    }
 
     #[test]
     fn truncated_history_never_starts_on_a_tool_result() {

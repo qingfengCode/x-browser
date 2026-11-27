@@ -99,6 +99,27 @@ fn build_registry() -> Vec<ToolSpec> {
             mcp,
         }
     };
+    // Shared coordinate contract of the real-mouse tools. The engine converts
+    // PAGE coordinates (it subtracts the page scroll and rejects points
+    // outside the viewport), but `screenshot` advertises the elements'
+    // viewport `vx`/`vy` as mapping 1:1 onto the image — and the mouse tools'
+    // descriptions used to say "coordinates come from the element list /
+    // screenshot", so a model reading the screenshot fed in viewport pixels
+    // and every click on a scrolled page was rejected or landed on the wrong
+    // element.
+    macro_rules! mouse_desc {
+        ($head:literal) => {
+            concat!(
+                $head,
+                " Coordinates are PAGE coordinates in CSS px: the `x`/`y` fields of an element in ",
+                "get_state()/locate_element()/zoom_region() (its top-left corner, already ",
+                "scroll-adjusted; add half of `width`/`height` to aim at its center). Do NOT use the ",
+                "screenshot's viewport `vx`/`vy` or pixels measured on the image — those are ",
+                "viewport-relative, and on a scrolled page the engine rejects or misplaces them. ",
+                "Re-read the element list right before acting: scrolling shifts page coordinates."
+            )
+        };
+    }
     vec![
         // --- generic interaction ---
         s("click", Group::Interaction, Confirm::Custom,
@@ -131,7 +152,7 @@ fn build_registry() -> Vec<ToolSpec> {
           json!({ "type":"object","properties":{ "element_id":{ "type":["string","number"],"description":"Id of the scroll container from the page state." }, "dy":{ "type":"number","description":"Vertical pixels to scroll (positive = down)." }, "dx":{ "type":"number","description":"Horizontal pixels to scroll (optional)." } },"required":["element_id","dy"] })),
         s("navigate", Group::Tabs, Confirm::Custom,
           &[Scene::Generic, Scene::Agent, Scene::Test, Scene::Crawler, Scene::Analytics], true, false, Some("navigate"),
-          "Navigate the active tab to a URL or search query.",
+          "Navigate the active tab to a URL or search query. Payment / destructive URLs and `file:` URLs (local files, readable by every later extract) always ask the user to confirm.",
           json!({ "type":"object","properties":{ "input":{ "type":"string" } },"required":["input"] })),
         // --- extraction ---
         s("extract", Group::Observe, Confirm::ReadOnly,
@@ -160,19 +181,19 @@ fn build_registry() -> Vec<ToolSpec> {
           json!({ "type":"object","properties":{
             "query":{ "type":"string","description":"Search text, role/tag name, or CSS selector depending on `by`." },
             "by":{ "type":"string","enum":["text","role","selector"],"description":"Match mode, default text." },
-            "timeout":{ "type":"number","description":"ms to keep scanning, default 10000 (max 20000)." }
+            "timeout":{ "type":"number","description":"ms to keep scanning, default 10000 (max 120000)." }
           },"required":["query"] })),
         s("zoom_region", Group::Observe, Confirm::ReadOnly,
           &[Scene::Generic, Scene::Agent, Scene::Test, Scene::Crawler], true, true, Some("zoom_region"),
           "List ALL interactive elements inside one layout region from get_state()'s `regions` skeleton — bypassing the global element cap, so huge lists/tables/feeds inside a region are fully enumerated. Every returned element has a usable numeric id and page/viewport coordinates.",
           json!({ "type":"object","properties":{ "region_id":{ "type":"string","description":"Region id like 'r3' from get_state()'s regions list." } },"required":["region_id"] })),
         s("dismiss_overlay", Group::Interaction, Confirm::Scene,
-          &[Scene::Generic, Scene::Agent, Scene::Test], true, false, Some("dismiss_overlay"),
-          "Detect and close blocking overlays — cookie banners, consent walls, newsletter modals, notification popups — by clicking their accept/close/reject control (supports EN + 中文 patterns). Call this FIRST when get_state()/click() reports elements 'covered' by a banner, instead of hunting for the close button manually. Returns what was clicked and whether overlays remain.",
+          &[Scene::Generic, Scene::Agent, Scene::Test], false, false, Some("dismiss_overlay"),
+          "Detect and close blocking overlays — cookie banners, consent walls, newsletter modals, notification popups — by clicking their accept/close/reject control (supports EN + 中文 patterns). Call this FIRST when get_state()/click() reports elements 'covered' by a banner, instead of hunting for the close button manually. Returns what was clicked and whether overlays remain. It clicks real page controls (possibly an 'accept all cookies' write), so it is NOT available in plan mode.",
           json!({ "type":"object","properties":{} })),
         s("search", Group::Interaction, Confirm::Scene,
-          &[Scene::Generic, Scene::Agent, Scene::Test], true, false, Some("search_page"),
-          "Type a query into the page's search box and submit it (locates the search box by type/name/placeholder/aria-label heuristics EN+中文, fills it, presses Enter, then waits for results to settle). One call replaces the locate → fill → press_key → wait sequence. Falls back with an error telling you to fill manually when no search box matches.",
+          &[Scene::Generic, Scene::Agent, Scene::Test], false, false, Some("search_page"),
+          "Type a query into the page's search box and submit it (locates the search box by type/name/placeholder/aria-label heuristics EN+中文, fills it, presses Enter, then waits for results to settle). One call replaces the locate → fill → press_key → wait sequence. Falls back with an error telling you to fill manually when no search box matches. It submits input to the page, so it is NOT available in plan mode.",
           json!({ "type":"object","properties":{ "query":{ "type":"string","description":"The search text to type and submit." } },"required":["query"] })),
         s("fill_secret", Group::Interaction, Confirm::Scene,
           &[Scene::Generic, Scene::Agent], false, false, None,
@@ -195,7 +216,7 @@ fn build_registry() -> Vec<ToolSpec> {
           json!({ "type":"object","properties":{ "url":{ "type":"string","description":"URL whose cookies to read; defaults to the current tab's URL." } } })),
         s("clear_site_data", Group::Net, Confirm::Scene,
           &[Scene::Generic, Scene::Agent], false, false, Some("clear_site_data"),
-          "Clear the CURRENT site's stored data (like the DevTools Storage panel's 'Clear site data'): localStorage, sessionStorage, IndexedDB, Cache Storage, service workers, and the site's cookies. Call this to reset a site so a flow re-tests from a clean state (no stale login, no cached state). With `all: true`, clears the WHOLE browser profile — HTTP cache, every origin's storage, and all cookies (logs the user out of every site). After clearing, call navigate/reload to reload the page fresh.",
+          "Clear the CURRENT site's stored data (like the DevTools Storage panel's 'Clear site data'): localStorage, sessionStorage, IndexedDB, Cache Storage, service workers, and the site's cookies. Call this to reset a site so a flow re-tests from a clean state (no stale login, no cached state). With `all: true`, clears the WHOLE browser profile — HTTP cache, every origin's storage, and all cookies (logs the user out of every site); `all: true` ALWAYS asks the user to confirm, whatever the scene's policy. After clearing, call navigate/reload to reload the page fresh.",
           json!({ "type":"object","properties":{
             "url":{ "type":"string","description":"Site URL whose cookies to clear; defaults to the current tab's URL." },
             "all":{ "type":"boolean","description":"true to clear the whole profile (HTTP cache + all origins + all cookies); false (default) clears only the current site." }
@@ -209,11 +230,11 @@ fn build_registry() -> Vec<ToolSpec> {
           },"required":["url"] })),
         s("list_downloads", Group::Net, Confirm::ReadOnly,
           &[Scene::Generic, Scene::Agent], true, true, None,
-          "List files in the local downloads folder (name + size), most recent agent downloads first.",
+          "List files in the local downloads folder (name, size, modified time), most recent first (up to 60).",
           json!({ "type":"object","properties":{} })),
         s("remember_site", Group::Files, Confirm::ReadOnly,
           &[Scene::Generic, Scene::Agent, Scene::Test], false, false, None,
-          "Save a durable note about the CURRENT site for future tasks — e.g. remember_site('login', '登录按钮在 header 右上角，id 通常在 20-30 附近') or remember_site('list', '商品列表是虚拟滚动，需逐屏 scroll+extract'). Notes are keyed by site host, injected into every future run's context on this site, and shared across all scenes. Call this whenever you learn something non-obvious about a site.",
+          "Save a durable note about the CURRENT site for future tasks — e.g. remember_site('login', '登录按钮在 header 右上角，id 通常在 20-30 附近') or remember_site('list', '商品列表是虚拟滚动，需逐屏 scroll+extract'). Notes are keyed by site host, injected into every future run's context on this site, and shared across all scenes. NEVER store secrets here — no passwords, tokens, cookies, session ids or API keys: the note is replayed into the model's context on every later run. Use fill_secret for credentials. Call this whenever you learn something non-obvious about a site.",
           json!({ "type":"object","properties":{
             "key":{ "type":"string","description":"Short note key, e.g. 'login', 'search', 'pitfall'." },
             "value":{ "type":"string","description":"The knowledge to remember." }
@@ -261,11 +282,11 @@ fn build_registry() -> Vec<ToolSpec> {
         // --- test / security ---
         s("assert", Group::Observe, Confirm::ReadOnly,
           &[Scene::Test], true, true, None,
-          "Record a test assertion. `condition` is a short natural-language statement of what should be true; `actual` is the observed value if you can read it. The engine evaluates plausible cases automatically; otherwise it logs the assertion for the report.",
+          "Record a test assertion. `condition` is a short natural-language statement of what should be true; `actual` is the observed value if you can read it. When BOTH `expected` and `actual` are present the engine compares them (`actual` must contain `expected`) and reports PASS or FAIL; otherwise the assertion is recorded as UNVERIFIED — it is never counted as a pass, so read the real page state (get_state / check) instead of asserting from memory.",
           json!({ "type":"object","properties":{ "condition":{ "type":"string" }, "expected":{ "type":"string" }, "actual":{ "type":"string" } },"required":["condition"] })),
-        s("check", Group::Observe, Confirm::ReadOnly,
-          &[Scene::Generic, Scene::Agent, Scene::Test], true, true, None,
-          "Verify a condition IN THE PAGE: evaluates a JavaScript expression and returns {passed, value}. `expression` must be truthy for PASS (e.g. \"document.querySelector('.cart-count').textContent === '3'\"). Use for real test assertions instead of guessing from memory.",
+        s("check", Group::Observe, Confirm::Scene,
+          &[Scene::Generic, Scene::Agent, Scene::Test], false, false, None,
+          "Verify a condition IN THE PAGE: evaluates a JavaScript expression and returns {passed, value}. `expression` must be truthy for PASS (e.g. \"document.querySelector('.cart-count').textContent === '3'\"). Use for real test assertions instead of guessing from memory. NOTE: the expression runs with the page's full privileges — exactly like evaluate(), it can fetch, mutate the DOM or call page APIs — so it is confirmed like any page-changing action under the scene's confirmation policy and is BLOCKED in plan mode. Keep the expression side-effect-free; use evaluate() when you need the effect.",
           json!({ "type":"object","properties":{ "expression":{ "type":"string","description":"A JS expression evaluating to the truthy/falsy result." } },"required":["expression"] })),
         s("screenshot", Group::Observe, Confirm::ReadOnly,
           &[Scene::Generic, Scene::Agent, Scene::Test, Scene::Security, Scene::Crawler, Scene::Analytics], true, false, Some("screenshot"),
@@ -331,7 +352,7 @@ fn build_registry() -> Vec<ToolSpec> {
           json!({ "type":"object","properties":{} })),
         s("set_zoom", Group::Tabs, Confirm::Scene,
           &[Scene::Generic, Scene::Agent], true, false, Some("set_zoom"),
-          "Set the page zoom factor (1.0 = 100%, range 0.25–3.0). Zooming out reveals more content; zooming in magnifies. Note it also changes innerWidth/innerHeight reported in get_state().",
+          "Set the page zoom factor (1.0 = 100%, range 0.25–5.0; out-of-range values are clamped). Zooming out reveals more content; zooming in magnifies. Note it also changes innerWidth/innerHeight reported in get_state().",
           json!({ "type":"object","properties":{ "factor":{ "type":"number","description":"Zoom factor, e.g. 1.0, 1.25, 0.8." } },"required":["factor"] })),
         s("resize_viewport", Group::Tabs, Confirm::Scene,
           &[Scene::Generic, Scene::Agent], true, false, Some("resize_viewport"),
@@ -360,7 +381,7 @@ fn build_registry() -> Vec<ToolSpec> {
           json!({ "type":"object","properties":{ "tab_id":{ "type":"string" } },"required":["tab_id"] })),
         s("new_tab", Group::Tabs, Confirm::Custom,
           &[Scene::Generic, Scene::Agent, Scene::Crawler], true, false, Some("new_tab"),
-          "Open a new browser tab. Optionally navigate it to a URL.",
+          "Open a new browser tab. Optionally navigate it to a URL (`file:` URLs — local files — always ask the user to confirm).",
           json!({ "type":"object","properties":{ "url":{ "type":"string" } } })),
         s("close_tab", Group::Tabs, Confirm::Custom,
           &[Scene::Generic, Scene::Agent, Scene::Crawler], true, false, Some("close_tab"),
@@ -384,8 +405,8 @@ fn build_registry() -> Vec<ToolSpec> {
           },"required":["url"] })),
         // --- front-end / back-end source analysis (enhanced mode) ---
         s("page_source", Group::Net, Confirm::ReadOnly,
-          &[], true, true, None,
-          "Return the current page's FRONT-END source: url, title, the rendered HTML (truncated to 60k chars), and the URLs of its external scripts and stylesheets. Use this to analyze how the page is built — layout, forms, inline logic, and which API endpoints it talks to. Set `scripts: true` to ALSO fetch the fetched contents of those external scripts/styles (truncated), for analyzing inline anti-bot or API-key logic. Otherwise use evaluate() to read a specific external script's content.",
+          &[], true, false, None,
+          "Return the current page's FRONT-END source: url, title, the rendered HTML (truncated to 50k chars), and the URLs of its external scripts and stylesheets. Use this to analyze how the page is built — layout, forms, inline logic, and which API endpoints it talks to. Set `scripts: true` to ALSO fetch the contents of the page's external scripts/styles from the engine (first 6 resources, each truncated to 15k chars, whole fetch bounded to ~20s; total result capped at 90k chars) for analyzing inline anti-bot or API-key logic. Otherwise use evaluate() to read a specific external script's content.",
           json!({ "type":"object","properties":{
             "scripts":{ "type":"boolean","description":"Also fetch the contents of the page's external scripts/styles (truncated). Default false." }
           } })),
@@ -397,7 +418,7 @@ fn build_registry() -> Vec<ToolSpec> {
           } })),
         s("read_file", Group::Files, Confirm::ReadOnly,
           &[], true, true, None,
-          "Read a text file from the configured workspace directory (the project's BACK-END source) by its relative path. Pass start_line/end_line (1-based, inclusive) to read just a range of a large file instead of the whole thing; without a range the content is truncated to 40k chars. Reports 'workspace unavailable' when no workspace is configured.",
+          "Read a text file from the configured workspace directory (the project's BACK-END source) by its relative path. Pass start_line/end_line (1-based, inclusive) to read just a range of a large file instead of the whole thing — `start_line` alone reads a 200-line window from that line; without either the content is truncated to 40k chars. Reports 'workspace unavailable' when no workspace is configured.",
           json!({ "type":"object","properties":{
             "path":{ "type":"string","description":"Relative path inside the workspace, e.g. 'server/main.py' or 'src/api/routes.ts'." },
             "start_line":{ "type":"number","description":"First line to read (1-based), when reading a range." },
@@ -413,35 +434,35 @@ fn build_registry() -> Vec<ToolSpec> {
         // --- human-like operation (real mouse/keyboard via native input) ---
         s("mouse_move", Group::Interaction, Confirm::Scene,
           &[], false, false, None,
-          "Move the REAL system mouse cursor to a page coordinate (x, y from the element list / screenshot). The cursor visibly moves on screen.",
+          mouse_desc!("Move the REAL system mouse cursor to a page coordinate. The cursor visibly moves on screen."),
           json!({ "type":"object","properties":{
-            "x":{ "type":"number","description":"Page x coordinate of the target point." },
-            "y":{ "type":"number","description":"Page y coordinate of the target point." }
+            "x":{ "type":"number","description":"Page x coordinate (CSS px) of the target point — the element list's `x`, not a screenshot vx/vy." },
+            "y":{ "type":"number","description":"Page y coordinate (CSS px) of the target point — the element list's `y`, not a screenshot vx/vy." }
           },"required":["x","y"] })),
         s("mouse_click", Group::Interaction, Confirm::Scene,
           &[], false, false, None,
-          "Move the REAL system mouse to a page coordinate and click it (left button by default). Coordinates come from the element list / screenshot.",
+          mouse_desc!("Move the REAL system mouse to a page coordinate and click it (left button by default)."),
           json!({ "type":"object","properties":{
-            "x":{ "type":"number","description":"Page x coordinate." },
-            "y":{ "type":"number","description":"Page y coordinate." },
+            "x":{ "type":"number","description":"Page x coordinate (CSS px) — the element list's `x`, not a screenshot vx/vy." },
+            "y":{ "type":"number","description":"Page y coordinate (CSS px) — the element list's `y`, not a screenshot vx/vy." },
             "button":{ "type":"string","enum":["left","right","middle"],"description":"Default left." }
           },"required":["x","y"] })),
         s("mouse_wheel", Group::Interaction, Confirm::Scene,
           &[], false, false, None,
-          "Move the REAL system mouse to a page coordinate and scroll the wheel there. Positive dy scrolls up, negative scrolls down.",
+          mouse_desc!("Move the REAL system mouse to a page coordinate and scroll the wheel there. Positive dy scrolls up, negative scrolls down."),
           json!({ "type":"object","properties":{
-            "x":{ "type":"number","description":"Page x coordinate." },
-            "y":{ "type":"number","description":"Page y coordinate." },
+            "x":{ "type":"number","description":"Page x coordinate (CSS px) — the element list's `x`, not a screenshot vx/vy." },
+            "y":{ "type":"number","description":"Page y coordinate (CSS px) — the element list's `y`, not a screenshot vx/vy." },
             "dy":{ "type":"number","description":"Wheel delta in lines; e.g. -3 scrolls down 3 clicks." }
           },"required":["x","y","dy"] })),
         s("mouse_drag", Group::Interaction, Confirm::Scene,
           &[], false, false, None,
-          "Drag with the REAL system mouse: press the left button at (x1, y1), move through intermediate steps to (x2, y2), release. Use for sliders, drag-and-drop, and canvas drawing.",
+          mouse_desc!("Drag with the REAL system mouse: press the left button at (x1, y1), move through intermediate steps to (x2, y2), release. Use for sliders, drag-and-drop, and canvas drawing."),
           json!({ "type":"object","properties":{
-            "x1":{ "type":"number","description":"Start page x coordinate." },
-            "y1":{ "type":"number","description":"Start page y coordinate." },
-            "x2":{ "type":"number","description":"End page x coordinate." },
-            "y2":{ "type":"number","description":"End page y coordinate." },
+            "x1":{ "type":"number","description":"Start page x coordinate (CSS px)." },
+            "y1":{ "type":"number","description":"Start page y coordinate (CSS px)." },
+            "x2":{ "type":"number","description":"End page x coordinate (CSS px)." },
+            "y2":{ "type":"number","description":"End page y coordinate (CSS px)." },
             "steps":{ "type":"number","description":"Intermediate move steps (default 10, 2-50)." }
           },"required":["x1","y1","x2","y2"] })),
         s("key_press", Group::Interaction, Confirm::Scene,
@@ -517,7 +538,7 @@ fn build_registry() -> Vec<ToolSpec> {
           json!({ "type":"object","properties":{} })),
         s("exit_plan_mode", Group::Meta, Confirm::ReadOnly,
           &[Scene::Generic, Scene::Agent, Scene::Test, Scene::Security, Scene::Crawler, Scene::Analytics], true, false, None,
-          "Submit your plan for user approval and leave plan mode. `plan` must be the COMPLETE markdown plan of the whole remaining task, starting with a `#` heading. The user reviews it (Approve / Keep planning); approval exits plan mode and returns the approved plan — then follow it step by step. Rejection keeps you in plan mode: refine the plan and resubmit.",
+          "Submit your plan for user approval and leave plan mode. `plan` must be the COMPLETE markdown plan of the whole remaining task, starting with a `#` heading. The user reviews it (Approve / Keep planning); approval exits plan mode and returns the approved plan — then follow it step by step. Rejection keeps you in plan mode: refine the plan and resubmit. If the user does not answer within 120s the plan is NOT approved: plan mode stays on and no further approval dialog is shown for this run — do NOT resubmit; call done with success=false and the plan in the summary, and wait for the user.",
           json!({ "type":"object","properties":{
               "plan":{ "type":"string","description":"The complete markdown plan, starting with a `#` heading." }
           },"required":["plan"] })),
@@ -588,11 +609,18 @@ pub(crate) fn group_of(name: &str) -> Option<Group> {
     by_name(name).map(|s| s.group)
 }
 
-/// Confirmation policy; unknown names (e.g. `mcp_*`) are read-only.
+/// Confirmation policy. External MCP tools (`mcp_<server>_<tool>`) are gated
+/// like the other `Custom` tools — they are unknown code with unknown side
+/// effects (send mail, delete a file…), so a blanket 手动/白名单 policy must
+/// reach them too; the dispatch's MCP branch runs the dialog. Unknown names
+/// that are neither cataloged nor MCP (chat's intercepted `update_plan`, a
+/// typo the whitelist check refuses first) stay read-only.
 pub(crate) fn confirm_of(name: &str) -> Confirm {
-    by_name(name)
-        .map(|s| s.confirm)
-        .unwrap_or(Confirm::ReadOnly)
+    match by_name(name) {
+        Some(s) => s.confirm,
+        None if name.starts_with(crate::agent::mcp_client::MCP_TOOL_PREFIX) => Confirm::Custom,
+        None => Confirm::ReadOnly,
+    }
 }
 
 /// Whether the tool may run in plan mode. Allowlist semantics: anything
@@ -1365,5 +1393,65 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A description is the model's only contract with a handler it cannot
+    /// see. Each line pins a statement some handler relies on — a limit, a
+    /// default, a gate, a coordinate space — so the two cannot drift apart
+    /// again (page_source used to advertise 60k against a 50k cut, `check`
+    /// said nothing about running JS with the page's privileges, the mouse
+    /// tools pointed at screenshot coordinates the engine rejects).
+    #[test]
+    fn descriptions_state_what_the_handlers_enforce() {
+        let desc = |tool: &str| -> &'static str { by_name(tool).unwrap().desc };
+        let param = |tool: &str, param: &str| -> &'static str {
+            by_name(tool).unwrap().params["properties"][param]["description"]
+                .as_str()
+                .unwrap_or_else(|| panic!("`{tool}.{param}` has no description"))
+        };
+
+        // `check` runs arbitrary JS with the page's full privileges, so it is
+        // gated and kept out of plan mode like `evaluate`.
+        let check = desc("check");
+        assert!(check.contains("exactly like evaluate()"), "{check}");
+        assert!(check.contains("it is confirmed"), "{check}");
+        assert!(check.contains("BLOCKED in plan mode"), "{check}");
+
+        // Real-mouse tools take PAGE coordinates, never screenshot ones.
+        for tool in ["mouse_move", "mouse_click", "mouse_wheel", "mouse_drag"] {
+            let d = desc(tool);
+            assert!(d.contains("Coordinates are PAGE coordinates"), "{d}");
+            assert!(
+                d.contains("Do NOT use the screenshot's viewport `vx`/`vy`"),
+                "{d}"
+            );
+            assert!(!d.contains("element list / screenshot"), "{d}");
+        }
+
+        // Limits and defaults the handlers really apply.
+        let zoom = desc("set_zoom");
+        assert!(zoom.contains("range 0.25–5.0"), "{zoom}");
+        let scan = param("find_element", "timeout");
+        assert!(scan.contains("default 10000 (max 120000)"), "{scan}");
+        let source = desc("page_source");
+        assert!(source.contains("truncated to 50k chars"), "{source}");
+        assert!(source.contains("bounded to ~20s"), "{source}");
+        assert!(!source.contains("60k"), "{source}");
+        let read = desc("read_file");
+        assert!(read.contains("200-line window"), "{read}");
+        let downloads = desc("list_downloads");
+        assert!(downloads.contains("most recent first"), "{downloads}");
+
+        // Gates the handlers enforce on their own, outside the scene policy.
+        for tool in ["navigate", "new_tab"] {
+            assert!(desc(tool).contains("file:"), "{tool}: {}", desc(tool));
+        }
+        let wipe = desc("clear_site_data");
+        assert!(wipe.contains("ALWAYS asks the user to confirm"), "{wipe}");
+        let remember = desc("remember_site");
+        assert!(remember.contains("NEVER store secrets"), "{remember}");
+        assert!(desc("assert").contains("UNVERIFIED"), "{}", desc("assert"));
+        let close = param("close_tab", "tab_id");
+        assert!(close.contains("omit or empty to close the current tab"), "{close}");
     }
 }

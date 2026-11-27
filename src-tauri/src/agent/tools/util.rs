@@ -2,9 +2,9 @@
 //! danger-keyword matching, highlights, effect probes, result formatting and
 //! the spill/truncate budget machinery.
 
-use serde_json::json;
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
+use super::events::{AgentAskEvent, AgentConfirmEvent};
 use crate::webview_manager::WebviewManager;
 
 /// Ceiling on external MCP tool calls (arbitrary network I/O — the one call
@@ -18,18 +18,49 @@ pub(super) const INPUT_TOOL_TIMEOUT_SECS: u64 = 30;
 pub(super) const ASK_TIMEOUT_SECS: u64 = 120;
 
 /// Tool-result spill (deepseek-harness spill-policy): results with more chars
-/// than this are written in full to a workspace-local file and replaced in the
-/// model's context by a head/tail preview + locator the model can read_file()
+/// than this are written in full to a workspace-local file and replaced in
+/// the model's context by a head/tail preview + locator the model can read_file()
 /// back on demand. Same budget as the loop's pruner so the two layers agree;
 /// spill is the up-front cut at result time, pruning the post-hoc rescue.
 pub(super) const SPILL_MAX_CHARS: usize = 12_000;
 const SPILL_HEAD_CHARS: usize = 9_000;
 const SPILL_TAIL_CHARS: usize = 3_000;
-/// Chars reserved from the head budget for the spill notice itself (deepseek-
-/// harness spill-policy does the same: the notice's cost is accounted BEFORE
-/// the preview is built), so head + notice + tail can never exceed — let alone
-/// exceed — the original result.
+/// Minimum chars reserved from the head budget for the spill notice itself
+/// (deepseek-harness spill-policy does the same: the notice's cost is
+/// accounted BEFORE the preview is built), so head + notice + tail can never
+/// exceed the original result. The notice is measured after it is built, so
+/// a longer locator still keeps the invariant.
 const SPILL_NOTICE_RESERVE_CHARS: usize = 128;
+
+/// Tools whose results are the model's work material and are NEVER spilled:
+/// - `read_file` / `search_files`: spilling them would force a read_file
+///   round-trip on every query, and spill→read_file→spill loops would starve
+///   the model (harness exempts `read` the same way);
+/// - `list_files` / `page_source` / `get_request_detail` / `curl`: each
+///   carries a deliberate budget of its own that used to exceed the generic
+///   threshold — with a workspace configured (always, in the mode that
+///   exposes them), every page_source / list_files result was cut to a
+///   head+tail preview and the model had to re-read its own tool output in
+///   line ranges (impossible on minified single-line HTML). The loop's
+///   pruner remains the overflow rescue for these, exactly as it is when no
+///   workspace is configured.
+///
+/// External `mcp_*` results are exempt too: `render_call_result` already caps
+/// them at the same ~12k, so spill could only ever cost a lossy round-trip.
+const SPILL_EXEMPT: &[&str] = &[
+    "read_file",
+    "search_files",
+    "list_files",
+    "page_source",
+    "get_request_detail",
+    "curl",
+];
+
+/// Whether a tool's results are never spilled (see [`SPILL_EXEMPT`]).
+pub(super) fn spill_exempt(tool_name: &str) -> bool {
+    SPILL_EXEMPT.contains(&tool_name)
+        || tool_name.starts_with(crate::agent::mcp_client::MCP_TOOL_PREFIX)
+}
 
 /// Keywords that mark a click target as dangerous — declined automatically
 /// unless the user confirms via the frontend dialog. Matched against the
@@ -105,15 +136,59 @@ pub(super) fn is_dangerous(label: &str) -> bool {
 
 /// True if a navigation target URL matches a dangerous keyword (payment,
 /// transfer, destructive endpoints).
-pub(super) fn is_dangerous_url(url: &str) -> bool {
+pub(crate) fn is_dangerous_url(url: &str) -> bool {
     let u = url.to_ascii_lowercase();
     DANGEROUS_URL.iter().any(|k| crate::agent::modes::keyword_match(&u, k))
+}
+
+/// Whether a click target needs the danger confirmation: its visible label
+/// OR its href matches a danger keyword. The href goes through the URL
+/// keyword table — payment / destructive ENDPOINTS ("/pay/123",
+/// "/checkout") live only there, so matching the href against the label
+/// table let a "Pay now" link to `/pay/123` click through unconfirmed while
+/// `navigate` to the same URL asked.
+pub(crate) fn click_is_dangerous(label: &str, href: &str) -> bool {
+    is_dangerous(label) || is_dangerous_url(href)
+}
+
+/// True for a `file:` URL. A page loaded from disk turns every later read
+/// tool (extract / get_state / evaluate) into a local-file reader, so the
+/// agent and MCP entry points confirm it regardless of the scene's policy —
+/// the same standing as a danger keyword.
+pub(crate) fn is_file_url(url: &str) -> bool {
+    url.trim()
+        .get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+}
+
+/// Dialog reason for a `file:` navigation target (see [`is_file_url`]).
+pub(crate) const FILE_URL_REASON: &str =
+    "目标是本地文件（file: 协议）：打开后页面及 extract/get_state 等工具都能读取本机文件内容";
+
+/// Why a navigation target needs confirmation, in precedence order: the
+/// scene's blanket policy, a danger keyword in the URL, or the local-file
+/// scheme. Returns the dialog reason and whether anything matched.
+pub(crate) fn nav_confirm_reason(target: &str, blanket: bool) -> (String, bool) {
+    if blanket {
+        return ("场景要求所有操作需确认".into(), true);
+    }
+    let u = target.to_ascii_lowercase();
+    if let Some(k) = DANGEROUS_URL
+        .iter()
+        .find(|k| crate::agent::modes::keyword_match(&u, k))
+    {
+        return (format!("命中危险关键词「{}」", k), true);
+    }
+    if is_file_url(target) {
+        return (FILE_URL_REASON.into(), true);
+    }
+    (String::new(), false)
 }
 
 /// Why a confirmation was requested — the matched danger keyword, or the
 /// scene's blanket confirmation policy (v8). Returned to the frontend so the
 /// dialog can tell the user WHAT is dangerous, not just that something is.
-pub(super) fn confirm_reason(label: &str, href: &str, blanket: bool) -> (String, bool) {
+pub(crate) fn confirm_reason(label: &str, href: &str, blanket: bool) -> (String, bool) {
     if blanket {
         return ("场景要求所有操作需确认".into(), true);
     }
@@ -241,10 +316,12 @@ pub(super) async fn ask_user_via_channel(
     questions: serde_json::Value,
 ) -> Option<serde_json::Value> {
     let rx = controller.register_ask(req_id);
-    let _ = app.emit(
-        "xbr://agent-ask-user",
-        json!({ "requestId": req_id, "taskId": task_id, "questions": questions }),
-    );
+    AgentAskEvent {
+        request_id: req_id.to_string(),
+        task_id: task_id.to_string(),
+        questions,
+    }
+    .emit(app);
     ask_wait(controller, task_id, rx, ASK_TIMEOUT_SECS).await
 }
 
@@ -299,18 +376,16 @@ pub(crate) async fn maybe_confirm(
     // parallel tool calls in one turn and concurrent runs.
     let req_id = format!("{}-{}-{}-{}-{}", task_id, tab_id, step, action, tc_index);
     let rx = controller.register(&req_id);
-    let _ = app.emit(
-        "xbr://agent-confirm",
-        serde_json::json!({
-            "requestId": req_id,
-            "taskId": task_id,
-            "elementId": "",
-            "label": label,
-            "action": action,
-            "reason": reason,
-            "dangerous": true,
-        }),
-    );
+    AgentConfirmEvent {
+        request_id: req_id.clone(),
+        task_id: task_id.to_string(),
+        element_id: String::new(),
+        label: label.to_string(),
+        action: action.to_string(),
+        reason: reason.to_string(),
+        dangerous: true,
+    }
+    .emit(app);
     match confirm_wait(controller, task_id, &req_id, rx, 120).await {
         ConfirmOutcome::Allowed => Ok(()),
         ConfirmOutcome::Declined => Err("User declined this action. Choose a different one.".into()),
@@ -327,6 +402,46 @@ pub(super) fn truncate_json(s: &str, max: usize) -> String {
     } else {
         format!("{}…(truncated)", crate::truncate_utf8(s, max))
     }
+}
+
+/// The head/tail preview the model sees in place of a spilled result: the
+/// head, a notice naming the spill file AND how to read it back in line
+/// ranges (`read_file` is capped at 40k per call, so a whole-file read of a
+/// large spill fails the same way the original result would), and the tail.
+/// Pure (no app) so the budget invariant is unit-testable: the notice's cost
+/// is accounted BEFORE the head is cut, so head + notice + tail is never
+/// longer than the original result — even for a result that only just
+/// exceeds the spill threshold.
+fn spill_preview(result: &str, file_name: &str) -> String {
+    let total = result.chars().count();
+    let build = |reserve: usize| {
+        let head_budget = SPILL_HEAD_CHARS.saturating_sub(reserve);
+        let omitted = total.saturating_sub(head_budget + SPILL_TAIL_CHARS);
+        let notice = format!(
+            "…（已省略 {omitted} 字符；全文已保存至 {file_name}，如需完整内容请调用 read_file，传 path=\"{file_name}\"、start_line、end_line 分段读取）…"
+        );
+        (notice, head_budget, omitted)
+    };
+    // Pass 1 measures the notice against the minimum reserve; when it outgrew
+    // it (the long locator usually does), pass 2 re-balances the head.
+    let (notice, head_budget, omitted) = build(SPILL_NOTICE_RESERVE_CHARS);
+    let (notice, head_budget, omitted) = if notice.chars().count() > SPILL_NOTICE_RESERVE_CHARS {
+        build(notice.chars().count())
+    } else {
+        (notice, head_budget, omitted)
+    };
+    let chars: Vec<char> = result.chars().collect();
+    let head: String = chars.iter().take(head_budget).collect();
+    let tail: String = chars
+        .iter()
+        .rev()
+        .take(SPILL_TAIL_CHARS)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    debug_assert!(omitted > 0, "spilling must omit something");
+    format!("{head}{notice}{tail}")
 }
 
 /// Run `fut` under a hard timeout; on expiry return a structured TOOL_TIMEOUT
@@ -356,13 +471,7 @@ pub(super) async fn with_timeout<T>(
 /// opportunistic sweep) run on the blocking pool — this runs on a tokio
 /// worker between tool calls.
 pub(super) async fn spill_result(app: &AppHandle, tool_name: &str, result: String) -> String {
-    if result.chars().count() <= SPILL_MAX_CHARS {
-        return result;
-    }
-    // read/search outputs are the model's work material — spilling them would
-    // force a read_file round-trip on every query, and spill→read_file→spill
-    // loops would starve the model (harness exempts `read` the same way).
-    if tool_name == "read_file" || tool_name == "search_files" {
+    if result.chars().count() <= SPILL_MAX_CHARS || spill_exempt(tool_name) {
         return result;
     }
     let file_name = format!(".xbr-spill/{}.txt", uuid::Uuid::new_v4());
@@ -382,22 +491,7 @@ pub(super) async fn spill_result(app: &AppHandle, tool_name: &str, result: Strin
     if write_res.is_err() {
         return result;
     }
-    let chars: Vec<char> = result.chars().collect();
-    let head_budget = SPILL_HEAD_CHARS.saturating_sub(SPILL_NOTICE_RESERVE_CHARS);
-    let head: String = chars.iter().take(head_budget).collect();
-    let tail: String = chars
-        .iter()
-        .rev()
-        .take(SPILL_TAIL_CHARS)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    let omitted = result.chars().count().saturating_sub(head_budget + SPILL_TAIL_CHARS);
-    format!(
-        "{}…（{} 字符已省略，全文已保存至 {}，如需可调用 read_file 读取）…{}",
-        head, omitted, file_name, tail
-    )
+    spill_preview(&result, &file_name)
 }
 
 /// Human-readable action outcome: ok → which observables changed (from the
@@ -558,7 +652,7 @@ pub(super) fn compact(v: &serde_json::Value) -> String {
 /// matching on the href catches destructive links whose text is innocuous
 /// ("确认" on a button that deletes, or a link text without the danger word).
 /// Goes through the bridge's id map so shadow-DOM targets are inspected too.
-pub(super) async fn read_target_info(
+pub(crate) async fn read_target_info(
     state: &WebviewManager,
     tab_id: &str,
     eid: &str,
@@ -682,41 +776,83 @@ mod tests {
     #[test]
     fn spill_preview_keeps_head_and_tail_and_locator() {
         // Pure-preview half of spill_result (the workspace write needs an app):
-        // the formatted result must keep the head, the tail, the omitted count
-        // and the locator so the model can read_file() the full text back. The
-        // notice's chars are reserved from the head budget, so the preview is
-        // ALWAYS strictly shorter than the original (spilling must never
-        // inflate a result that only slightly exceeds the threshold).
-        let full = "x".repeat(SPILL_MAX_CHARS + 10);
-        let head_budget = SPILL_HEAD_CHARS - SPILL_NOTICE_RESERVE_CHARS;
-        let preview = format!(
-            "{}…（{} 字符已省略，全文已保存至 {}，如需可调用 read_file 读取）…{}",
-            &full[..head_budget],
-            full.chars().count() - head_budget - SPILL_TAIL_CHARS,
-            ".xbr-spill/abc.txt",
-            &full[full.len() - SPILL_TAIL_CHARS..],
+        // the formatted result must keep a head, the whole tail, the exact
+        // omitted count and the locator so the model can read_file() the full
+        // text back. The notice's chars are accounted before the head is cut,
+        // so the preview is ALWAYS strictly shorter than the original
+        // (spilling must never inflate a result that only slightly exceeds
+        // the threshold). Markers are letters the locator never contains.
+        let file = ".xbr-spill/0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0.txt";
+        for total in [SPILL_MAX_CHARS + 1, 50_000] {
+            let full = format!(
+                "{}{}",
+                "Q".repeat(total - SPILL_TAIL_CHARS),
+                "W".repeat(SPILL_TAIL_CHARS)
+            );
+            let preview = spill_preview(&full, file);
+            let len = preview.chars().count();
+            let head = preview.chars().take_while(|c| *c == 'Q').count();
+            let tail = preview.chars().rev().take_while(|c| *c == 'W').count();
+            assert_eq!(tail, SPILL_TAIL_CHARS, "tail must be kept whole");
+            // The long locator outgrew the minimum reserve: the head gave way.
+            assert!(
+                head < SPILL_HEAD_CHARS - SPILL_NOTICE_RESERVE_CHARS,
+                "head must be cut by the notice's real cost"
+            );
+            assert!(head + SPILL_TAIL_CHARS <= len);
+            assert!(preview.contains(file), "locator names the spill file");
+            // The locator tells the model HOW to read the spill back:
+            // read_file caps a whole-file read at 40k, so line ranges are the
+            // only way for a large spill.
+            assert!(preview.contains("start_line") && preview.contains("end_line"));
+            assert!(
+                preview.contains(&format!(
+                    "已省略 {} 字符；",
+                    total - head - SPILL_TAIL_CHARS
+                )),
+                "the stated omitted count must be exact"
+            );
+            assert!(
+                len < total,
+                "preview must be strictly shorter than the original ({len} vs {total})"
+            );
+        }
+    }
+
+    #[test]
+    fn work_material_tools_are_never_spilled() {
+        // read/search outputs and the tools with a budget of their own.
+        for name in [
+            "read_file",
+            "search_files",
+            "list_files",
+            "page_source",
+            "get_request_detail",
+            "curl",
+            "mcp_web-search_search",
+        ] {
+            assert!(spill_exempt(name), "{name} must not be spilled");
+        }
+        // Everything else still spills when oversized.
+        for name in ["get_state", "extract", "zoom_region", "evaluate", ""] {
+            assert!(!spill_exempt(name), "{name} must still be spillable");
+        }
+    }
+
+    /// The frontend answers each question with `{question, answer}`, where a
+    /// multi-select answer is an array (`useAgentDialogs.ts` → submitAsk).
+    #[test]
+    fn first_answer_text_reads_string_and_multi_select_answers() {
+        let answers = serde_json::json!([{ "question": "q", "answer": "Approve (Recommended)" }]);
+        assert_eq!(first_answer_text(&answers), "Approve (Recommended)");
+        assert_eq!(
+            first_answer_text(&serde_json::json!([{ "question": "q", "answer": ["b", "a"] }])),
+            "b"
         );
-        assert!(preview.starts_with(&"x".repeat(head_budget)));
-        assert!(preview.ends_with(&"x".repeat(SPILL_TAIL_CHARS)));
-        assert!(preview.contains(".xbr-spill/abc.txt"));
-        assert!(preview.contains("字符已省略"));
-        assert!(
-            preview.chars().count() < full.chars().count(),
-            "preview must be strictly shorter than the original"
-        );
-        // The tightest case — a result just over the threshold — still shrinks.
-        let tight = "y".repeat(SPILL_MAX_CHARS + 1);
-        let preview_tight = format!(
-            "{}…（{} 字符已省略，全文已保存至 {}，如需可调用 read_file 读取）…{}",
-            &tight[..head_budget],
-            tight.chars().count() - head_budget - SPILL_TAIL_CHARS,
-            ".xbr-spill/abc.txt",
-            &tight[tight.len() - SPILL_TAIL_CHARS..],
-        );
-        assert!(
-            preview_tight.chars().count() < tight.chars().count(),
-            "spilling a just-over-threshold result must still shrink it"
-        );
+        // Skipped / missing / malformed answers read as empty, never panic.
+        assert_eq!(first_answer_text(&serde_json::json!([])), "");
+        assert_eq!(first_answer_text(&serde_json::json!([{ "question": "q" }])), "");
+        assert_eq!(first_answer_text(&serde_json::Value::Null), "");
     }
 
     #[test]
@@ -734,5 +870,59 @@ mod tests {
         assert!(is_dangerous_url("https://shop.example.com/pay/123"));
         assert!(is_dangerous_url("https://example.com/checkout"));
         assert!(!is_dangerous_url("https://example.com/pages/about"));
+    }
+
+    /// The click decision consults the URL keyword table for the href:
+    /// payment endpoints ("/pay/123") are not in the label table, so a
+    /// "Pay now" link used to click through with no confirmation while
+    /// `navigate` to the same URL asked.
+    #[test]
+    fn click_target_href_uses_the_url_keyword_table() {
+        assert!(click_is_dangerous("Pay now", "https://shop.example.com/pay/123"));
+        assert!(click_is_dangerous("", "https://example.com/checkout"));
+        assert!(click_is_dangerous("OK", "/payment-methods"));
+        // The label table still applies on its own.
+        assert!(click_is_dangerous("Delete account", ""));
+        assert!(click_is_dangerous("立即付款", "#"));
+        // Innocent targets stay unconfirmed (word boundaries, "paypal"/"pages").
+        assert!(!click_is_dangerous("Open profile", "https://example.com/pages/about"));
+        assert!(!click_is_dangerous("paypal", "https://www.paypal.com/home"));
+        assert!(!click_is_dangerous("Next", ""));
+    }
+
+    #[test]
+    fn file_urls_are_detected_case_insensitively() {
+        assert!(is_file_url("file:///C:/Users/me/secret.txt"));
+        assert!(is_file_url("FILE:///C:/secret.txt"));
+        assert!(is_file_url("  file:///etc/passwd "));
+        assert!(!is_file_url("https://example.com/file:/x"));
+        assert!(!is_file_url("about:blank"));
+        assert!(!is_file_url(""));
+        // A bare "file:" prefix is not a char-boundary hazard either.
+        assert!(is_file_url("file:"));
+    }
+
+    #[test]
+    fn nav_confirm_reason_precedence() {
+        // Nothing matched: no dialog.
+        assert_eq!(nav_confirm_reason("https://example.com/docs", false), (String::new(), false));
+        // Blanket policy wins (same text the generic gate uses).
+        assert_eq!(
+            nav_confirm_reason("https://example.com/docs", true),
+            ("场景要求所有操作需确认".to_string(), true)
+        );
+        // Then a danger keyword in the URL.
+        let (reason, dangerous) = nav_confirm_reason("https://shop.example.com/pay/123", false);
+        assert_eq!(reason, "命中危险关键词「pay」");
+        assert!(dangerous);
+        // Then the local-file scheme — on its own it must still confirm.
+        let (reason, dangerous) = nav_confirm_reason("file:///C:/Users/me/secret.txt", false);
+        assert_eq!(reason, FILE_URL_REASON);
+        assert!(dangerous);
+        // Blanket outranks the file reason (unchanged precedence).
+        assert_eq!(
+            nav_confirm_reason("file:///C:/secret.txt", true).0,
+            "场景要求所有操作需确认"
+        );
     }
 }

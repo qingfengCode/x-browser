@@ -2,11 +2,13 @@
 import { ref } from "vue";
 import { useTabsStore } from "../stores/tabs";
 import { useAgentStore } from "../stores/agent";
+import { useToastStore } from "../stores/toast";
 import ContextMenu, { type MenuItem } from "./ContextMenu.vue";
 import type { TabInfo } from "../lib/tauri";
 
 const tabs = useTabsStore();
 const agent = useAgentStore();
+const toast = useToastStore();
 
 const menu = ref<{ x: number; y: number; items: MenuItem[] } | null>(null);
 
@@ -15,7 +17,13 @@ function onContext(t: TabInfo, e: MouseEvent) {
   const items: MenuItem[] = [
     {
       label: t.pinned ? "取消固定标签页" : "固定标签页",
-      action: () => tabs.pin(t.id, !t.pinned),
+      action: () =>
+        // ContextMenu drops the action's return value — without this the
+        // rejection was unhandled and invisible.
+        tabs.pin(t.id, !t.pinned).catch((err: unknown) => {
+          console.error("[tabs] pin failed:", err);
+          toast.error(t.pinned ? "取消固定标签页失败" : "固定标签页失败", err);
+        }),
     },
     {
       label: "重新加载",

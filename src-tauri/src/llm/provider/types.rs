@@ -131,24 +131,12 @@ impl Message {
     /// whole conversation history.
     pub fn est_tokens(&self) -> usize {
         const EST_IMAGE_TOKENS: usize = 1500;
-        let text_tokens = |s: &str| {
-            let mut cjk = 0usize;
-            let mut other = 0usize;
-            for ch in s.chars() {
-                if is_cjk(ch) {
-                    cjk += 1;
-                } else {
-                    other += 1;
-                }
-            }
-            cjk + other / 4 + 1
-        };
         let content_tokens: usize = match &self.content {
-            Some(Content::Text(t)) => text_tokens(t),
+            Some(Content::Text(t)) => est_text_tokens(t),
             Some(Content::Parts(parts)) => parts
                 .iter()
                 .map(|p| match p {
-                    ContentPart::Text { text } => text_tokens(text),
+                    ContentPart::Text { text } => est_text_tokens(text),
                     ContentPart::ImageUrl { .. } => EST_IMAGE_TOKENS,
                 })
                 .sum(),
@@ -157,16 +145,49 @@ impl Message {
         let tool_tokens: usize = self
             .tool_calls
             .iter()
-            .map(|t| text_tokens(&t.function.arguments))
+            .map(|t| est_text_tokens(&t.function.arguments))
             .sum();
         // Only count the ids when actually present (empty tool/name fields).
-        let id_tokens = |s: &str| if s.is_empty() { 0 } else { text_tokens(s) };
+        let id_tokens = |s: &str| if s.is_empty() { 0 } else { est_text_tokens(s) };
         content_tokens + tool_tokens + id_tokens(&self.name) + id_tokens(&self.tool_call_id)
     }
 }
 
+/// Rough token estimate for one piece of text (the script-aware count
+/// [`Message::est_tokens`] uses): CJK chars ≈1 token each, everything else
+/// ≈4 chars per token.
+pub fn est_text_tokens(s: &str) -> usize {
+    let mut cjk = 0usize;
+    let mut other = 0usize;
+    for ch in s.chars() {
+        if is_cjk(ch) {
+            cjk += 1;
+        } else {
+            other += 1;
+        }
+    }
+    cjk + other / 4 + 1
+}
+
+/// Rough token estimate for the tool definitions sent with a request. The
+/// schemas are part of the prompt the provider bills and counts against the
+/// context window, so the budget has to include them: with the full catalog
+/// they are thousands of tokens, and ignoring them made every threshold fire
+/// late (the agent loops' own compaction counts messages only).
+pub fn est_tools_tokens(tools: &[Tool]) -> usize {
+    if tools.is_empty() {
+        return 0;
+    }
+    serde_json::to_string(tools)
+        .map(|s| est_text_tokens(&s))
+        .unwrap_or(0)
+}
+
 /// Rough CJK detection for token estimation: the unified ideograph blocks +
-/// extensions, compatibility forms, CJK punctuation, and fullwidth forms.
+/// extensions, compatibility forms, CJK punctuation, and fullwidth forms, plus
+/// the kana and Hangul syllable blocks — those also cost about a token per
+/// character, and counting them as "4 chars per token" underestimated
+/// Japanese and Korean text by 2–4x.
 fn is_cjk(c: char) -> bool {
     matches!(c as u32,
         0x4E00..=0x9FFF        // CJK Unified Ideographs
@@ -175,6 +196,9 @@ fn is_cjk(c: char) -> bool {
         | 0xF900..=0xFAFF      // Compatibility Ideographs
         | 0x3000..=0x303F      // CJK punctuation
         | 0xFF01..=0xFF60      // Fullwidth forms
+        | 0x3040..=0x30FF      // Hiragana + Katakana
+        | 0xAC00..=0xD7AF      // Hangul syllables
+        | 0x1100..=0x11FF      // Hangul Jamo
     )
 }
 
@@ -277,4 +301,43 @@ pub enum LlmError {
     Api { status: u16, body: String },
     #[error("could not parse provider response: {0}")]
     Parse(String),
+    /// The request can't be sent at all — a malformed base URL, an unusable
+    /// auth header. A configuration problem: sending it again never helps.
+    #[error("invalid request: {0}")]
+    InvalidRequest(String),
+    /// The request exceeds the model's context window even after trimming
+    /// (see `context::trim_request`). Same meaning as a provider's
+    /// "maximum context length" 400, raised before the request leaves — the
+    /// agent loops' force-compact-and-retry path handles both.
+    #[error("context window exceeded: {0}")]
+    ContextOverflow(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_estimate_counts_cjk_kana_and_hangul_per_char() {
+        // 4 ASCII chars per token, +1 per string.
+        assert_eq!(est_text_tokens("abcdefgh"), 3);
+        assert_eq!(est_text_tokens("中文中文"), 5);
+        // Kana and Hangul used to be counted at 4 chars per token.
+        assert_eq!(est_text_tokens("ありがとう"), 6);
+        assert_eq!(est_text_tokens("한국어"), 4);
+    }
+
+    #[test]
+    fn tools_estimate_is_zero_without_tools_and_counts_the_schema() {
+        assert_eq!(est_tools_tokens(&[]), 0);
+        let tools = vec![Tool {
+            kind: "function".into(),
+            function: ToolFunction {
+                name: "click".into(),
+                description: "x".repeat(400),
+                parameters: serde_json::json!({}),
+            },
+        }];
+        assert!(est_tools_tokens(&tools) > 100);
+    }
 }

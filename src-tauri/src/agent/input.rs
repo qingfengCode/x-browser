@@ -352,12 +352,13 @@ mod windows_impl {
     use windows_sys::Win32::Foundation::{GlobalFree, HWND, POINT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
-        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
     };
-    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+    use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MapVirtualKeyW, SendInput, VkKeyScanW, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC,
         MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
@@ -416,6 +417,14 @@ mod windows_impl {
         y: f64,
         subtract_scroll: bool,
     ) -> Result<(i32, i32), String> {
+        // The page point is about to become a REAL click/drag target. While a
+        // chrome-rendered overlay (settings / library / about) hides the
+        // content, every page webview is parked off-screen and that screen
+        // point is one of the overlay's own buttons — refuse before any
+        // coordinate is produced, not just before the event is sent.
+        if let Some(why) = crate::webview_manager::content_hidden_blocker(state) {
+            return Err(why);
+        }
         let metrics = eval_webview(
             wv,
             "JSON.stringify({sx: Math.round(window.scrollX||0), sy: Math.round(window.scrollY||0), dpr: window.devicePixelRatio||1})",
@@ -504,7 +513,23 @@ mod windows_impl {
     /// foreground-lock timeout) — if we sent input anyway it would hit
     /// whatever app IS foregrounded, so verify the switch actually happened
     /// (retry once) and abort with an error otherwise.
+    ///
+    /// Every real-input path passes through here before its first event —
+    /// keystrokes included, which never go through `to_screen`. That makes it
+    /// the one gate for the chrome's modal overlays too: while one is open
+    /// (`set_content_hidden(true)`) the page webviews are off-screen and the
+    /// overlay's own buttons sit where the page used to be.
     pub(crate) fn ensure_foreground(wv: &Webview) -> Result<(), String> {
+        {
+            use tauri::Manager;
+            if let Some(why) = wv
+                .app_handle()
+                .try_state::<WebviewManager>()
+                .and_then(|state| crate::webview_manager::content_hidden_blocker(&state))
+            {
+                return Err(why);
+            }
+        }
         let hwnd = wv.window().hwnd().map_err(|e| e.to_string())?.0 as HWND;
         for _ in 0..2 {
             unsafe {
@@ -630,6 +655,11 @@ mod windows_impl {
     /// (CJK, emoji) fall back to clipboard paste (Ctrl+V). Consecutive
     /// non-VK chars are batched into ONE paste instead of one per char —
     /// pasting per character made long Chinese sentences painfully slow.
+    ///
+    /// The paste path overwrites the clipboard, so the user's content is
+    /// snapshotted and put back afterwards (`paste_text`); every key the
+    /// sequence holds down is released again even when a keystroke fails
+    /// mid-way (`HeldMods`).
     pub(crate) fn type_text(text: &str) -> Result<(), String> {
         let mut paste_buf = String::new();
         for ch in text.chars() {
@@ -659,40 +689,35 @@ mod windows_impl {
                                                     // Humanized typing: occasional typo on simple letters —
                                                     // wrong (neighbor) key, short pause, backspace, correction —
                                                     // then continue. Behaviorally indistinguishable from a person.
+                let mut held = HeldMods::default();
                 if human_should_typo() && ch.is_ascii_alphabetic() && !needs_shift {
                     let typo_vk = human_typo_char_for(ch).to_ascii_uppercase() as u16;
-                    key_event(typo_vk, false)?;
+                    held.press(typo_vk)?;
                     pause(human_type_delay(45));
-                    key_event(typo_vk, true)?;
+                    held.release_last()?;
                     pause(human_type_delay(180).max(90));
-                    key_event(0x08, false)?; // VK_BACK
+                    held.press(0x08)?; // VK_BACK
                     pause(human_type_delay(35));
-                    key_event(0x08, true)?;
+                    held.release_last()?;
                     pause(human_type_delay(120).max(60));
                 }
                 // Modifier order: Ctrl+Alt (AltGr) first, then Shift, then the
                 // key; released in reverse.
                 if needs_ctrl_alt {
-                    key_event(VK_CONTROL, false)?;
+                    held.press(VK_CONTROL)?;
                     pause(human_type_delay(10));
-                    key_event(VK_MENU, false)?;
+                    held.press(VK_MENU)?;
                     pause(human_type_delay(10));
                 }
                 if needs_shift {
-                    key_event(VK_SHIFT, false)?;
+                    held.press(VK_SHIFT)?;
                     pause(human_type_delay(10));
                 }
-                key_event(vk, false)?;
+                held.press(vk)?;
                 pause(human_type_delay(35).max(8));
-                key_event(vk, true)?;
+                held.release_last()?;
                 pause(human_type_delay(10).max(4));
-                if needs_shift {
-                    key_event(VK_SHIFT, true)?;
-                }
-                if needs_ctrl_alt {
-                    key_event(VK_MENU, true)?;
-                    key_event(VK_CONTROL, true)?;
-                }
+                held.release_all()?;
                 // Inter-key hesitation: the dominant human signal (bursty,
                 // long-tailed) — skipped entirely when humanize=off.
                 pause(human_type_delay(60).clamp(4, 600));
@@ -762,18 +787,36 @@ mod windows_impl {
             mods.push(VK_SHIFT);
         }
         // Modifier keys pressed first (in order) and released in reverse.
+        // HeldMods re-sends every release a failed event leaves outstanding,
+        // so a stuck Ctrl / Shift / main key can't leak into the user's own
+        // typing.
+        let mut held = HeldMods::default();
         for &m in &mods {
-            key_event(m, false)?;
+            held.press(m)?;
             pause(15);
         }
-        key_event(main, false)?;
+        held.press(main)?;
         pause(40);
-        key_event(main, true)?;
-        for &m in mods.iter().rev() {
-            key_event(m, true)?;
+        held.release_last()?;
+        while held.held_count() > 0 {
+            held.release_last()?;
             pause(15);
         }
         Ok(())
+    }
+
+    // Test seam for `key_event`: the real one is a bare SendInput, which a
+    // unit test must neither fire nor depend on. The key-sequence tests
+    // install a recorder here for their own thread; everywhere else it is
+    // unset and the real event goes out. (Plain comment: doc comments can't
+    // attach to a macro.)
+    #[cfg(test)]
+    type KeyEventStub = Box<dyn FnMut(u16, bool) -> Result<(), String>>;
+
+    #[cfg(test)]
+    thread_local! {
+        static KEY_EVENT_STUB: std::cell::RefCell<Option<KeyEventStub>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     /// Send one keyboard event. SendInput FAILS silently to the caller when
@@ -782,6 +825,12 @@ mod windows_impl {
     /// return Ok(()) with ZERO keys delivered, and the agent proceeded on a
     /// false success. The return count is checked instead.
     fn key_event(vk: u16, up: bool) -> Result<(), String> {
+        #[cfg(test)]
+        if let Some(stubbed) =
+            KEY_EVENT_STUB.with(|stub| stub.borrow_mut().as_mut().map(|send| send(vk, up)))
+        {
+            return stubbed;
+        }
         let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
         let input = windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT {
             r#type: windows_sys::Win32::UI::Input::KeyboardAndMouse::INPUT_KEYBOARD,
@@ -815,11 +864,257 @@ mod windows_impl {
         Ok(())
     }
 
+    /// The keys a key sequence currently holds down. The happy path releases
+    /// them through [`HeldMods::release_last`]; `Drop` then re-sends whatever
+    /// is still held when the sequence bails out mid-way — a `?` right after
+    /// "Ctrl down" used to leave the physical Ctrl (or Shift / Alt, or the
+    /// main key itself, auto-repeating) stuck down for the user's own typing.
+    #[derive(Default)]
+    struct HeldMods {
+        vks: Vec<u16>,
+    }
+
+    impl HeldMods {
+        /// Press `vk` (down event) and remember it as held.
+        fn press(&mut self, vk: u16) -> Result<(), String> {
+            key_event(vk, false)?;
+            self.vks.push(vk);
+            Ok(())
+        }
+
+        /// Release the most recently pressed key (up event). A key whose up
+        /// event failed stays recorded, so `Drop` retries it.
+        fn release_last(&mut self) -> Result<(), String> {
+            let Some(vk) = self.vks.last().copied() else {
+                return Ok(());
+            };
+            key_event(vk, true)?;
+            self.vks.pop();
+            Ok(())
+        }
+
+        /// Release everything still held, newest first.
+        fn release_all(&mut self) -> Result<(), String> {
+            while self.held_count() > 0 {
+                self.release_last()?;
+            }
+            Ok(())
+        }
+
+        fn held_count(&self) -> usize {
+            self.vks.len()
+        }
+    }
+
+    impl Drop for HeldMods {
+        fn drop(&mut self) {
+            // Best effort: a release failing here means SendInput already
+            // failed on the path that led into `drop`.
+            while let Some(vk) = self.vks.last().copied() {
+                if key_event(vk, true).is_err() {
+                    break;
+                }
+                self.vks.pop();
+            }
+        }
+    }
+
+    // --- clipboard snapshot / restore (for paste_text) -------------------------
+    //
+    // paste_text is the only way to type characters the keyboard layout can't
+    // produce (CJK, emoji), and it has to OVERWRITE the clipboard to do it —
+    // which used to destroy whatever the user had copied. The displaced
+    // content is snapshotted before the first paste and put back afterwards.
+
+    /// Formats snapshotted before a paste. Each is delivered as a global
+    /// memory handle (HGLOBAL) — the only shape that can be copied byte-wise
+    /// and handed back with SetClipboardData. Handle-typed formats (CF_BITMAP,
+    /// metafiles, CF_HDROP) are deliberately left out: reading those handles
+    /// as memory would be undefined. Text plus the bitmap and the rich-text /
+    /// HTML flavors browsers and Office put next to it covers what people
+    /// actually keep on the clipboard.
+    static SNAPSHOT_FORMATS: std::sync::LazyLock<Vec<u32>> = std::sync::LazyLock::new(|| {
+        let mut formats = vec![CF_UNICODETEXT as u32, CF_DIB as u32, CF_DIBV5 as u32];
+        for name in ["HTML Format", "Rich Text Format"] {
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            // Zero = registration failed (out of atoms); that flavor is then
+            // simply not restored.
+            let id = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
+            if id != 0 {
+                formats.push(id);
+            }
+        }
+        formats
+    });
+
+    /// The user's clipboard content as it was before our pastes.
+    struct ClipboardSnapshot {
+        formats: Vec<(u32, Vec<u8>)>,
+    }
+
+    /// The displaced clipboard waiting to be put back, and the ticket of the
+    /// paste that currently owes the restore. Process-global ON PURPOSE:
+    /// consecutive pastes (the next `type_text` call, a sibling tool) must
+    /// reuse the FIRST paste's snapshot — the second paste displaces the first
+    /// one's text, not the user's content, so "restoring" what it saw would
+    /// leave the user's clipboard holding whatever the agent typed.
+    struct RestoreQueue {
+        slot: Option<(ClipboardSnapshot, u64)>,
+        tickets: u64,
+    }
+
+    impl RestoreQueue {
+        /// The snapshot owed by the paste in flight, taking one now (through
+        /// `save`, with the clipboard open) when none is pending.
+        fn track(&mut self, save: impl FnOnce() -> ClipboardSnapshot) -> &ClipboardSnapshot {
+            &self.slot.get_or_insert_with(|| (save(), 0)).0
+        }
+
+        /// Stamp the paste in flight as the one whose restorer may act — every
+        /// later paste supersedes it. Returns the new ticket.
+        fn stamp(&mut self) -> u64 {
+            self.tickets += 1;
+            if let Some(slot) = self.slot.as_mut() {
+                slot.1 = self.tickets;
+            }
+            self.tickets
+        }
+
+        /// Take the snapshot for `ticket`'s restorer. None when a later paste
+        /// superseded it: that paste's restorer owns the restore now.
+        fn take(&mut self, ticket: u64) -> Option<ClipboardSnapshot> {
+            if self.slot.as_ref().is_some_and(|slot| slot.1 == ticket) {
+                self.slot.take().map(|slot| slot.0)
+            } else {
+                None
+            }
+        }
+    }
+
+    static RESTORE_QUEUE: parking_lot::Mutex<RestoreQueue> =
+        parking_lot::Mutex::new(RestoreQueue {
+            slot: None,
+            tickets: 0,
+        });
+
+    /// Copy one clipboard format's memory. Call with the clipboard open. None
+    /// when the format is absent or not delivered as memory.
+    fn read_clipboard_format(format: u32) -> Option<Vec<u8>> {
+        unsafe {
+            if IsClipboardFormatAvailable(format) == 0 {
+                return None;
+            }
+            let handle = GetClipboardData(format);
+            if handle.is_null() {
+                return None;
+            }
+            let size = GlobalSize(handle);
+            if size == 0 {
+                return None;
+            }
+            let src = GlobalLock(handle) as *const u8;
+            if src.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(src, size).to_vec();
+            let _ = GlobalUnlock(handle);
+            Some(bytes)
+        }
+    }
+
+    /// Snapshot the formats this build can restore. Call with the clipboard
+    /// open, before it is emptied.
+    fn save_clipboard() -> ClipboardSnapshot {
+        ClipboardSnapshot {
+            formats: SNAPSHOT_FORMATS
+                .iter()
+                .filter_map(|f| read_clipboard_format(*f).map(|bytes| (*f, bytes)))
+                .collect(),
+        }
+    }
+
+    /// Hand a snapshot back. Call with the clipboard open and emptied;
+    /// flavors that fail to be re-set are skipped.
+    fn restore_clipboard_formats(snapshot: &ClipboardSnapshot) {
+        for (format, bytes) in &snapshot.formats {
+            unsafe {
+                let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+                if handle.is_null() {
+                    continue;
+                }
+                let dst = GlobalLock(handle) as *mut u8;
+                if dst.is_null() {
+                    let _ = GlobalFree(handle);
+                    continue;
+                }
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+                let _ = GlobalUnlock(handle);
+                if SetClipboardData(*format, handle).is_null() {
+                    let _ = GlobalFree(handle);
+                }
+            }
+        }
+    }
+
+    /// Put the user's clipboard back — only while it still holds what OUR
+    /// paste wrote (`ours_seq`). A different sequence number means the user
+    /// (or another app) changed the clipboard since, and theirs wins.
+    fn restore_clipboard(snapshot: &ClipboardSnapshot, ours_seq: u32) {
+        unsafe {
+            if GetClipboardSequenceNumber() != ours_seq {
+                return;
+            }
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return;
+            }
+            let _ = EmptyClipboard();
+            restore_clipboard_formats(snapshot);
+            let _ = CloseClipboard();
+        }
+    }
+
+    /// How long a paste's text stays on the clipboard before the displaced
+    /// content is put back — and why it isn't immediate: the target app reads
+    /// the clipboard only when it gets round to the Ctrl+V keystroke. A busy
+    /// page can take a long moment to do that, and restoring sooner made it
+    /// paste the USER'S old clipboard text (or nothing at all) instead of
+    /// what was typed. The wait runs on its own thread, so typing itself
+    /// pays no delay.
+    const CLIPBOARD_RESTORE_DELAY_MS: u64 = 2_500;
+
+    /// Put the clipboard back [`CLIPBOARD_RESTORE_DELAY_MS`] after paste
+    /// `ticket` — unless a later paste has superseded that ticket by then.
+    fn schedule_clipboard_restore(ticket: u64, ours_seq: u32) {
+        let spawned = std::thread::Builder::new()
+            .name("xbr-clipboard-restore".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS));
+                // (A plain `let`, so the queue lock is gone before the
+                // clipboard work below — a paste in flight never waits on it.)
+                let snapshot = RESTORE_QUEUE.lock().take(ticket);
+                if let Some(snapshot) = snapshot {
+                    restore_clipboard(&snapshot, ours_seq);
+                }
+            });
+        if spawned.is_err() {
+            // No thread to do it later — do it now rather than never.
+            let snapshot = RESTORE_QUEUE.lock().take(ticket);
+            if let Some(snapshot) = snapshot {
+                restore_clipboard(&snapshot, ours_seq);
+            }
+        }
+    }
+
     /// Put a string on the clipboard and paste it (Ctrl+V). Used for
     /// characters/strings (CJK etc.) that have no virtual-key code.
+    ///
+    /// This overwrites the user's clipboard, so what was there is snapshotted
+    /// first and put back afterwards — shared across consecutive pastes
+    /// (`RestoreQueue`) and deferred past the keystroke
+    /// (`CLIPBOARD_RESTORE_DELAY_MS`).
     fn paste_text(text: &str) -> Result<(), String> {
         let utf16: Vec<u16> = text.encode_utf16().collect();
-        unsafe {
+        let (ticket, ours_seq) = unsafe {
             if OpenClipboard(std::ptr::null_mut()) == 0 {
                 return Err("OpenClipboard failed".into());
             }
@@ -843,22 +1138,41 @@ mod windows_impl {
             }
             *dst.add(utf16.len()) = 0; // NUL terminator
             let _ = GlobalUnlock(h);
+
+            // The clipboard is about to be emptied — remember what's on it.
+            // The queue stays locked through the write so a pending restorer
+            // can't put the old content back between our EmptyClipboard and
+            // SetClipboardData.
+            let mut queue = RESTORE_QUEUE.lock();
+            let snapshot = queue.track(save_clipboard);
             let _ = EmptyClipboard();
             if SetClipboardData(CF_UNICODETEXT.into(), h).is_null() {
                 let _ = GlobalFree(h);
+                // Nothing was pasted — put the displaced content straight back.
+                restore_clipboard_formats(snapshot);
                 let _ = CloseClipboard();
                 return Err("SetClipboardData failed".into());
             }
+            let ticket = queue.stamp();
+            drop(queue);
+            let seq = GetClipboardSequenceNumber();
             let _ = CloseClipboard();
-        }
-        // Ctrl+V
-        key_event(VK_CONTROL, false)?;
+            (ticket, seq)
+        };
+        // The paste is only read once the target gets round to the keystroke,
+        // so the restore has to outlive this call — and survive an abort
+        // mid-combo. Schedule it before any key goes out.
+        schedule_clipboard_restore(ticket, ours_seq);
+        // Ctrl+V. HeldMods re-sends the releases when a keystroke fails
+        // mid-combo, so Ctrl can't stay stuck down.
+        let mut held = HeldMods::default();
+        held.press(VK_CONTROL)?;
         pause(20);
-        key_event('V' as u16, false)?;
+        held.press('V' as u16)?;
         pause(30);
-        key_event('V' as u16, true)?;
+        held.release_last()?;
         pause(20);
-        key_event(VK_CONTROL, true)?;
+        held.release_last()?;
         pause(20);
         Ok(())
     }
@@ -917,6 +1231,206 @@ mod windows_impl {
             }
         }
         None
+    }
+
+    #[cfg(test)]
+    mod clipboard_tests {
+        use super::*;
+
+        fn snap(tag: &str) -> ClipboardSnapshot {
+            ClipboardSnapshot {
+                formats: vec![(13, tag.as_bytes().to_vec())],
+            }
+        }
+
+        fn text_of(snapshot: &ClipboardSnapshot) -> &str {
+            std::str::from_utf8(&snapshot.formats[0].1).unwrap()
+        }
+
+        /// Pure bookkeeping only — nothing here touches the real clipboard.
+        /// Consecutive pastes all owe the FIRST paste's snapshot (the user's
+        /// clipboard), and only the latest paste's restorer may act.
+        #[test]
+        fn restore_queue_keeps_the_users_snapshot_across_pastes() {
+            let mut q = RestoreQueue {
+                slot: None,
+                tickets: 0,
+            };
+            // First paste: snapshots the user's clipboard.
+            let t1 = {
+                let owed = q.track(|| snap("user text"));
+                assert_eq!(text_of(owed), "user text");
+                q.stamp()
+            };
+            // A second paste lands before the first restore: it must reuse
+            // that snapshot (what IT displaces is the first paste's text).
+            let t2 = {
+                let owed = q.track(|| panic!("must reuse the pending snapshot"));
+                assert_eq!(text_of(owed), "user text");
+                q.stamp()
+            };
+            assert_ne!(t1, t2);
+            // The superseded restorer does nothing; the latest one restores
+            // the user's content — not the first paste's text.
+            assert!(q.take(t1).is_none(), "superseded ticket must not act");
+            assert_eq!(text_of(&q.take(t2).unwrap()), "user text");
+            assert!(q.take(t2).is_none(), "consumed exactly once");
+
+            // After a restore the next paste snapshots afresh.
+            let t3 = {
+                let owed = q.track(|| snap("new copy"));
+                assert_eq!(text_of(owed), "new copy");
+                q.stamp()
+            };
+            assert_eq!(text_of(&q.take(t3).unwrap()), "new copy");
+        }
+
+        /// The snapshot list is memory-backed formats only — a handle-typed
+        /// format read as memory would be undefined.
+        #[test]
+        fn snapshot_formats_exclude_handle_typed_formats() {
+            let formats = SNAPSHOT_FORMATS.clone();
+            assert!(formats.contains(&(CF_UNICODETEXT as u32)));
+            assert!(formats.contains(&(CF_DIB as u32)) && formats.contains(&(CF_DIBV5 as u32)));
+            // CF_BITMAP(2), CF_METAFILEPICT(3), CF_HDROP(15): never.
+            for handle_typed in [2u32, 3, 15] {
+                assert!(!formats.contains(&handle_typed));
+            }
+            // Registered ids start at 0xC000; whatever registered is listed
+            // once each.
+            for id in formats.iter().copied().filter(|f| *f >= 0xC000) {
+                assert_eq!(formats.iter().filter(|&&f| f == id).count(), 1);
+            }
+        }
+    }
+
+    /// The key a sequence leaves down (`HeldMods`), driven through
+    /// [`KEY_EVENT_STUB`]: nothing here reaches the real keyboard.
+    #[cfg(test)]
+    mod held_key_tests {
+        use super::*;
+
+        thread_local! {
+            /// The events the stub DELIVERED, in order: (vk, is_up).
+            static DELIVERED: std::cell::RefCell<Vec<(u16, bool)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+            /// 0-based indices of the ATTEMPTED events the stub rejects.
+            static FAIL_AT: std::cell::RefCell<Vec<usize>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+            static ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+
+        /// Installs the recorder for this thread; uninstalls it on drop.
+        struct Recorder;
+
+        impl Recorder {
+            fn new(fail_at: &[usize]) -> Self {
+                FAIL_AT.with(|f| *f.borrow_mut() = fail_at.to_vec());
+                KEY_EVENT_STUB.with(|stub| {
+                    *stub.borrow_mut() = Some(Box::new(|vk, up| {
+                        let attempt = ATTEMPTS.with(|n| n.replace(n.get() + 1));
+                        if FAIL_AT.with(|f| f.borrow().contains(&attempt)) {
+                            return Err("SendInput failed".into());
+                        }
+                        DELIVERED.with(|log| log.borrow_mut().push((vk, up)));
+                        Ok(())
+                    }));
+                });
+                Recorder
+            }
+
+            fn delivered() -> Vec<(u16, bool)> {
+                DELIVERED.with(|log| log.borrow().clone())
+            }
+        }
+
+        impl Drop for Recorder {
+            fn drop(&mut self) {
+                KEY_EVENT_STUB.with(|stub| *stub.borrow_mut() = None);
+                DELIVERED.with(|log| *log.borrow_mut() = Vec::new());
+                FAIL_AT.with(|f| *f.borrow_mut() = Vec::new());
+                ATTEMPTS.with(|n| n.set(0));
+            }
+        }
+
+        /// The keys a delivered log leaves physically down.
+        fn still_held(delivered: &[(u16, bool)]) -> Vec<u16> {
+            let mut held: Vec<u16> = Vec::new();
+            for &(vk, up) in delivered {
+                if up {
+                    held.retain(|k| *k != vk);
+                } else if !held.contains(&vk) {
+                    held.push(vk);
+                }
+            }
+            held
+        }
+
+        /// The happy path: modifiers first, the main key, then everything
+        /// let go of in reverse.
+        #[test]
+        fn combo_releases_every_key_it_pressed() {
+            let _rec = Recorder::new(&[]);
+            let main = vk_of_key("i").unwrap();
+            assert!(press_key("ctrl+shift+i").is_ok());
+            let delivered = Recorder::delivered();
+            assert_eq!(
+                delivered,
+                vec![
+                    (VK_CONTROL, false),
+                    (VK_SHIFT, false),
+                    (main, false),
+                    (main, true),
+                    (VK_SHIFT, true),
+                    (VK_CONTROL, true),
+                ]
+            );
+            assert!(still_held(&delivered).is_empty());
+        }
+
+        /// The main key's DOWN fails once Ctrl and Shift are already out (the
+        /// `?` returns early): both must be let go of on the way out — they
+        /// used to stay down for the user's own typing.
+        #[test]
+        fn early_return_releases_the_modifiers_already_down() {
+            let _rec = Recorder::new(&[2]);
+            assert!(press_key("ctrl+shift+i").is_err());
+            let delivered = Recorder::delivered();
+            assert_eq!(
+                delivered,
+                vec![
+                    (VK_CONTROL, false),
+                    (VK_SHIFT, false),
+                    (VK_SHIFT, true),
+                    (VK_CONTROL, true),
+                ],
+                "nothing pressed after the failure but the two releases"
+            );
+            assert!(still_held(&delivered).is_empty());
+        }
+
+        /// A release that fails is retried by the drop: the sequence still
+        /// reports the failure, and no key stays down.
+        #[test]
+        fn failed_release_is_retried() {
+            let _rec = Recorder::new(&[3]);
+            assert!(press_key("ctrl+shift+i").is_err());
+            let delivered = Recorder::delivered();
+            assert!(
+                still_held(&delivered).is_empty(),
+                "nothing left down: {delivered:?}"
+            );
+            assert_eq!(delivered.last(), Some(&(VK_CONTROL, true)));
+        }
+
+        /// When the retry fails too (injection is blocked for good) the drop
+        /// gives up instead of spinning.
+        #[test]
+        fn drop_gives_up_when_the_retry_fails_too() {
+            let _rec = Recorder::new(&[3, 4]);
+            assert!(press_key("ctrl+shift+i").is_err());
+            assert_eq!(ATTEMPTS.with(|n| n.get()), 5);
+        }
     }
 }
 

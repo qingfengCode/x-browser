@@ -1,6 +1,6 @@
 [package]
 name = "x-browser"
-version = "0.1.21"
+version = "0.1.22"
 description = "AI Browser built with Tauri"
 authors = ["you"]
 edition = "2021"
@@ -107,4 +107,7 @@ windows-sys = { version = "0.61", features = [
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 specta-typescript = "0.0.12"
+# Paused-clock tests for the wait/poll loops (tokio::time::pause / advance).
+# Same tokio as above — test builds only, the release binary is unaffected.
+tokio = { version = "1", features = ["test-util"] }
 

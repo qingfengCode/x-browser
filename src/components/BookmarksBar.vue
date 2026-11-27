@@ -2,15 +2,24 @@
 // Persistent bookmarks bar under the address bar. Click navigates the active
 // tab; right-click removes. Data layer already exists (storage/bookmarks.rs).
 
-import { onMounted, ref } from "vue";
+import { inject, onMounted, ref } from "vue";
 import { useTabsStore } from "../stores/tabs";
 import * as api from "../lib/tauri";
 import type { Bookmark } from "../lib/tauri";
+import { RefreshBookmarksKey } from "../lib/injection-keys";
+import { useToastStore } from "../stores/toast";
 import ContextMenu, { type MenuItem } from "./ContextMenu.vue";
 
 const tabs = useTabsStore();
+const toast = useToastStore();
 const bookmarks = ref<Bookmark[]>([]);
 const menu = ref<{ x: number; y: number; items: MenuItem[] } | null>(null);
+// Deleting here must reach the address-bar star and the start page's quick
+// links too (they only re-check when this signal bumps). The shell's handler
+// reloads this bar as well; without one (isolated use) just reload the bar.
+const refreshBookmarks = inject(RefreshBookmarksKey, () => {
+  void refresh();
+});
 
 async function refresh() {
   try {
@@ -54,8 +63,12 @@ function onContext(b: Bookmark, e: MouseEvent) {
             // rejection here also skipped the refresh, leaving the bar
             // showing a bookmark the backend no longer has.
             console.error("[bookmarks] removeBookmark failed:", e);
+            // e.g. the stored collection is unreadable — the backend refuses
+            // to save over it; the user needs to see why nothing changed.
+            toast.error("删除书签失败", e);
           }
-          await refresh();
+          // Failed or not, the bar and everyone else re-read the backend.
+          refreshBookmarks();
         },
         danger: true,
       },

@@ -8,6 +8,8 @@ export interface MenuItem {
   action: () => void;
   danger?: boolean;
   separator?: boolean;
+  /** Greyed out and not clickable. */
+  disabled?: boolean;
 }
 
 defineProps<{
@@ -49,7 +51,7 @@ onBeforeUnmount(() => {
   <div class="ctx-menu" :class="{ compact }" :style="{ left: x + 'px', top: y + 'px' }" @click.stop>
     <template v-for="(it, i) in items" :key="i">
       <div v-if="it.separator" class="sep"></div>
-      <button v-else :class="{ danger: it.danger }" @click="it.action(); emit('close')">
+      <button v-else :class="{ danger: it.danger }" :disabled="it.disabled" @click="it.action(); emit('close')">
         {{ it.label }}
       </button>
     </template>
@@ -87,8 +89,11 @@ button {
   font-family: inherit;
   transition: background var(--dur-fast);
 }
-button:hover {
+button:hover:not(:disabled) {
   background: var(--hover-strong);
+}
+button:disabled {
+  opacity: 0.45;
 }
 button.danger {
   color: var(--danger);

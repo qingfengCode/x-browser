@@ -16,25 +16,17 @@ pub fn resolve_input(input: &str, search_url: &str) -> String {
         return "about:blank".to_string();
     }
     let lower = trimmed.to_lowercase();
+    // The bare loopback literal needs its brackets to be a URL.
+    if trimmed.eq_ignore_ascii_case("::1") {
+        return "http://[::1]".to_string();
+    }
     // "example.com:8080" / "localhost:3000/path" — a host with a numeric port,
     // not a URI scheme (checked before scheme detection, which would otherwise
     // read "example.com" as the scheme). Split the port at the first '/'
     // after the colon: the old rfind-based check rejected any URL with a path
     // ("example.com:8080/x" became a search query).
-    let host_port = match trimmed.find(':') {
-        None => false,
-        Some(colon) => {
-            let (host, rest) = (&trimmed[..colon], &trimmed[colon + 1..]);
-            let port = rest.split('/').next().unwrap_or(rest);
-            !port.is_empty()
-                && port.bytes().all(|b| b.is_ascii_digit())
-                && !host.is_empty()
-                && !host.contains(['/', ':'])
-                && (host.contains('.') || host.eq_ignore_ascii_case("localhost"))
-        }
-    };
-    if host_port {
-        return format!("https://{}", trimmed);
+    if let Some(host) = schemeless_host(trimmed) {
+        return format!("{}://{}", scheme_for_host(host), trimmed);
     }
     if has_uri_scheme(trimmed) {
         if lower.starts_with("http://")
@@ -50,10 +42,73 @@ pub fn resolve_input(input: &str, search_url: &str) -> String {
     }
     // "localhost:port" or "example.com" looks like a host; otherwise search.
     if looks_like_host(trimmed) {
-        format!("https://{}", trimmed)
+        let host = trimmed.split(['/', ':']).next().unwrap_or(trimmed);
+        format!("{}://{}", scheme_for_host(host), trimmed)
     } else {
         search_query(trimmed, search_url)
     }
+}
+
+/// The host of a scheme-less input that is plainly a host, when it is one:
+///
+/// - `host:port[/…]` — "example.com:8080/x";
+/// - a bracketed IPv6 literal, with or without a port — "[::1]:8080",
+///   "[2001:db8::1]/x" (the brackets make it unambiguous, so no port is
+///   needed).
+///
+/// A bracketed literal only counts when it really is an IPv6 address —
+/// "[foo: bar]" is a query, not a host.
+fn schemeless_host(trimmed: &str) -> Option<&str> {
+    if let Some(after) = trimmed.strip_prefix('[') {
+        let close = after.find(']')?;
+        let literal = &after[..close];
+        let parsed = url::Url::parse(&format!("http://{trimmed}")).ok()?;
+        return matches!(parsed.host(), Some(url::Host::Ipv6(_))).then_some(literal);
+    }
+    let colon = trimmed.find(':')?;
+    let (host, rest) = (&trimmed[..colon], &trimmed[colon + 1..]);
+    let port = rest.split('/').next().unwrap_or(rest);
+    let host_port = !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && !host.is_empty()
+        && !host.contains(['/', ':'])
+        && (host.contains('.') || host.eq_ignore_ascii_case("localhost"));
+    host_port.then_some(host)
+}
+
+/// The scheme a scheme-less host is navigated with. Addresses on this
+/// machine get `http://`: a local development server almost never has a
+/// certificate, so `https://localhost:3000` was a certificate error page on
+/// every first visit. Everything else keeps the `https://` default.
+fn scheme_for_host(host: &str) -> &'static str {
+    if is_loopback_host(host) {
+        "http"
+    } else {
+        "https"
+    }
+}
+
+/// `localhost` (and its subdomains, which resolve to the loopback interface
+/// like the bare name) and the loopback addresses, the IPv4 block
+/// `127.0.0.0/8` and `::1`, in any of their spellings ("127.1", "0177.0.0.1",
+/// "0:0:0:0:0:0:0:1").
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    // An IPv6 literal is only a host inside brackets; anything else is tried
+    // bare. What is not an address parses as a domain name, or not at all.
+    for candidate in [format!("http://{host}"), format!("http://[{host}]")] {
+        if let Ok(parsed) = url::Url::parse(&candidate) {
+            match parsed.host() {
+                Some(url::Host::Ipv4(address)) => return address.is_loopback(),
+                Some(url::Host::Ipv6(address)) => return address.is_loopback(),
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// RFC 3986 scheme check: `<alpha> <alnum|+|-.>* ':'`.
@@ -140,8 +195,61 @@ mod tests {
         );
         assert_eq!(
             resolve_input("localhost:3000/x?y=1", ""),
-            "https://localhost:3000/x?y=1"
+            "http://localhost:3000/x?y=1"
         );
+    }
+
+    #[test]
+    fn addresses_on_this_machine_default_to_http() {
+        // A local development server has no certificate: `https://` here was
+        // a certificate error page on every first visit.
+        for (input, want) in [
+            ("localhost:3000", "http://localhost:3000"),
+            ("LOCALHOST:3000", "http://LOCALHOST:3000"),
+            ("localhost", "http://localhost"),
+            ("localhost/docs", "http://localhost/docs"),
+            ("app.localhost:5173", "http://app.localhost:5173"),
+            ("127.0.0.1:8080", "http://127.0.0.1:8080"),
+            ("127.0.0.1", "http://127.0.0.1"),
+            ("127.1.2.3:8000/x", "http://127.1.2.3:8000/x"),
+            ("::1", "http://[::1]"),
+            ("[::1]", "http://[::1]"),
+            ("[::1]:8080", "http://[::1]:8080"),
+            ("[::1]:8080/x?y=1", "http://[::1]:8080/x?y=1"),
+            ("[0:0:0:0:0:0:0:1]/", "http://[0:0:0:0:0:0:0:1]/"),
+        ] {
+            assert_eq!(resolve_input(input, ""), want, "input {input:?}");
+        }
+        // An explicit scheme always wins.
+        assert_eq!(
+            resolve_input("https://localhost:3000", ""),
+            "https://localhost:3000"
+        );
+    }
+
+    #[test]
+    fn remote_hosts_keep_https_and_queries_stay_queries() {
+        // Only loopback addresses are "this machine".
+        for (input, want) in [
+            ("example.com:8080", "https://example.com:8080"),
+            ("example.com", "https://example.com"),
+            ("localhost.evil.com:8080", "https://localhost.evil.com:8080"),
+            ("127.0.0.1.nip.io:8080", "https://127.0.0.1.nip.io:8080"),
+            // A bracketed IPv6 literal somewhere else navigates too (it used
+            // to be sent to the search engine), with the default scheme.
+            ("[2001:db8::1]:8080", "https://[2001:db8::1]:8080"),
+            ("[2001:db8::1]/x", "https://[2001:db8::1]/x"),
+        ] {
+            assert_eq!(resolve_input(input, ""), want, "input {input:?}");
+        }
+        // Brackets alone do not make a host.
+        for input in ["[foo: bar]", "[not-an-address]", "[x](y)", "localhost:abc"] {
+            let got = resolve_input(input, "");
+            assert!(
+                got.contains("bing.com") || got.starts_with("https://www.bing"),
+                "{input:?} → {got}"
+            );
+        }
     }
 
     #[test]

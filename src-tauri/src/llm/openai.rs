@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::provider::{
     ChatRequest, ChatResponse, FunctionCall, LlmError, Message, StreamEvent, Tool, ToolCall, Usage,
-    assemble_stream_tool_calls, find_sse_frame_sep, request_timeout_secs,
+    assemble_stream_tool_calls, request_timeout_secs, SseFramer,
 };
 use crate::storage::{ProviderConfig, ThinkingMode};
 
@@ -19,15 +19,89 @@ use crate::storage::{ProviderConfig, ThinkingMode};
 /// Kimi/Qwen ≤8192); providers that allow more can raise it per-config.
 const DEFAULT_MAX_TOKENS: u32 = 8192;
 
+/// The output cap a request is sent with — the provider's setting, else
+/// [`DEFAULT_MAX_TOKENS`]. The context budgeting reserves the same amount for
+/// the reply, so both have to agree on it.
+pub(super) fn max_output_tokens(provider: &ProviderConfig) -> u32 {
+    if provider.max_output_tokens > 0 {
+        provider.max_output_tokens
+    } else {
+        DEFAULT_MAX_TOKENS
+    }
+}
+
 /// OpenAI's newer reasoning models (o1/o3/o4-mini/gpt-5…) REJECT the classic
 /// `max_tokens` and non-default `temperature` parameters with a 400
 /// ("Unsupported parameter: 'max_tokens'… use 'max_completion_tokens'").
 /// Detected by model-name prefix so OpenAI-compatible servers hosting other
-/// models (GLM, DeepSeek, Ollama, …) keep the classic shape.
+/// models (GLM, DeepSeek, Ollama, …) keep the classic shape. Gateways and
+/// local runners prefix the id with the vendor (`openai/o1-mini`,
+/// `openai/gpt-5`), so only the last `/`-separated segment is matched.
 fn is_openai_reasoning_model(model: &str) -> bool {
-    let m = model.trim().to_ascii_lowercase();
+    let m = model.trim();
+    let m = m.rsplit('/').next().unwrap_or(m).to_ascii_lowercase();
     ["o1", "o3", "o4"].iter().any(|p| m.starts_with(p))
         || m.strip_prefix("gpt-").is_some_and(|r| r.starts_with("5"))
+}
+
+/// Message of the [`LlmError::InvalidRequest`] raised for a base URL that
+/// isn't a usable http(s) URL. Deliberately doesn't echo the URL: gateways
+/// sometimes carry a key in its query string.
+const INVALID_BASE_URL: &str =
+    "base_url is not a usable http(s) URL — set it to the API root, e.g. https://api.openai.com/v1";
+
+/// The provider's chat-completions endpoint. Built on a parsed URL so a query
+/// on the base (`…/deployments/gpt-4o?api-version=…`) stays behind the path
+/// that gets appended, and a base saved as the full endpoint by an older
+/// build (`…/v1/chat/completions`) isn't doubled. The suffix is cut from the
+/// PATH, so it is also recognised in front of a query string (an Azure
+/// endpoint pasted whole: `…/chat/completions?api-version=…`) and never
+/// matched inside one. A base that isn't a usable http(s) URL is an
+/// [`LlmError::InvalidRequest`]: sent again, it fails identically, so the
+/// retry policy must not treat it like a transport error.
+fn chat_completions_url(base_url: &str) -> Result<url::Url, LlmError> {
+    const ENDPOINT: &str = "/chat/completions";
+    let mut url = url::Url::parse(base_url.trim())
+        .map_err(|_| LlmError::InvalidRequest(INVALID_BASE_URL.into()))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().unwrap_or("").is_empty() {
+        return Err(LlmError::InvalidRequest(INVALID_BASE_URL.into()));
+    }
+    let mut path = url.path().trim_end_matches('/');
+    if path.to_ascii_lowercase().ends_with(ENDPOINT) {
+        path = path[..path.len() - ENDPOINT.len()].trim_end_matches('/');
+    }
+    url.set_path(&format!("{path}{ENDPOINT}"));
+    Ok(url)
+}
+
+/// `error: cause: cause` down the `source()` chain (adjacent duplicates
+/// skipped — some hyper wrappers repeat their source's text).
+fn error_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        let text = s.to_string();
+        if !text.is_empty() && !out.ends_with(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
+        source = s.source();
+    }
+    out
+}
+
+/// Classify a `reqwest` failure. Its Display prints only the error's KIND
+/// ("error sending request for url (…)") — the cause (dns error, connection
+/// refused, operation timed out) sits in `source()` and used to never reach
+/// the user, so the chain is walked. A builder error means the request itself
+/// is malformed (unusable header value): a configuration failure reported as
+/// [`LlmError::InvalidRequest`], which the retry policy leaves alone.
+fn transport_error(e: reqwest::Error) -> LlmError {
+    if e.is_builder() {
+        LlmError::InvalidRequest(format!("malformed request: {}", error_chain(&e)))
+    } else {
+        LlmError::Network(error_chain(&e))
+    }
 }
 
 /// Wire request body (OpenAI shape). Our canonical `Message` already matches.
@@ -48,8 +122,8 @@ struct ReqBody<'a> {
     /// is the built-in default.
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
-/// Same cap under the reasoning-model parameter name (see
-/// [`is_openai_reasoning_model`]).
+    /// Same cap under the reasoning-model parameter name (see
+    /// [`is_openai_reasoning_model`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     max_completion_tokens: Option<u32>,
     /// GLM-4.5+/4.6 thinking switch: `{"type": "enabled" | "disabled"}`.
@@ -75,11 +149,7 @@ struct ThinkingParam<'a> {
 
 impl<'a> ReqBody<'a> {
     fn build(provider: &'a ProviderConfig, req: &'a ChatRequest, stream: bool) -> Self {
-        let cap = if provider.max_output_tokens > 0 {
-            provider.max_output_tokens
-        } else {
-            DEFAULT_MAX_TOKENS
-        };
+        let cap = max_output_tokens(provider);
         // Thinking switch, sent in both vendor dialects (see field docs).
         // `Auto` sends nothing so strict endpoints keep working. Reasoning
         // models NEVER get the fields: strict OpenAI endpoints reject unknown
@@ -186,20 +256,20 @@ pub async fn chat(
     provider: &ProviderConfig,
     req: &ChatRequest,
 ) -> Result<ChatResponse, LlmError> {
-    let url = format!("{}/chat/completions", provider.base_url.trim_end_matches('/'));
+    let url = chat_completions_url(&provider.base_url)?;
     let body = ReqBody::build(provider, req, false);
 
     // Pooled client (see net.rs): the agent loops call this per step, and a
     // per-call Client paid a fresh TCP+TLS handshake every turn. The total
     // timeout rides on the request builder.
     let mut rb = crate::net::client()
-        .post(&url)
+        .post(url)
         .timeout(std::time::Duration::from_secs(request_timeout_secs(provider, 300)))
         .json(&body);
     if !provider.api_key.is_empty() {
         rb = rb.bearer_auth(&provider.api_key);
     }
-    let resp = rb.send().await.map_err(|e| LlmError::Network(e.to_string()))?;
+    let resp = rb.send().await.map_err(transport_error)?;
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
@@ -358,7 +428,7 @@ fn stream_client(read_timeout_secs: u64) -> Result<reqwest::Client, LlmError> {
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(read_timeout_secs))
         .build()
-        .map_err(|e| LlmError::Network(e.to_string()))?;
+        .map_err(transport_error)?;
     map.insert(read_timeout_secs, client.clone());
     Ok(client)
 }
@@ -369,7 +439,7 @@ pub async fn chat_stream(
     req: &ChatRequest,
     on_event: Arc<dyn Fn(StreamEvent) + Send + Sync>,
 ) -> Result<(), LlmError> {
-    let url = format!("{}/chat/completions", provider.base_url.trim_end_matches('/'));
+    let url = chat_completions_url(&provider.base_url)?;
     let body = ReqBody::build(provider, req, true);
 
     // Streaming: a connect timeout plus a *read* (idle) timeout, not an
@@ -377,11 +447,11 @@ pub async fn chat_stream(
     // well past any fixed cap, but a stalled connection must not hang the
     // agent loop forever (cancel can't interrupt an in-flight request).
     let client = stream_client(request_timeout_secs(provider, 300))?;
-    let mut rb = client.post(&url).json(&body);
+    let mut rb = client.post(url).json(&body);
     if !provider.api_key.is_empty() {
         rb = rb.bearer_auth(&provider.api_key);
     }
-    let resp = rb.send().await.map_err(|e| LlmError::Network(e.to_string()))?;
+    let resp = rb.send().await.map_err(transport_error)?;
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
@@ -496,30 +566,26 @@ pub async fn chat_stream(
     // multi-byte UTF-8 char mid-sequence, and `from_utf8` on such a chunk
     // fails, which used to silently drop the WHOLE chunk — including any
     // "\n\n" frame separator in it, corrupting the SSE framing for CJK
-    // model output (a frequent failure for Chinese text).
-    let mut buf: Vec<u8> = Vec::new();
+    // model output (a frequent failure for Chinese text). The framer keeps
+    // the work linear: it resumes its separator scan where the previous
+    // chunk ended and drops the consumed prefix once per chunk (rescanning
+    // from the front and shifting the remainder after EVERY frame made a
+    // large chunk of small frames quadratic).
+    let mut framer = SseFramer::default();
     let mut stopped = false;
     while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(|e| LlmError::Network(e.to_string()))?;
-        buf.extend_from_slice(&chunk);
-        // SSE frames are separated by blank lines — `\n\n` or `\r\n\r\n`.
-        while let Some((idx, sep_len)) = find_sse_frame_sep(&buf) {
-            let frame_bytes: Vec<u8> = buf.drain(..idx + sep_len).collect();
-            let frame = String::from_utf8_lossy(&frame_bytes);
-            if handle_frame(&frame) {
-                stopped = true;
-                break;
-            }
-        }
-        if stopped {
+        let chunk = chunk_res.map_err(transport_error)?;
+        if framer.push(&chunk, &mut handle_frame) {
+            stopped = true;
             break;
         }
     }
     // A final frame without a trailing blank line is legal SSE — parse the
     // leftover instead of silently dropping the tail of the reply.
-    if !stopped && !buf.is_empty() {
-        let frame = String::from_utf8_lossy(&buf);
-        let _ = handle_frame(&frame);
+    if !stopped {
+        if let Some(frame) = framer.finish() {
+            let _ = handle_frame(&frame);
+        }
     }
     // An error frame ends the stream WITHOUT a Done: the caller must see a
     // failure (and the UI/agent loop shows the message) instead of a truncated
@@ -581,6 +647,150 @@ mod thinking_tests {
         let v = body_json(ThinkingMode::Off);
         assert_eq!(v["thinking"]["type"], "disabled");
         assert_eq!(v["enable_thinking"], false);
+    }
+}
+
+#[cfg(test)]
+mod reasoning_model_tests {
+    use super::*;
+
+    #[test]
+    fn bare_openai_ids_are_detected() {
+        assert!(is_openai_reasoning_model("o1-mini"));
+        assert!(is_openai_reasoning_model("o3"));
+        assert!(is_openai_reasoning_model("o4-mini"));
+        assert!(is_openai_reasoning_model("gpt-5"));
+        assert!(is_openai_reasoning_model("  gpt-5-mini  "));
+    }
+
+    #[test]
+    fn vendor_prefixed_ids_match_on_the_last_segment() {
+        // Gateways / local runners prefix the vendor: these used to be sent
+        // the classic `max_tokens` shape and 400 on every request.
+        assert!(is_openai_reasoning_model("openai/o1-mini"));
+        assert!(is_openai_reasoning_model("openai/gpt-5"));
+        assert!(is_openai_reasoning_model("azure/o3-mini"));
+    }
+
+    #[test]
+    fn other_models_keep_the_classic_shape() {
+        assert!(!is_openai_reasoning_model("glm-4.6"));
+        assert!(!is_openai_reasoning_model("deepseek-reasoner"));
+        assert!(!is_openai_reasoning_model("gpt-4o"));
+        assert!(!is_openai_reasoning_model("gpt-4.1"));
+        // A vendor segment must not decide it: only the model id counts.
+        assert!(!is_openai_reasoning_model("o1-labs/llama3"));
+        assert!(!is_openai_reasoning_model("gpt-5-vendor/deepseek-chat"));
+    }
+
+    #[test]
+    fn output_cap_is_the_provider_setting_or_the_default() {
+        let provider = crate::storage::ProviderConfig {
+            name: "t".into(),
+            format: crate::storage::ApiFormat::Openai,
+            base_url: "http://127.0.0.1:1".into(),
+            api_key: String::new(),
+            model: "m".into(),
+            max_rounds: 0,
+            max_output_tokens: 0,
+            context_length: 0,
+            request_timeout: 0,
+            multimodal: false,
+            thinking: crate::storage::ThinkingMode::Auto,
+        };
+        assert_eq!(max_output_tokens(&provider), DEFAULT_MAX_TOKENS);
+        let tuned = crate::storage::ProviderConfig {
+            max_output_tokens: 4096,
+            ..provider
+        };
+        assert_eq!(max_output_tokens(&tuned), 4096);
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    fn endpoint(base: &str) -> String {
+        chat_completions_url(base)
+            .expect("usable base url")
+            .to_string()
+    }
+
+    #[test]
+    fn endpoint_is_appended_to_the_api_root() {
+        assert_eq!(
+            endpoint("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        // Trailing slashes and surrounding whitespace are tolerated.
+        assert_eq!(
+            endpoint("  https://open.bigmodel.cn/api/paas/v4/ "),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+        );
+        assert_eq!(endpoint("http://localhost:11434"), "http://localhost:11434/chat/completions");
+    }
+
+    #[test]
+    fn full_endpoint_base_is_not_doubled() {
+        // Configs saved by older builds kept the pasted endpoint verbatim.
+        assert_eq!(
+            endpoint("https://api.openai.com/v1/chat/completions"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint("https://api.openai.com/v1/Chat/Completions/"),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        // The whole pasted endpoint, query string included.
+        assert_eq!(
+            endpoint("https://res.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-06-01"),
+            "https://res.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-06-01"
+        );
+        assert_eq!(
+            endpoint("https://api.openai.com/chat/completions"),
+            "https://api.openai.com/chat/completions"
+        );
+    }
+
+    #[test]
+    fn query_on_the_base_stays_behind_the_path() {
+        assert_eq!(
+            endpoint("https://res.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-06-01"),
+            "https://res.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-06-01"
+        );
+        // The suffix is matched on the path only, and a trailing slash inside
+        // the query is the query's own business.
+        assert_eq!(
+            endpoint("https://x.test/v1?next=/chat/completions/"),
+            "https://x.test/v1/chat/completions?next=/chat/completions/"
+        );
+    }
+
+    #[test]
+    fn unusable_base_is_a_non_retryable_request_error() {
+        for base in ["", "   ", "api.openai.com/v1", "ftp://api.openai.com/v1", "chat/completions"] {
+            let err = chat_completions_url(base).expect_err("must be rejected");
+            // InvalidRequest is outside the retry policy (see retry.rs); the
+            // message never echoes the URL, which may carry a key.
+            assert!(matches!(err, LlmError::InvalidRequest(_)), "{base:?} → {err:?}");
+        }
+    }
+
+    #[test]
+    fn error_chain_spells_out_the_cause() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("outer")]
+        struct Outer(#[source] Inner);
+        #[derive(Debug, thiserror::Error)]
+        #[error("inner: refused")]
+        struct Inner;
+        assert_eq!(error_chain(&Outer(Inner)), "outer: inner: refused");
+        // A wrapper repeating its source's text doesn't print it twice.
+        #[derive(Debug, thiserror::Error)]
+        #[error("inner: refused")]
+        struct Echo(#[source] Inner);
+        assert_eq!(error_chain(&Echo(Inner)), "inner: refused");
     }
 }
 

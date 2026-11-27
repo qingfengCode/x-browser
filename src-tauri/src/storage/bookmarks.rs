@@ -22,21 +22,10 @@ const KEY: &str = "bookmarks";
 /// calls can't overwrite each other (tauri-plugin-store has no locking).
 use super::STORE_WRITE_LOCK;
 
-fn load(app: &AppHandle) -> Vec<Bookmark> {
-    let Some(store) = open_store(app) else {
-        return Vec::new();
-    };
-    let Some(raw) = store.get(KEY) else {
-        return Vec::new();
-    };
-    match serde_json::from_value::<Vec<Bookmark>>(raw.clone()) {
-        Ok(items) => items,
-        Err(e) => {
-            super::backup_corrupt_value(&store, KEY, raw, "bookmarks");
-            log::error!("bookmarks parse failed: {e}");
-            Vec::new()
-        }
-    }
+/// All bookmarks; `Err` when the stored list is unreadable (it is backed up
+/// first, see `storage::load_collection`).
+fn load(app: &AppHandle) -> Result<Vec<Bookmark>, String> {
+    super::load_collection(app, KEY, "bookmarks")
 }
 
 fn save(app: &AppHandle, items: &[Bookmark]) -> Result<(), String> {
@@ -46,11 +35,13 @@ fn save(app: &AppHandle, items: &[Bookmark]) -> Result<(), String> {
     Ok(())
 }
 
-/// Add a bookmark (no-op if the url already exists).
+/// Add a bookmark (no-op if the url already exists). Refused while the stored
+/// list is unreadable: saving `[new, …]` over it would replace every bookmark
+/// the user has with the one being added.
 #[tauri::command]
 pub fn add_bookmark(app: AppHandle, url: String, title: String) -> Result<(), crate::error::AppError> {
     let _guard = STORE_WRITE_LOCK.lock();
-    let mut items = load(&app);
+    let mut items = load(&app).map_err(crate::error::AppError::io)?;
     if items.iter().any(|b| b.url == url) {
         return Ok(());
     }
@@ -65,24 +56,34 @@ pub fn add_bookmark(app: AppHandle, url: String, title: String) -> Result<(), cr
     save(&app, &items).map_err(crate::error::AppError::from)
 }
 
-/// Remove a bookmark by url.
+/// Remove a bookmark by url. Refused while the stored list is unreadable —
+/// removing one entry used to save the empty result of that failed read over
+/// the whole list.
 #[tauri::command]
 pub fn remove_bookmark(app: AppHandle, url: String) -> Result<(), crate::error::AppError> {
     let _guard = STORE_WRITE_LOCK.lock();
-    let items: Vec<Bookmark> = load(&app).into_iter().filter(|b| b.url != url).collect();
+    let items: Vec<Bookmark> = load(&app)
+        .map_err(crate::error::AppError::io)?
+        .into_iter()
+        .filter(|b| b.url != url)
+        .collect();
     save(&app, &items).map_err(crate::error::AppError::from)
 }
 
-/// Return all bookmarks.
+/// Return all bookmarks. An unreadable list is reported, not shown as "no
+/// bookmarks" — the bar stays empty either way, but the caller learns why.
 #[tauri::command]
-pub fn list_bookmarks(app: AppHandle) -> Vec<Bookmark> {
-    load(&app)
+pub fn list_bookmarks(app: AppHandle) -> Result<Vec<Bookmark>, crate::error::AppError> {
+    load(&app).map_err(crate::error::AppError::io)
 }
 
-/// True if the url is bookmarked (for toggling the star icon).
+/// True if the url is bookmarked (for toggling the star icon). A star has
+/// nowhere to show an unreadable list: it simply stays unlit.
 #[tauri::command]
 pub fn is_bookmarked(app: AppHandle, url: String) -> bool {
-    load(&app).iter().any(|b| b.url == url)
+    load(&app)
+        .map(|items| items.iter().any(|b| b.url == url))
+        .unwrap_or(false)
 }
 
 fn now_millis() -> i64 {

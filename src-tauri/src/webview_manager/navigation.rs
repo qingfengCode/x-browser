@@ -35,6 +35,7 @@ pub async fn navigate(
             tab.is_newtab,
             tab.trusted_origin.clone(),
             tab.automation_applied,
+            tab.linkage_applied,
         );
         // History bookkeeping (approximation — WebView2 exposes no history
         // API): a navigation to a DIFFERENT url appends an entry and clears
@@ -58,9 +59,11 @@ pub async fn navigate(
             .unwrap_or(target.clone());
         tab.loading = true;
         tab.is_newtab = false;
-        // The bridge re-installs on the new page; automation mode must be
-        // re-applied once it reports its meta (see report_meta_inner).
+        // The bridge re-installs on the new page; automation mode and page↔AI
+        // linkage must be re-applied once it reports its meta (see
+        // report_meta_inner).
         tab.automation_applied = false;
+        tab.linkage_applied = false;
         let wv = tab.webview.clone();
         let info: Vec<TabInfo> = tabs
             .iter()
@@ -92,6 +95,7 @@ pub async fn navigate(
             tab.is_newtab = prev.7;
             tab.trusted_origin = prev.8;
             tab.automation_applied = prev.9;
+            tab.linkage_applied = prev.10;
         }
         return Err(e.to_string());
     }
@@ -108,8 +112,12 @@ pub async fn navigate(
     }
     // The tab just left the new-tab state; if it's the active tab, bring its
     // (now real) webview back into the content rect so the page is visible.
-    // Respects a per-tab viewport override (resize_viewport).
-    if state.active_id.lock().as_deref() == Some(&id) {
+    // Respects a per-tab viewport override (resize_viewport) and the modal
+    // overlay rule of activate_tab_inner: while `set_content_hidden(true)`
+    // parks every webview off-screen (a settings/library/about dialog paints
+    // over the content rect), an agent/MCP/script navigation of the active
+    // tab must not drag the page back on top of that dialog.
+    if state.active_id.lock().as_deref() == Some(&id) && !state.content_hidden() {
         // Snapshot the geometry under the locks, then place OUTSIDE them:
         // place() dispatches to the main thread, which may be waiting on the
         // tabs lock for a bridge report — holding the lock across the
@@ -127,7 +135,7 @@ pub async fn navigate(
     Ok(())
 }
 
-/// Reload the active/specified tab. Async so the `webview.navigate()` runs off
+/// Reload the active/specified tab. Async so the `webview.reload()` runs off
 /// the main thread.
 #[tauri::command]
 pub async fn reload_tab(
@@ -139,33 +147,56 @@ pub async fn reload_tab(
 }
 
 /// Inner reload shared by the command and `set_tab_ua` (a UA switch only takes
-/// effect on the next document load, so the tab is re-navigated). Callers run
+/// effect on the next document load, so the tab is reloaded). Callers run
 /// off the main thread.
 pub(crate) fn reload_tab_inner(
     app: &AppHandle,
     state: &WebviewManager,
     id: &str,
 ) -> Result<(), String> {
-    // Snapshot the webview + URL under the lock, then navigate outside it
-    // (see `navigate`: the dispatch must not run while holding the tabs lock).
-    let (wv, url) = {
+    // Snapshot the webview + bookkeeping under the lock, then reload outside
+    // it (see `navigate`: the dispatch must not run while holding the tabs
+    // lock).
+    let (wv, prev) = {
         let mut tabs = state.tabs.lock();
         let tab = tabs
             .iter_mut()
             .find(|t| t.id == id)
             .ok_or_else(|| format!("tab {} not found", id))?;
-        // Re-navigate to current URL as a portable reload.
-        let url: url::Url = tab
-            .url
-            .parse()
-            .map_err(|e: url::ParseError| e.to_string())?;
+        // A TRUE engine reload, not a re-navigate to the ledger URL: the
+        // engine reloads the document the user is actually looking at — a
+        // POST result is re-submitted properly, the scroll position is kept,
+        // and a tab whose ledger URL was rewritten by the page (pushState)
+        // cannot be "reloaded" to something else. `tab.loading` is set first,
+        // so the reload's own NavigationStarting lands as a hop of an
+        // in-flight navigation and is never counted as a new history entry.
+        let prev = (
+            tab.nav_gen,
+            tab.loading,
+            tab.automation_applied,
+            tab.linkage_applied,
+        );
         tab.loading = true;
         tab.nav_gen += 1;
-        // Page will reload → the bridge re-runs; re-apply automation later.
+        // Page will reload → the bridge re-runs; re-apply automation and
+        // linkage once the reloaded page reports.
         tab.automation_applied = false;
-        (tab.webview.clone(), url)
+        tab.linkage_applied = false;
+        (tab.webview.clone(), prev)
     };
-    wv.navigate(url).map_err(|e| e.to_string())?;
+    if let Err(e) = wv.reload() {
+        // The page did not move: roll the ledger back, like `navigate()` does.
+        // A failed reload used to leave `loading = true` with no safety net
+        // armed — the spinner ran until the tab was navigated again.
+        if let Some(tab) = state.tabs.lock().iter_mut().find(|t| t.id == id) {
+            tab.nav_gen = prev.0;
+            tab.loading = prev.1;
+            tab.automation_applied = prev.2;
+            tab.linkage_applied = prev.3;
+        }
+        let _ = app.emit("xbr://tab-updated", &state.list_info());
+        return Err(e.to_string());
+    }
     let _ = app.emit("xbr://tab-updated", &state.list_info());
     // Reload previously had no loading safety net at all: if the bridge never
     // reports (CSP/error page), the spinner spun forever. Same gen-checked
@@ -302,23 +333,32 @@ pub(super) fn handle_bridge_report(app: &AppHandle, webview_label: &str, url: &u
 
     match kind {
         "meta" => {
-            let title = payload
-                .get("title")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let href = payload
-                .get("url")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let loading = payload
-                .get("loading")
-                .and_then(|v| v.as_bool());
+            let flag = |key: &str| payload.get(key).and_then(|v| v.as_bool());
             if let Some(state) = app.try_state::<WebviewManager>() {
                 // Bridge reports are page-controlled and can be forged by any
                 // page (`location.href = "xbr-internal://meta?d=…"`), so URL
                 // updates from this path are validated against the tab's last
                 // real navigation origin (see report_meta_inner).
-                let _ = report_meta_inner(&state, app, webview_label, title, href, loading, true);
+                report_meta_inner(
+                    &state,
+                    app,
+                    webview_label,
+                    MetaReport {
+                        title: payload
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
+                        url: payload
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
+                        loading: flag("loading"),
+                        // Reports from before the `ready` field existed only
+                        // arrived once loaded — fall back to that meaning.
+                        ready: flag("ready").unwrap_or_else(|| flag("loading") == Some(false)),
+                        leaving: flag("leaving").unwrap_or(false),
+                    },
+                );
             }
         }
         "zoom" => {
@@ -350,7 +390,7 @@ pub(super) fn handle_bridge_report(app: &AppHandle, webview_label: &str, url: &u
             let Some(state) = app.try_state::<WebviewManager>() else {
                 return;
             };
-            if !*state.linkage_enabled.lock() {
+            if !state.linkage_enabled() {
                 return;
             }
             let tab_id = webview_label
@@ -378,80 +418,128 @@ pub(super) fn handle_bridge_report(app: &AppHandle, webview_label: &str, url: &u
     }
 }
 
-/// Shared inner logic for applying a metadata update (used both by the bridge
-/// report path and the `report_tab_meta` command). When `enforce_origin` is
-/// set (bridge path), reported URLs are only accepted if their origin matches
-/// the tab's last real navigation — a forged `xbr-internal://meta` payload
-/// must not be able to rewrite the address bar or pollute history. The
-/// `report_tab_meta` command comes from our own chrome code, so it skips the
-/// check.
+/// One meta report from the injected bridge. Everything in it is
+/// PAGE-CONTROLLED (any page can navigate itself to
+/// `xbr-internal://meta?d=<spoofed json>`), so a reported URL only takes
+/// effect when its origin matches the tab's last real navigation — a forged
+/// payload must not be able to rewrite the address bar or pollute history.
+struct MetaReport {
+    title: Option<String>,
+    url: Option<String>,
+    /// The page is still loading (`readyState !== "complete"`).
+    loading: Option<bool>,
+    /// The DOM is parsed (`readyState !== "loading"`): the document is usable
+    /// even when `load` has not fired yet (a stuck subresource — the bridge's
+    /// early fallback report). Capture and linkage are re-applied at THIS
+    /// point rather than at `load`: a page whose load event never came used
+    /// to run an agent with no console/network capture at all.
+    ready: bool,
+    /// The document is on its way out (the bridge's `pagehide` fallback,
+    /// sent only when no report got through while it lived).
+    leaving: bool,
+}
+
+/// Apply a bridge meta report to the matching tab: title / url / spinner,
+/// the history entry of a finished navigation, and the per-page re-apply of
+/// automation capture and page↔AI linkage (the bridge re-runs on every page,
+/// so both have to be switched on again for each new document).
 fn report_meta_inner(
     state: &WebviewManager,
     app: &AppHandle,
     webview_label: &str,
-    title: Option<String>,
-    url: Option<String>,
-    loading: Option<bool>,
-    enforce_origin: bool,
-) -> Result<(), String> {
+    report: MetaReport,
+) {
+    let MetaReport { title, url, loading, ready, leaving } = report;
     let mut tabs = state.tabs.lock();
     let target_id = webview_label
         .strip_prefix("tab-")
         .unwrap_or(webview_label)
         .to_string();
-    // If a fresh page finished loading while an agent/MCP run is active, the
-    // bridge re-ran on the new page — re-enable automation mode capture.
-    // Evaluated AFTER dropping the tabs lock (eval dispatches to the main
-    // thread, which may be waiting on that lock).
+    // The per-page re-applies are decided here but evaluated AFTER dropping
+    // the tabs lock (eval dispatches to the main thread, which may be waiting
+    // on that lock).
     let mut automation_wv: Option<Webview> = None;
+    let mut linkage_wv: Option<Webview> = None;
     let mut record: Option<(String, String)> = None;
     for t in tabs.iter_mut() {
-        if t.id == target_id {
-            // A new-tab page loads about:blank whose document.title/location
-            // must NOT overwrite our "新标签页" state. Only real navigations
-            // (which clear is_newtab first) update url/title here.
-            if !t.is_newtab {
-                if let Some(title) = &title {
-                    t.title = title.clone();
+        if t.id != target_id {
+            continue;
+        }
+        if leaving {
+            // The document is being unloaded: contribute its history
+            // entry — and nothing else. The ledger already describes the
+            // NEXT navigation (`record_real_navigation` ran first), so
+            // the departing page's url, title and spinner must not be
+            // rolled back. Only a same-origin successor can receive the
+            // entry: the report is page-controlled and by now the tab's
+            // trusted origin is the destination's.
+            if let Some(url) = url.as_deref() {
+                if t.trusted_origin.as_ref().is_some_and(|o| *o == url_origin(url))
+                    && url.starts_with("http")
+                    && t.last_history_url.as_deref() != Some(url)
+                {
+                    t.last_history_url = Some(url.to_string());
+                    record = Some((
+                        url.to_string(),
+                        title.clone().unwrap_or_else(|| t.title.clone()),
+                    ));
                 }
-                if let Some(url) = &url {
-                    // Origin check for the bridge path. SPA pushState never
-                    // fires on_navigation, so same-origin updates still pass;
-                    // cross-origin spoofs (and URLs from a page that never
-                    // really navigated) are dropped.
-                    let url_trusted = !enforce_origin
-                        || t.trusted_origin
-                            .as_ref()
-                            .is_none_or(|o| *o == url_origin(url));
-                    if url_trusted {
-                        t.url = url.clone();
-                        // History is recorded once per finished navigation. The
-                        // bridge re-reports meta on every load event and SPA
-                        // title change, which used to add a near-duplicate entry
-                        // (or bump the visit time) for the same page every time.
-                        let finished = !loading.unwrap_or(t.loading);
-                        if finished
-                            && url.starts_with("http")
-                            && t.last_history_url.as_deref() != Some(url.as_str())
-                        {
-                            t.last_history_url = Some(url.clone());
-                            record = Some((url.clone(), t.title.clone()));
-                        }
-                    }
-                }
-            }
-            if let Some(loading) = loading {
-                t.loading = loading;
-            }
-            if loading == Some(false)
-                && state.automation_active()
-                && !t.automation_applied
-            {
-                t.automation_applied = true;
-                automation_wv = Some(t.webview.clone());
             }
             break;
         }
+        // A new-tab page loads about:blank whose document.title/location
+        // must NOT overwrite our "新标签页" state. Only real navigations
+        // (which clear is_newtab first) update url/title here.
+        if !t.is_newtab {
+            if let Some(title) = &title {
+                t.title = title.clone();
+            }
+            if let Some(url) = &url {
+                // Origin check. SPA pushState never fires on_navigation,
+                // so same-origin updates still pass; cross-origin spoofs
+                // (and URLs from a page that never really navigated) are
+                // dropped.
+                let url_trusted = t
+                    .trusted_origin
+                    .as_ref()
+                    .is_none_or(|o| *o == url_origin(url));
+                if url_trusted {
+                    t.url = url.clone();
+                    // History is recorded once per finished navigation. The
+                    // bridge re-reports meta on every load event and SPA
+                    // title change, which used to add a near-duplicate entry
+                    // (or bump the visit time) for the same page every time.
+                    let finished = !loading.unwrap_or(t.loading);
+                    if finished
+                        && url.starts_with("http")
+                        && t.last_history_url.as_deref() != Some(url.as_str())
+                    {
+                        t.last_history_url = Some(url.clone());
+                        record = Some((url.clone(), t.title.clone()));
+                    }
+                }
+            }
+        }
+        t.loading = loading_after_report(t.loading, loading);
+        // The bridge re-ran on this page (a fresh load, or a navigation
+        // whose load is still pending): switch capture back on while a
+        // run is active, and the selection bubble while linkage is on.
+        // Both used to be skipped after a page-driven navigation — only
+        // `navigate()`/reload cleared their flags — so the agent's next
+        // page ran with no console/network/dialog capture (and native,
+        // blocking dialogs), and the "问 AI" bubble vanished after the
+        // first link click.
+        if ready {
+            if state.automation_active() && !t.automation_applied {
+                t.automation_applied = true;
+                automation_wv = Some(t.webview.clone());
+            }
+            if state.linkage_enabled() && !t.linkage_applied {
+                t.linkage_applied = true;
+                linkage_wv = Some(t.webview.clone());
+            }
+        }
+        break;
     }
     let info: Vec<TabInfo> = tabs
         .iter()
@@ -478,6 +566,15 @@ fn report_meta_inner(
             let _ = wv.eval("window.__xbr && window.__xbr.setAutomation(false)");
         }
     }
+    if let Some(wv) = linkage_wv {
+        let _ = wv.eval("window.__xbr && window.__xbr.enableLinkage()");
+        // Same race as above: the user may have switched linkage off between
+        // flagging this tab and this dispatch — undo, so no tab keeps a
+        // selection bubble the user turned off.
+        if !state.linkage_enabled() {
+            let _ = wv.eval("window.__xbr && window.__xbr.disableLinkage()");
+        }
+    }
     let _ = app.emit("xbr://tab-updated", &info);
 
     if let Some((url, title)) = record {
@@ -488,22 +585,38 @@ fn report_meta_inner(
             let _ = crate::storage::add_history(app, url, title).await;
         });
     }
-    Ok(())
 }
 
-/// Called from the injected bridge (`window.__xbrReport`) to update tab metadata.
-/// This is how the chrome learns the page's real title/url after navigation,
-/// since the cross-origin webview can't call Tauri commands directly.
-#[tauri::command]
-pub fn report_tab_meta(
-    app: AppHandle,
-    state: State<'_, WebviewManager>,
-    webview_label: String,
-    title: Option<String>,
-    url: Option<String>,
-    loading: Option<bool>,
-) -> Result<(), crate::error::AppError> {
-    // Our own chrome code calls this — trusted path, no origin check.
-    report_meta_inner(&state, &app, &webview_label, title, url, loading, false).map_err(crate::error::AppError::from)
+/// The tab's spinner after a bridge report. A report only ever CLEARS it:
+/// turning it on is the navigation bookkeeping's job, never a report's. The
+/// stuck-document report arrives with `loading: true` right around the moment
+/// the loading safety net has given up on that very navigation — re-arming the
+/// flag from it left the spinner on with no timer left to clear it.
+fn loading_after_report(current: bool, reported: Option<bool>) -> bool {
+    match reported {
+        Some(false) => false,
+        _ => current,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_report_clears_the_spinner_but_never_restarts_it() {
+        // A finished load clears it …
+        assert!(!loading_after_report(true, Some(false)));
+        assert!(!loading_after_report(false, Some(false)));
+        // … while "still loading" only keeps whatever the bookkeeping has:
+        // on a tab still loading (an early report of a slow page) …
+        assert!(loading_after_report(true, Some(true)));
+        assert!(loading_after_report(true, None));
+        // … and never turns it back on once the safety net gave up (the
+        // early report of a stuck page, which the bridge sends `loading:
+        // true`).
+        assert!(!loading_after_report(false, Some(true)));
+        assert!(!loading_after_report(false, None));
+    }
 }
 

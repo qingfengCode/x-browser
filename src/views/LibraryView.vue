@@ -2,10 +2,11 @@
 // Library: browsing history + bookmarks, with search. Clicking an item opens it
 // in the active tab (or a new tab if none).
 
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { useTabsStore } from "../stores/tabs";
 import * as api from "../lib/tauri";
 import type { Bookmark, HistoryEntry } from "../lib/tauri";
+import { errorMessage } from "../lib/errors";
 import Icon from "../components/Icon.vue";
 
 const emit = defineEmits<{ (e: "close"): void }>();
@@ -16,6 +17,7 @@ const history = ref<HistoryEntry[]>([]);
 const bookmarks = ref<Bookmark[]>([]);
 const query = ref("");
 const loading = ref(true);
+const clearErr = ref("");
 
 const items = computed(() => {
   const list =
@@ -61,16 +63,31 @@ async function open(url: string) {
   emit("close");
 }
 
+// "清除全部浏览历史" is irreversible and one click away: the first click
+// arms it, a second click within a few seconds goes through (same pattern as
+// ScriptPanel's delete).
+const confirmClear = ref(false);
+let confirmClearTimer = 0;
+const CONFIRM_CLEAR_MS = 3000;
+
 async function clearAll() {
-  if (tab.value === "history") {
-    try {
-      await api.clearHistory();
-      history.value = [];
-    } catch (e) {
-      // Keep the list visible when the backend refused — clearing the local
-      // mirror anyway made the UI lie until the next refresh.
-      console.error("[library] clearHistory failed:", e);
-    }
+  if (tab.value !== "history") return;
+  if (!confirmClear.value) {
+    confirmClear.value = true;
+    confirmClearTimer = window.setTimeout(() => (confirmClear.value = false), CONFIRM_CLEAR_MS);
+    return;
+  }
+  window.clearTimeout(confirmClearTimer);
+  confirmClear.value = false;
+  clearErr.value = "";
+  try {
+    await api.clearHistory();
+    history.value = [];
+  } catch (e) {
+    // Keep the list visible when the backend refused — clearing the local
+    // mirror anyway made the UI lie until the next refresh. Say so, too.
+    console.error("[library] clearHistory failed:", e);
+    clearErr.value = "清除失败：" + errorMessage(e);
   }
 }
 
@@ -83,6 +100,8 @@ function timeAgo(ms: number): string {
 }
 
 onMounted(refresh);
+
+onBeforeUnmount(() => window.clearTimeout(confirmClearTimer));
 </script>
 
 <template>
@@ -121,7 +140,10 @@ onMounted(refresh);
       </div>
 
       <footer v-if="tab === 'history' && history.length">
-        <button class="ghost danger" @click="clearAll">清除全部浏览历史</button>
+        <span v-if="clearErr" class="clear-err">{{ clearErr }}</span>
+        <button class="ghost danger" :class="{ armed: confirmClear }" @click="clearAll">
+          {{ confirmClear ? "再次点击确认清除（不可恢复）" : "清除全部浏览历史" }}
+        </button>
       </footer>
     </div>
   </div>
@@ -300,8 +322,15 @@ header {
   opacity: 1;
 }
 footer {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
   padding: var(--space-2) var(--space-2);
   border-top: 1px solid var(--border);
+}
+.clear-err {
+  color: var(--danger);
+  font-size: 11.5px;
 }
 .ghost {
   background: transparent;
@@ -324,5 +353,11 @@ footer {
 .ghost.danger:hover {
   color: var(--danger);
   background: rgba(var(--danger-rgb) / 0.12);
+}
+/* Armed second-click confirm: the button itself states what the next click does. */
+.ghost.danger.armed {
+  color: var(--danger);
+  background: rgba(var(--danger-rgb) / 0.2);
+  border-color: var(--danger);
 }
 </style>

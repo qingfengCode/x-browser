@@ -14,6 +14,7 @@
 //! - [`files`] — workspace reads and the procedure/site-memory stores
 //! - [`meta`] — todo / plan-mode / goals / ask_user_question
 //! - [`util`] — shared helpers (probes, danger keywords, confirm plumbing…)
+//! - [`events`] — typed payloads of the `xbr://agent-*` events the frontend renders
 //!
 //! Every per-tool fact (schema, group, scene membership, confirmation /
 //! plan-mode / parallel policies, MCP mapping) is declared in ONE place:
@@ -29,6 +30,8 @@ pub(crate) mod observe;
 pub(crate) mod registry;
 pub(crate) mod tabs;
 pub(crate) mod util;
+
+pub mod events;
 
 use serde_json::json;
 use tauri::AppHandle;
@@ -53,6 +56,52 @@ pub(crate) struct ToolCtx<'a> {
     pub cfg: &'a RunConfig,
     /// The run's step records so far (save_procedure replays them).
     pub run_steps: &'a [serde_json::Value],
+    /// The run was launched with nobody at the screen to answer a dialog (see
+    /// [`run_is_unattended`]). exit_plan_mode's approval timeout lets such a
+    /// run proceed; an interactive one stays in plan mode.
+    pub unattended: bool,
+}
+
+/// Whether the run was launched with nobody at the screen to answer a dialog:
+/// the MCP server's `run_agent_task` (`mcp-<uuid>` job ids, `mcp/tools.rs`)
+/// and the script runner's `agentTask` action (`script-<uuid>`, `script.rs`).
+/// The interactive entries use `job-…` (scene runner), `chat-…` (sidebar) or
+/// a generated `task-…`.
+///
+/// Keyed on the task id because it is the only entry-point identity that
+/// reaches the dispatcher (the loops hand the job id through unchanged). An
+/// entry point that starts an unattended run must keep its job-id prefix, or
+/// its plan approvals will wait like an interactive run's.
+fn run_is_unattended(task_id: &str) -> bool {
+    task_id.starts_with("mcp-") || task_id.starts_with("script-")
+}
+
+/// Parse a tool call's `arguments` into the object the handlers read. Empty /
+/// whitespace arguments are legal (no-arg tools) and read as `{}`; anything
+/// else that is not a JSON object is refused with a message for the model
+/// instead of silently running on defaults — a malformed `click` used to
+/// execute with `element_id=""`, and a truncated `wait_for_selector` waited
+/// out its default timeout, so the model never learned its arguments were
+/// broken. (The loops bounce unparseable arguments before dispatch too; this
+/// is the backstop for any other caller.)
+fn parse_tool_args(tool: &str, raw: &str) -> Result<serde_json::Value, String> {
+    if raw.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(v @ serde_json::Value::Object(_)) => Ok(v),
+        Ok(_) => Err(format!(
+            "工具 `{}` 的参数不是 JSON 对象，未执行。请输出合法的 JSON 对象参数后重新调用。原始参数：{}",
+            tool,
+            crate::truncate_utf8(raw, 200)
+        )),
+        Err(e) => Err(format!(
+            "工具 `{}` 的参数不是合法 JSON（{}），未执行。请输出合法的 JSON 对象参数后重新调用。原始参数：{}",
+            tool,
+            e,
+            crate::truncate_utf8(raw, 200)
+        )),
+    }
 }
 
 // --- dispatch -----------------------------------------------------------------
@@ -96,8 +145,10 @@ pub(crate) async fn execute_tool(
             tc.function.name
         ));
     }
-    let args: serde_json::Value =
-        serde_json::from_str(&tc.function.arguments).unwrap_or(json!({}));
+    let args = match parse_tool_args(&tc.function.name, &tc.function.arguments) {
+        Ok(args) => args,
+        Err(msg) => return Ok(msg),
+    };
 
     let ctx = ToolCtx {
         app,
@@ -108,6 +159,7 @@ pub(crate) async fn execute_tool(
         tc_index,
         cfg,
         run_steps,
+        unattended: run_is_unattended(task_id),
     };
 
     // Plan-mode enforcement (计划-执行分离): the policy paragraph ASKS the
@@ -188,6 +240,28 @@ pub(crate) async fn execute_tool(
         Some(registry::Group::Meta) => meta::run(&ctx, tc, &args).await,
         // --- MCP mode: external server tools (`mcp_<server>_<tool>`) -----------
         _ if name.starts_with(crate::agent::mcp_client::MCP_TOOL_PREFIX) => {
+            // External tools have unknown side effects (send mail, delete a
+            // file…) and the generic gate above only covers registry Scene
+            // tools — the blanket 手动/白名单 policy is honored HERE, or an
+            // `mcp_*` call would be the one state-changing action that never
+            // asks. Names the user whitelisted pass, like any other tool.
+            if cfg.gate_required(name) {
+                let verdict = util::maybe_confirm(
+                    app,
+                    controller,
+                    task_id,
+                    current_tab.as_str(),
+                    step,
+                    tc_index,
+                    name,
+                    &format!("{} {}", name, crate::truncate_utf8(&args.to_string(), 160)),
+                    "场景/执行模式要求所有操作需确认",
+                )
+                .await;
+                if let Err(msg) = verdict {
+                    return Ok(msg);
+                }
+            }
             util::with_timeout(
                 util::MCP_TOOL_TIMEOUT_SECS,
                 name,
@@ -263,14 +337,18 @@ pub(crate) async fn execute_readonly_batch(
             tc_index: *tc_index,
             cfg,
             run_steps,
+            unattended: run_is_unattended(task_id),
         };
         let name = tc.function.name.as_str();
         let tab = tab_id.to_string();
         futs.push(async move {
             // Route exactly like the sequential dispatch does (by registry
-            // group); the three cross-group pure reads (list_tabs /
-            // list_downloads / page_source) reach their real groups with
-            // throwaway mutable state they never touch.
+            // group); the two cross-group pure reads (list_tabs /
+            // list_downloads) reach their real groups with throwaway mutable
+            // state they never touch. page_source used to ride here too, but
+            // `scripts: true` turns it into external network I/O and the
+            // name-only admission below cannot see the flag — it is no longer
+            // parallel-safe and runs through the sequential path.
             let r = match registry::group_of(name) {
                 Some(registry::Group::Observe) => {
                     // Read-only batch members can't produce images (screenshot
@@ -286,7 +364,7 @@ pub(crate) async fn execute_readonly_batch(
                     let mut unused_tabs = std::collections::HashSet::new();
                     tabs::run(&ctx, &mut unused_tab, tc, args, &mut unused_tabs).await
                 }
-                // list_downloads / page_source — the parallel-safe Net reads.
+                // list_downloads — the only parallel-safe Net tool.
                 _ => net::run(&ctx, &tab, tc, args).await,
             };
             // Spill oversized results on the single exit path, exactly like
@@ -332,6 +410,12 @@ fn confirm_label(name: &str, args: &serde_json::Value) -> String {
         "focus_element" => format!("聚焦元素 {}", s("element_id")),
         "evaluate" => format!(
             "执行 JavaScript：{}",
+            crate::truncate_utf8(s("expression"), 120)
+        ),
+        // `check` runs its expression with the page's full privileges, so it
+        // is confirmed like `evaluate` and the dialog shows what will run.
+        "check" => format!(
+            "校验页面表达式（执行 JavaScript）：{}",
             crate::truncate_utf8(s("expression"), 120)
         ),
         "search" => format!("在页面搜索：{}", s("query")),
@@ -400,17 +484,23 @@ mod tests {
             "find_element", "wait_for_load", "wait_for_selector", "wait", "get_console_messages",
             "get_network_requests", "get_request_detail", "get_aria_snapshot", "get_attrs",
             "list_tabs", "list_files", "read_file", "search_files", "read_procedure",
-            "list_procedures", "list_downloads", "page_source", "check", "assert", "zoom_region",
+            "list_procedures", "list_downloads", "assert", "zoom_region",
         ] {
             assert!(is_parallel_safe(name), "{name} should be parallel-safe");
         }
         // Mutating / dialog / capture / network / bookkeeping tools are not.
+        // The batch runs the handlers directly — the generic confirmation
+        // gate lives in execute_tool — so a Scene-gated tool (`check` runs
+        // arbitrary JS) must never be admitted, and page_source's
+        // `scripts: true` is external network I/O the name-only admission
+        // cannot see.
         for name in [
             "click", "fill", "navigate", "scroll", "evaluate", "screenshot", "dismiss_overlay",
             "search", "curl", "download", "clear_site_data", "upload_file", "switch_tab",
             "new_tab", "close_tab", "remember_site", "save_procedure", "todo_write",
             "ask_user_question", "enter_plan_mode", "exit_plan_mode", "get_goal",
-            "create_goal", "update_goal", "mcp_search_web", "done", "unknown_tool",
+            "create_goal", "update_goal", "mcp_search_web", "done", "unknown_tool", "check",
+            "page_source",
         ] {
             assert!(!is_parallel_safe(name), "{name} must NOT be parallel-safe");
         }
@@ -425,6 +515,9 @@ mod tests {
             "dismiss_overlay", "go_back", "go_forward", "set_zoom", "resize_viewport",
             "clear_site_data", "mouse_click", "mouse_move", "mouse_wheel", "mouse_drag",
             "key_press", "type_text", "hover", "set_humanize",
+            // `check` evaluates arbitrary JS with the page's full privileges —
+            // exactly `evaluate`'s power, so it cannot stay read-only.
+            "check",
         ] {
             assert!(
                 matches!(confirm_policy(name), registry::Confirm::Scene),
@@ -435,6 +528,9 @@ mod tests {
         for name in [
             "click", "navigate", "upload_file", "curl", "download", "switch_tab", "new_tab",
             "close_tab",
+            // External MCP tools are unknown code with unknown side effects:
+            // gated in the dispatch's MCP branch, never treated as a read.
+            "mcp_x_y", "mcp_web-search_search", "mcp_",
         ] {
             assert!(
                 matches!(confirm_policy(name), registry::Confirm::Custom),
@@ -443,7 +539,11 @@ mod tests {
         }
         // Read-only / bookkeeping passes untouched.
         for name in [
-            "get_state", "extract", "screenshot", "wait", "list_tabs", "todo_write", "mcp_x_y",
+            "get_state", "extract", "screenshot", "wait", "list_tabs", "todo_write",
+            // Names outside the catalog that are not MCP tools stay read-only
+            // (chat's intercepted `update_plan`, a typo'd name that the
+            // whitelist check refuses before dispatch).
+            "update_plan", "unknown_tool",
         ] {
             assert!(
                 matches!(confirm_policy(name), registry::Confirm::ReadOnly),
@@ -457,7 +557,7 @@ mod tests {
         // Observation / navigation / bookkeeping pass.
         for ok in [
             "get_state", "extract", "screenshot", "navigate", "new_tab", "scroll",
-            "read_file", "list_files", "search", "wait_for_selector", "todo_write",
+            "read_file", "list_files", "wait_for_selector", "todo_write",
             "ask_user_question", "exit_plan_mode", "get_goal", "update_goal", "done",
         ] {
             assert!(is_plan_readonly_tool(ok), "{ok} should be allowed");
@@ -468,10 +568,61 @@ mod tests {
             "click", "fill", "type", "select_option", "press_key", "evaluate", "drag",
             "upload_file", "download", "fill_secret", "curl", "hover", "double_click",
             "focus_element", "remember_site", "save_procedure", "set_humanize",
+            // `search` submits a query and `dismiss_overlay` clicks page
+            // controls (possibly "accept all cookies") — page mutations even
+            // though they look like research helpers; `check` is arbitrary JS.
+            "search", "dismiss_overlay", "check",
             // unknown / future tools default to denied:
             "mcp_search_web", "some_future_tool",
         ] {
             assert!(!is_plan_readonly_tool(blocked), "{blocked} must be blocked");
+        }
+    }
+
+    /// A broken `arguments` string must come back as an error the model can
+    /// act on — never as `{}` (a malformed click ran with `element_id=""`).
+    #[test]
+    fn unparseable_tool_args_are_refused_not_defaulted() {
+        // Empty / whitespace = a legal no-arg call.
+        for raw in ["", "  \n\t"] {
+            assert_eq!(parse_tool_args("get_state", raw).unwrap(), json!({}));
+        }
+        assert_eq!(
+            parse_tool_args("scroll", r#"{"direction":"down"}"#).unwrap(),
+            json!({ "direction": "down" })
+        );
+        for raw in [
+            "{\"element_id\": 12,",          // truncated JSON
+            "not json at all",               // prose
+            "[1,2]",                         // valid JSON, not an object
+            "\"click\"",                     // ditto
+            "42",
+            "null",
+        ] {
+            let err = parse_tool_args("click", raw).unwrap_err();
+            assert!(err.contains("click"), "names the tool: {err}");
+            assert!(err.contains("未执行"), "must say it did NOT run: {err}");
+            assert!(err.contains("重新调用"), "tells the model what to do: {err}");
+        }
+    }
+
+    /// The MCP server and the script runner launch runs nobody is watching;
+    /// the scene runner and the chat sidebar do not.
+    #[test]
+    fn unattended_runs_are_told_by_their_job_id() {
+        for id in ["mcp-0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0", "script-123"] {
+            assert!(run_is_unattended(id), "{id} is unattended");
+        }
+        for id in [
+            "job-1732600000000",
+            "chat-7f3e2d1c-0b9a-4c8d-9e6f-1a2b3c4d5e6f",
+            "task-7f3e2d1c-0b9a-4c8d-9e6f-1a2b3c4d5e6f",
+            "mcp",           // prefix alone is not an entry point's id
+            "script",        // ditto
+            "mcpprefix-1",   // "mcp-" must match as a whole segment
+            "",
+        ] {
+            assert!(!run_is_unattended(id), "{id} is interactive");
         }
     }
 }

@@ -17,7 +17,8 @@ const LLM_RETRY_JITTER_RATIO: f64 = 0.1;
 /// (429 + body mentions), server errors (5xx), timeouts (408) and transport
 /// errors qualify; auth/parse errors and context-overflow refusals do not
 /// (overflow is handled by the loops' force-compact retry, retrying the same
-/// oversized request would just fail again).
+/// oversized request would just fail again). Neither does a request that
+/// could not be built — a malformed base URL fails identically every time.
 pub(super) fn is_retryable_llm_error(e: &LlmError) -> bool {
     match e {
         LlmError::Network(_) => true,
@@ -28,7 +29,10 @@ pub(super) fn is_retryable_llm_error(e: &LlmError) -> bool {
                 || body.to_lowercase().contains("overloaded");
             retry_status || rate_limited
         }
-        LlmError::NoProvider | LlmError::Parse(_) => false,
+        LlmError::NoProvider
+        | LlmError::Parse(_)
+        | LlmError::InvalidRequest(_)
+        | LlmError::ContextOverflow(_) => false,
     }
 }
 
@@ -80,8 +84,16 @@ mod tests {
         )));
         assert!(!is_retryable_llm_error(&LlmError::Api {
             status: 400,
-            body: "This model's maximum context length is 128000 tokens. However, your messages resulted in 134000 tokens.".into()
+            body: "This model's maximum context length is 128000 tokens. However, your messages resulted in 134000 tokens.".into(),
         }));
+        // A request that cannot be built or cannot fit the window is the same
+        // failure every time — backoff only delays the error.
+        assert!(!is_retryable_llm_error(&LlmError::InvalidRequest(
+            "base_url is not a usable http(s) URL".into()
+        )));
+        assert!(!is_retryable_llm_error(&LlmError::ContextOverflow(
+            "the request needs about 9000 tokens".into()
+        )));
     }
 
     #[test]

@@ -16,6 +16,9 @@ const SUMMARY_TARGET_PCT: usize = 60;
 /// Cap on the source text sent to the summarizer in one call (chars). Keeps
 /// the summarization request itself small.
 const SUMMARY_INPUT_CAP_CHARS: usize = 40_000;
+/// Fraction of the input budget (window minus the output reserve) a request
+/// may fill — the rest is headroom for the estimate's error.
+const INPUT_BUDGET_PCT: usize = 85;
 /// Prefix-hash → summary cache (see `summarize_to_context`). Bounded; cleared
 /// wholesale when full.
 static SUMMARY_CACHE: LazyLock<Mutex<std::collections::HashMap<u64, String>>> =
@@ -69,14 +72,16 @@ pub fn is_context_overflow_err(msg: &str) -> bool {
 }
 
 /// Structured variant of the overflow check: an [`LlmError`] IS a
-/// context-overflow error iff it's an Api error whose body says so. The
-/// agent loops used to `format!("{}", err)` and substring-match the resulting
-/// string — coupling the overflow-recovery path to the Display format (a
-/// wording change there silently broke compaction-and-retry). The body text
-/// match remains: providers encode overflow as prose inside a 400 response,
-/// there is no structured code for it.
+/// context-overflow error iff it's the local [`LlmError::ContextOverflow`]
+/// (raised by `trim_request` before the request leaves) or an Api error whose
+/// body says so. The agent loops used to `format!("{}", err)` and
+/// substring-match the resulting string — coupling the overflow-recovery path
+/// to the Display format (a wording change there silently broke
+/// compaction-and-retry). The body text match remains: providers encode
+/// overflow as prose inside a 400 response, there is no structured code for it.
 pub fn llm_error_is_context_overflow(e: &super::types::LlmError) -> bool {
     match e {
+        super::types::LlmError::ContextOverflow(_) => true,
         super::types::LlmError::Api { body, .. } => is_context_overflow_err(body),
         _ => false,
     }
@@ -84,19 +89,34 @@ pub fn llm_error_is_context_overflow(e: &super::types::LlmError) -> bool {
 
 /// Apply the provider's context-window budget to a request before dispatch:
 /// summarize the oldest plain-text history once it crosses ~80% of the window,
-/// then trim anything still over budget as a fallback. `context_length` of 0
-/// falls back to the built-in default window.
+/// then trim anything still over budget. The tool definitions count toward
+/// the total (the provider bills them like any other prompt text) and the
+/// reply's output cap is reserved. `context_length` of 0 falls back to the
+/// built-in default window. Fails with [`LlmError::ContextOverflow`] when the
+/// request still cannot fit — see [`trim_to_context`].
 pub(super) async fn trim_request(
     provider: &crate::storage::ProviderConfig,
     req: &ChatRequest,
-) -> ChatRequest {
-    let messages =
-        summarize_to_context(provider, req.messages.clone(), provider.context_length).await;
-    ChatRequest {
-        messages: trim_to_context(messages, provider.context_length),
+) -> Result<ChatRequest, LlmError> {
+    let tools_tokens = est_tools_tokens(&req.tools);
+    let messages = summarize_to_context(
+        provider,
+        req.messages.clone(),
+        provider.context_length,
+        tools_tokens,
+    )
+    .await;
+    let messages = trim_to_context(
+        messages,
+        provider.context_length,
+        tools_tokens,
+        openai::max_output_tokens(provider),
+    )?;
+    Ok(ChatRequest {
+        messages,
         tools: req.tools.clone(),
         temperature: req.temperature,
-    }
+    })
 }
 
 /// A message that may be folded into the context summary / dropped when over
@@ -109,6 +129,39 @@ fn is_compressible(m: &Message) -> bool {
         && m.role != Role::Tool
         && m.tool_calls.is_empty()
         && !is_page_observation(m)
+}
+
+/// Index of the first tool traffic in the history: the first assistant turn
+/// carrying tool calls, or the first tool result. `None` for a plain chat.
+fn first_tool_index(messages: &[Message]) -> Option<usize> {
+    messages
+        .iter()
+        .position(|m| !m.tool_calls.is_empty() || m.role == Role::Tool)
+}
+
+/// Index of the newest message that is compressible at all.
+fn newest_compressible(messages: &[Message]) -> Option<usize> {
+    messages.iter().rposition(is_compressible)
+}
+
+/// Whether `messages[i]` may actually be folded into the summary or dropped.
+/// Besides being compressible:
+/// - An agent run's preamble — everything before its first tool traffic — is
+///   the task plus the engine's notes, not chat history. It is tiny next to
+///   the tool history around it: dropping it buys no budget and costs the
+///   model its goal.
+/// - The newest compressible message is the question being answered — in an
+///   agent run, whose last message is usually a tool result or the page
+///   observation, the task itself.
+fn is_expendable(
+    messages: &[Message],
+    i: usize,
+    first_tool: Option<usize>,
+    newest: Option<usize>,
+) -> bool {
+    is_compressible(&messages[i])
+        && Some(i) != newest
+        && first_tool.is_none_or(|f| i >= f)
 }
 
 /// Extract the visible text of a message (image parts are skipped — they can't
@@ -128,10 +181,10 @@ fn message_text(m: &Message) -> String {
     }
 }
 
-/// Pick the oldest compressible messages to fold into one summary. Stops when
+/// Pick the oldest expendable messages to fold into one summary. Stops when
 /// dropping them would bring the total under `target_tokens`, when the source
-/// text hits `cap_chars`, or when nothing compressible is left. The very first
-/// compressible message is always picked even if it exceeds the cap, so an
+/// text hits `cap_chars`, or when nothing expendable is left. The very first
+/// expendable message is always picked even if it exceeds the cap, so an
 /// oversized single message can still be compressed.
 fn pick_summary_prefix(
     messages: &[Message],
@@ -142,8 +195,10 @@ fn pick_summary_prefix(
     let mut picked: Vec<usize> = Vec::new();
     let mut chars = 0usize;
     let mut remaining = total_tokens;
+    let first_tool = first_tool_index(messages);
+    let newest = newest_compressible(messages);
     for (i, m) in messages.iter().enumerate() {
-        if !is_compressible(m) {
+        if !is_expendable(messages, i, first_tool, newest) {
             continue;
         }
         let len = message_text(m).chars().count();
@@ -156,6 +211,31 @@ fn pick_summary_prefix(
         chars += len;
         remaining = remaining.saturating_sub(m.est_tokens());
         picked.push(i);
+    }
+    picked
+}
+
+/// The messages worth folding into a summary for a request whose estimated
+/// total (tools included) is `total_tokens`: empty when the request is under
+/// the ~80% threshold, when nothing is expendable, or when folding cannot
+/// plausibly get it under the threshold — a summary that saves less than the
+/// overshoot is an LLM call for nothing (the trimmer drops those messages
+/// instead).
+fn summary_candidates(
+    messages: &[Message],
+    total_tokens: usize,
+    context_length: u32,
+) -> Vec<usize> {
+    let context_length = effective_context_length(context_length) as usize;
+    let threshold = context_length * SUMMARY_THRESHOLD_PCT / 100;
+    let target = context_length * SUMMARY_TARGET_PCT / 100;
+    if total_tokens <= threshold {
+        return Vec::new();
+    }
+    let picked = pick_summary_prefix(messages, total_tokens, target, SUMMARY_INPUT_CAP_CHARS);
+    let picked_tokens: usize = picked.iter().map(|&i| messages[i].est_tokens()).sum();
+    if picked_tokens < total_tokens - threshold {
+        return Vec::new();
     }
     picked
 }
@@ -189,27 +269,24 @@ async fn summarize_text(provider: &crate::storage::ProviderConfig, text: String)
 
 /// Auto-summarize the oldest plain-text history into a single
 /// `[此前对话摘要]` message once the estimated tokens exceed ~80% of the
-/// effective context window, compacting it to ~60%. System prompt, tool
-/// call/result pairs and the most recent messages stay intact. Falls back to
-/// the input unchanged when the summarizer call fails. A `context_length`
-/// of 0 (unset) means the built-in default window (`DEFAULT_CONTEXT_LENGTH`),
-/// NOT a no-op — the built-in threshold still applies.
+/// effective context window, compacting it to ~60%. `tools_tokens` (what the
+/// request's tool definitions cost) is part of that total. System prompt,
+/// tool call/result pairs, an agent run's preamble and the most recent
+/// messages stay intact. Falls back to the input unchanged when the
+/// summarizer call fails. A `context_length` of 0 (unset) means the built-in
+/// default window (`DEFAULT_CONTEXT_LENGTH`), NOT a no-op — the built-in
+/// threshold still applies.
 pub async fn summarize_to_context(
     provider: &crate::storage::ProviderConfig,
     messages: Vec<Message>,
     context_length: u32,
+    tools_tokens: usize,
 ) -> Vec<Message> {
     if messages.len() <= 1 {
         return messages;
     }
-    let context_length = effective_context_length(context_length);
-    let threshold = context_length as usize * SUMMARY_THRESHOLD_PCT / 100;
-    let target = context_length as usize * SUMMARY_TARGET_PCT / 100;
-    let total: usize = messages.iter().map(Message::est_tokens).sum();
-    if total <= threshold {
-        return messages;
-    }
-    let picked = pick_summary_prefix(&messages, total, target, SUMMARY_INPUT_CAP_CHARS);
+    let total: usize = tools_tokens + messages.iter().map(Message::est_tokens).sum::<usize>();
+    let picked = summary_candidates(&messages, total, context_length);
     if picked.is_empty() {
         return messages;
     }
@@ -259,39 +336,115 @@ pub async fn summarize_to_context(
     out
 }
 
-/// Drop the oldest plain-text user/assistant messages until the total fits
-/// `context_length` (× 85% so the model keeps room for its reply). The system
-/// prompt, tool-call/tool-result pairs and the most recent messages are kept,
-/// so tool history never breaks the assistant↔result pairing. `context_length`
-/// of 0 falls back to the built-in default window.
-pub fn trim_to_context(mut messages: Vec<Message>, context_length: u32) -> Vec<Message> {
+/// Input token budget for one request: [`INPUT_BUDGET_PCT`] of the window
+/// minus the room reserved for the reply. The reserve is the provider's
+/// output cap, but it never takes more than a quarter of the window — a cap
+/// as large as (or larger than) a small context window would otherwise leave
+/// a budget too small to hold even the system prompt.
+fn input_budget(context_length: u32, reserve_output: u32) -> usize {
+    let window = effective_context_length(context_length) as usize;
+    let reserve = (reserve_output as usize).min(window / 4);
+    (window - reserve).saturating_mul(INPUT_BUDGET_PCT) / 100
+}
+
+/// The explicit failure for a request that cannot fit the window: the same
+/// thing a provider's "maximum context length" 400 says, raised before the
+/// request leaves.
+fn context_overflow_error(total_tokens: usize, window_tokens: usize) -> LlmError {
+    LlmError::ContextOverflow(format!(
+        "the request needs about {total_tokens} tokens but the window holds {window_tokens}; \
+         the tool definitions, system prompt and newest messages cannot be trimmed any \
+         further — use a model with a larger context window or raise its context length"
+    ))
+}
+
+/// Drop the oldest expendable messages until the request fits the input
+/// budget (see [`input_budget`]). `tools_tokens` is what the tool definitions
+/// cost and is part of the total on every comparison; `reserve_output` is
+/// the output cap to reserve room for. The system prompt, tool-call/result
+/// pairs, an agent run's preamble and the newest message are kept (see
+/// [`is_expendable`]), so tool history never breaks the assistant↔result
+/// pairing.
+///
+/// Two guards keep the trimming from doing damage instead of good:
+/// - When the fixed part (tools + structural messages) alone exceeds the
+///   budget, dropping plain history can never reach it. History is then only
+///   trimmed to the legacy 85%-of-window mark instead of being deleted for
+///   nothing — which, in an agent run, would throw away the user's turns
+///   while keeping the tool results they triggered.
+/// - When the request still exceeds the window itself, the result is an
+///   explicit [`LlmError::ContextOverflow`]. The newest message is never the
+///   thing that gives: it used to be dropped like any other history, leaving
+///   the model a placeholder instead of the question.
+///
+/// `context_length` of 0 falls back to the built-in default window. Whatever
+/// leaves here leads with a user turn (see [`pin_leading_user_turn`]).
+pub fn trim_to_context(
+    mut messages: Vec<Message>,
+    context_length: u32,
+    tools_tokens: usize,
+    reserve_output: u32,
+) -> Result<Vec<Message>, LlmError> {
     if messages.len() <= 1 {
-        return messages;
+        return Ok(pin_leading_user_turn(messages));
     }
-    let context_length = effective_context_length(context_length);
-    let budget = (context_length as usize).saturating_mul(85) / 100;
-    let mut total: usize = messages.iter().map(Message::est_tokens).sum();
+    let window = effective_context_length(context_length) as usize;
+    let budget = input_budget(context_length, reserve_output);
+    let mut total: usize = tools_tokens + messages.iter().map(Message::est_tokens).sum::<usize>();
     if total <= budget {
-        return messages;
+        return Ok(pin_leading_user_turn(messages));
     }
+    let first_tool = first_tool_index(&messages);
+    let mut newest = newest_compressible(&messages);
+    let droppable: usize = (0..messages.len())
+        .filter(|&i| is_expendable(&messages, i, first_tool, newest))
+        .map(|i| messages[i].est_tokens())
+        .sum();
+    // "85% of the window" for the messages alone is the same mark plus the
+    // tools on a tools-inclusive total.
+    let target = if total.saturating_sub(droppable) <= budget {
+        budget
+    } else {
+        window.saturating_mul(INPUT_BUDGET_PCT) / 100 + tools_tokens
+    };
     let mut i = 0;
-    while i < messages.len() && total > budget {
-        if is_compressible(&messages[i]) {
+    while i < messages.len() && total > target {
+        if is_expendable(&messages, i, first_tool, newest) {
             total = total.saturating_sub(messages[i].est_tokens());
             messages.remove(i);
+            // The newest compressible message shifted down with the removal.
+            if let Some(n) = newest {
+                if i < n {
+                    newest = Some(n - 1);
+                }
+            }
         } else {
             i += 1;
         }
     }
-    // Trimming can consume the very first user message (the original task),
-    // leaving an assistant message in the lead slot. OpenAI tolerates that,
-    // but several OpenAI-compatible servers reject a conversation that
-    // doesn't start with a user turn — pin a placeholder so the shape stays
-    // legal everywhere.
+    if total > window {
+        return Err(context_overflow_error(total, window));
+    }
+    Ok(pin_leading_user_turn(messages))
+}
+
+/// Several OpenAI-compatible servers reject a conversation that doesn't start
+/// with a user turn. A history gets that shape three ways: it arrives without
+/// the task in front of its first tool traffic, the loop's own compaction
+/// removed the task, or the trimmer above just dropped the leading user turn.
+/// A placeholder is pinned in front in every case — checking only after a
+/// trim, or only before one, leaves one of them rejected by the server. Its
+/// few dozen tokens sit in the headroom the budget leaves and aren't counted.
+fn pin_leading_user_turn(mut messages: Vec<Message>) -> Vec<Message> {
     let first_non_system = messages.iter().position(|m| m.role != Role::System);
     if let Some(pos) = first_non_system {
         if messages[pos].role != Role::User {
-            messages.insert(pos, Message::user("（较早的对话（含最初的任务描述）已被裁剪以适配上下文窗口；请根据后续上下文继续。）"));
+            messages.insert(
+                pos,
+                Message::user(
+                    "（较早的对话（含最初的任务描述）已被裁剪以适配上下文窗口；请根据后续上下文继续。）",
+                ),
+            );
         }
     }
     messages
@@ -311,6 +464,28 @@ mod tests {
         }
     }
 
+    fn call(id: &str) -> Message {
+        Message::assistant(
+            None,
+            vec![ToolCall {
+                id: id.into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "click".into(),
+                    arguments: "{}".into(),
+                },
+            }],
+        )
+    }
+
+    /// True when the first message after the system prompt(s) is a user turn.
+    fn leads_with_user_turn(messages: &[Message]) -> bool {
+        messages
+            .iter()
+            .find(|m| m.role != Role::System)
+            .is_none_or(|m| m.role == Role::User)
+    }
+
     #[test]
     fn trim_zero_uses_default_window_and_keeps_small_history() {
         let messages = vec![
@@ -319,7 +494,7 @@ mod tests {
             text(Role::Assistant, "hello"),
         ];
         // 0 → 内置默认窗口 (184k)，小历史远低于预算 → 原样返回
-        assert_eq!(trim_to_context(messages.clone(), 0), messages);
+        assert_eq!(trim_to_context(messages.clone(), 0, 0, 0).unwrap(), messages);
     }
 
     #[test]
@@ -330,7 +505,7 @@ mod tests {
             text(Role::Assistant, "a1"),
         ];
         // 总估算 ~10 tokens < 预算 200 → 原样返回
-        assert_eq!(trim_to_context(messages.clone(), 200), messages);
+        assert_eq!(trim_to_context(messages.clone(), 200, 0, 0).unwrap(), messages);
     }
 
     #[test]
@@ -342,9 +517,9 @@ mod tests {
             text(Role::User, "q2"),
             text(Role::Assistant, "a2"),
         ];
-        // 新估算：system prompt=4、q1/a1/q2/a2 各=1，共 8；预算 8×85% ≈ 6：
+        // 新估算：system prompt=4、q1/a1/q2/a2 各=1，共 8；预算 8×85% = 6：
         // 挤掉 q1+a1 后恰好放下，只保留 system + 最后两条。
-        let out = trim_to_context(messages, 8);
+        let out = trim_to_context(messages, 8, 0, 0).unwrap();
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].role, Role::System);
         assert_eq!(out[1].role, Role::User); // q2 保留
@@ -356,21 +531,14 @@ mod tests {
         let messages = vec![
             Message::system("s"),
             text(Role::User, "do it"),
-            Message::assistant(
-                None,
-                vec![ToolCall {
-                    id: "t1".into(),
-                    kind: "function".into(),
-                    function: FunctionCall {
-                        name: "click".into(),
-                        arguments: "{}".into(),
-                    },
-                }],
-            ),
+            call("t1"),
             Message::tool_result("t1", "done"),
             text(Role::User, "q2"),
+            text(Role::Assistant, "a2"),
         ];
-        let out = trim_to_context(messages, 6); // 很小：只能挤掉部分文本
+        // 总估算 9（s=1、do it=2、调用=1、结果=3、q2=1、a2=1）；窗口 10 → 预算 8：
+        // 只有工具流量之后的 q2 可以挤掉，工具调用/结果对原样保留。
+        let out = trim_to_context(messages, 10, 0, 0).unwrap();
         assert!(
             out.iter().any(|m| m.role == Role::Tool),
             "tool result must survive"
@@ -380,6 +548,176 @@ mod tests {
             "tool call must survive"
         );
         assert_eq!(out[0].role, Role::System, "system must stay first");
+        assert!(!out.contains(&text(Role::User, "q2")));
+    }
+
+    #[test]
+    fn agent_task_is_never_dropped_to_make_room() {
+        let messages = vec![
+            Message::system("s"),
+            text(Role::User, "q1"),
+            call("t1"),
+            Message::tool_result("t1", "done"),
+        ];
+        // 总估算 6 > 预算 5：任务是工具流量之前的开场白，唯一的纯文本——不挤，
+        // 只要还放得进窗口就原样发出（旧逻辑会删掉它只留占位符）。
+        let out = trim_to_context(messages.clone(), 7, 0, 0).unwrap();
+        assert_eq!(out, messages);
+
+        // 超出窗口本身且无可再挤：明确报错，而不是发一条没有任务的请求。
+        let err = trim_to_context(messages, 5, 0, 0).unwrap_err();
+        assert!(llm_error_is_context_overflow(&err));
+    }
+
+    #[test]
+    fn trim_keeps_page_observation() {
+        let observation = "Current page (freshest state):\n```json\n{\"elements\":[]}\n```";
+        let messages = vec![
+            Message::system("s"),
+            text(Role::User, observation),
+            text(Role::User, &"x".repeat(200)),
+            text(Role::Assistant, &"y".repeat(200)),
+            text(Role::User, &"z".repeat(200)),
+        ];
+        // 预算 85：挤掉 x、y 后放下，观测消息原样保留。
+        let out = trim_to_context(messages.clone(), 100, 0, 0).unwrap();
+        assert!(
+            out.iter().any(is_page_observation),
+            "observation survives trimming"
+        );
+        assert_eq!(out[0].role, Role::System);
+        assert_eq!(out.len(), 3);
+
+        // 窗口 10 连观测消息本身都放不下：明确报错（观测消息不可挤）。
+        let err = trim_to_context(messages, 10, 0, 0).unwrap_err();
+        assert!(llm_error_is_context_overflow(&err));
+    }
+
+    #[test]
+    fn trim_pins_a_user_turn_when_history_leads_with_assistant() {
+        // A history that arrives without the task in front of its first tool
+        // turn leads with an assistant message, which several
+        // OpenAI-compatible servers reject — a placeholder user turn is pinned.
+        let out = trim_to_context(
+            vec![
+                Message::system("s"),
+                call("t1"),
+                Message::tool_result("t1", "done"),
+            ],
+            400,
+            0,
+            0,
+        )
+        .unwrap();
+        let first_non_system = out.iter().position(|m| m.role != Role::System).unwrap();
+        assert_eq!(
+            out[first_non_system].role,
+            Role::User,
+            "history must lead with a user turn"
+        );
+    }
+
+    #[test]
+    fn tools_count_toward_the_budget() {
+        // 四条 11 token 的消息（共 44）：无工具时恰好放进 52 token 窗口的预算。
+        let messages = vec![
+            Message::system("s".repeat(40)),
+            text(Role::User, &"x".repeat(40)),
+            text(Role::Assistant, &"y".repeat(40)),
+            text(Role::User, &"z".repeat(40)),
+        ];
+        assert_eq!(trim_to_context(messages.clone(), 52, 0, 0).unwrap().len(), 4);
+        // 12 token 的工具定义把请求顶出预算（56 > 44）：两条较早的纯文本被挤掉，
+        // system 与最新一条保留。
+        let out = trim_to_context(messages.clone(), 52, 12, 0).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].role, Role::System);
+        assert_eq!(out[1], text(Role::User, &"z".repeat(40)));
+        // 同样的历史放得进 80 token 窗口 + 12 token 工具：不动。
+        assert_eq!(trim_to_context(messages, 80, 12, 0).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn output_reserve_shrinks_the_budget() {
+        let messages = vec![
+            Message::system("s".repeat(40)),
+            text(Role::User, &"x".repeat(40)),
+            text(Role::Assistant, &"y".repeat(40)),
+            text(Role::User, &"z".repeat(40)),
+        ];
+        // 共 44；无预留时预算 52×85% = 44，恰好放下、不动。
+        assert_eq!(trim_to_context(messages.clone(), 52, 0, 0).unwrap(), messages);
+        // 预留 16 封顶在窗口的 1/4（13）→ 预算 (52-13)×85% = 33：
+        // 挤掉 x 后 33 ≤ 33，只丢这一条（y、z 保留）。
+        let out = trim_to_context(messages, 52, 0, 16).unwrap();
+        assert!(
+            !out.contains(&text(Role::User, &"x".repeat(40))),
+            "the reserve pushes the oldest turn out"
+        );
+        assert!(out.contains(&text(Role::Assistant, &"y".repeat(40))));
+        assert!(out.contains(&text(Role::User, &"z".repeat(40))));
+        // 被挤掉的正是开头的用户消息：钉一个占位用户轮，历史仍以 user 开头。
+        assert!(leads_with_user_turn(&out));
+    }
+
+    #[test]
+    fn output_reserve_is_capped_at_a_quarter_of_the_window() {
+        // No underflow, and a usable budget even when the output cap is as
+        // large as (or larger than) the window.
+        assert_eq!(input_budget(8_192, 8_192), (8_192 - 2_048) * 85 / 100);
+        assert_eq!(input_budget(8_192, u32::MAX), input_budget(8_192, 8_192));
+        assert_eq!(input_budget(100, 5_000), (100 - 25) * 85 / 100);
+        // Default window + default output cap: the reserve is taken in full.
+        assert_eq!(input_budget(0, 8_192), (184_000 - 8_192) * 85 / 100);
+    }
+
+    #[test]
+    fn untrimmable_oversize_is_an_error_not_a_lost_question() {
+        let messages = vec![
+            text(Role::System, &"s".repeat(20_000)),
+            text(Role::User, &"q".repeat(16_000)),
+        ];
+        // 5001 + 4001 = 9002 > 8192：只剩 system 和最新一条（问题本身），
+        // 旧逻辑会把问题删掉换成占位符——现在明确报错。
+        let err = trim_to_context(messages, 8_192, 0, 0).unwrap_err();
+        assert!(llm_error_is_context_overflow(&err));
+    }
+
+    #[test]
+    fn unreachable_budget_falls_back_to_the_legacy_mark() {
+        let messages = vec![
+            text(Role::System, &"s".repeat(20_000)), // 5001
+            text(Role::User, &"a".repeat(4_000)),    // 1001
+            text(Role::Assistant, &"b".repeat(4_000)), // 1001
+            text(Role::User, &"q".repeat(2_000)),    // 501
+        ];
+        // 共 7504 > 预算 5222；两条历史都挤掉也还剩 5502 > 5222（够不着）→
+        // 退回 85% 窗口（6963）：只挤掉 a，b 保留。
+        let out = trim_to_context(messages, 8_192, 0, 8_192).unwrap();
+        assert!(!out.contains(&text(Role::User, &"a".repeat(4_000))));
+        assert!(out.contains(&text(Role::Assistant, &"b".repeat(4_000))));
+        assert!(out.contains(&text(Role::User, &"q".repeat(2_000))));
+        // b 现在打头：前面钉一个占位用户轮。
+        assert!(leads_with_user_turn(&out));
+    }
+
+    #[test]
+    fn summary_candidates_count_tools_and_skip_structural_messages() {
+        let messages = vec![
+            Message::system("s"),
+            text(Role::User, "do it"),
+            call("t1"),
+            Message::tool_result("t1", "done"),
+            text(Role::User, "q2"),
+            text(Role::Assistant, "a2"),
+        ];
+        // 仅消息 9 tokens：在 100 token 窗口的 80% 阈值之下。
+        assert!(summary_candidates(&messages, 9, 100).is_empty());
+        // 工具定义把总量顶到 81 > 80：可折叠的只有工具流量之后、且非最新的 q2
+        // （开场白里的任务、工具对、最新的 a2 都不动）。
+        assert_eq!(summary_candidates(&messages, 81, 100), vec![4]);
+        // 折叠 1 token 补不上 80 token 的超额：不值得为此发一次 LLM 请求。
+        assert!(summary_candidates(&messages, 160, 100).is_empty());
     }
 
     #[test]
@@ -397,26 +735,21 @@ mod tests {
     }
 
     #[test]
-    fn pick_skips_tool_pairs() {
+    fn pick_skips_tool_pairs_and_the_agent_preamble() {
         let messages = vec![
             Message::system("s"),
             text(Role::User, "q1"),
-            Message::assistant(
-                None,
-                vec![ToolCall {
-                    id: "t1".into(),
-                    kind: "function".into(),
-                    function: FunctionCall {
-                        name: "click".into(),
-                        arguments: "{}".into(),
-                    },
-                }],
-            ),
+            call("t1"),
             Message::tool_result("t1", "r"),
             text(Role::User, "q2"),
+            text(Role::Assistant, "a2"),
         ];
         let picked = pick_summary_prefix(&messages, 100, 0, 10_000);
-        assert_eq!(picked, vec![1, 4], "only plain user/assistant messages");
+        assert_eq!(
+            picked,
+            vec![4],
+            "only the plain turn after the tool traffic — never the pair, the preamble task, or the newest message"
+        );
     }
 
     #[test]
@@ -452,7 +785,7 @@ mod tests {
             multimodal: true,
             thinking: crate::storage::ThinkingMode::Auto,
         };
-        let out = summarize_to_context(&provider, messages, 1000).await;
+        let out = summarize_to_context(&provider, messages, 1000, 0).await;
         assert_eq!(out.len(), 3, "below threshold → unchanged, no LLM call");
     }
 
@@ -503,6 +836,7 @@ mod tests {
             Message::system("s"),
             Message::user("Current page (freshest state):\n```json\n{\"elements\":[]}\n```"),
             text(Role::User, &"m".repeat(100)),
+            text(Role::Assistant, "ok"),
         ];
         let picked = pick_summary_prefix(&messages, 500, 0, 10_000);
         assert!(
@@ -514,53 +848,6 @@ mod tests {
             "other compressible messages still get picked"
         );
     }
-
-    #[test]
-    fn trim_keeps_page_observation() {
-        let messages = vec![
-            Message::system("s"),
-            Message::user("Current page (freshest state):\n```json\n{\"elements\":[]}\n```"),
-            text(Role::User, &"x".repeat(200)),
-            text(Role::Assistant, &"y".repeat(200)),
-            text(Role::User, &"z".repeat(200)),
-        ];
-        let out = trim_to_context(messages, 10); // tiny budget: everything else gets dropped
-        assert!(
-            out.iter().any(is_page_observation),
-            "observation survives trimming"
-        );
-        assert_eq!(out[0].role, Role::System);
-    }
-
-    #[test]
-    fn trim_pins_first_user_message_when_history_leads_with_assistant() {
-        // Over-budget history whose only compressible prefix is the first user
-        // message: trimming it would leave an assistant-first conversation,
-        // which several OpenAI-compatible servers reject.
-        let messages = vec![
-            Message::system("s"),
-            text(Role::User, "q1"),
-            Message::assistant(
-                None,
-                vec![ToolCall {
-                    id: "t1".into(),
-                    kind: "function".into(),
-                    function: FunctionCall {
-                        name: "click".into(),
-                        arguments: "{}".into(),
-                    },
-                }],
-            ),
-            Message::tool_result("t1", "done"),
-        ];
-        let out = trim_to_context(messages, 4); // tiny: q1 must be dropped
-        let first_non_system = out.iter().position(|m| m.role != Role::System).unwrap();
-        assert_eq!(
-            out[first_non_system].role,
-            Role::User,
-            "history must lead with a user turn"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -568,12 +855,13 @@ mod overflow_variant_tests {
     use super::*;
 
     /// The variant-based predicate replaces substring-matching the FORMATTED
-    /// error: only Api errors whose body says overflow trigger the
-    /// compact-and-retry path. A Network error whose message happens to
-    /// contain "context length" (a proxy's error page, say) must NOT —
-    /// compacting history cannot fix a dead connection.
+    /// error: only Api errors whose body says overflow — or the local
+    /// ContextOverflow raised before sending — trigger the compact-and-retry
+    /// path. A Network error whose message happens to contain "context length"
+    /// (a proxy's error page, say) must NOT — compacting history cannot fix a
+    /// dead connection.
     #[test]
-    fn llm_error_overflow_matches_only_api_bodies() {
+    fn llm_error_overflow_matches_only_api_bodies_and_the_local_variant() {
         use super::super::types::LlmError;
         assert!(llm_error_is_context_overflow(&LlmError::Api {
             status: 400,
@@ -581,15 +869,18 @@ mod overflow_variant_tests {
                    you requested 61232 tokens"
                 .into(),
         }));
+        assert!(llm_error_is_context_overflow(&LlmError::ContextOverflow(
+            "the request needs about 9000 tokens".into(),
+        )));
         assert!(!llm_error_is_context_overflow(&LlmError::Api {
             status: 401,
             body: "invalid api key".into(),
         }));
         assert!(!llm_error_is_context_overflow(&LlmError::Network(
-            "connection refused while the gateway mentioned context length".into()
+            "connection refused while the gateway mentioned context length".into(),
         )));
         assert!(!llm_error_is_context_overflow(&LlmError::Parse(
-            "bad json mentioning prompt is too long".into()
+            "bad json mentioning prompt is too long".into(),
         )));
     }
 }

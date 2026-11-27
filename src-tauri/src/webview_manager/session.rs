@@ -358,7 +358,9 @@ fn set_viewport_inner(state: &WebviewManager, id: &str, width: f64, height: f64)
             .iter_mut()
             .find(|t| t.id == id)
             .ok_or_else(|| format!("tab {} not found", id))?;
-        tab.viewport = if width > 0.0 && height > 0.0 {
+        // The USER's size — kept even while mobile page mode is showing its
+        // own letterbox, so it is what the tab returns to on desktop.
+        tab.viewports.user = if width > 0.0 && height > 0.0 {
             Some((width, height))
         } else {
             None
@@ -458,6 +460,32 @@ const MOBILE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) 
 /// coordinates stay 1:1 with the letterboxed area.
 const MOBILE_VIEWPORT: (f64, f64) = (390.0, 844.0);
 
+/// A tab's viewport overrides. Two independent wants share one screen slot —
+/// the user's responsive-testing size (`resize_viewport`) and the phone-width
+/// letterbox of mobile page mode — so they are stored apart and the active
+/// one is derived. Mobile mode used to overwrite the user's size and the
+/// switch back to desktop then cleared it: one mobile round-trip lost a
+/// carefully set `resize_viewport` for good.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct Viewports {
+    /// The user's responsive-testing size; None = fill the content rect.
+    user: Option<(f64, f64)>,
+    /// Mobile page mode is on (iPhone UA + phone-width letterbox).
+    mobile: bool,
+}
+
+impl Viewports {
+    /// What is actually on screen: the mobile letterbox, else the user's
+    /// size, else nothing (the full content rect).
+    pub(super) fn active(&self) -> Option<(f64, f64)> {
+        if self.mobile {
+            Some(MOBILE_VIEWPORT)
+        } else {
+            self.user
+        }
+    }
+}
+
 /// Switch a tab between desktop and mobile page mode. WebView2's User-Agent
 /// is a per-webview RUNTIME setting (ICoreWebView2Settings2), so the live
 /// webview is switched in place and reloaded — no tab recreation, history and
@@ -521,11 +549,10 @@ pub async fn set_tab_ua(
             .find(|t| t.id == id)
             .ok_or_else(|| format!("tab {} not found", id))?;
         tab.ua_mobile = mobile;
-        tab.viewport = if mobile {
-            Some(MOBILE_VIEWPORT)
-        } else {
-            None
-        };
+        // Mobile mode borrows the screen for its phone-width letterbox; the
+        // user's own `resize_viewport` size waits in `viewports.user` and is
+        // what the tab shows again once this is switched back to desktop.
+        tab.viewports.mobile = mobile;
     }
     // Compute the is-active flag and DROP the guard before activating: the
     // guard in an `if` condition lives to the end of the statement (see the
@@ -586,7 +613,9 @@ fn apply_user_agent(_wv: &Webview, _ua: &str) -> Result<(), String> {
 }
 
 /// Insert text into the currently focused element on a page (input, textarea,
-/// or contenteditable). Falls back to execCommand('insertText').
+/// or contenteditable) — AT THE CARET, replacing whatever is selected, the
+/// way a keystroke would. A contenteditable is filled through
+/// `execCommand('insertText')`, i.e. the page's own editing pipeline.
 #[tauri::command]
 pub async fn insert_to_page(
     state: State<'_, WebviewManager>,
@@ -599,7 +628,32 @@ pub async fn insert_to_page(
         r#"(function() {{
             var el = document.activeElement;
             var text = {};
+            function fail(msg) {{ return JSON.stringify({{ ok: false, error: msg }}); }}
             if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {{
+                // Assigning a value to a file input throws — refuse up front.
+                if (el.type === 'file') return fail('不能向文件选择框插入文本');
+                // Insert between selectionStart/selectionEnd instead of
+                // replacing the WHOLE value: the old `value = text` write
+                // discarded everything the user had already typed.
+                var value = el.value;
+                var start, end;
+                try {{
+                    // selectionStart/End are null for input types without a
+                    // text selection (email, number, date…) — append there.
+                    var s = el.selectionStart, e = el.selectionEnd;
+                    start = s == null ? value.length : s;
+                    end = e == null ? value.length : e;
+                }} catch (err) {{ start = end = value.length; }}
+                if (start > end) {{ var t = start; start = end; end = t; }}
+                // A real keystroke cannot exceed maxLength — neither may this.
+                // Truncate by CODE POINTS so an emoji is never cut in half.
+                if (typeof el.maxLength === 'number' && el.maxLength >= 0) {{
+                    var room = el.maxLength - (value.length - (end - start));
+                    if (room <= 0) return fail('输入框已达到最大长度');
+                    var cps = Array.from(text);
+                    if (cps.length > room) text = cps.slice(0, room).join('');
+                }}
+                var next = value.slice(0, start) + text + value.slice(end);
                 // Use the NATIVE prototype setter (same trick as the bridge's
                 // fill()): React controlled inputs roll a direct `el.value =`
                 // back on the next render, so the "fill into page" feature
@@ -608,14 +662,23 @@ pub async fn insert_to_page(
                     ? window.HTMLTextAreaElement.prototype
                     : window.HTMLInputElement.prototype;
                 var desc = proto && Object.getOwnPropertyDescriptor(proto, 'value');
-                if (desc && desc.set) {{ desc.set.call(el, text); }}
-                else {{ el.value = text; }}
+                if (desc && desc.set) {{ desc.set.call(el, next); }}
+                else {{ el.value = next; }}
+                // The caret lands AFTER what was inserted.
+                var caret = start + text.length;
+                try {{ el.setSelectionRange(caret, caret); }} catch (err) {{}}
                 el.dispatchEvent(new Event('input', {{ bubbles: true }}));
                 el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                return JSON.stringify({{ ok: true, method: 'value' }});
+                return JSON.stringify({{ ok: true, method: 'value', inserted: text.length }});
             }}
             if (el && el.isContentEditable) {{
-                document.execCommand('insertText', false, text);
+                // Through the editing host: the caret position is honoured and
+                // the page sees a real beforeinput/input (rich editors keep
+                // their internal structure). execCommand reports whether it
+                // actually inserted — the old form claimed success regardless.
+                var done = false;
+                try {{ done = !!document.execCommand('insertText', false, text); }} catch (err) {{ done = false; }}
+                if (!done) return fail('页面拒绝了文本插入（焦点不在可编辑区域）');
                 return JSON.stringify({{ ok: true, method: 'execCommand' }});
             }}
             return JSON.stringify({{ ok: false, error: 'no active editable element' }});

@@ -77,9 +77,44 @@ pub fn apply_exec_mode(
         }
         ExecutionMode::Whitelist => {
             cfg.require_confirmation = true;
-            cfg.auto_approve = stored.auto_approve;
+            // Only names the tool catalog knows can ever match a call. The
+            // list is stored settings: a typo, or a tool renamed on one side
+            // of the hand-maintained checklist, matched nothing and that tool
+            // quietly fell back to confirming on every call.
+            cfg.auto_approve.clear();
+            let (kept, ignored) = sanitize_whitelist(&stored.auto_approve);
+            if !ignored.is_empty() {
+                log::warn!(
+                    "agent exec whitelist: ignoring unknown tool names: {}",
+                    ignored.join(", ")
+                );
+            }
+            cfg.auto_approve = kept;
         }
     }
+}
+
+/// Split a stored whitelist into (kept, ignored) by the tool catalog. Exact
+/// names — the settings UI submits the checklist's own identifiers.
+///
+/// External MCP tools are the exception: their wire names (`mcp_<server>_<tool>`)
+/// only exist while their server is connected, so the catalog can never
+/// vouch for one. They are kept by prefix — otherwise a whitelist could not
+/// approve any of them and every call would prompt. A mistyped name simply
+/// never matches, which falls back to the prompt (the safe direction).
+pub(crate) fn sanitize_whitelist(names: &[String]) -> (Vec<String>, Vec<String>) {
+    let mcp_prefix = crate::agent::mcp_client::MCP_TOOL_PREFIX;
+    let mut kept = Vec::with_capacity(names.len());
+    let mut ignored = Vec::new();
+    for name in names {
+        let external = name.strip_prefix(mcp_prefix).is_some_and(|rest| !rest.is_empty());
+        if external || crate::agent::tools::registry::by_name(name).is_some() {
+            kept.push(name.clone());
+        } else {
+            ignored.push(name.clone());
+        }
+    }
+    (kept, ignored)
 }
 
 #[cfg(test)]
@@ -108,5 +143,51 @@ mod tests {
         cfg.auto_approve = vec!["click".into()];
         assert!(!cfg.gate_required("click"));
         assert!(cfg.gate_required("fill"));
+    }
+
+    /// A stored name the catalog doesn't know can never match, so it is
+    /// dropped (and reported) instead of sitting in the list as a no-op.
+    #[test]
+    fn whitelist_keeps_only_catalog_tools() {
+        let names: Vec<String> = vec!["click".into(), "no_such_tool".into(), "fill".into()];
+        let (kept, ignored) = sanitize_whitelist(&names);
+        assert_eq!(kept, vec!["click", "fill"], "order preserved");
+        assert_eq!(ignored, vec!["no_such_tool"]);
+
+        // The checklist's identifiers all resolve — a rename on either side
+        // of the hand-maintained list would show up here.
+        for name in [
+            "click",
+            "fill",
+            "navigate",
+            "evaluate",
+            "mouse_click",
+            "close_tab",
+        ] {
+            assert!(
+                sanitize_whitelist(&[name.to_string()]).1.is_empty(),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            sanitize_whitelist(&[]),
+            (Vec::<String>::new(), Vec::<String>::new())
+        );
+    }
+
+    /// External MCP tools are not in the catalog (they come and go with
+    /// their server), so a whitelist could never approve one — every call
+    /// kept prompting. They are kept by prefix; the bare prefix is not a tool.
+    #[test]
+    fn whitelist_keeps_external_mcp_tools_by_prefix() {
+        let names: Vec<String> = vec![
+            "mcp_web_search_search".into(),
+            "mcp_".into(),
+            "x_mcp_fake".into(),
+            "click".into(),
+        ];
+        let (kept, ignored) = sanitize_whitelist(&names);
+        assert_eq!(kept, vec!["mcp_web_search_search", "click"]);
+        assert_eq!(ignored, vec!["mcp_", "x_mcp_fake"]);
     }
 }

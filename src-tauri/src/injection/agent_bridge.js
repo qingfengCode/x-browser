@@ -120,7 +120,7 @@
     return window.__xbrLabel || "unknown";
   }
 
-  function send(kind, payload) {
+  function send(kind, payload, allowEarly) {
     try {
       // Never navigate before the document's `load` event has fired. The
       // pseudo-navigation below is cancelled by the host (on_navigation),
@@ -130,7 +130,9 @@
       // onloadScript loader) would stay a hollow SSR shell forever. Early
       // reports are dropped, not queued: title/url/loading are all
       // re-reported from the load handler below.
-      if (document.readyState !== "complete") return;
+      // `allowEarly` is the one deliberate exception — the stuck-document
+      // fallbacks (see `reportMeta` / `scheduleEarlyMetaReport`).
+      if (document.readyState !== "complete" && !allowEarly) return;
       var data = encodeURIComponent(NAT.stringify(payload));
       var url =
         "xbr-internal://" + kind + "?l=" + encodeURIComponent(label()) + "&d=" + data;
@@ -140,12 +142,100 @@
     }
   }
 
-  function reportMeta() {
-    send("meta", {
-      title: document.title || "",
-      url: location.href,
-      loading: document.readyState === "loading",
-    });
+  // Whether a meta report got through while the document was `complete`.
+  // Until then the pagehide hook (install section) still owes the engine one
+  // report, which is what puts a stuck page into history.
+  var loadReported = false;
+  // Whether the early fallback report already went out for this document.
+  // The damage the pre-load guard protects from is done at that point, so
+  // later title changes need not be held back until a `load` that may never
+  // come.
+  var earlyMetaSent = false;
+
+  // One meta report of the CURRENT document. `opts.leaving` marks the
+  // pagehide fallback; `opts.allowEarly` bypasses the pre-load guard of
+  // `send()`.
+  function reportMeta(opts) {
+    opts = opts || {};
+    // `loading` is the real state of the LOAD, not `readyState === "loading"`:
+    // at `interactive` the DOM is parsed but subresources are still coming,
+    // and the tab's spinner has to keep spinning for those. `ready` is the
+    // separate signal that the DOM is usable — the engine re-applies its
+    // per-page automation capture and linkage on it, not on `load`.
+    send(
+      "meta",
+      {
+        title: document.title || "",
+        url: location.href,
+        loading: document.readyState !== "complete",
+        ready: document.readyState !== "loading",
+        leaving: !!opts.leaving,
+      },
+      !!opts.allowEarly || earlyMetaSent
+    );
+    if (document.readyState === "complete" && !opts.leaving) loadReported = true;
+    if (opts.allowEarly) earlyMetaSent = true;
+  }
+
+  // How long after DOMContentLoaded the bridge waits for `load` before
+  // reporting anyway — the same 20s at which the engine itself stops waiting
+  // and clears the tab's spinner (`schedule_loading_safety_net`).
+  var EARLY_META_DELAY_MS = 20000;
+  // How recently a subresource must have finished for the page to count as
+  // still loading.
+  var EARLY_META_QUIET_MS = 5000;
+
+  // When the last subresource finished loading (0 = none observed). Nothing
+  // in the platform says whether a `load` is still pending, so progress is
+  // all there is to go by when telling a stuck document from a slow one.
+  var lastResourceTime = 0;
+  (function () {
+    try {
+      if (typeof PerformanceObserver !== "function") return;
+      new PerformanceObserver(function (list) {
+        var entries = list.getEntries();
+        for (var i = 0; i < entries.length; i++) {
+          // The page's own API traffic (polling, telemetry, playback) says
+          // nothing about its load; subresources do.
+          var kind = entries[i].initiatorType;
+          if (kind !== "fetch" && kind !== "xmlhttprequest") {
+            lastResourceTime = Date.now();
+          }
+        }
+      }).observe({ entryTypes: ["resource"] });
+    } catch (e) {}
+  })();
+
+  // Whether the document's load is still making progress.
+  function loadProgressing() {
+    if (Date.now() - lastResourceTime < EARLY_META_QUIET_MS) return true;
+    var images = document.images;
+    for (var i = 0; i < images.length && i < 500; i++) {
+      if (!images[i].complete) return true;
+    }
+    return false;
+  }
+
+  // Fallback for a document whose `load` never fires (a subresource hanging
+  // forever). Without it NO report left the page: the address bar kept the
+  // typed URL, the title stayed the hostname, automation capture was never
+  // re-applied, and the page never reached history.
+  //
+  // It deliberately accepts the pre-load guard's cost (see `send`) — and so
+  // only for a document that is as good as done waiting: past the engine's
+  // own 20s, AND no longer making progress. A slow page that is still
+  // loading subresources is left alone at every check; only one that has
+  // stopped making progress without ever reaching `load` gets reported.
+  function scheduleEarlyMetaReport() {
+    setTimeout(function check() {
+      // `load` arrived in the meantime: its own handler has reported.
+      if (document.readyState === "complete") return;
+      if (loadProgressing()) {
+        setTimeout(check, EARLY_META_QUIET_MS);
+        return;
+      }
+      reportMeta({ allowEarly: true });
+    }, EARLY_META_DELAY_MS);
   }
 
   // --- helpers --------------------------------------------------------------
@@ -625,9 +715,11 @@
       };
       if (tag === "input" || tag === "textarea" || tag === "select") {
         item.label = labelOf(el);
-        var v = el.value;
-        if (typeof v === "string" && v.length > 60) v = v.slice(0, 57) + "...";
-        item.value = v;
+        // A filled-in password shows as a mask, so "empty" and "typed" stay
+        // tellable without echoing the credential (see PASSWORD_MASK).
+        item.value = isPassword(el)
+          ? (el.value ? PASSWORD_MASK : "")
+          : short(el.value);
       }
       items.push(item);
     }
@@ -689,9 +781,11 @@
         item.ariaExpanded = el.getAttribute("aria-expanded");
       // Current form state so the model knows what's typed/checked already.
       if (tag === "input" || tag === "textarea" || tag === "select") {
-        var v = el.value;
-        if (typeof v === "string" && v.length > 60) v = v.slice(0, 57) + "...";
-        item.value = v;
+        // A filled-in password shows as a mask, so "empty" and "typed" stay
+        // tellable without echoing the credential (see PASSWORD_MASK).
+        item.value = isPassword(el)
+          ? (el.value ? PASSWORD_MASK : "")
+          : short(el.value);
         if (el.readOnly) item.readOnly = true;
         var ph = el.getAttribute("placeholder");
         if (ph) item.placeholder = ph;
@@ -1141,9 +1235,11 @@
         resolve({ ok: false, error: "fill failed: " + (r && r.error), box: label });
         return;
       }
+      var urlBefore = location.href;
       setTimeout(function () {
         lastActionUrl = location.href;
-        pressKey("enter");
+        var key = pressKey("enter");
+        submitPlainForm(box, key, urlBefore);
         // Wait for results: settle on network idle, bounded.
         waitForNetworkIdle(8000, 700).then(function (w) {
           resolve({
@@ -1155,6 +1251,70 @@
         });
       }, 150);
     });
+  }
+
+  // A synthetic Enter (see `pressKey`) runs only what the page LISTENS for. A
+  // browser submits the form as the key's DEFAULT action ("implicit
+  // submission"), so a plain HTML form with no script on it never moved — the
+  // intent reported success on a page that had not searched. Such a form is
+  // submitted natively instead, unless anything shows the page handled the
+  // key itself:
+  //   - the key event was default-prevented by a page handler;
+  //   - the box or its form carries framework wiring (see `frameworkWired`) —
+  //     component code handles Enter without necessarily calling
+  //     preventDefault, and a native submit would tear the app down;
+  //   - the URL already moved (a router took it);
+  //   - the page reacted at all in the meantime: a handler that ran almost
+  //     always changes SOMETHING in the DOM (results, a spinner, a closed
+  //     suggestion list). No page script, on the other hand, leaves the
+  //     document perfectly still — which is the only form this may submit.
+  // `requestSubmit` raises a real `submit` event first, so a page that
+  // handles `submit` and prevents its default keeps control either way.
+  function submitPlainForm(box, key, urlBefore) {
+    var form = box.form;
+    if (!form || typeof form.requestSubmit !== "function") return;
+    if (key.defaultPrevented || frameworkWired(box, form)) return;
+    var reacted = false;
+    var observer = new MutationObserver(function () { reacted = true; });
+    observer.observe(document.documentElement, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      characterData: true,
+    });
+    setTimeout(function () {
+      observer.disconnect();
+      // A router that handled the key has moved the URL by now; a page that
+      // navigated away took this callback with it.
+      if (reacted || location.href !== urlBefore || !form.isConnected || !box.isConnected) {
+        return;
+      }
+      try {
+        form.requestSubmit();
+      } catch (e) {
+        /* invalid form or unsupported — nothing further to try */
+      }
+    }, 400);
+  }
+
+  // Whether a component framework manages the search box or its form. Those
+  // tag the DOM nodes they own with non-standard own properties; inline
+  // handler attributes (`onkeydown` / `onsubmit`) count as wiring too.
+  var FRAMEWORK_MARKS = /^__(react|vue|ng|svelte)/i;
+  function frameworkWired(box, form) {
+    for (var el = box; el; el = el.parentElement) {
+      var keys = Object.keys(el);
+      for (var i = 0; i < keys.length; i++) {
+        if (FRAMEWORK_MARKS.test(keys[i])) return true;
+      }
+      if (el === form) break;
+    }
+    return !!(
+      box.onkeydown ||
+      box.onkeypress ||
+      form.onsubmit ||
+      form.onkeydown
+    );
   }
 
   // Current xb id for an element (assigns one if it isn't indexed yet).
@@ -1439,6 +1599,29 @@
     return out;
   }
 
+  // The topmost element at (x, y) of a document, descending into OPEN shadow
+  // roots. `elementFromPoint` never answers with a node inside a shadow tree —
+  // it returns the shadow HOST instead — so for a target in a component's
+  // shadow tree the raw hit is always its own host. The two live in different
+  // trees and neither `contains` the other, which made every component-library
+  // button look "covered" and unclickable. Closed roots stay opaque to this
+  // script (and nothing inside them is ever indexed).
+  function deepElementFromPoint(doc, x, y) {
+    var hit = doc.elementFromPoint(x, y);
+    // Bounded walk: each step enters the root of the element it just hit.
+    for (var i = 0; hit && hit.shadowRoot && i < 32; i++) {
+      var inner;
+      try {
+        inner = hit.shadowRoot.elementFromPoint(x, y);
+      } catch (e) {
+        break;
+      }
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  }
+
   // The topmost element at the target's center — used to detect occlusion by
   // cookie banners / modal overlays that would swallow a real click.
   // elementFromPoint is per-document, so iframe targets are hit-tested inside
@@ -1447,13 +1630,27 @@
     var r = el.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) return null;
     try {
-      return el.ownerDocument.elementFromPoint(
+      return deepElementFromPoint(
+        el.ownerDocument,
         r.left + r.width / 2,
         r.top + r.height / 2
       );
     } catch (e) {
       return null;
     }
+  }
+
+  // Whether `el` lives inside a shadow tree that `host` hosts — directly, or
+  // through further nested hosts.
+  function insideShadowOf(el, host) {
+    for (var node = el; node; ) {
+      var root = node.getRootNode();
+      // A plain Document has no host: the walk ended without a match.
+      if (!root || !root.host) return false;
+      if (root.host === host) return true;
+      node = root.host;
+    }
+    return false;
   }
 
   // Pre-click sanity: disabled controls and elements covered by an overlay.
@@ -1463,7 +1660,9 @@
       return { ok: false, error: "element " + id + " is disabled" };
     }
     var top = topAtCenter(el);
-    if (top && top !== el && !el.contains(top)) {
+    // `insideShadowOf` covers the hit test stopping at the target's own host
+    // (see deepElementFromPoint): nothing else is in front of the target then.
+    if (top && top !== el && !el.contains(top) && !insideShadowOf(el, top)) {
       var t = (top.innerText || top.getAttribute("aria-label") || top.tagName || "").trim();
       if (t.length > 40) t = t.slice(0, 37) + "...";
       return { ok: false, error: "element " + id + " is covered by " + t };
@@ -1604,10 +1803,12 @@
         !!el && !!active && (active === el || el.contains(active)),
     };
     if (kind === "fill" && el && el.value !== undefined) {
-      var v = el.value || "";
-      if (v.length > 60) v = v.slice(0, 57) + "...";
-      out.valueNow = v;
       out.valueMatched = el.value === value;
+      if (!isPassword(el)) {
+        var v = el.value || "";
+        if (v.length > 60) v = v.slice(0, 57) + "...";
+        out.valueNow = v;
+      }
     }
     if (kind === "select" && el && el.tagName === "SELECT") {
       out.selectedIndex = el.selectedIndex;
@@ -1670,7 +1871,9 @@
       el.dispatchEvent(new NAT.Event("change", { bubbles: true }));
       // Immediate read-back: the engine merges it into the tool result; the
       // 300ms actionProbe re-checks for framework rollbacks.
-      return { ok: true, valueNow: short(el.value), valueMatched: el.value === value };
+      var filled = { ok: true, valueMatched: el.value === value };
+      if (!isPassword(el)) filled.valueNow = short(el.value);
+      return filled;
     }
     return { ok: false, error: "element " + id + " is not a text input" };
   }
@@ -1754,13 +1957,26 @@
     }
     el.dispatchEvent(new NAT.Event("change", { bubbles: true }));
     var now = el.isContentEditable ? el.textContent : el.value;
-    return { ok: true, valueNow: short(now), valueMatched: now === text };
+    var typed = { ok: true, valueMatched: now === text };
+    if (!isPassword(el)) typed.valueNow = short(now);
+    return typed;
   }
 
   function short(s) {
     var v = s == null ? "" : String(s);
     if (v.length > 60) v = v.slice(0, 57) + "...";
     return v;
+  }
+
+  // Password fields never echo their value. Read-backs end up verbatim in
+  // the agent's tool results (and from there in saved transcripts), which
+  // would hand the model — and every log — the credential fill_secret went
+  // out of its way to keep out of the context. What is still reported is
+  // WHETHER a value landed (`valueMatched`, the mask in the element index).
+  var PASSWORD_MASK = "••••••";
+
+  function isPassword(el) {
+    return !!el && el.tagName === "INPUT" && el.type === "password";
   }
 
   function scroll(direction) {
@@ -2233,6 +2449,11 @@
       metaKey: meta,
     };
     var el = document.activeElement || document.body;
+    // Whether a page handler cancelled the key (its default action). A
+    // synthetic event has no default action to cancel, but the flag still
+    // tells a caller whether anyone took charge of the key — `intentSearch`
+    // decides on it whether to submit the form natively.
+    var defaultPrevented = false;
     ["keydown", "keypress", "keyup"].forEach(function (type) {
       var ev = new NAT.KeyboardEvent(type, opts);
       // keyCode/which aren't in the KeyboardEventInit dict — attach explicitly.
@@ -2240,9 +2461,9 @@
         Object.defineProperty(ev, "keyCode", { value: keyCode });
         Object.defineProperty(ev, "which", { value: keyCode });
       } catch (e) {}
-      el.dispatchEvent(ev);
+      if (type !== "keyup" && !el.dispatchEvent(ev)) defaultPrevented = true;
     });
-    return { ok: true };
+    return { ok: true, defaultPrevented: defaultPrevented };
   }
 
   // Hover an indexed element (for menus that reveal on hover). Pointer events
@@ -2377,6 +2598,10 @@
 
   var linkageEnabled = false;
   var linkageBubble = null; // shadow host element
+  // The bubble's shadow root. It is a CLOSED root — `host.shadowRoot` is null
+  // for every script, this one included — so the only way back to the bubble
+  // is this reference.
+  var linkageShadow = null;
   var linkageTimer = null;
 
   function createBubble() {
@@ -2422,12 +2647,13 @@
     shadow.appendChild(btn);
     (document.body || document.documentElement).appendChild(host);
     linkageBubble = host;
+    linkageShadow = shadow;
     return host;
   }
 
   function showBubble(x, y) {
     var host = createBubble();
-    var btn = host.shadowRoot.querySelector(".xbr-bubble");
+    var btn = linkageShadow.querySelector(".xbr-bubble");
     host.style.left = x + "px";
     host.style.top = y + "px";
     btn.classList.add("show");
@@ -2438,8 +2664,8 @@
 
   function hideBubble() {
     clearTimeout(linkageTimer);
-    if (linkageBubble) {
-      var btn = linkageBubble.shadowRoot.querySelector(".xbr-bubble");
+    if (linkageShadow) {
+      var btn = linkageShadow.querySelector(".xbr-bubble");
       if (btn) btn.classList.remove("show");
     }
   }
@@ -2491,6 +2717,7 @@
     if (linkageBubble && linkageBubble.parentNode) {
       linkageBubble.parentNode.removeChild(linkageBubble);
       linkageBubble = null;
+      linkageShadow = null;
     }
   }
 
@@ -2888,18 +3115,27 @@
     return { count: out.length, messages: out };
   }
 
-  // Most recent `limit` network requests, optionally filtered by URL substring
-  // or status code (0 = failed/unfinished).
+  // Most recent `limit` network requests, optionally filtered by URL
+  // substring, an exact HTTP status (`status`), or failures (`failed: true`).
+  //
+  // The documented "0 = failed/unfinished" filter is NOT `status: 0`: every
+  // engine caller that has no status to filter by sends a literal 0 as well,
+  // and Resource Timing entries (img/css/script — no HTTP status is exposed
+  // for those) are recorded with status 0 while being perfectly fine. The
+  // failure filter therefore travels as `failed: true` and matches the flag
+  // the fetch/XHR wrappers set on a request that actually errored.
   function getNetworkRequests(opts) {
     opts = opts || {};
     var url = opts.url ? String(opts.url).toLowerCase() : "";
     var status = opts.status ? Number(opts.status) : 0;
+    var failed = opts.failed === true;
     var limit = Math.max(1, opts.limit || 50);
     var out = [];
     for (var i = networkBuffer.length - 1; i >= 0 && out.length < limit; i--) {
       var n = networkBuffer[i];
       if (url && n.url.toLowerCase().indexOf(url) === -1) continue;
       if (status && n.status !== status) continue;
+      if (failed && !n.failed) continue;
       out.unshift(n);
     }
     return { count: out.length, requests: out };
@@ -3233,11 +3469,45 @@
     };
   }
 
+  // --- engine-side wait slots ------------------------------------------------
+  //
+  // The engine cannot await a Promise through `ExecuteScript`, so it arms a
+  // wait (`waitForSelector`, `waitForLoad`, `findElement`, …) by routing the
+  // promise's outcome into a slot of THIS store and polling `getSlot` until
+  // it is set. The store is closure state, NOT a property bag on the exported
+  // object: that object is frozen (and defined non-writable on `window`)
+  // below, so the former `window.__xbr[slot] = value` silently did nothing
+  // and every wait polled an undefined property until it timed out.
+  // Closure state is per document like the rest of the bridge — a navigation
+  // drops it, which is the very signal the engine reads off `docId`: the
+  // wait it armed belongs to a document that is gone.
+  var slots = Object.create(null);
+  // Identifies this document's bridge instance (fresh on every injection).
+  var docId =
+    Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+
+  function setSlot(name, value) {
+    slots[String(name)] = value;
+  }
+
+  function getSlot(name) {
+    return slots[String(name)];
+  }
+
+  function clearSlot(name) {
+    delete slots[String(name)];
+  }
+
   // --- install --------------------------------------------------------------
 
   var xbrBridge = {
     __installed: true,
-    version: 9,
+    version: 10,
+    // Engine-side wait slots and this document's bridge id (see `slots`).
+    docId: docId,
+    setSlot: setSlot,
+    getSlot: getSlot,
+    clearSlot: clearSlot,
     reportMeta: reportMeta,
     index: index,
     getState: getState,
@@ -3342,6 +3612,25 @@
   if (document.readyState === "complete") {
     setTimeout(reportMeta, 0);
   }
+  // Documents that never reach `load`: the early fallback report (see
+  // `scheduleEarlyMetaReport`), armed on DOMContentLoaded — or at once when
+  // the bridge arrives on a document that is already past it (late
+  // injection).
+  if (document.readyState === "loading") {
+    window.addEventListener("DOMContentLoaded", scheduleEarlyMetaReport, {
+      once: true,
+    });
+  } else if (document.readyState !== "complete") {
+    scheduleEarlyMetaReport();
+  }
+  // Last-resort report for a document that is unloaded without ever having
+  // reported a finished load — still `loading`, or stuck past the early
+  // report: the engine contributes the page's history entry from it. Nothing
+  // is left to protect here (the document is going away), so the pre-load
+  // guard does not apply.
+  window.addEventListener("pagehide", function () {
+    if (!loadReported) reportMeta({ leaving: true, allowEarly: true });
+  });
   // SPA route changes never fire load, and hash/fragment navigation is
   // invisible to NavigationStarting as well — report (throttled) so the
   // address bar and history follow single-page apps. Rust validates the

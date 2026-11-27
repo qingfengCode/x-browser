@@ -5,7 +5,9 @@
 import { inject, onMounted, ref } from "vue";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { useJobsStore } from "../stores/jobs";
+import { useToastStore } from "../stores/toast";
 import type { JobScene } from "../lib/tauri";
+import { errorMessage } from "../lib/errors";
 import { RerunJobKey } from "../lib/injection-keys";
 import { fmtTime } from "../lib/format";
 import Icon from "../components/Icon.vue";
@@ -13,19 +15,29 @@ import MarkdownText from "../components/MarkdownText.vue";
 
 const emit = defineEmits<{ (e: "close"): void }>();
 const jobs = useJobsStore();
+const toast = useToastStore();
 const rerunJob = inject(RerunJobKey, () => {});
 
+/** Every scene the backend persists jobs under (the agent runs land as
+ *  "agent", the plain automation panel as "generic"). */
+const SCENES: JobScene[] = ["generic", "agent", "test", "security", "crawler", "analytics"];
 const filter = ref<JobScene | "">("");
 const openId = ref<string | null>(null);
 const loading = ref(true);
+const loadErr = ref("");
 
 const sceneLabel = (s: JobScene) =>
   ({ test: "测试", security: "安全", crawler: "爬虫", analytics: "分析", generic: "任务", agent: "自主" } as Record<string, string>)[s] || s;
 
 async function refresh() {
   loading.value = true;
+  loadErr.value = "";
   try {
     await jobs.load(filter.value || undefined);
+  } catch (e) {
+    // A failed load used to reject out of the click handler with nothing shown.
+    console.error("[jobs] load failed:", e);
+    loadErr.value = "加载任务结果失败：" + errorMessage(e);
   } finally {
     loading.value = false;
   }
@@ -37,7 +49,12 @@ function toggle(id: string) {
 
 async function remove(id: string, e: Event) {
   e.stopPropagation();
-  await jobs.remove(id);
+  try {
+    await jobs.remove(id);
+  } catch (err) {
+    console.error("[jobs] remove failed:", err);
+    toast.error("删除任务结果失败", err);
+  }
 }
 
 onMounted(refresh);
@@ -50,11 +67,13 @@ onMounted(refresh);
         <h2>任务结果</h2>
         <div class="filters">
           <button :class="{ on: filter === '' }" @click="(filter = ''), refresh()">全部</button>
-          <button v-for="s in (['test','security','crawler','analytics'] as JobScene[])" :key="s"
+          <button v-for="s in SCENES" :key="s"
             :class="{ on: filter === s }" @click="(filter = s), refresh()">{{ sceneLabel(s) }}</button>
         </div>
         <button class="close" aria-label="关闭" @click="emit('close')"><Icon name="close" :size="16" /></button>
       </header>
+
+      <div v-if="loadErr" class="load-err">{{ loadErr }}</div>
 
       <div class="list">
         <div v-if="loading && !jobs.jobs.length" class="skeleton-list">
@@ -122,6 +141,7 @@ h2 { margin: 0; font-size: 13px; font-weight: 600; }
 .filters button.on { background: var(--active); color: var(--text); font-weight: 600; }
 .close { display: inline-flex; align-items: center; justify-content: center; border: none; background: transparent; color: var(--text-dim); cursor: pointer; width: 26px; height: 26px; border-radius: var(--radius); }
 .close:hover { background: var(--hover); color: var(--text); }
+.load-err { padding: var(--space-1) var(--space-3); color: var(--danger); font-size: 11.5px; border-bottom: 1px solid var(--border); }
 .list { flex: 1 1 auto; overflow-y: auto; padding: var(--space-1); }
 .empty {
   display: flex; flex-direction: column; align-items: center; gap: 8px;

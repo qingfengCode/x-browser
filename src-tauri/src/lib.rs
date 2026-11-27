@@ -64,7 +64,6 @@ pub fn run() {
             webview_manager::go_forward,
             webview_manager::list_tabs,
             webview_manager::active_tab,
-            webview_manager::report_tab_meta,
             // Agent control (Phase 2)
             webview_manager::get_tab_state,
             webview_manager::click_element,

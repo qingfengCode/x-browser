@@ -2,7 +2,7 @@
 // Generic automation panel: natural-language task input + task templates
 // (save/load/delete) + run via SceneRunner.
 
-import { onMounted, onBeforeUnmount, ref } from "vue";
+import { inject, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import SceneRunner from "../SceneRunner.vue";
 import InputBox from "../InputBox.vue";
 import ModelPicker from "../ModelPicker.vue";
@@ -10,11 +10,17 @@ import Icon from "../Icon.vue";
 import * as api from "../../lib/tauri";
 import type { TaskTemplate } from "../../lib/tauri";
 import { useSceneRun } from "../../composables/useSceneRun";
+import { GenericTaskKey } from "../../lib/injection-keys";
+import { useToastStore } from "../../stores/toast";
 
 const props = defineProps<{ tabId: string | null }>();
 const { task, runTask, runCount, run } = useSceneRun("generic", {
   canRun: () => !!props.tabId,
 });
+// Publish the task: the sidebar's ⋯ menu greys out 存为模板 while it is empty.
+const publishedTask = inject(GenericTaskKey, ref(""));
+watch(task, (t) => (publishedTask.value = t), { immediate: true });
+const toast = useToastStore();
 const templates = ref<TaskTemplate[]>([]);
 const showSaveDialog = ref(false);
 const templateName = ref("");
@@ -46,7 +52,9 @@ async function confirmSave() {
     showSaveDialog.value = false;
     await loadTemplates();
   } catch (e) {
+    // The dialog stays open with no sign of what went wrong.
     console.error("[generic] saveTemplate failed:", e);
+    toast.error("保存模板失败", e);
   }
 }
 
@@ -60,6 +68,7 @@ async function removeTemplate(id: string) {
     await loadTemplates();
   } catch (e) {
     console.error("[generic] deleteTemplate failed:", e);
+    toast.error("删除模板失败", e);
   }
 }
 
