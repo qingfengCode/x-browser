@@ -1212,6 +1212,7 @@ defineExpose({
   top: 72px;
   right: 8px;
   width: 260px;
+  max-width: calc(100vw - 16px);
   max-height: 60%;
   overflow-y: auto;
   background: var(--chrome-bg-3);
@@ -1295,6 +1296,7 @@ defineExpose({
   top: 72px;
   right: 8px;
   width: 250px;
+  max-width: calc(100vw - 16px);
   max-height: 45%;
   overflow-y: auto;
   background: var(--chrome-bg-3);

@@ -318,7 +318,7 @@ defineExpose({ run });
       </select>
     </div>
 
-    <div class="task" v-if="props.task">{{ props.task }}</div>
+    <div class="task" v-if="props.task" :title="props.task">{{ props.task }}</div>
 
     <div v-if="needConfig" class="need-config">
       尚未配置 AI 模型，无法运行此场景。
@@ -413,15 +413,24 @@ defineExpose({ run });
 .head {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  /* One toolbar row. The pills are short badges; wrapping them onto a second
+     line made the header grow and shrink as a run progressed (状态 / 结果 /
+     进度 appear and disappear). The scene name truncates instead. */
+  flex-wrap: nowrap;
+  min-width: 0;
   gap: var(--space-2);
 }
 .scene {
   font-weight: 600;
-  font-size: 12px;
+  font-size: var(--text-sm);
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .status {
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-dim);
   padding: 1px 8px;
   border-radius: var(--radius);
@@ -429,7 +438,7 @@ defineExpose({ run });
 }
 .status.on { color: var(--accent); }
 .outcome {
-  font-size: 11px;
+  font-size: var(--text-xs);
   padding: 1px 8px;
   border-radius: var(--radius);
 }
@@ -437,16 +446,24 @@ defineExpose({ run });
 .outcome.error { color: var(--danger); background: rgba(var(--danger-rgb) / 0.12); }
 .outcome.cancelled { color: var(--text-dim); background: var(--hover); }
 .progress {
-  font-size: 11px;
+  font-size: var(--text-xs);
   color: var(--text-faint);
   padding: 1px 8px;
   border-radius: var(--radius);
   background: var(--hover);
 }
+/* Badges keep their intrinsic width; the scene name absorbs the slack. */
+.status,
+.outcome,
+.progress {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
 /* Native select in the toolbar — same compact silhouette as the pill badges. */
 .exec-mode {
   margin-left: auto;
-  font-size: 11px;
+  flex: 0 0 auto;
+  font-size: var(--text-xs);
   padding: 2px 24px 2px 9px;
   border-radius: var(--radius-full);
   background-color: var(--chrome-bg-2);
@@ -454,6 +471,7 @@ defineExpose({ run });
 }
 .stop-btn {
   margin-left: auto;
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -463,7 +481,7 @@ defineExpose({ run });
   font-weight: 600;
   border-radius: var(--radius);
   padding: 4px 12px;
-  font-size: 11px;
+  font-size: var(--text-xs);
   cursor: pointer;
 }
 /* The stop button already pushes itself right; the old spacer would split the
@@ -471,11 +489,18 @@ defineExpose({ run });
 .head .spacer { display: none; }
 .stop-btn:hover { opacity: 0.85; }
 .task {
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--accent);
   padding: var(--space-1) var(--space-2);
   background: var(--chrome-bg-2);
   border-radius: var(--radius);
+  /* A pasted paragraph of instructions must not push the log off-screen:
+     two lines, full text in the tooltip. */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
 }
 .log {
   flex: 1 1 auto;

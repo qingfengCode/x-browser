@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // Minimal context menu: positioned at (x,y), closes on outside click / Esc.
 
-import { onBeforeUnmount, onMounted } from "vue";
+import { onBeforeUnmount, onMounted, ref } from "vue";
 
 export interface MenuItem {
   label: string;
@@ -12,7 +12,7 @@ export interface MenuItem {
   disabled?: boolean;
 }
 
-defineProps<{
+const props = defineProps<{
   x: number;
   y: number;
   items: MenuItem[];
@@ -21,6 +21,40 @@ defineProps<{
    *  context-menu sizing used by tab/bookmark right-clicks. */
   compact?: boolean;
 }>();
+
+// The requested anchor. `pos` starts there and is pulled back inside the
+// viewport once the menu's real size is known.
+//
+// A `position: fixed` box with only `left` set is sized by the space left to
+// its right: anchored near the right edge of the narrow sidebar window, the
+// ⋯ menu was squeezed to a sliver and its labels wrapped onto two lines.
+// Labels never wrap now (see the CSS), and an overflowing menu is nudged
+// left/up instead of being shrunk — the same rule protects tab/bookmark
+// right-clicks at the window edges.
+const pos = ref({ left: props.x, top: props.y });
+/** Hidden until the first clamp, so the menu never paints at a position it is
+ *  about to be nudged away from (a visible one-frame jump). */
+const placed = ref(false);
+const rootEl = ref<HTMLElement | null>(null);
+/** Gutter kept between the menu and the window edge. */
+const EDGE = 6;
+
+function clampIntoView() {
+  const el = rootEl.value;
+  if (!el) return;
+  const r = el.getBoundingClientRect();
+  const left =
+    r.right > window.innerWidth - EDGE
+      ? Math.max(EDGE, window.innerWidth - EDGE - r.width)
+      : pos.value.left;
+  const top =
+    r.bottom > window.innerHeight - EDGE
+      ? Math.max(EDGE, window.innerHeight - EDGE - r.height)
+      : pos.value.top;
+  pos.value = { left, top };
+  placed.value = true;
+}
+
 const emit = defineEmits<{ (e: "close"): void }>();
 
 function onDocClick() {
@@ -34,21 +68,35 @@ function onKey(e: KeyboardEvent) {
 // registered in the mount microtask already sees that same click while it is
 // still bubbling to document — instantly closing the just-opened menu.
 let registerTimer: number | undefined;
+let fallbackTimer: number | undefined;
 onMounted(() => {
   registerTimer = window.setTimeout(() => {
     document.addEventListener("click", onDocClick);
   }, 0);
   document.addEventListener("keydown", onKey);
+  // Measure after layout: the clamp needs the menu's real size. `rAF` covers
+  // the normal case; the timeout is a fallback for a window whose frames are
+  // throttled (an occluded window may never fire one, and the menu would stay
+  // hidden forever).
+  requestAnimationFrame(clampIntoView);
+  fallbackTimer = window.setTimeout(clampIntoView, 50);
 });
 onBeforeUnmount(() => {
   window.clearTimeout(registerTimer);
+  window.clearTimeout(fallbackTimer);
   document.removeEventListener("click", onDocClick);
   document.removeEventListener("keydown", onKey);
 });
 </script>
 
 <template>
-  <div class="ctx-menu" :class="{ compact }" :style="{ left: x + 'px', top: y + 'px' }" @click.stop>
+  <div
+    ref="rootEl"
+    class="ctx-menu"
+    :class="{ compact }"
+    :style="{ left: pos.left + 'px', top: pos.top + 'px', visibility: placed ? undefined : 'hidden' }"
+    @click.stop
+  >
     <template v-for="(it, i) in items" :key="i">
       <div v-if="it.separator" class="sep"></div>
       <button v-else :class="{ danger: it.danger }" :disabled="it.disabled" @click="it.action(); emit('close')">
@@ -63,6 +111,11 @@ onBeforeUnmount(() => {
   position: fixed;
   z-index: var(--z-menu);
   min-width: 160px;
+  /* A pathological label ellipsizes instead of producing a menu wider than
+     the window; a long list scrolls instead of running off the bottom. */
+  max-width: min(320px, calc(100vw - 12px));
+  max-height: calc(100vh - 12px);
+  overflow-y: auto;
   background: var(--chrome-bg-3);
   border: 1px solid var(--border-light);
   border-radius: var(--radius-lg);
@@ -85,9 +138,15 @@ button {
   padding: 6px 12px;
   border-radius: var(--radius);
   cursor: pointer;
-  font-size: 12.5px;
+  font-size: var(--text-sm);
   font-family: inherit;
   transition: background var(--dur-fast);
+  /* One line per item, always: a wrapped label reads as two entries and
+     makes the menu jump in width (the labels here are short commands, not
+     sentences). */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 button:hover:not(:disabled) {
   background: var(--hover-strong);
@@ -111,7 +170,7 @@ button.danger {
 }
 .compact button {
   padding: 4px 8px;
-  font-size: 11.5px;
+  font-size: var(--text-xs);
 }
 .compact .sep {
   margin: 3px 5px;

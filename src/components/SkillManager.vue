@@ -140,6 +140,8 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocDown));
   top: 33px;
   left: 8px;
   width: 360px;
+  /* Never wider than the window: the sidebar can be down to 280px. */
+  max-width: calc(100vw - 16px);
   max-height: 70%;
   overflow-y: auto;
   background: var(--chrome-bg-3);

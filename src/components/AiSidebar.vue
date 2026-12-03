@@ -1597,6 +1597,9 @@ watch(
   top: 33px;
   left: 8px;
   width: 300px;
+  /* The sidebar window can be as narrow as 280px — a fixed 300px popup would
+     hang off its right edge. */
+  max-width: calc(100vw - 16px);
   max-height: 60%;
   overflow-y: auto;
   background: var(--chrome-bg-3);

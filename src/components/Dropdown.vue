@@ -54,6 +54,11 @@ async function toggle() {
   const rect = el.getBoundingClientRect();
   const fitsBelow = rect.bottom + 2 + menu.offsetHeight <= window.innerHeight;
   el.classList.toggle("up", !fitsBelow && rect.top - menu.offsetHeight > 0);
+  // Same rule horizontally: near the window's right edge (the AI sidebar can
+  // be 280px wide, and every picker sits at its right side) the menu would
+  // run off the window. Open it leftward from the trigger's right edge.
+  const menuRect = menu.getBoundingClientRect();
+  el.classList.toggle("rflip", menuRect.right > window.innerWidth - 6);
 }
 
 function choose(o: DropdownOption) {
@@ -185,6 +190,16 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
   top: auto;
   bottom: calc(100% + 3px);
   box-shadow: var(--shadow-menu);
+}
+/* Horizontal flip (see toggle): the menu hangs off the trigger's right edge
+   when opening to the right would leave the window. */
+.dropdown.rflip .menu {
+  left: auto;
+  right: 0;
+}
+/* A label wider than the cap ellipsizes rather than widening the menu. */
+.item {
+  max-width: 260px;
 }
 .item {
   display: flex;
