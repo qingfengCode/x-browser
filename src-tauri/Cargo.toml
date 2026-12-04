@@ -112,3 +112,11 @@ specta-typescript = "0.0.12"
 # Same tokio as above — test builds only, the release binary is unaffected.
 tokio = { version = "1", features = ["test-util"] }
 
+# Dev builds are what fill target/debug: with full debuginfo every dependency
+# (tauri, windows, rmcp) emits huge rlib/pdb artifacts. Line tables keep
+# backtraces and breakpoints mapped to source lines while dropping
+# variable/type info. Profile settings apply to all crates in the graph, so
+# this also shrinks the dependencies' artifacts.
+[profile.dev]
+debug = "line-tables-only"
+
