@@ -203,6 +203,19 @@ export function onAgentDone(cb: (d: AgentDone) => void): Promise<UnlistenFn> {
   return listen<AgentDone>("xbr://agent-done", (e) => cb(e.payload));
 }
 
+/** A file the agent's `download` tool finished saving. Emitted for every
+ *  entry point (UI run, MCP client, script), so the user learns a file landed
+ *  on disk even when the run was driven from elsewhere. */
+export interface AgentDownload {
+  taskId: string;
+  url: string;
+  path: string;
+  bytes: number;
+}
+export function onAgentDownload(cb: (d: AgentDownload) => void): Promise<UnlistenFn> {
+  return listen<AgentDownload>("xbr://agent-download", (e) => cb(e.payload));
+}
+
 // --- History & Bookmarks (Phase 6) ------------------------------------------
 
 /** Batch crawl many URLs with a shared schema. */

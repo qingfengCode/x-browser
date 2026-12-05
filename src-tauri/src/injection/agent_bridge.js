@@ -255,8 +255,11 @@
     // Hidden containers hide their children too (the element's own computed
     // style doesn't reveal an ancestor's display:none / visibility:hidden —
     // nor an ancestor's opacity:0, which fades whole subtrees out while
-    // leaving hit-testing tricks alive).
-    var p = el.parentElement;
+    // leaving hit-testing tricks alive). `parentElement` stops at a shadow
+    // boundary, so a shadow host with opacity:0 used to slip through: the
+    // control was indexed, a synthetic click reached it, and the real-input
+    // fallback landed on whatever was behind it.
+    var p = el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
     while (p && p !== el.ownerDocument.documentElement) {
       var ps = NAT.getComputedStyle.call(w, p);
       if (
@@ -265,7 +268,7 @@
         ps.opacity === "0"
       )
         return false;
-      p = p.parentElement;
+      p = p.parentElement || (p.getRootNode && p.getRootNode().host) || null;
     }
     // Inside a same-origin iframe the element's own frame-local rect can look
     // fine while the iframe itself is display:none or off-screen — check the
@@ -878,8 +881,11 @@
     }
     var fresh = [];
     for (var i = 0; i < els.length; i++) {
+      // Only ids the ENGINE minted: a page can stamp `data-xb-id="7"` on its
+      // own element, and reporting that as a "fresh id" would point the model
+      // at a different control than byId("7") resolves to.
       var eid = els[i].getAttribute(DATA_ATTR);
-      if (!eid) continue;
+      if (!eid || idMap.get(eid) !== els[i]) continue;
       fresh.push({ id: eid, tag: els[i].tagName.toLowerCase(), text: textOf(els[i]) });
     }
     return {
@@ -899,6 +905,43 @@
       (el.innerText || el.getAttribute("aria-label") || el.getAttribute("title") || "")
         .toLowerCase(),
       (el.getAttribute("href") || "").toLowerCase(),
+      true,
+    ];
+  }
+
+  // Same shape as targetInfo, but for the REAL-input tools, which carry page
+  // coordinates (or nothing at all for the keyboard) instead of an element id.
+  // The danger gate needs a label + href to judge; without this, mouse_click on
+  // a "删除账户" button ran with no confirmation while click(element_id) on the
+  // same button asked. `x`/`y` are PAGE pixels (what the element list reports);
+  // null/null resolves the focused element instead (key_press / type_text).
+  function elementInfoAt(x, y) {
+    var el = null;
+    if (x == null || y == null) {
+      el = document.activeElement;
+      if (!el || el === document.body || el === document.documentElement) {
+        return ["", "", false];
+      }
+    } else {
+      try {
+        el = document.elementFromPoint(
+          x - (window.pageXOffset || 0),
+          y - (window.pageYOffset || 0)
+        );
+      } catch (e) {}
+      if (!el) return ["", "", false];
+      // The hit node is often a text/icon child — judge the control around it.
+      var ctrl = el.closest
+        ? el.closest('a[href], button, [role="button"], [role="link"], input, select, textarea, [onclick]')
+        : null;
+      if (ctrl) el = ctrl;
+    }
+    var link = el.closest ? el.closest("a[href]") : null;
+    return [
+      (el.innerText || el.getAttribute("aria-label") || el.getAttribute("title") || "")
+        .toLowerCase()
+        .slice(0, 200),
+      ((link && link.getAttribute("href")) || el.getAttribute("href") || "").toLowerCase(),
       true,
     ];
   }
@@ -981,6 +1024,8 @@
     return new Promise(function (resolve) {
       var start = Date.now();
       var wrappedToTop = false;
+      var startY = window.scrollY || window.pageYOffset || 0;
+      var lastY = -1;
       var doc = document.scrollingElement || document.documentElement;
       function step() {
         var res = locateElement(query, { by: by, limit: 5 });
@@ -999,22 +1044,34 @@
               }
             } catch (e) { /* invalid selector already handled by locateElement */ }
           }
+          // A hit stays scrolled into view on purpose: the returned id must be
+          // immediately actionable.
           if (el) scrollIntoViewDeep(el);
           resolve({ found: true, query: query, by: by, candidate: c, candidates: res.candidates });
           return;
         }
         var maxScroll = Math.max(0, doc.scrollHeight - window.innerHeight);
         var y = window.scrollY || window.pageYOffset || 0;
-        if (y < maxScroll - 4) {
+        var timedOut = Date.now() - start >= timeout;
+        // Scroll down while the page actually MOVES. An app shell that scrolls
+        // an inner container (`html,body{height:100%;overflow:hidden}`) reports
+        // a tall scrollHeight but ignores window.scrollBy, so `y` stays 0 and the
+        // old `y < maxScroll - 4` test looped forever — every 350ms a full DOM
+        // walk, for the lifetime of the document, and the timeout branch below
+        // was unreachable. No progress counts as "not scrollable".
+        if (!wrappedToTop && !timedOut && y < maxScroll - 4 && y !== lastY) {
+          lastY = y;
           window.scrollBy(0, Math.round(window.innerHeight * 0.9));
           setTimeout(step, 350); // let lazy content render
         } else if (!wrappedToTop) {
           wrappedToTop = true;
           window.scrollTo(0, 0);
           setTimeout(step, 350);
-        } else if (Date.now() - start < timeout) {
+        } else if (!timedOut) {
           setTimeout(step, 500);
         } else {
+          // Nothing found: put the page back where the user had it.
+          try { window.scrollTo(0, startY); } catch (e) { /* detached document */ }
           resolve({ found: false, query: query, by: by });
         }
       }
@@ -1478,6 +1535,13 @@
           // The highlight outline rewrites `style` on live elements — ignore
           // that too (both while highlighted and the cleanup write).
           if (m.attributeName === "style" && hlElements.has(m.target)) continue;
+          // A framework re-writing the SAME value (class churn from CSS
+          // animations, spinner styles, virtual-list inline styles) is not a
+          // page change. Counting it advanced domVersion every frame, so
+          // clickProbe always answered "DOM changed" — the engine never
+          // escalated a synthetic click to a real one — and the detectObstacle
+          // cache never hit.
+          if (m.oldValue !== null && m.oldValue === m.target.getAttribute(m.attributeName)) continue;
           domVersion++;
           changeCounts.attr++;
           if (changeDetail.changed.length < DETAIL_CAP && m.target.nodeType === 1) {
@@ -1506,6 +1570,7 @@
               changeCounts.added++;
               if (!changeCounts.first) changeCounts.first = nodeBrief(m.addedNodes[k]);
               var an = m.addedNodes[k];
+              if (an.nodeType === 1) observeShadowRoots(an);
               if (changeDetail.added.length < DETAIL_CAP && isActionableEl(an) && visible(an)) {
                 changeDetail.added.push(elBrief(an));
               }
@@ -1526,13 +1591,37 @@
         }
       }
     });
-    changeObs.observe(document.documentElement, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      characterData: true,
-      characterDataOldValue: false,
-    });
+    changeObs.observe(document.documentElement, CHANGE_OBS_OPTS);
+    // A MutationObserver never sees inside a shadow root: on a shadow-DOM app
+    // domVersion stayed put, so every click probe reported "no DOM change" and
+    // the engine escalated to a REAL OS click each time (and getState's change
+    // counters stayed at 0). Observe every open shadow root as well.
+    observeShadowRoots(document.documentElement);
+  }
+
+  var CHANGE_OBS_OPTS = {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeOldValue: true,
+    characterData: true,
+    characterDataOldValue: false,
+  };
+
+  function observeShadowRoots(node) {
+    if (!node || node.nodeType !== 1 || !node.querySelectorAll) return;
+    var hosts = node.querySelectorAll("*");
+    for (var i = 0; i < hosts.length; i++) {
+      var sr = hosts[i].shadowRoot;
+      if (sr) {
+        try { changeObs.observe(sr, CHANGE_OBS_OPTS); } catch (e) {}
+        observeShadowRoots(sr);
+      }
+    }
+    if (node.shadowRoot) {
+      try { changeObs.observe(node.shadowRoot, CHANGE_OBS_OPTS); } catch (e) {}
+      observeShadowRoots(node.shadowRoot);
+    }
   }
 
   // True for nodes the engine itself creates or mutates (highlight badge,
@@ -1846,6 +1935,13 @@
     if (el.readOnly) {
       return { ok: false, error: "element " + id + " is read-only" };
     }
+    // A file input's value can only be set to "" by script (anything else
+    // throws InvalidStateError, which the setter below swallows) — and it is
+    // deliberately kept in the index so the model can see it. Say so instead
+    // of silently reporting a value that never changed.
+    if (el.tagName === "INPUT" && el.type === "file") {
+      return { ok: false, error: "element " + id + " is a file input — use upload_file to put a file in it" };
+    }
     lastActionUrl = location.href;
     el.focus();
     // contenteditable regions hold text in textContent, not .value.
@@ -1897,6 +1993,13 @@
       if (tag !== "input" && tag !== "textarea") {
         return { ok: false, error: "element " + id + " is not a text input" };
       }
+      // A file input's value can only be set to "" by script (setting anything
+      // else throws InvalidStateError) — and it is deliberately kept in the
+      // index so the model can see it. Answer with an actionable message
+      // instead of letting the native setter throw out of the eval.
+      if (el.type === "file") {
+        return { ok: false, error: "element " + id + " is a file input — use upload_file to put a file in it" };
+      }
     }
     lastActionUrl = location.href;
     el.focus();
@@ -1947,11 +2050,22 @@
       }
     }
 
-    for (var i = 0; i < text.length; i++) {
-      var ch = text[i];
+    // Iterate CODE POINTS, not UTF-16 code units: `text[i]` split an emoji /
+    // non-BMP character into two lone surrogates, so the field ended up with
+    // mojibake and `valueMatched` reported a rollback that never happened.
+    var chars = Array.from(text);
+    for (var i = 0; i < chars.length; i++) {
+      var ch = chars[i];
       key("keydown", ch);
       key("keypress", ch);
-      insertChar(ch);
+      try {
+        insertChar(ch);
+      } catch (e) {
+        return {
+          ok: false,
+          error: "无法写入该元素（" + (e && e.message ? e.message : e) + "）；文件输入框请改用 upload_file",
+        };
+      }
       el.dispatchEvent(new NAT.Event("input", { bubbles: true }));
       key("keyup", ch);
     }
@@ -2410,21 +2524,58 @@
     control: 17, ctrl: 17, alt: 18, capslock: 20, meta: 91, win: 91,
   };
 
+  // Canonical KeyboardEvent.key / .code for the NAMED keys. A synthetic event
+  // carries exactly what we put in the init dict, and pages overwhelmingly
+  // branch on `e.key === "Enter"` / `"ArrowUp"` rather than on the legacy
+  // keyCode — so passing the lowercase name through made press_key("enter")
+  // a silent no-op on every such page (React search boxes, chat inputs, …)
+  // while the engine still reported "pressed enter".
+  var KEY_NAMES = {
+    enter: ["Enter", "Enter"], "return": ["Enter", "Enter"],
+    escape: ["Escape", "Escape"], esc: ["Escape", "Escape"],
+    tab: ["Tab", "Tab"], backspace: ["Backspace", "Backspace"],
+    delete: ["Delete", "Delete"], del: ["Delete", "Delete"],
+    insert: ["Insert", "Insert"], home: ["Home", "Home"], end: ["End", "End"],
+    pageup: ["PageUp", "PageUp"], pagedown: ["PageDown", "PageDown"],
+    arrowup: ["ArrowUp", "ArrowUp"], up: ["ArrowUp", "ArrowUp"],
+    arrowdown: ["ArrowDown", "ArrowDown"], down: ["ArrowDown", "ArrowDown"],
+    arrowleft: ["ArrowLeft", "ArrowLeft"], left: ["ArrowLeft", "ArrowLeft"],
+    arrowright: ["ArrowRight", "ArrowRight"], right: ["ArrowRight", "ArrowRight"],
+    space: [" ", "Space"], " ": [" ", "Space"],
+    shift: ["Shift", "ShiftLeft"], control: ["Control", "ControlLeft"],
+    ctrl: ["Control", "ControlLeft"], alt: ["Alt", "AltLeft"],
+    capslock: ["CapsLock", "CapsLock"], meta: ["Meta", "MetaLeft"],
+    win: ["Meta", "MetaLeft"], cmd: ["Meta", "MetaLeft"],
+  };
+
   // Dispatch keydown/keypress/keyup for a named key, supporting modifier
   // combos ("ctrl+enter", "alt+shift+1"). Populates the legacy keyCode/which
   // fields for sites that still branch on them.
   function pressKey(key) {
-    // Split on '+' ONLY: '-' is part of key names like "ctrl+-" (zoom out),
-    // which the old /\+|-/ split turned into ["ctrl"] and rejected.
-    var parts = String(key || "")
-      .split("+")
-      .map(function (s) { return s.trim().toLowerCase(); })
-      .filter(Boolean);
+    // Parse '+' by hand so a literal plus survives as the main key ("ctrl++",
+    // "+"): splitting on '+' and dropping the empties turned those into
+    // "only modifiers given". '-' stays a normal character ("ctrl+-" zooms
+    // out). Mirrors the real-key path in agent/input.rs.
+    var raw = String(key || "");
+    var parts = [];
+    var cur = "";
+    for (var i = 0; i < raw.length; i++) {
+      if (raw[i] === "+" && cur.trim() !== "") {
+        parts.push(cur.trim().toLowerCase());
+        cur = "";
+      } else {
+        cur += raw[i];
+      }
+    }
+    var tail = cur.trim().toLowerCase();
+    if (tail !== "") parts.push(tail);
+    else if (parts.length && raw.charAt(raw.length - 1) === "+") parts.push("+");
     if (!parts.length) return { ok: false, error: "empty key" };
     lastActionUrl = location.href;
+    lastActionDom = domVersion;
     var ctrl = false, shift = false, alt = false, meta = false, main = null;
-    for (var i = 0; i < parts.length; i++) {
-      var p = parts[i];
+    for (var j = 0; j < parts.length; j++) {
+      var p = parts[j];
       if (p === "ctrl" || p === "control") ctrl = true;
       else if (p === "shift") shift = true;
       else if (p === "alt") alt = true;
@@ -2434,21 +2585,52 @@
     }
     if (!main) return { ok: false, error: "missing key (only modifiers given)" };
     var keyCode = KEYCODES[main];
-    if (!keyCode && main.length === 1) {
-      if (main === "-" || main === "_") keyCode = 189; // VK_OEM_MINUS
-      else keyCode = main.toUpperCase().charCodeAt(0);
+    var keyValue = main;
+    var codeValue = main;
+    var named = KEY_NAMES[main];
+    if (named) {
+      keyValue = named[0];
+      codeValue = named[1];
+    } else if (main.length === 1) {
+      // A printable key: `key` is the character itself (its shifted form when
+      // Shift is held), `code` is the PHYSICAL key ("KeyA", "Digit1", …).
+      if (main === "-" || main === "_") {
+        keyCode = 189; // VK_OEM_MINUS
+        codeValue = "Minus";
+        keyValue = shift ? "_" : "-";
+      } else if (main === "=" || main === "+") {
+        keyCode = 187; // VK_OEM_PLUS
+        codeValue = "Equal";
+        keyValue = shift ? "+" : "=";
+      } else {
+        if (!keyCode) keyCode = main.toUpperCase().charCodeAt(0);
+        if (/[a-z]/.test(main)) {
+          codeValue = "Key" + main.toUpperCase();
+          keyValue = shift ? main.toUpperCase() : main;
+        } else if (/[0-9]/.test(main)) {
+          codeValue = "Digit" + main;
+        }
+      }
     }
     var opts = {
       bubbles: true,
       cancelable: true,
-      key: main,
-      code: main,
+      key: keyValue,
+      code: codeValue,
       ctrlKey: ctrl,
       shiftKey: shift,
       altKey: alt,
       metaKey: meta,
     };
     var el = document.activeElement || document.body;
+    // Focus is frame-local: when the page's focus sits inside a same-origin
+    // iframe the top document's activeElement is the <iframe> itself, and the
+    // key would land on the frame element instead of the field that has focus.
+    try {
+      for (var d = 0; d < 4 && el && el.tagName === "IFRAME" && el.contentDocument; d++) {
+        el = el.contentDocument.activeElement || el.contentDocument.body || el;
+      }
+    } catch (e) { /* cross-origin frame — keep the frame element */ }
     // Whether a page handler cancelled the key (its default action). A
     // synthetic event has no default action to cancel, but the flag still
     // tells a caller whether anyone took charge of the key — `intentSearch`
@@ -2464,6 +2646,21 @@
       if (type !== "keyup" && !el.dispatchEvent(ev)) defaultPrevented = true;
     });
     return { ok: true, defaultPrevented: defaultPrevented };
+  }
+
+  // Effect probe for pressKey: a URL change or any DOM mutation since the key
+  // was dispatched. Keys whose effect is invisible to the DOM (focus moves,
+  // caret / selection changes) report false — the engine says so instead of
+  // claiming the key worked.
+  function keyProbe() {
+    return {
+      urlChanged: location.href !== lastActionUrl,
+      domChanged: domVersion !== lastActionDom,
+      // False outside automation mode (the change tracker is what bumps
+      // domVersion), so a false domChanged then means "not observed", not
+      // "nothing happened".
+      tracked: !!changeObs,
+    };
   }
 
   // Hover an indexed element (for menus that reveal on hover). Pointer events
@@ -2730,7 +2927,15 @@
   // re-runs on every top-level navigation) and live-bounded; Rust re-applies
   // automation after each navigation.
 
-  var automationDepth = 0;
+  // Whether capture is currently installed. Rust REPLAYS the state it wants
+  // (`apply_automation` evals setAutomation(true) on every mode change AND on
+  // every meta report while a run is active, then a single false when the last
+  // source ends) instead of sending deltas, so this must be a boolean: a depth
+  // counter drifted upward on each replay and one `false` never brought it back
+  // to 0 — console/network/dialog capture, the change observer and the
+  // highlights then stayed installed for the lifetime of the document (the
+  // user's alert() swallowed, confirm() answered false).
+  var automationOn = false;
   var consoleBuffer = [];
   var networkBuffer = [];
   var dialogBuffer = [];
@@ -3012,6 +3217,10 @@
             var e = entries[i];
             if (e.initiatorType === "fetch" || e.initiatorType === "xmlhttprequest") continue;
             pushBuffer(networkBuffer, NET_CAP, {
+              // Same id space as the fetch/XHR entries: without a `rid` the
+              // model can see a request in the list but get_request_detail
+              // answers `found:false` for it, with nothing to discover why.
+              rid: "n" + (++netCounter),
               type: e.initiatorType || "resource", method: "GET", url: e.name,
               status: 0, ok: true,
               duration: Math.round(e.duration), transferSize: e.transferSize || 0,
@@ -3080,25 +3289,22 @@
   }
 
   function setAutomation(on) {
-    if (on) {
-      automationDepth++;
-      if (automationDepth === 1) {
-        installConsoleCapture();
-        installNetworkCapture();
-        installDialogCapture();
-        installChangeTracker();
-      }
-    } else {
-      if (automationDepth > 0) automationDepth--;
-      if (automationDepth === 0) {
-        restoreConsoleCapture();
-        restoreNetworkCapture();
-        restoreDialogCapture();
-        uninstallChangeTracker();
-        clearHighlights();
-      }
+    on = !!on;
+    if (on && !automationOn) {
+      automationOn = true;
+      installConsoleCapture();
+      installNetworkCapture();
+      installDialogCapture();
+      installChangeTracker();
+    } else if (!on && automationOn) {
+      automationOn = false;
+      restoreConsoleCapture();
+      restoreNetworkCapture();
+      restoreDialogCapture();
+      uninstallChangeTracker();
+      clearHighlights();
     }
-    return { automation: automationDepth > 0, buffered: consoleBuffer.length + networkBuffer.length + dialogBuffer.length };
+    return { automation: automationOn, buffered: consoleBuffer.length + networkBuffer.length + dialogBuffer.length };
   }
 
   // Most recent `limit` console messages, optionally filtered by level.
@@ -3273,8 +3479,11 @@
         if (el.tagName.toLowerCase() === "select" && el.selectedIndex >= 0 && el.options[el.selectedIndex]) {
           node.value = el.options[el.selectedIndex].text.trim().slice(0, 80);
         }
+        // Only ids the ENGINE minted: a page can stamp `data-xb-id="7"` on its
+        // own nodes, and the tree would then tell the model "this control is id
+        // 7" while byId("7") resolves to a different element.
         var id = el.getAttribute(DATA_ATTR);
-        if (id) node.xbId = id;
+        if (id && idMap.get(id) === el) node.xbId = id;
         if (role === "iframe") {
           // Walk the frame's document instead of the bare <iframe> node.
           var fd = null;
@@ -3431,9 +3640,9 @@
       }
     }
     fire("pointerdown", 1, 1); fire("mousedown", 1, 1);
-    fire("pointerup", 1, 0); fire("mouseup", 1, 0); fire("click", 1, 0);
+    fire("pointerup", 1, 0); fire("mouseup", 1, 0);
     fire("pointerdown", 2, 1); fire("mousedown", 2, 1);
-    fire("pointerup", 2, 0); fire("mouseup", 2, 0); fire("click", 2, 0);
+    fire("pointerup", 2, 0); fire("mouseup", 2, 0);
     try {
       el.dispatchEvent(new NAT.MouseEvent("dblclick", {
         bubbles: true, cancelable: true, clientX: cx, clientY: cy,
@@ -3444,6 +3653,9 @@
     // dispatchEvent can't trigger — two real .click()s like the browser does
     // for a genuine double click. The engine escalates to OS-level input via
     // its effect probe when even this has no observable effect.
+    // These two are the ONLY clicks: dispatching two synthetic `click`s as well
+    // made it four, so a toggle / counter control (dropdown, like counter,
+    // "click again to cancel") flipped twice and netted out to nothing.
     try { el.click(); } catch (e) {}
     try { el.click(); } catch (e) {}
     return { ok: true };
@@ -3545,8 +3757,10 @@
     getAttrs: getAttrs,
     selectOption: selectOption,
     pressKey: pressKey,
+    keyProbe: keyProbe,
     hover: hover,
     targetInfo: targetInfo,
+    elementInfoAt: elementInfoAt,
     uploadFile: uploadFile,
     drag: drag,
     // automation mode + observability (v7)

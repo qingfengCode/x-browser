@@ -149,6 +149,18 @@ pub async fn extract_all(
     opts: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let tab = state.tab_webview(&id)?;
+    // A missing / empty `selector` used to reach the bridge as "" and come back
+    // as `{count: 0, rows: []}` — indistinguishable from "the selector matched
+    // nothing", so a script or MCP client that simply forgot the argument got a
+    // silently empty crawl. The agent tool's schema already marks it required.
+    if opts
+        .get("selector")
+        .and_then(|s| s.as_str())
+        .map(|s| s.trim().is_empty())
+        .unwrap_or(true)
+    {
+        return Err("缺少参数 selector：extract_all 需要一个匹配记录容器的 CSS 选择器".into());
+    }
     let o = serde_json::to_string(&opts).unwrap_or_else(|_| "{}".into());
     Ok(unwrap_json_string(
         eval_webview(&tab, &format!("JSON.stringify(window.__xbr.extractAll({}))", o)).await?,
@@ -209,6 +221,15 @@ pub async fn extract_links(
 /// reachable from an external MCP client and from scripts, which may pass
 /// anything up to `u32::MAX` — one such call used to hang for ~49 days.
 pub(crate) const MAX_WAIT_TIMEOUT_MS: u64 = 120_000;
+
+/// Upper bound on the `limit` of the console / network listings. The page's
+/// ring buffers cap these at 200 / 300 entries anyway; the clamp keeps an
+/// external caller's number from inflating the eval payload.
+const MAX_LIST_LIMIT: u64 = 500;
+/// Upper bound on `get_aria_snapshot`'s node budget: the tree comes back
+/// through `eval_with_callback` (10s timeout), and an unclamped value made the
+/// page walk the DOM for that long.
+const MAX_ARIA_NODES: u64 = 5_000;
 
 /// A wait command's timeout: the caller's, capped.
 fn wait_timeout(requested: Option<u64>, default_ms: u64) -> u64 {
@@ -359,7 +380,9 @@ pub async fn select_option(
     ))
 }
 
-/// Dispatch a keydown/keyup for a named key.
+/// Dispatch a keydown/keyup for a named key (effect-probed: the result carries
+/// `urlChanged` / `domChanged` so a caller can tell a key the page reacted to
+/// from one it ignored).
 #[tauri::command]
 pub async fn press_key(
     state: State<'_, WebviewManager>,
@@ -368,9 +391,7 @@ pub async fn press_key(
 ) -> Result<serde_json::Value, crate::error::AppError> {
     let tab = state.tab_webview(&id)?;
     let k = serde_json::to_string(&key).unwrap_or_else(|_| "''".into());
-    Ok(unwrap_json_string(
-        eval_webview(&tab, &format!("JSON.stringify(window.__xbr.pressKey({}))", k)).await?,
-    ))
+    Ok(press_key_with_probe(&tab, &k).await?)
 }
 
 /// Hover an indexed element (effect-probed; escalates to a REAL OS pointer
@@ -512,7 +533,9 @@ pub async fn get_console_messages(
 ) -> Result<serde_json::Value, crate::error::AppError> {
     let tab = state.tab_webview(&id)?;
     let lv = serde_json::to_string(&level.unwrap_or_default()).unwrap_or_else(|_| "\"\"".into());
-    let lim = limit.unwrap_or(50);
+    // Clamp: the page's ring buffer bounds this anyway, and an unclamped
+    // client value only inflated the eval payload.
+    let lim = limit.unwrap_or(50).min(MAX_LIST_LIMIT);
     Ok(unwrap_json_string(
         eval_webview(
             &tab,
@@ -566,7 +589,11 @@ pub async fn get_network_requests(
     let tab = state.tab_webview(&id)?;
     let u = serde_json::to_string(&url.unwrap_or_default()).unwrap_or_else(|_| "\"\"".into());
     Ok(unwrap_json_string(
-        eval_webview(&tab, &network_requests_script(&u, status, limit.unwrap_or(50))).await?,
+        eval_webview(
+            &tab,
+            &network_requests_script(&u, status, limit.unwrap_or(50).min(MAX_LIST_LIMIT)),
+        )
+        .await?,
     ))
 }
 
@@ -579,7 +606,11 @@ pub async fn get_aria_snapshot(
     max_nodes: Option<u64>,
 ) -> Result<serde_json::Value, crate::error::AppError> {
     let tab = state.tab_webview(&id)?;
-    let n = max_nodes.unwrap_or(400);
+    // Clamp: the bridge walks the DOM up to this many nodes and the result
+    // comes back through `eval_with_callback` — an unclamped 10^9 produced a
+    // multi-MB payload that trips the 10s eval timeout (and a page-side walk
+    // that long freezes the tab).
+    let n = max_nodes.unwrap_or(400).min(MAX_ARIA_NODES);
     Ok(unwrap_json_string(
         eval_webview(
             &tab,
@@ -634,11 +665,13 @@ pub async fn set_dialog_response(
     ))
 }
 
-/// Enter/leave automation mode app-wide: while any agent/MCP run is active,
-/// console/network/dialog capture runs on every tab (reference counted).
+/// Enter/leave automation mode app-wide: console/network/dialog capture runs
+/// on every tab while any agent/MCP run is active (reference counted) — or
+/// while an external caller holds this switch on. The switch is deliberately
+/// NOT part of the run refcount (see `set_external_automation`).
 #[tauri::command]
 pub fn set_automation(state: State<'_, WebviewManager>, on: bool) -> Result<(), crate::error::AppError> {
-    state.set_automation(on);
+    state.set_external_automation(on);
     Ok(())
 }
 

@@ -168,6 +168,16 @@ impl From<crate::llm::LlmError> for AppError {
                 }
             }
             LlmError::Parse(_) => Self::from(text),
+            // The request may already have been processed; keep the text and
+            // only categorize a timeout, which the UI words differently.
+            LlmError::Interrupted(msg) => {
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("timed out") || lower.contains("timeout") {
+                    Self::timeout(text)
+                } else {
+                    Self::from(text)
+                }
+            }
             LlmError::InvalidRequest(_) | LlmError::ContextOverflow(_) => Self::invalid(text),
         }
     }

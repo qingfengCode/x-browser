@@ -5,9 +5,7 @@
 use tauri::{Emitter, Manager};
 
 use super::events::AgentConfirmEvent;
-use super::util::{
-    arg, confirm_wait, is_file_url, nav_confirm_reason, ConfirmOutcome, FILE_URL_REASON,
-};
+use super::util::{arg, confirm_wait, nav_confirm_reason, ConfirmOutcome};
 use super::ToolCtx;
 use crate::llm::ToolCall;
 
@@ -157,10 +155,18 @@ pub(super) async fn run(
         "switch_tab" => {
             let tid = arg("tab_id");
             let wvm = app.state::<crate::webview_manager::WebviewManager>();
+            // An omitted / blank reference must NOT reach the shared resolver:
+            // its title-prefix match answers "" with the FIRST tab that has a
+            // title, so `switch_tab{}` silently rebound the run onto one of the
+            // user's own tabs and every later click landed there — the hazard
+            // `explicit_tab_ref` documents for close_tab.
+            let Some(tid) = explicit_tab_ref(&tid) else {
+                return Ok("switch_tab 需要 tab_id（标签页 id、序号或标题前缀）；调用 list_tabs 查看可切换的标签页。".into());
+            };
             // Resolve the reference (id / index "0" = first / title prefix) so
             // a model guessing "0" still lands on a real tab; on failure tell
             // it the available tabs instead of leaving an invalid active id.
-            match crate::webview_manager::resolve_tab_ref(&wvm, &tid) {
+            match crate::webview_manager::resolve_tab_ref(&wvm, tid) {
                 Ok(real) => {
                     // Switching tabs redirects the run onto a page the user
                     // may be actively using — honor the confirmation contract.
@@ -188,17 +194,22 @@ pub(super) async fn run(
         "new_tab" => {
             let url_val = arg("url");
             let wvm = app.state::<crate::webview_manager::WebviewManager>();
-            // A `file:` URL opens a LOCAL file in the new tab — confirm it like
-            // a `file:` navigation, whatever the scene's policy. Checked on the
-            // resolved target because that is what create_tab_inner loads.
-            let file_target = is_file_url(&crate::webview_manager::resolve_input(
-                &url_val,
-                &crate::storage::search_template(app),
-            ));
+            // Same standing as `navigate`: a payment/transfer/destructive URL —
+            // and a `file:` target, which opens a LOCAL file — asks whatever
+            // the scene's policy. Opening the same URL in a new tab must not be
+            // a way around that dialog. Checked on the resolved target because
+            // that is what create_tab_inner loads.
+            let (nav_reason, nav_dangerous) = nav_confirm_reason(
+                &crate::webview_manager::resolve_input(
+                    &url_val,
+                    &crate::storage::search_template(app),
+                ),
+                false,
+            );
             let reason = if cfg.gate_required("new_tab") {
                 Some("场景/执行模式要求所有操作需确认")
-            } else if file_target {
-                Some(FILE_URL_REASON)
+            } else if nav_dangerous {
+                Some(nav_reason.as_str())
             } else {
                 None
             };
@@ -241,9 +252,19 @@ pub(super) async fn run(
                 None => tab_id.to_string(),
             };
             // Closing a tab destroys the page (and could target a tab the user
-            // is working in) — honor the confirmation contract.
-            if cfg.gate_required("close_tab") {
-                if let Err(msg) = super::util::maybe_confirm(app, controller, task_id, tab_id, step, tc_index, "close_tab", &format!("关闭标签页 {}", real), "场景/执行模式要求所有操作需确认").await {
+            // is working in) — honor the confirmation contract. A tab this run
+            // never opened or switched to is the USER's: closing one loses
+            // whatever they had there, so that asks in every mode, not only
+            // under the blanket policy.
+            let reason = if cfg.gate_required("close_tab") {
+                Some("场景/执行模式要求所有操作需确认")
+            } else if !agent_tabs.contains(&real) {
+                Some("关闭的是用户自己的标签页（本任务未打开或切换过）")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                if let Err(msg) = super::util::maybe_confirm(app, controller, task_id, tab_id, step, tc_index, "close_tab", &format!("关闭标签页 {}", real), reason).await {
                     return Ok(msg);
                 }
             }
@@ -253,8 +274,12 @@ pub(super) async fn run(
                     // so the next get_state/click targets a live page.
                     if real == *current_tab {
                         if let Some(active) = state.active_id() {
+                            // Rebind ONLY — do not mark it agent-owned. The tab
+                            // the browser activates may be the USER's, and
+                            // inserting it here made every later close_tab on it
+                            // skip the "not a tab this task opened" confirmation
+                            // (and let follow_active_tab treat it as ours).
                             *current_tab = active.clone();
-                            agent_tabs.insert(active);
                         }
                     }
                     Ok(format!("closed tab {}", real))
@@ -285,7 +310,8 @@ pub(super) async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{explicit_tab_ref, is_file_url};
+    use super::explicit_tab_ref;
+    use crate::agent::tools::util::is_file_url;
 
     /// An omitted / blank `tab_id` must read as "not specified" — handing it
     /// to the resolver instead matched the first tab with a title.

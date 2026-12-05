@@ -11,12 +11,15 @@ import type { TabInfo } from "../lib/tauri";
 interface State {
   tabs: TabInfo[];
   activeId: string | null;
+  /** Highest `rev` applied from `xbr://tab-updated` (see `applyTabs`). */
+  lastTabsRev: number;
 }
 
 export const useTabsStore = defineStore("tabs", {
   state: (): State => ({
     tabs: [],
     activeId: null,
+    lastTabsRev: 0,
   }),
 
   getters: {
@@ -117,8 +120,15 @@ export const useTabsStore = defineStore("tabs", {
     },
 
     // --- event handlers (called from App.vue listeners) ---
-    applyTabs(tabs: TabInfo[]) {
-      this.tabs = tabs;
+    applyTabs(p: { rev: number; tabs: TabInfo[] }) {
+      // The backend stamps a monotonic revision under its tabs lock. Two
+      // threads emitting full snapshots can land out of order, and applying the
+      // older one dropped a just-created tab while `activeId` still pointed at
+      // it (blank address bar, a closed tab "resurrected") until the next event
+      // happened to fix it.
+      if (p.rev < this.lastTabsRev) return;
+      this.lastTabsRev = p.rev;
+      this.tabs = p.tabs;
     },
     applyActive(id: string | null) {
       this.activeId = id;

@@ -165,9 +165,22 @@ pub fn create_tab_inner(
         automation_applied: false,
         linkage_applied: false,
         last_history_url: None,
+        page_origin: None,
         ua_mobile: false,
         zoom: 1.0,
     });
+    // The webview starts navigating the moment `add_child` returns, so an
+    // initial redirect (http→https, bare domain → www, a login hop) can raise
+    // NavigationStarting BEFORE this ledger entry exists: `record_real_navigation`
+    // found no tab and dropped the whole hop — the address bar kept the old URL,
+    // every later meta report failed the origin check, and the page never
+    // entered history. Replay it from the engine's own URL now that the tab is
+    // in the ledger (a no-op while the engine is still on the target).
+    if !is_newtab {
+        if let Ok(u) = webview.url() {
+            super::record_real_navigation(app, state, &format!("tab-{}", id), &u);
+        }
+    }
     // Placement happens AFTER the ledger entry exists, because an ACTIVE new
     // tab is a full re-placement of every tab, not just the newcomer's own
     // slot: the previously active tab's webview has to LEAVE the content
@@ -191,9 +204,21 @@ pub fn create_tab_inner(
     // this tab actually became active — background tabs (batch crawl) used to
     // broadcast themselves as active, making the tab bar highlight a tab the
     // user isn't looking at.
-    let _ = app.emit("xbr://tab-updated", &state.list_info());
+    state.emit_tabs(app);
     if make_active {
         let _ = app.emit("xbr://active-changed", &id);
+    }
+
+    // A tab created WITH a url starts in `loading` state, but nothing armed the
+    // 20s safety net for it: `record_real_navigation` only bumps `nav_gen` when
+    // the engine URL differs from the ledger URL, and for an already-normalized
+    // target (or any search URL `resolve_input` produced) the first
+    // on_navigation takes the same-URL branch — so a page whose bridge never
+    // reports (CSP-blocked script, network error page) kept the spinner
+    // spinning forever. Gen 0 is this tab's first document; a later real
+    // navigation bumps the generation and arms its own timer.
+    if loading {
+        schedule_loading_safety_net(app, &id, 0);
     }
 
     Ok(TabCreateResult { id, info })
@@ -244,7 +269,13 @@ pub(crate) async fn close_tab_inner(
                 let removed = tabs.remove(pos);
                 (Some(removed.webview), pos)
             }
-            None => (None, 0),
+            None => {
+                // An unknown id used to "succeed" silently — and the MCP
+                // surface then reported "Closed tab <id>" for a tab that was
+                // never there, so a stale id from a client looked like a
+                // successful close.
+                return Err(format!("tab {} not found", id));
+            }
         }
     };
     if let Some(wv) = closed {
@@ -285,7 +316,7 @@ pub(crate) async fn close_tab_inner(
         activate_tab_inner(state, nid);
     }
 
-    let _ = app.emit("xbr://tab-updated", &state.list_info());
+    state.emit_tabs(app);
     let _ = app.emit("xbr://active-changed", &new_active);
     Ok(())
 }
@@ -350,7 +381,7 @@ pub fn set_content_hidden(
             activate_tab_inner(&state, &id);
         }
     }
-    let _ = app.emit("xbr://tab-updated", &state.list_info());
+    state.emit_tabs(&app);
     Ok(())
 }
 
@@ -366,11 +397,26 @@ pub fn set_content_rect(state: State<'_, WebviewManager>, rect: ContentRect) -> 
     }
     let active = state.active_id.lock().clone();
     if let Some(id) = active {
-        let mut tabs = state.tabs.lock();
-        for t in tabs.iter_mut() {
-            if t.id == id {
-                place_tab(t, &rect, true);
-            }
+        // Snapshot the placement under the lock, apply it OUTSIDE:
+        // `set_position` / `set_size` dispatch to the main thread, which may be
+        // waiting on the tabs lock (the invariant every sibling path follows —
+        // see `activate_tab_inner`). As a sync command this happens to run ON
+        // the main thread, so the dispatch was inline and it never deadlocked;
+        // the moment any caller reaches it from a worker thread (an agent/MCP
+        // path, `#[tauri::command(async)]`) it becomes an ABBA deadlock.
+        let placement = {
+            let tabs = state.tabs.lock();
+            tabs.iter().find(|t| t.id == id).map(|t| {
+                let (x, y, w, h) = if t.is_newtab {
+                    (OFFSCREEN_X, rect.y, rect.width.max(1.0), rect.height.max(1.0))
+                } else {
+                    effective_rect(t, &rect)
+                };
+                (t.webview.clone(), x, y, w, h)
+            })
+        };
+        if let Some((wv, x, y, w, h)) = placement {
+            place(&wv, x, y, w, h);
         }
     }
     Ok(())

@@ -67,13 +67,24 @@ impl AgentController {
     }
 
     /// Register a run start; rejects with a user-facing message when too
-    /// many runs are already active. Re-entry with the SAME task id (an
-    /// inner wrapper re-registering its caller's run) is a no-op. Paired
-    /// with [`AgentController::end_run`] via the loops' RunGuard.
+    /// many runs are already active — or when the id is ALREADY running.
+    /// Paired with [`AgentController::end_run`] via the loops' RunGuard.
+    ///
+    /// A duplicate id used to be a silent no-op ("an inner wrapper
+    /// re-registering its caller's run"), but no entry point nests any more,
+    /// and two runs sharing an id share EVERYTHING keyed by it: the cancel
+    /// flag, the todo/plan/goal maps, the run slot and the confirmation
+    /// request-id namespace. The first one to finish then cleared the other's
+    /// pending stop and freed its slot, and a verdict for one dialog could
+    /// resolve the other's. Two `SceneRunner` panels started in the same
+    /// millisecond produced exactly that (`"job-" + Date.now()`).
     pub fn try_begin_run(&self, task_id: &str) -> Result<(), String> {
         let mut runs = self.active_runs.lock();
         if runs.contains(task_id) {
-            return Ok(());
+            return Err(format!(
+                "任务 id「{}」已在运行中；请等待其结束或先停止它（相同 id 的任务会共享停止信号与确认弹窗）",
+                task_id
+            ));
         }
         if runs.len() >= MAX_CONCURRENT_RUNS {
             return Err(format!(
@@ -83,6 +94,21 @@ impl AgentController {
         }
         runs.insert(task_id.to_string());
         Ok(())
+    }
+
+    /// Drop every pending confirmation / ask that belongs to `task_id`.
+    ///
+    /// Request ids are `<task_id>-<tab>-<step>-<action>-<index>` (see
+    /// `maybe_confirm` and the dangerous-target gate), so the prefix
+    /// identifies the run — the trailing `-` keeps `task-1` from matching
+    /// `task-10`. Entries are normally removed by `resolve` / `dismiss`, but a
+    /// run whose future is dropped mid-await (an MCP client disconnecting)
+    /// never reaches the timeout/cancel path that dismisses its dialogs, and
+    /// those entries used to stay in the maps forever.
+    pub fn clear_pending_for_task(&self, task_id: &str) {
+        let prefix = format!("{}-", task_id);
+        self.pending.lock().retain(|id, _| !id.starts_with(&prefix));
+        self.pending_asks.lock().retain(|id, _| !id.starts_with(&prefix));
     }
 
     /// Release a run slot (idempotent; called by RunGuard's Drop).
@@ -273,8 +299,10 @@ mod run_registry_tests {
             err.contains("请先停止"),
             "message should tell the user what to do: {err}"
         );
-        // Same-id re-entry (inner wrapper) is a no-op, not a rejection.
-        assert!(c.try_begin_run(&ids[0]).is_ok());
+        // Same-id re-entry is now a rejection: two runs sharing an id shared
+        // the cancel flag, the run slot and the confirmation namespace.
+        let dup = c.try_begin_run(&ids[0]).unwrap_err();
+        assert!(dup.contains("已在运行"), "message should say why: {dup}");
         assert_eq!(c.active_run_count(), MAX_CONCURRENT_RUNS);
         // Releasing one slot lets a new run in.
         c.end_run(&ids[1]);

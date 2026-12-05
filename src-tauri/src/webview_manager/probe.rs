@@ -548,9 +548,16 @@ pub(crate) async fn click_with_probe(
             c.get("y").and_then(|v| v.as_f64()),
         ) {
             if let Ok((sx, sy)) = crate::agent::input::viewport_to_screen(state, webview, tab_id, cx, cy).await {
-                if crate::agent::input::ensure_foreground(webview).is_ok()
-                    && crate::agent::input::mouse_click_at(sx, sy, "left").is_ok()
-                {
+                // The real-input calls sleep between events — run them on the
+                // blocking pool, not on this tokio worker.
+                let wv2 = webview.clone();
+                let clicked = crate::agent::input::blocking_input(move || {
+                    crate::agent::input::ensure_foreground(&wv2)?;
+                    crate::agent::input::mouse_click_at(sx, sy, "left")
+                })
+                .await
+                .is_ok();
+                if clicked {
                     // Same adaptive window after the real click.
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                     p = unwrap(&eval_webview(
@@ -575,6 +582,55 @@ pub(crate) async fn click_with_probe(
             }
         }
     }
+    if let (Some(mut obj), Some(probe)) = (r.as_object().cloned(), p.as_object().cloned()) {
+        for (k, v) in probe {
+            obj.insert(k, v);
+        }
+        return Ok(serde_json::Value::Object(obj));
+    }
+    Ok(r)
+}
+
+/// Dispatch a key through the bridge, then probe what it observably changed.
+///
+/// A synthetic key event only runs what the page LISTENS for, so "pressed X"
+/// was never evidence that anything happened — `press_key` used to report
+/// success unconditionally. The probe adds `urlChanged` / `domChanged` after a
+/// short window so callers can say "no visible change" instead.
+///
+/// Deliberately NO real-input escalation (unlike click / hover): a key's
+/// effect is often invisible to the DOM (focus moves, caret and selection
+/// changes, debounced handlers), so re-sending it at OS level would double the
+/// input on exactly the pages that DID react. `key_press` stays the explicit
+/// way to send a real key.
+pub(crate) async fn press_key_with_probe(
+    webview: &Webview,
+    key_json: &str,
+) -> Result<serde_json::Value, String> {
+    fn unwrap(v: &serde_json::Value) -> serde_json::Value {
+        match v {
+            serde_json::Value::String(s) => {
+                serde_json::from_str::<serde_json::Value>(s).unwrap_or_else(|_| v.clone())
+            }
+            _ => v.clone(),
+        }
+    }
+    let r = unwrap(
+        &eval_webview(
+            webview,
+            &format!("JSON.stringify(window.__xbr.pressKey({}))", key_json),
+        )
+        .await?,
+    );
+    if r.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return Ok(r);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let p = unwrap(
+        &eval_webview(webview, "JSON.stringify(window.__xbr.keyProbe())")
+            .await
+            .unwrap_or_default(),
+    );
     if let (Some(mut obj), Some(probe)) = (r.as_object().cloned(), p.as_object().cloned()) {
         for (k, v) in probe {
             obj.insert(k, v);
@@ -646,9 +702,15 @@ pub(crate) async fn hover_with_probe(
             c.get("y").and_then(|v| v.as_f64()),
         ) {
             if let Ok((sx, sy)) = crate::agent::input::viewport_to_screen(state, webview, tab_id, cx, cy).await {
-                if crate::agent::input::ensure_foreground(webview).is_ok()
-                    && crate::agent::input::mouse_move_to(sx, sy).is_ok()
-                {
+                // Blocking Win32 calls → blocking pool (see click_with_probe).
+                let wv2 = webview.clone();
+                let moved = crate::agent::input::blocking_input(move || {
+                    crate::agent::input::ensure_foreground(&wv2)?;
+                    crate::agent::input::mouse_move_to(sx, sy)
+                })
+                .await
+                .is_ok();
+                if moved {
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                     p = unwrap(&eval_webview(
                         webview,
@@ -749,33 +811,40 @@ pub(crate) async fn double_click_with_probe(
             c.get("y").and_then(|v| v.as_f64()),
         ) {
             if let Ok((sx, sy)) = crate::agent::input::viewport_to_screen(state, webview, tab_id, cx, cy).await {
-                if crate::agent::input::ensure_foreground(webview).is_ok() {
-                    // Two real clicks with a short gap — how the OS delivers
-                    // an actual double click. Both land on the EXACT same point
-                    // (no per-click jitter): Windows' double-click hit-test
-                    // window is ~4px around the first click, so jittered
-                    // clicks would register as two single clicks.
+                // Two real clicks with a short gap — how the OS delivers
+                // an actual double click. Both land on the EXACT same point
+                // (no per-click jitter): Windows' double-click hit-test
+                // window is ~4px around the first click, so jittered
+                // clicks would register as two single clicks. The whole
+                // sequence (including the 60ms gap) runs on the blocking
+                // pool.
+                let wv2 = webview.clone();
+                let ok = crate::agent::input::blocking_input(move || {
+                    crate::agent::input::ensure_foreground(&wv2)?;
                     let mut ok = crate::agent::input::mouse_click_at_fixed(sx, sy, "left").is_ok();
                     std::thread::sleep(std::time::Duration::from_millis(60));
                     ok = crate::agent::input::mouse_click_at_fixed(sx, sy, "left").is_ok() && ok;
-                    if ok {
-                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    Ok(ok)
+                })
+                .await
+                .unwrap_or(false);
+                if ok {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    p = unwrap(&eval_webview(
+                        webview,
+                        &format!("JSON.stringify(window.__xbr.clickProbe({}))", eid),
+                    ).await?);
+                    let mut probed = 300u64;
+                    while !probe(&p) && probed < 1500 {
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        probed += 250;
                         p = unwrap(&eval_webview(
                             webview,
                             &format!("JSON.stringify(window.__xbr.clickProbe({}))", eid),
                         ).await?);
-                        let mut probed = 300u64;
-                        while !probe(&p) && probed < 1500 {
-                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                            probed += 250;
-                            p = unwrap(&eval_webview(
-                                webview,
-                                &format!("JSON.stringify(window.__xbr.clickProbe({}))", eid),
-                            ).await?);
-                        }
-                        if let Some(o) = p.as_object_mut() {
-                            o.insert("method".into(), serde_json::json!("real"));
-                        }
+                    }
+                    if let Some(o) = p.as_object_mut() {
+                        o.insert("method".into(), serde_json::json!("real"));
                     }
                 }
             }

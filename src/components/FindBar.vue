@@ -2,7 +2,7 @@
 // In-page find bar, toggled with Ctrl+F. Highlights matches in the active tab's
 // webview via the injected bridge and steps through them.
 
-import { ref, watch } from "vue";
+import { nextTick, ref, watch } from "vue";
 import { errorMessage } from "../lib/errors";
 import { useTabsStore } from "../stores/tabs";
 import { useToastStore } from "../stores/toast";
@@ -10,13 +10,14 @@ import * as api from "../lib/tauri";
 import type { FindResult } from "../lib/tauri";
 import Icon from "./Icon.vue";
 
-defineProps<{ visible: boolean }>();
+const props = defineProps<{ visible: boolean }>();
 const emit = defineEmits<{ (e: "close"): void }>();
 
 const tabs = useTabsStore();
 const toast = useToastStore();
 const query = ref("");
 const status = ref("");
+const inputEl = ref<HTMLInputElement | null>(null);
 // Monotonic token so a slow findInPage reply can't overwrite the status of a
 // newer query (fast typing fired several searches in flight).
 let seq = 0;
@@ -77,10 +78,32 @@ async function close() {
   emit("close");
 }
 
+// Switching tabs keeps the bar open with the same query, so the watcher on
+// `query` never fires: the highlights and the "n/m" count still belonged to the
+// OLD tab, Enter/next then walked find_next on the new one ("无结果" on a page
+// that does contain the text), and the old page's marks stayed until the bar
+// was closed. `run` clears the previous tab's state itself.
+watch(
+  () => tabs.activeId,
+  () => {
+    if (props.visible && query.value.trim()) void run(true);
+  },
+);
+
 defineExpose({ close });
 
 // Re-run search as the user types.
 watch(query, () => run(true));
+
+// Ctrl+F opens the bar, so the caret has to land in it — the component stays
+// mounted and is only toggled by `visible`, and without this the user had to
+// click the field before typing did anything.
+watch(
+  () => props.visible,
+  (on) => {
+    if (on) nextTick(() => inputEl.value?.focus());
+  },
+);
 </script>
 
 <template>
@@ -88,6 +111,7 @@ watch(query, () => run(true));
     <button class="btn" title="上一个" aria-label="上一个" @click="next(false)"><Icon name="chevron-up" :size="13" /></button>
     <button class="btn" title="下一个" aria-label="下一个" @click="next(true)"><Icon name="chevron-down" :size="13" /></button>
     <input
+      ref="inputEl"
       v-model="query"
       type="text"
       placeholder="页内搜索…"

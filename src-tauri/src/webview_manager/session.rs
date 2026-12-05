@@ -269,7 +269,7 @@ pub(crate) fn set_zoom_inner(
         tab.webview.clone()
     };
     wv.set_zoom(f).map_err(|e| e.to_string())?;
-    let _ = app.emit("xbr://tab-updated", &state.list_info());
+    state.emit_tabs(app);
     Ok(f)
 }
 
@@ -406,17 +406,41 @@ pub fn set_pinned(
             .ok_or_else(|| format!("tab {} not found", id))?;
         tab.pinned = pinned;
     }
-    let _ = app.emit("xbr://tab-updated", &state.list_info());
+    state.emit_tabs(&app);
     Ok(())
 }
 
 // --- Linkage mode (Page ↔ AI) -----------------------------------------------
 
+/// JSON-store key holding the persisted linkage switch (settings → 划词问 AI).
+const LINKAGE_STORE_KEY: &str = "linkage_enabled";
+
+/// Read the persisted linkage switch. Absent or unparseable → off: the feature
+/// is opt-in, and a value we cannot read must never silently switch it on.
+pub(crate) fn load_linkage_mode(app: &AppHandle) -> bool {
+    let Some(store) = crate::storage::open_store(app) else {
+        return false;
+    };
+    matches!(store.get(LINKAGE_STORE_KEY), Some(serde_json::Value::Bool(true)))
+}
+
+fn persist_linkage_mode(app: &AppHandle, enabled: bool) {
+    let Some(store) = crate::storage::open_store(app) else {
+        return;
+    };
+    let _guard = crate::storage::STORE_WRITE_LOCK.lock();
+    store.set(LINKAGE_STORE_KEY, serde_json::Value::Bool(enabled));
+    if let Err(e) = store.save() {
+        log::error!("linkage mode: failed to persist the switch: {e}");
+    }
+}
+
 /// Enable or disable page↔AI linkage mode across all open tabs. When enabled,
 /// selecting text on any page shows a floating "Ask AI" bubble that sends the
 /// selection to the sidebar.
 #[tauri::command]
-pub fn set_linkage_mode(
+pub async fn set_linkage_mode(
+    app: AppHandle,
     state: State<'_, WebviewManager>,
     enabled: bool,
 ) -> Result<(), crate::error::AppError> {
@@ -428,8 +452,7 @@ pub fn set_linkage_mode(
     };
     // Snapshot the webviews under the lock, eval OUTSIDE it (the codebase-wide
     // invariant: eval dispatches to the main thread, which may wait on the
-    // tabs lock — see geometry.rs). Today this command only runs on the main
-    // thread, but the guard keeps it safe if an agent/MCP path ever reuses it.
+    // tabs lock — see geometry.rs).
     let webviews: Vec<Webview> = {
         let tabs = state.tabs.lock();
         tabs.iter().map(|t| t.webview.clone()).collect()
@@ -437,6 +460,12 @@ pub fn set_linkage_mode(
     for wv in &webviews {
         let _ = wv.eval(call);
     }
+    // The store write is blocking file I/O — keep it off the async worker (and
+    // off the main thread: this used to be a sync command).
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || persist_linkage_mode(&app2, enabled))
+        .await
+        .map_err(|e| crate::error::AppError::from(format!("linkage persist task failed: {e}")))?;
     Ok(())
 }
 
@@ -539,7 +568,7 @@ pub async fn set_tab_ua(
     };
 
     // Apply the UA on the main thread via the WebView2 COM interface.
-    apply_user_agent(&wv, &ua)?;
+    apply_user_agent(&wv, &ua).await?;
 
     // Bookkeeping + viewport override (the letterbox re-places an active tab).
     {
@@ -573,7 +602,7 @@ pub async fn set_tab_ua(
     if !is_newtab {
         reload_tab_inner(&app, &state, &id)?;
     } else {
-        let _ = app.emit("xbr://tab-updated", &state.list_info());
+        state.emit_tabs(&app);
     }
     Ok(())
 }
@@ -582,9 +611,14 @@ pub async fn set_tab_ua(
 /// The COM objects are apartment-bound to the main/UI thread that created the
 /// controller, so the call runs inside `with_webview` (which dispatches there;
 /// callers must be off the main thread or it deadlocks).
+///
+/// Async on purpose: the result used to come back over a `std::sync::mpsc`
+/// channel with a blocking `recv()`, which parked the calling tokio worker for
+/// the whole main-thread COM call — while the main thread could be waiting on
+/// something that worker held.
 #[cfg(windows)]
-fn apply_user_agent(wv: &Webview, ua: &str) -> Result<(), String> {
-    let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+async fn apply_user_agent(wv: &Webview, ua: &str) -> Result<(), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
     let wv = wv.clone();
     let ua = ua.to_string();
     wv.with_webview(move |platform| {
@@ -603,12 +637,12 @@ fn apply_user_agent(wv: &Webview, ua: &str) -> Result<(), String> {
         let _ = tx.send(res);
     })
     .map_err(|e| format!("dispatch to webview thread failed: {}", e))?;
-    rx.recv().map_err(|_| "UA switch task died".to_string())?
+    rx.await.map_err(|_| "UA switch task died".to_string())?
 }
 
 /// Non-Windows stub: the UA switch is WebView2-specific.
 #[cfg(not(windows))]
-fn apply_user_agent(_wv: &Webview, _ua: &str) -> Result<(), String> {
+async fn apply_user_agent(_wv: &Webview, _ua: &str) -> Result<(), String> {
     Err("移动版切换仅支持 Windows (WebView2)".into())
 }
 

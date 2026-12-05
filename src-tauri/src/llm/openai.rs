@@ -90,6 +90,68 @@ fn error_chain(e: &dyn std::error::Error) -> String {
     out
 }
 
+/// Cut the query string / fragment off every URL in `text`.
+///
+/// reqwest's Display embeds the full request URL ("… for url
+/// (https://host/v1/chat/completions?key=sk-…)"), and gateways sometimes carry
+/// the API key in the query string — the same reason the invalid-base-URL
+/// message never echoes the URL at all.
+pub(crate) fn redact_urls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let Some(pos) = rest.find("http") else {
+            out.push_str(rest);
+            break;
+        };
+        let tail = &rest[pos..];
+        if !(tail.starts_with("http://") || tail.starts_with("https://")) {
+            // Not a URL after all (a word like "httpsomething").
+            out.push_str(&rest[..pos + 4]);
+            rest = &rest[pos + 4..];
+            continue;
+        }
+        out.push_str(&rest[..pos]);
+        let url_end = tail
+            .find(|c: char| c.is_whitespace() || c == ')' || c == '"' || c == '\'')
+            .unwrap_or(tail.len());
+        let url = &tail[..url_end];
+        let cut = url.find(['?', '#']).unwrap_or(url.len());
+        out.push_str(&url[..cut]);
+        if cut < url.len() {
+            out.push_str("?<redacted>");
+        }
+        rest = &tail[url_end..];
+    }
+    out
+}
+
+/// Longest provider error body kept in memory. Providers answer with anything
+/// from a one-line JSON error to a whole HTML error page, and the body is read
+/// again (lowercased) by the retry classifier — a hostile or misconfigured
+/// gateway could turn one failed request into an unbounded allocation.
+const ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
+
+/// Read at most [`ERROR_BODY_MAX_BYTES`] of an error response, chunk by chunk
+/// so the rest of the body is never buffered.
+async fn error_body(mut resp: reqwest::Response) -> String {
+    let mut buf: Vec<u8> = Vec::new();
+    while buf.len() < ERROR_BODY_MAX_BYTES {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                let room = ERROR_BODY_MAX_BYTES - buf.len();
+                buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            _ => break,
+        }
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if buf.len() >= ERROR_BODY_MAX_BYTES {
+        text.push_str("…(truncated)");
+    }
+    text
+}
+
 /// Classify a `reqwest` failure. Its Display prints only the error's KIND
 /// ("error sending request for url (…)") — the cause (dns error, connection
 /// refused, operation timed out) sits in `source()` and used to never reach
@@ -98,9 +160,17 @@ fn error_chain(e: &dyn std::error::Error) -> String {
 /// [`LlmError::InvalidRequest`], which the retry policy leaves alone.
 fn transport_error(e: reqwest::Error) -> LlmError {
     if e.is_builder() {
-        LlmError::InvalidRequest(format!("malformed request: {}", error_chain(&e)))
+        LlmError::InvalidRequest(format!("malformed request: {}", redact_urls(&error_chain(&e))))
+    } else if e.is_connect() {
+        // Never reached the provider (DNS / refused / reset during connect):
+        // nothing was processed, so a retry cannot double-bill.
+        LlmError::Network(redact_urls(&error_chain(&e)))
     } else {
-        LlmError::Network(error_chain(&e))
+        // Timeout / body / decode / redirect-after-send: the request was (or may
+        // have been) received and processed. Retrying it — as the old
+        // `Network` mapping did — re-bills a request that already ran, up to
+        // three times per turn.
+        LlmError::Interrupted(redact_urls(&error_chain(&e)))
     }
 }
 
@@ -272,7 +342,7 @@ pub async fn chat(
     let resp = rb.send().await.map_err(transport_error)?;
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
+        let text = error_body(resp).await;
         return Err(LlmError::Api {
             status: status.as_u16(),
             body: text,
@@ -454,7 +524,7 @@ pub async fn chat_stream(
     let resp = rb.send().await.map_err(transport_error)?;
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
+        let text = error_body(resp).await;
         return Err(LlmError::Api {
             status: status.as_u16(),
             body: text,
@@ -538,7 +608,16 @@ pub async fn chat_stream(
                             }
                             if let Some(f) = tc.function {
                                 if let Some(name) = f.name.filter(|s| !s.is_empty()) {
-                                    entry.1 = name;
+                                    // Most providers send the name once, but a
+                                    // few stream it in fragments — overwriting
+                                    // kept only the LAST fragment ("na" + "me"
+                                    // → "me"), which dispatched as an unknown
+                                    // tool while `arguments` (appended below)
+                                    // was fine. Append unless this is a repeat
+                                    // of the name already accumulated.
+                                    if entry.1 != name {
+                                        entry.1.push_str(&name);
+                                    }
                                 }
                                 if let Some(arguments) = f.arguments {
                                     entry.2.push_str(&arguments);
@@ -591,7 +670,12 @@ pub async fn chat_stream(
     // failure (and the UI/agent loop shows the message) instead of a truncated
     // success.
     if let Some(err) = stream_error {
-        return Err(LlmError::Api { status: 200, body: err });
+        // NOT `Api { status: 200 }`: that fabricated a status the retry policy
+        // then judged by BODY TEXT (a mid-stream "rate limit" frame was retried,
+        // re-billing a request that had already produced tokens) and the error
+        // mapper classified as `unknown` — a 401/429 inside a stream never
+        // reached the UI as permission / not-ready.
+        return Err(LlmError::Interrupted(err));
     }
     // Stream ended — via an explicit [DONE], or clean EOF (some compatible
     // endpoints omit the marker). Either way the assembled tool calls go out.

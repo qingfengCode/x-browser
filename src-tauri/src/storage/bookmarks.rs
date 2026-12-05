@@ -38,10 +38,21 @@ fn save(app: &AppHandle, items: &[Bookmark]) -> Result<(), String> {
 /// Add a bookmark (no-op if the url already exists). Refused while the stored
 /// list is unreadable: saving `[new, …]` over it would replace every bookmark
 /// the user has with the one being added.
+///
+/// Async + spawn_blocking: every one of these rewrites the whole JSON store,
+/// and as a sync command it ran on the MAIN thread — a slow or
+/// antivirus-scanned disk froze the UI (the same reason `save_settings` was
+/// migrated).
 #[tauri::command]
-pub fn add_bookmark(app: AppHandle, url: String, title: String) -> Result<(), crate::error::AppError> {
+pub async fn add_bookmark(app: AppHandle, url: String, title: String) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || add_bookmark_sync(&app, url, title))
+        .await
+        .map_err(crate::error::AppError::from)?
+}
+
+fn add_bookmark_sync(app: &AppHandle, url: String, title: String) -> Result<(), crate::error::AppError> {
     let _guard = STORE_WRITE_LOCK.lock();
-    let mut items = load(&app).map_err(crate::error::AppError::io)?;
+    let mut items = load(app).map_err(crate::error::AppError::io)?;
     if items.iter().any(|b| b.url == url) {
         return Ok(());
     }
@@ -53,37 +64,50 @@ pub fn add_bookmark(app: AppHandle, url: String, title: String) -> Result<(), cr
             added_at: now_millis(),
         },
     );
-    save(&app, &items).map_err(crate::error::AppError::from)
+    save(app, &items).map_err(crate::error::AppError::from)
 }
 
 /// Remove a bookmark by url. Refused while the stored list is unreadable —
 /// removing one entry used to save the empty result of that failed read over
 /// the whole list.
 #[tauri::command]
-pub fn remove_bookmark(app: AppHandle, url: String) -> Result<(), crate::error::AppError> {
+pub async fn remove_bookmark(app: AppHandle, url: String) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || remove_bookmark_sync(&app, url))
+        .await
+        .map_err(crate::error::AppError::from)?
+}
+
+fn remove_bookmark_sync(app: &AppHandle, url: String) -> Result<(), crate::error::AppError> {
     let _guard = STORE_WRITE_LOCK.lock();
-    let items: Vec<Bookmark> = load(&app)
+    let items: Vec<Bookmark> = load(app)
         .map_err(crate::error::AppError::io)?
         .into_iter()
         .filter(|b| b.url != url)
         .collect();
-    save(&app, &items).map_err(crate::error::AppError::from)
+    save(app, &items).map_err(crate::error::AppError::from)
 }
 
 /// Return all bookmarks. An unreadable list is reported, not shown as "no
 /// bookmarks" — the bar stays empty either way, but the caller learns why.
 #[tauri::command]
-pub fn list_bookmarks(app: AppHandle) -> Result<Vec<Bookmark>, crate::error::AppError> {
-    load(&app).map_err(crate::error::AppError::io)
+pub async fn list_bookmarks(app: AppHandle) -> Result<Vec<Bookmark>, crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || load(&app))
+        .await
+        .map_err(crate::error::AppError::from)?
+        .map_err(crate::error::AppError::io)
 }
 
 /// True if the url is bookmarked (for toggling the star icon). A star has
 /// nowhere to show an unreadable list: it simply stays unlit.
 #[tauri::command]
-pub fn is_bookmarked(app: AppHandle, url: String) -> bool {
-    load(&app)
-        .map(|items| items.iter().any(|b| b.url == url))
-        .unwrap_or(false)
+pub async fn is_bookmarked(app: AppHandle, url: String) -> bool {
+    tauri::async_runtime::spawn_blocking(move || {
+        load(&app)
+            .map(|items| items.iter().any(|b| b.url == url))
+            .unwrap_or(false)
+    })
+    .await
+    .unwrap_or(false)
 }
 
 fn now_millis() -> i64 {

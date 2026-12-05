@@ -168,6 +168,34 @@ impl McpServerState {
     }
 }
 
+/// Failed-auth throttle, keyed by client address: `(failures, last failure)`.
+/// The token is compared in constant time, but nothing else stopped an attacker
+/// from trying millions of them — this endpoint can execute arbitrary JS in
+/// tabs and inject OS-level keystrokes. After a few wrong attempts the client
+/// has to wait (doubling, capped at 60s) before the next one; a successful auth
+/// clears its entry.
+static AUTH_FAILURES: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, (u32, std::time::Instant)>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+
+/// Wrong attempts a client may make before the backoff starts (a stale client
+/// config is a common, harmless cause).
+const AUTH_FREE_ATTEMPTS: u32 = 5;
+/// Cap on tracked clients — stale entries from long-gone clients are dropped
+/// wholesale; the throttle only needs recent history.
+const AUTH_FAILURE_TRACK_MAX: usize = 256;
+
+/// How long a client with `failures` wrong attempts must wait before the next
+/// one: free for the first [`AUTH_FREE_ATTEMPTS`], then 1s, 2s, 4s … capped at
+/// 60s.
+fn auth_backoff(failures: u32) -> std::time::Duration {
+    if failures < AUTH_FREE_ATTEMPTS {
+        return std::time::Duration::ZERO;
+    }
+    let shift = (failures - AUTH_FREE_ATTEMPTS).min(6);
+    std::time::Duration::from_secs((1u64 << shift).min(60))
+}
+
 /// Bearer-token check for the MCP endpoint. Reads the current token from
 /// settings on every request, so a token change takes effect on restart
 /// (the whole server is restarted by `apply_mcp_server` anyway).
@@ -177,6 +205,27 @@ async fn auth_middleware(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    let client = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip().to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    // Throttle BEFORE the compare: a locked-out client is rejected without the
+    // comparison ever running.
+    {
+        let map = AUTH_FAILURES.lock();
+        if let Some((failures, last)) = map.get(&client) {
+            let wait = auth_backoff(*failures);
+            if !wait.is_zero() && last.elapsed() < wait {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many failed authentication attempts — retry later",
+                )
+                    .into_response();
+            }
+        }
+    }
     let token = app
         .try_state::<SettingsState>()
         .map(|s| s.0.lock().mcp_server.api_key.clone())
@@ -186,7 +235,6 @@ async fn auth_middleware(
         // if the stored token is somehow empty anyway, deny rather than serve
         // an unauthenticated remote browser-control endpoint (its tools can
         // execute arbitrary JS / send OS-level keys).
-        use axum::response::IntoResponse;
         return (
             StatusCode::UNAUTHORIZED,
             "unauthorized: server has no token configured",
@@ -200,9 +248,18 @@ async fn auth_middleware(
         .map(|v| constant_time_bearer_eq(v, &token))
         .unwrap_or(false);
     if valid {
+        AUTH_FAILURES.lock().remove(&client);
         next.run(req).await
     } else {
-        use axum::response::IntoResponse;
+        {
+            let mut map = AUTH_FAILURES.lock();
+            if map.len() > AUTH_FAILURE_TRACK_MAX {
+                map.clear();
+            }
+            let entry = map.entry(client).or_insert((0, std::time::Instant::now()));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = std::time::Instant::now();
+        }
         (
             StatusCode::UNAUTHORIZED,
             "unauthorized: missing or invalid bearer token",
@@ -219,8 +276,17 @@ async fn auth_middleware(
 /// XORed regardless of where a mismatch occurred, so no per-byte timing
 /// signal survives.
 fn constant_time_bearer_eq(header: &str, token: &str) -> bool {
-    let expected = format!("Bearer {}", token);
-    let (a, b) = (header.as_bytes(), expected.as_bytes());
+    // RFC 7235: the auth SCHEME is case-insensitive. Comparing the whole header
+    // against a literal "Bearer …" rejected a client sending `bearer …` /
+    // `BEARER …` — and every such 401 counted toward the per-IP lockout, so a
+    // perfectly valid client could lock itself out completely.
+    let Some((scheme, rest)) = header.split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    let (a, b) = (rest.as_bytes(), token.as_bytes());
     if a.len() != b.len() {
         return false;
     }
@@ -283,7 +349,12 @@ async fn start_server(app: AppHandle, cfg: McpServerSettings) -> Result<McpServe
         let router = axum::Router::new()
             .nest_service("/mcp", service)
             .layer(axum::middleware::from_fn_with_state(app2, auth_middleware));
-        if let Err(e) = axum::serve(listener, router).await {
+        if let Err(e) = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        {
             log::error!("MCP server error: {}", e);
             *LAST_START_ERROR.lock() = Some(format!("MCP server error: {}", e));
         }
@@ -317,6 +388,43 @@ pub fn get_mcp_server_status(app: AppHandle) -> McpServerStatus {
         LAST_START_ERROR.lock().clone()
     };
     McpServerStatus::from_cfg(&cfg, running, error)
+}
+
+/// Whether two configs differ in a way that needs the listener restarted.
+/// `exposed_tools` (per connection) and `exec_mode` (per call) are read from
+/// settings on every request, so only enabled/host/port/token matter here.
+fn needs_restart(before: &McpServerSettings, after: &McpServerSettings) -> bool {
+    before.enabled != after.enabled
+        || before.host != after.host
+        || before.port != after.port
+        || before.api_key != after.api_key
+        // `exposed_tools` is snapshotted per connection (`BrowserMcp::new`), so
+        // unchecking a tool is the ONLY tool-level revocation there is — and it
+        // used to be a no-op for every already-connected client until it
+        // reconnected by itself. Restarting the listener drops those sessions.
+        || before.exposed_tools != after.exposed_tools
+}
+
+/// Apply the persisted MCP settings when the listener-relevant part changed
+/// since `before` was read. The global settings save writes `mcp_server`
+/// without going through [`apply_mcp_server`], so enabling the server or
+/// changing its port used to update the form while the old listener kept
+/// running (status said "running" on a port nothing listens on) — and the
+/// token the running server enforces is read live, so the UI's token and the
+/// enforced one could differ too.
+pub async fn apply_if_changed(
+    app: AppHandle,
+    before: McpServerSettings,
+) -> Result<(), crate::error::AppError> {
+    let after = app
+        .try_state::<SettingsState>()
+        .map(|s| s.0.lock().mcp_server.clone())
+        .unwrap_or_default();
+    if !needs_restart(&before, &after) {
+        return Ok(());
+    }
+    log::info!("MCP server settings changed via the global save — applying");
+    apply_mcp_server(app, after, false).await.map(|_| ())
 }
 
 /// Persist the local MCP server settings and apply them immediately:
@@ -440,5 +548,28 @@ mod tests {
             .await
             .expect("tools/list should succeed");
         assert!(tools.len() >= 40, "expected 40+ tools, got {}", tools.len());
+    }
+
+    /// The throttle is the only thing between a guessable-token attacker and
+    /// the browser: free for the first few tries (a stale client config is a
+    /// common, harmless cause), then growing, and never growing without bound.
+    #[test]
+    fn auth_backoff_is_free_then_doubles_and_caps() {
+        use std::time::Duration;
+        for n in 0..AUTH_FREE_ATTEMPTS {
+            assert_eq!(auth_backoff(n), Duration::ZERO, "{n} failures must not lock out");
+        }
+        assert_eq!(auth_backoff(AUTH_FREE_ATTEMPTS), Duration::from_secs(1));
+        assert_eq!(auth_backoff(AUTH_FREE_ATTEMPTS + 1), Duration::from_secs(2));
+        assert_eq!(auth_backoff(AUTH_FREE_ATTEMPTS + 2), Duration::from_secs(4));
+        // Capped at a minute: a long brute force must not push the wait to
+        // hours, and a huge counter must not overflow into a zero wait.
+        let cap = auth_backoff(AUTH_FREE_ATTEMPTS + 6);
+        assert_eq!(cap, Duration::from_secs(60));
+        assert_eq!(auth_backoff(u32::MAX), cap);
+        // Never shrinks as failures accumulate.
+        for n in AUTH_FREE_ATTEMPTS..AUTH_FREE_ATTEMPTS + 12 {
+            assert!(auth_backoff(n + 1) >= auth_backoff(n), "backoff must not shrink at {n}");
+        }
     }
 }

@@ -76,7 +76,15 @@ pub async fn ensure_connected(app: &AppHandle) -> Result<(), String> {
         let stale = {
             let guard = state.0.lock().await;
             match guard.get(&id) {
-                Some(conn) => conn.url != cfg.url || conn.api_key != cfg.api_key,
+                // A dead transport counts as stale: an external server that
+                // restarted (or an HTTP session the server recycled) used to
+                // keep its entry forever — its tools stayed in the model's tool
+                // list and every call failed until the app was restarted.
+                Some(conn) => {
+                    conn.url != cfg.url
+                        || conn.api_key != cfg.api_key
+                        || conn.running.is_transport_closed()
+                }
                 None => true,
             }
         };
@@ -481,7 +489,13 @@ pub(crate) fn is_loopback_url(url: &str) -> bool {
 async fn connect(cfg: &McpServerConfig) -> Result<McpConnection, String> {
     tokio::time::timeout(std::time::Duration::from_secs(30), connect_inner(cfg))
         .await
-        .map_err(|_| format!("连接 MCP 服务器「{}」({}) 超时（30s）", cfg.name, cfg.url))?
+        .map_err(|_| {
+            format!(
+                "连接 MCP 服务器「{}」({}) 超时（30s）",
+                cfg.name,
+                crate::llm::openai::redact_urls(&cfg.url)
+            )
+        })?
 }
 
 async fn connect_inner(cfg: &McpServerConfig) -> Result<McpConnection, String> {
@@ -501,7 +515,18 @@ async fn connect_inner(cfg: &McpServerConfig) -> Result<McpConnection, String> {
     );
     let running = serve_client(McpClientHandler, transport)
         .await
-        .map_err(|e| format!("连接 MCP 服务器「{}」({}) 失败: {}", cfg.name, cfg.url, e))?;
+        .map_err(|e| {
+            // Many MCP servers are configured as `https://host/mcp?api_key=…` —
+            // the URL (and the transport error, which often embeds it) must not
+            // reach the chat bubble / the settings test result verbatim. The LLM
+            // layer already redacts for the same reason.
+            format!(
+                "连接 MCP 服务器「{}」({}) 失败: {}",
+                cfg.name,
+                crate::llm::openai::redact_urls(&cfg.url),
+                crate::llm::openai::redact_urls(&e.to_string())
+            )
+        })?;
     let tools = running
         .list_all_tools()
         .await

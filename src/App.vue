@@ -18,6 +18,7 @@ import ToastHost from "./components/ToastHost.vue";
 import { useTabsStore } from "./stores/tabs";
 import { useSettingsStore } from "./stores/settings";
 import { useAgentStore } from "./stores/agent";
+import { useToastStore } from "./stores/toast";
 import * as api from "./lib/tauri";
 import { RefreshBookmarksKey, BookmarkVersionKey } from "./lib/injection-keys";
 import type { UnlistenFn } from "@tauri-apps/api/event";
@@ -25,6 +26,14 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 const tabs = useTabsStore();
 const settings = useSettingsStore();
 const agent = useAgentStore();
+const toast = useToastStore();
+
+/** Human size for the download notice. */
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
 
 const showSettings = ref(false);
 // Starting section for the unified settings dialog. The sidebar's relayed
@@ -34,11 +43,6 @@ const settingsTab = ref("model");
 const showLibrary = ref(false);
 const showFind = ref(false);
 const showAbout = ref(false);
-// Per-tab zoom: the backend zooms each tab independently, so the frontend must
-// remember each tab's value — resetting to 1.0 on tab switch used to make
-// Ctrl+= jump from 1.0 and clobber a tab that was already zoomed.
-const zoomMap = new Map<string, number>();
-const zoom = ref(1.0);
 const findBar = ref<{ close: () => Promise<void> } | null>(null);
 const bookmarksBar = ref<{ refresh: () => void } | null>(null);
 const bookmarkVersion = ref(0); // bump to signal bookmark changes to AddressBar
@@ -130,6 +134,18 @@ onMounted(async () => {
   } catch (e) {
     console.error("[app] onOpenSettings failed:", e);
   }
+  // A file the agent saved with its `download` tool — the run may have been
+  // driven from the sidebar, an MCP client or a script, so this window is the
+  // one place that is always on screen to say where it landed.
+  try {
+    unlisten.push(
+      await api.onAgentDownload((d) => {
+        toast.show(`已下载 ${formatBytes(d.bytes)} → ${d.path}`, "info");
+      }),
+    );
+  } catch (e) {
+    console.error("[app] onAgentDownload failed:", e);
+  }
   // Global "AI running" badge + stop button (v8).
   agent.init();
   try {
@@ -153,6 +169,14 @@ async function toggleSidebar() {
 
 function onKeyDown(e: KeyboardEvent) {
   const ctrl = e.ctrlKey || e.metaKey;
+  // A chrome modal overlay (settings / library / about) covers the page and
+  // parks every tab webview off-screen. Only Esc belongs to the overlay: the
+  // rest acted on UI the user cannot see — Ctrl+D bookmarked the hidden page,
+  // Ctrl+L focused the address bar behind the dialog, Ctrl+F opened the find
+  // bar behind it.
+  if ((showSettings.value || showLibrary.value || showAbout.value) && e.key !== "Escape") {
+    return;
+  }
   // Esc: close any open overlay. Closing the find bar goes through its close()
   // so the page highlights are actually cleared (a bare `showFind=false`
   // left stale highlights + query in the webview).
@@ -272,29 +296,6 @@ function onKeyDown(e: KeyboardEvent) {
     if (idx < 0) return;
     const next = e.shiftKey ? (idx - 1 + tabs.count) % tabs.count : (idx + 1) % tabs.count;
     tabs.select(tabs.tabs[next].id);
-  } else if (key === "=" || key === "+") {
-    e.preventDefault();
-    if (tabs.activeId) {
-      const v = Math.min(3.0, Math.round((zoom.value + 0.1) * 100) / 100);
-      zoom.value = v;
-      zoomMap.set(tabs.activeId, v);
-      api.setZoom(tabs.activeId, v).catch((err) => console.error("[app] zoom:", err));
-    }
-  } else if (key === "-") {
-    e.preventDefault();
-    if (tabs.activeId) {
-      const v = Math.max(0.25, Math.round((zoom.value - 0.1) * 100) / 100);
-      zoom.value = v;
-      zoomMap.set(tabs.activeId, v);
-      api.setZoom(tabs.activeId, v).catch((err) => console.error("[app] zoom:", err));
-    }
-  } else if (key === "0") {
-    e.preventDefault();
-    zoom.value = 1.0;
-    if (tabs.activeId) {
-      zoomMap.set(tabs.activeId, 1.0);
-      api.setZoom(tabs.activeId, 1.0).catch((err) => console.error("[app] zoom:", err));
-    }
   } else if (key >= "1" && key <= "9") {
     const i = parseInt(key, 10) - 1;
     if (i < tabs.count) {
@@ -303,15 +304,6 @@ function onKeyDown(e: KeyboardEvent) {
     }
   }
 }
-
-// Zoom is per-tab in the backend: restore the tab's remembered value when
-// switching (falling back to 1.0 for tabs never zoomed).
-watch(
-  () => tabs.activeId,
-  (id) => {
-    zoom.value = zoomMap.get(id ?? "") ?? 1.0;
-  },
-);
 
 onBeforeUnmount(() => {
   unlisten.forEach((u) => u());

@@ -299,6 +299,13 @@ pub enum LlmError {
     Network(String),
     #[error("provider returned error ({status}): {body}")]
     Api { status: u16, body: String },
+    /// The request reached the provider but the response never arrived intact:
+    /// an error frame mid-stream, a timeout while reading, a connection reset
+    /// after the request was written. Retrying re-sends a request the provider
+    /// may already have processed (and billed), so the retry policy leaves it
+    /// alone — unlike `Network`, which means "could not connect at all".
+    #[error("request interrupted: {0}")]
+    Interrupted(String),
     #[error("could not parse provider response: {0}")]
     Parse(String),
     /// The request can't be sent at all — a malformed base URL, an unusable

@@ -196,6 +196,18 @@ pub fn round_driver(task_id: &str, success: bool) -> GoalDecision {
         }
     } else {
         state.consecutive_blocked += 1;
+        // A failed round still spends one of the budgeted rounds: only counting
+        // the successful ones let `Round: n/m` under-report and let a goal
+        // outlive its stated budget (the run's step cap was the only thing
+        // bounding it).
+        if state.rounds_started >= state.max_rounds {
+            state.phase = Phase::Blocked;
+            state.blocked_reason = Some(format!("round limit reached ({} rounds)", state.max_rounds));
+            return GoalDecision::Continue {
+                prompt: wrapup_blocked(state),
+            };
+        }
+        state.rounds_started += 1;
         if state.consecutive_blocked >= BLOCKED_AFTER_CONSECUTIVE_ROUNDS {
             state.phase = Phase::Blocked;
             state.blocked_reason = Some(format!(
@@ -366,7 +378,10 @@ mod tests {
         let GoalDecision::Continue { prompt } = round_driver("g5", true) else {
             panic!();
         };
-        assert!(prompt.contains("Round: 1/10"));
+        // The failed round above spent budget too (failed rounds count against
+        // max_rounds), so this successful one is round 2 — and it resets the
+        // consecutive-failure counter.
+        assert!(prompt.contains("Round: 2/10"));
         // One failure after a success resets the consecutive counter.
         let GoalDecision::Continue { prompt } = round_driver("g5", false) else {
             panic!();

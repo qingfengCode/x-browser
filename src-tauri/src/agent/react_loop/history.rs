@@ -43,21 +43,32 @@ pub(crate) const PRUNE_MARKER: &str = "…(中间省略)…";
 /// in place (never accumulated) and always survives; a short note is inserted
 /// so the model knows older content is gone and can re-read the page on
 /// demand. No-op below the pressure threshold.
-pub(crate) fn compact_messages(messages: &mut Vec<Message>, context_window: u32) {
+///
+/// `tools_tokens` is the tool-schema cost of the request this history will be
+/// sent with (`llm::est_tools_tokens`). The provider's own trimmer counts it,
+/// so leaving it out made the loop's pressure trigger blind to thousands of
+/// tokens of schemas: with a small `context_length` the loop never compacted
+/// while every request overflowed, and recovery rested entirely on the two
+/// force-compact retries.
+pub(crate) fn compact_messages(messages: &mut Vec<Message>, context_window: u32, tools_tokens: usize) {
     let window = effective_context_length(context_window) as usize;
-    let total: usize = messages.iter().map(Message::est_tokens).sum();
+    let total: usize = messages.iter().map(Message::est_tokens).sum::<usize>() + tools_tokens;
     if total <= window * COMPACT_PRESSURE_PCT / 100 {
         return;
     }
-    compact_to_budget(messages, context_window, COMPACT_TARGET_PCT);
+    compact_to_budget(messages, context_window, COMPACT_TARGET_PCT, tools_tokens);
 }
 
 /// Harder compaction for the context-overflow retry path: drop+prune until the
 /// total fits [`FORCE_COMPACT_TARGET_PCT`] of the window. Returns true when
 /// anything was dropped/pruned — callers use it to decide whether retrying the
 /// refused request can possibly succeed.
-pub(crate) fn force_compact(messages: &mut Vec<Message>, context_window: u32) -> bool {
-    compact_to_budget(messages, context_window, FORCE_COMPACT_TARGET_PCT)
+pub(crate) fn force_compact(
+    messages: &mut Vec<Message>,
+    context_window: u32,
+    tools_tokens: usize,
+) -> bool {
+    compact_to_budget(messages, context_window, FORCE_COMPACT_TARGET_PCT, tools_tokens)
 }
 
 /// Prune oversized messages first, then drop the oldest complete tool turns
@@ -76,17 +87,18 @@ pub(crate) fn compact_to_budget(
     messages: &mut Vec<Message>,
     context_window: u32,
     target_pct: usize,
+    tools_tokens: usize,
 ) -> bool {
     let target = effective_context_length(context_window) as usize * target_pct / 100;
     let mut changed = false;
-    let mut total: usize = messages.iter().map(Message::est_tokens).sum();
+    let mut total: usize = messages.iter().map(Message::est_tokens).sum::<usize>() + tools_tokens;
     if total > target {
         changed |= prune_oversized(messages);
-        total = messages.iter().map(Message::est_tokens).sum();
+        total = messages.iter().map(Message::est_tokens).sum::<usize>() + tools_tokens;
     }
     while total > target && drop_oldest_tool_turn(messages) {
         changed = true;
-        total = messages.iter().map(Message::est_tokens).sum();
+        total = messages.iter().map(Message::est_tokens).sum::<usize>() + tools_tokens;
     }
     if changed {
         let note = "（较早的工具操作记录已省略以节省上下文。当前页面状态始终是最新的；如需重新读取页面，请调用 get_state() 或 screenshot()。）";
@@ -190,6 +202,13 @@ pub(crate) fn upsert_observation(
 const IMAGE_ATTACHMENT_MARK: &str = "Tool screenshots (freshest";
 
 pub(crate) fn is_image_attachment(m: &Message) -> bool {
+    // Same role guard as `is_page_observation`: the slot is re-located with
+    // `rposition`, and only the loop's own user-role attachment may match — a
+    // tool result that happened to start with the marker would otherwise be
+    // overwritten and orphan its `tool_calls`.
+    if m.role != Role::User {
+        return false;
+    }
     match &m.content {
         Some(Content::Text(t)) => t.starts_with(IMAGE_ATTACHMENT_MARK),
         Some(Content::Parts(parts)) => parts.iter().any(
@@ -330,7 +349,7 @@ mod tests {
         let before: usize = msgs.iter().map(Message::est_tokens).sum();
         assert!(before > 8_000 * COMPACT_PRESSURE_PCT / 100);
 
-        compact_messages(&mut msgs, 8_000);
+        compact_messages(&mut msgs, 8_000, 0);
 
         assert_eq!(
             turn_names(&msgs),
@@ -364,7 +383,7 @@ mod tests {
                 &"y".repeat(2_000),
             ));
         }
-        compact_messages(&mut msgs, 8_000);
+        compact_messages(&mut msgs, 8_000, 0);
 
         let names = turn_names(&msgs);
         assert_eq!(
@@ -420,7 +439,7 @@ mod tests {
         msgs.extend(tool_turn("t2", "scroll", &"x".repeat(30_000)));
         // A 16k window puts the 30% target at 4_800 tokens: the raw result
         // alone is ~7_500, its pruned form ~3_000.
-        assert!(force_compact(&mut msgs, 16_000));
+        assert!(force_compact(&mut msgs, 16_000, 0));
 
         assert_eq!(
             turn_ids(&msgs),
@@ -448,7 +467,7 @@ mod tests {
         // 14k window → 4_200 target. Pruned, the last turn is ~3_000 tokens
         // and each small one ~500: dropping the oldest single turn lands
         // under budget, so the other two must still be there.
-        assert!(force_compact(&mut msgs, 14_000));
+        assert!(force_compact(&mut msgs, 14_000, 0));
 
         assert_eq!(turn_ids(&msgs), vec!["t2", "t3", "t4"]);
         assert!(last_result_was_pruned(&msgs));

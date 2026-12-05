@@ -25,26 +25,40 @@ export const useAgentStore = defineStore("agent", {
 
   actions: {
     /** Register the event listeners once (idempotent). Called from App.vue. */
-    init() {
+    async init() {
       if (this.listenersReady) return;
-      this.listenersReady = true;
-      // Keep the unlisten handles: dropping them used to rely on the promise
-      // resolving before anything could go wrong — with them held, detach()
-      // can actually clean up (e.g. in tests or an app teardown).
-      onAgentStatus((s) => {
-        this.running = s.running;
-        this.taskId = s.taskId;
-        this.mode = s.mode;
-      }).then((u) => unlisteners.push(u));
-      onAgentDone((d) => {
-        // A cancelled run still drains events after a new run has started —
-        // a stale done must not clear the NEW run's state (the tab bar's stop
-        // button would die and scene panels would lose their taskId match).
-        if (d.taskId && this.taskId && d.taskId !== this.taskId) return;
-        this.running = false;
-        this.taskId = "";
-        this.lastSummary = d.summary;
-      }).then((u) => unlisteners.push(u));
+      // Register one at a time and only flip `listenersReady` once BOTH are
+      // in: a failed `listen()` used to become an unhandled rejection while
+      // the flag was already set, so init() never retried and detach() could
+      // not undo it — the badge simply never appeared for the rest of the
+      // session.
+      try {
+        unlisteners.push(
+          await onAgentStatus((s) => {
+            this.running = s.running;
+            this.taskId = s.taskId;
+            this.mode = s.mode;
+          }),
+        );
+        unlisteners.push(
+          await onAgentDone((d) => {
+            // A cancelled run still drains events after a new run has started —
+            // a stale done must not clear the NEW run's state (the tab bar's
+            // stop button would die and scene panels would lose their taskId
+            // match).
+            if (d.taskId && this.taskId && d.taskId !== this.taskId) return;
+            this.running = false;
+            this.taskId = "";
+            this.lastSummary = d.summary;
+          }),
+        );
+        this.listenersReady = true;
+      } catch (e) {
+        // Leave the flag unset so a later init() can try again.
+        unlisteners.forEach((u) => u());
+        unlisteners = [];
+        console.error("[agent] listener registration failed:", e);
+      }
     },
 
     /** Detach the listeners registered by init() (app teardown / tests). */
@@ -56,7 +70,13 @@ export const useAgentStore = defineStore("agent", {
 
     async stop() {
       if (!this.taskId) return;
-      await cancelAgentTask(this.taskId);
+      // The click handler calls this without awaiting: a rejected cancel must
+      // not become an unhandled rejection.
+      try {
+        await cancelAgentTask(this.taskId);
+      } catch (e) {
+        console.error("[agent] cancel failed:", e);
+      }
       // The backend's done event clears the badge too; clear locally as well
       // so the UI reacts instantly.
       this.running = false;

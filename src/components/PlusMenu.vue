@@ -25,8 +25,16 @@ const root = ref<HTMLElement | null>(null);
 function onDocDown(e: MouseEvent) {
   if (root.value && !root.value.contains(e.target as Node)) open.value = false;
 }
+// Esc closes the menu (keyboard users had no way out otherwise).
+function onDocKey(e: KeyboardEvent) {
+  if (e.key === "Escape" && open.value) open.value = false;
+}
 document.addEventListener("mousedown", onDocDown);
-onBeforeUnmount(() => document.removeEventListener("mousedown", onDocDown));
+document.addEventListener("keydown", onDocKey);
+onBeforeUnmount(() => {
+  document.removeEventListener("mousedown", onDocDown);
+  document.removeEventListener("keydown", onDocKey);
+});
 </script>
 
 <template>
@@ -35,6 +43,8 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocDown));
       class="plus-btn"
       :class="{ on: open }"
       title="插入图片 / 使用技能"
+      :aria-expanded="open"
+      aria-haspopup="menu"
       @click="open = !open"
     ><Icon name="plus" :size="14" /></button>
     <div v-if="open" class="menu">

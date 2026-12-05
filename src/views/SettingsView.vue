@@ -10,7 +10,7 @@
 // exposes collect(); sections stay mounted via v-show so unsaved drafts
 // survive tab switches exactly like the old single-file dialog did.
 
-import { onMounted, ref } from "vue";
+import { onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { errorMessage } from "../lib/errors";
 import { useSettingsStore } from "../stores/settings";
 import type {
@@ -27,6 +27,7 @@ import AgentExecSection from "./settings/AgentExecSection.vue";
 import SearchSection from "./settings/SearchSection.vue";
 import ProxySection from "./settings/ProxySection.vue";
 import RemoteSection from "./settings/RemoteSection.vue";
+import LinkageSection from "./settings/LinkageSection.vue";
 import Icon from "../components/Icon.vue";
 
 const emit = defineEmits<{ (e: "close"): void }>();
@@ -36,11 +37,24 @@ const settings = useSettingsStore();
 const saving = ref(false);
 const saved = ref(false);
 const saveErr = ref("");
+/** Handle for the "已保存" flash — cleared on unmount (closing the dialog
+ *  within 1.5s of a save used to leave a timer writing to a dead component). */
+let savedTimer = 0;
 
-const TABS = ["model", "mcp", "memory", "exec", "search", "proxy", "remote"] as const;
+const TABS = ["model", "mcp", "memory", "exec", "search", "proxy", "linkage", "remote"] as const;
 type TabId = (typeof TABS)[number];
 const tab = ref<TabId>(
   TABS.includes(props.initialTab as TabId) ? (props.initialTab as TabId) : "model",
+);
+// The sidebar can ask for a specific section while the dialog is ALREADY open
+// (relayed via xbr://open-settings). `tab` was only seeded at setup, so the
+// request silently did nothing and the user stayed on the section they were
+// looking at — "前往设置" looked broken.
+watch(
+  () => props.initialTab,
+  (t) => {
+    if (t && TABS.includes(t as TabId)) tab.value = t as TabId;
+  },
 );
 
 // Sections mount once the store has loaded, seeded from this snapshot. The
@@ -125,7 +139,8 @@ async function save() {
     settings.proxy = proxyRef.value?.collect() ?? settings.proxy;
     await settings.save();
     saved.value = true;
-    setTimeout(() => (saved.value = false), 1500);
+    clearTimeout(savedTimer);
+    savedTimer = window.setTimeout(() => (saved.value = false), 1500);
   } catch (e) {
     // A failed invoke used to leave `saving` stuck true, disabling the button
     // with no feedback. Restore the mirror so UI and backend agree.
@@ -135,6 +150,10 @@ async function save() {
     saving.value = false;
   }
 }
+
+onBeforeUnmount(() => {
+  clearTimeout(savedTimer);
+});
 </script>
 
 <template>
@@ -158,6 +177,7 @@ async function save() {
           <div class="nav-group">浏览器</div>
           <button :class="{ on: tab === 'search' }" @click="tab = 'search'">搜索引擎</button>
           <button :class="{ on: tab === 'proxy' }" @click="tab = 'proxy'">网络代理</button>
+          <button :class="{ on: tab === 'linkage' }" @click="tab = 'linkage'">划词问 AI</button>
           <button :class="{ on: tab === 'remote' }" @click="tab = 'remote'">
             远程控制<span v-if="remoteRunning" class="nav-dot" title="服务运行中"></span>
           </button>
@@ -188,6 +208,8 @@ async function save() {
             />
             <SearchSection v-show="tab === 'search'" v-model="searchEngineUrl" />
             <ProxySection v-show="tab === 'proxy'" ref="proxyRef" :initial="snapshot.proxy" />
+            <!-- 划词问 AI applies itself immediately (no collect()/footer save). -->
+            <LinkageSection v-show="tab === 'linkage'" />
             <RemoteSection
               v-show="tab === 'remote'"
               ref="remoteRef"

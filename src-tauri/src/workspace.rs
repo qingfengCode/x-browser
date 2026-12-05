@@ -42,16 +42,27 @@ fn workspace_root(app: &AppHandle) -> Result<PathBuf, crate::error::AppError> {
 }
 
 /// Resolve a user-supplied relative path inside the workspace, rejecting
-/// absolute paths and `..` traversal components.
+/// absolute paths, `..` traversal components and Windows drive-relative paths.
 fn resolve_rel(root: &Path, rel: &str) -> Result<PathBuf, crate::error::AppError> {
     if rel.trim().is_empty() {
         return Err(crate::error::AppError::invalid("路径不能为空"));
     }
     let rel = rel.replace('\\', "/");
     let p = Path::new(&rel);
-    if p.is_absolute() || p.components().any(|c| c == Component::ParentDir) {
+    // A drive-relative path like `C:foo` is neither absolute nor a `..`, but
+    // `PathBuf::join` REPLACES the base for anything carrying a prefix — the
+    // result was resolved against the process CWD instead of the workspace.
+    // (`ensure_inside` still caught it afterwards; this closes the check the
+    // module advertises rather than relying on the second line of defence.)
+    // `has_root()` instead of `is_absolute()`: on Windows `/etc/passwd` is NOT
+    // absolute (it has no drive prefix) yet it does carry a root, and `join`
+    // discards the base for it just the same.
+    if p.has_root()
+        || p.components()
+            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+    {
         return Err(crate::error::AppError::permission(
-            "非法路径：不允许绝对路径或 ..",
+            "非法路径：不允许绝对路径、盘符前缀或 ..",
         ));
     }
     Ok(root.join(p))
@@ -86,8 +97,17 @@ pub fn get_workspace_dir(app: AppHandle) -> Option<String> {
 }
 
 /// Set (and persist) the workspace directory. The path must exist as a dir.
+///
+/// Async + spawn_blocking: it stats the path and rewrites the settings JSON,
+/// neither of which belongs on the main thread.
 #[tauri::command]
-pub fn set_workspace_dir(app: AppHandle, path: String) -> Result<(), crate::error::AppError> {
+pub async fn set_workspace_dir(app: AppHandle, path: String) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || set_workspace_dir_sync(&app, path))
+        .await
+        .map_err(crate::error::AppError::from)?
+}
+
+fn set_workspace_dir_sync(app: &AppHandle, path: String) -> Result<(), crate::error::AppError> {
     let trimmed = path.trim().to_string();
     if trimmed.is_empty() {
         return Err(crate::error::AppError::invalid("工作区路径不能为空"));
@@ -96,7 +116,7 @@ pub fn set_workspace_dir(app: AppHandle, path: String) -> Result<(), crate::erro
     if !dir.is_dir() {
         return Err(crate::error::AppError::not_found(format!("目录不存在: {}", trimmed)));
     }
-    crate::storage::set_workspace_dir(&app, trimmed).map_err(crate::error::AppError::from)
+    crate::storage::set_workspace_dir(app, trimmed).map_err(crate::error::AppError::from)
 }
 
 /// List the workspace recursively (files and dirs, relative paths).
@@ -519,6 +539,22 @@ mod tests {
         // Binary file (NUL byte) must be skipped:
         std::fs::write(dir.join("src/blob.dat"), b"\x00\x01\x02/api/login").unwrap();
         dir
+    }
+
+    #[test]
+    fn resolve_rel_rejects_escapes_and_drive_relative_paths() {
+        let root = std::env::temp_dir();
+        for bad in ["..", "../outside", "a/../../b", "/etc/passwd", "C:/Windows", "C:foo"] {
+            assert!(
+                resolve_rel(&root, bad).is_err(),
+                "{bad} must be refused"
+            );
+        }
+        // Ordinary relative paths (including a colon in the middle of a name)
+        // still resolve under the root.
+        for ok in ["src/main.rs", "a/b.txt", "notes:2026.md", "./src"] {
+            assert!(resolve_rel(&root, ok).is_ok(), "{ok} should resolve");
+        }
     }
 
     #[test]

@@ -79,42 +79,38 @@ pub(crate) fn save_job_sync(app: &AppHandle, job: Job) -> Result<(), String> {
 }
 
 /// List jobs, optionally filtered by scene (most recent first).
+///
+/// A database failure is an ERROR, not an empty list (see `list_history`).
 #[tauri::command]
-pub async fn list_jobs(app: AppHandle, scene: Option<JobScene>) -> Vec<Job> {
+pub async fn list_jobs(
+    app: AppHandle,
+    scene: Option<JobScene>,
+) -> Result<Vec<Job>, crate::error::AppError> {
     tauri::async_runtime::spawn_blocking(move || list_jobs_sync(&app, scene))
         .await
-        .unwrap_or_else(|e| {
-            log::error!("list_jobs task failed: {e}");
-            Vec::new()
-        })
+        .map_err(crate::error::AppError::from)?
+        .map_err(crate::error::AppError::from)
 }
 
-fn list_jobs_sync(app: &AppHandle, scene: Option<JobScene>) -> Vec<Job> {
-    // Failure must not be indistinguishable from "no jobs": log it loudly so
-    // a broken database shows up in diagnostics instead of silently
-    // rendering an empty history view.
-    sqlite::with_conn(app, |c| sqlite::list_jobs(c, scene)).unwrap_or_else(|e| {
-        log::error!("list_jobs failed: {e}");
-        Vec::new()
-    })
+fn list_jobs_sync(app: &AppHandle, scene: Option<JobScene>) -> Result<Vec<Job>, String> {
+    sqlite::with_conn(app, |c| sqlite::list_jobs(c, scene))
 }
 
-/// Get a single job by id.
+/// Get a single job by id. `None` = no such job; a database failure is an
+/// error (it used to read as "no such job").
 #[tauri::command]
-pub async fn get_job(app: AppHandle, id: String) -> Option<Job> {
+pub async fn get_job(
+    app: AppHandle,
+    id: String,
+) -> Result<Option<Job>, crate::error::AppError> {
     tauri::async_runtime::spawn_blocking(move || get_job_sync(&app, &id))
         .await
-        .unwrap_or_else(|e| {
-            log::error!("get_job task failed: {e}");
-            None
-        })
+        .map_err(crate::error::AppError::from)?
+        .map_err(crate::error::AppError::from)
 }
 
-fn get_job_sync(app: &AppHandle, id: &str) -> Option<Job> {
-    sqlite::with_conn(app, |c| sqlite::get_job(c, id)).unwrap_or_else(|e| {
-        log::error!("get_job({id}) failed: {e}");
-        None
-    })
+fn get_job_sync(app: &AppHandle, id: &str) -> Result<Option<Job>, String> {
+    sqlite::with_conn(app, |c| sqlite::get_job(c, id))
 }
 
 /// Delete a job by id.

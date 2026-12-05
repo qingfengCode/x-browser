@@ -353,6 +353,14 @@ pub fn classify_by_keywords(task: &str) -> Option<AgentMode> {
 /// there (e.g. "post data"). Also used by the danger-keyword gate in
 /// react_loop — callers lower-case their input first.
 pub(crate) fn keyword_match(hay: &str, kw: &str) -> bool {
+    // An empty keyword "matches" at every offset, and the loop below advances
+    // `start` by one BYTE per failed attempt — on the second iteration that
+    // index is past the end (or inside a multi-byte char) and slicing panics.
+    // Every caller today passes a table entry, but a future one must not be
+    // able to take the page down with `""`.
+    if kw.is_empty() {
+        return false;
+    }
     if !kw.chars().all(|c| c.is_ascii_alphanumeric()) {
         return hay.contains(kw);
     }
@@ -419,6 +427,21 @@ pub async fn classify_with_llm(provider: &ProviderConfig, task: &str) -> AgentMo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The boundary logic walks byte indices; a CJK haystack must not panic it,
+    /// and an empty keyword (which "matches" everywhere) must be a no-op
+    /// instead of slicing past the end.
+    #[test]
+    fn keyword_match_is_safe_on_multibyte_text_and_empty_keywords() {
+        assert!(!keyword_match("anything", ""));
+        assert!(!keyword_match("", ""));
+        assert!(keyword_match("点击 js 按钮", "js"), "ASCII word between CJK");
+        assert!(!keyword_match("json 数据", "js"), "substring inside a word");
+        assert!(keyword_match("中文", "文"), "non-ASCII keyword is a plain substring");
+        // Repeated occurrences where the first fails the boundary check.
+        assert!(keyword_match("json.js", "js"));
+        assert!(!keyword_match("jsonjson", "js"));
+    }
 
     fn catalog_names() -> std::collections::HashSet<String> {
         crate::llm::tools::all_tools()

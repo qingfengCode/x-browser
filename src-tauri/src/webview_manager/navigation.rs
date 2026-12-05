@@ -15,7 +15,7 @@ pub async fn navigate(
     // `webview.navigate()` dispatches to the main thread and waits, and the
     // main thread (bridge reports / sync commands) may itself be waiting on
     // the tabs lock — holding it across the dispatch is a deadlock.
-    let (wv, info, prev) = {
+    let (wv, _info, prev) = {
         let mut tabs = state.tabs.lock();
         let tab = tabs
             .iter_mut()
@@ -131,7 +131,7 @@ pub async fn navigate(
             place(&wv, x, y, w, h);
         }
     }
-    let _ = app.emit("xbr://tab-updated", &info);
+    state.emit_tabs(&app);
     Ok(())
 }
 
@@ -194,10 +194,10 @@ pub(crate) fn reload_tab_inner(
             tab.automation_applied = prev.2;
             tab.linkage_applied = prev.3;
         }
-        let _ = app.emit("xbr://tab-updated", &state.list_info());
+        state.emit_tabs(app);
         return Err(e.to_string());
     }
-    let _ = app.emit("xbr://tab-updated", &state.list_info());
+    state.emit_tabs(app);
     // Reload previously had no loading safety net at all: if the bridge never
     // reports (CSP/error page), the spinner spun forever. Same gen-checked
     // timer as navigate/page-driven navigations.
@@ -239,7 +239,7 @@ pub async fn go_back(
             // pending_history_move) instead of counting a new entry — the old
             // double-count left can_go_forward permanently false after a
             // back() and can_go_back stuck on at the first page.
-            tab.pending_history_move = Some(-1);
+            tab.pending_history_move = Some((-1, std::time::Instant::now()));
             (tab.webview.clone(), true)
         } else {
             // Already at the first entry: driving the engine anyway used to
@@ -261,7 +261,7 @@ pub async fn go_back(
             tab.pending_history_move = None;
         }
     }
-    let _ = app.emit("xbr://tab-updated", &state.list_info());
+    state.emit_tabs(&app);
     Ok(())
 }
 
@@ -283,7 +283,7 @@ pub async fn go_forward(
             tab.history_pos += 1;
             // Mirror of go_back: apply (not double-count) when the real
             // forward() navigation arrives via on_navigation.
-            tab.pending_history_move = Some(1);
+            tab.pending_history_move = Some((1, std::time::Instant::now()));
             (tab.webview.clone(), true)
         } else {
             // At the newest entry — same guard as go_back.
@@ -299,7 +299,7 @@ pub async fn go_forward(
             tab.pending_history_move = None;
         }
     }
-    let _ = app.emit("xbr://tab-updated", &state.list_info());
+    state.emit_tabs(&app);
     Ok(())
 }
 
@@ -439,6 +439,28 @@ struct MetaReport {
     leaving: bool,
 }
 
+/// A page-reported title is PAGE-CONTROLLED — any page can navigate itself to
+/// `xbr-internal://meta?d=…` with any title it likes. The URL is cross-checked
+/// against the engine; the title was written through verbatim, so a page could
+/// label its tab "中国银行 - 登录" (phishing-shaped) or push a megabyte of text
+/// into the tab strip and the history table. Strip control characters (a
+/// newline in a tab title breaks the strip) and cap the length.
+fn sanitize_title(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    const MAX_TITLE_CHARS: usize = 200;
+    if trimmed.chars().count() <= MAX_TITLE_CHARS {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(MAX_TITLE_CHARS).collect();
+        out.push('…');
+        out
+    }
+}
+
 /// Apply a bridge meta report to the matching tab: title / url / spinner,
 /// the history entry of a finished navigation, and the per-page re-apply of
 /// automation capture and page↔AI linkage (the bridge re-runs on every page,
@@ -474,7 +496,7 @@ fn report_meta_inner(
             // entry: the report is page-controlled and by now the tab's
             // trusted origin is the destination's.
             if let Some(url) = url.as_deref() {
-                if t.trusted_origin.as_ref().is_some_and(|o| *o == url_origin(url))
+                if t.page_origin.as_ref().is_some_and(|o| *o == url_origin(url))
                     && url.starts_with("http")
                     && t.last_history_url.as_deref() != Some(url)
                 {
@@ -492,19 +514,38 @@ fn report_meta_inner(
         // (which clear is_newtab first) update url/title here.
         if !t.is_newtab {
             if let Some(title) = &title {
-                t.title = title.clone();
+                t.title = sanitize_title(title);
             }
             if let Some(url) = &url {
                 // Origin check. SPA pushState never fires on_navigation,
                 // so same-origin updates still pass; cross-origin spoofs
                 // (and URLs from a page that never really navigated) are
                 // dropped.
-                let url_trusted = t
+                let origin_ok = t
                     .trusted_origin
                     .as_ref()
                     .is_none_or(|o| *o == url_origin(url));
+                // Same-origin alone is not enough: a page can report ANY url
+                // on its own origin and have it written into the address bar
+                // and into history. The webview's own `url()` is
+                // engine-trusted (and follows pushState / hash changes), so a
+                // report must match it. Only compared when the engine reports
+                // a real page URL — `about:blank`, a `file:` page or a
+                // missing value falls back to the origin check.
+                let engine_url = t.webview.url().ok().map(|u| u.to_string());
+                let engine_is_page = engine_url
+                    .as_deref()
+                    .is_some_and(|e| e.starts_with("http"));
+                let url_trusted = origin_ok
+                    && (!engine_is_page || engine_url.as_deref() == Some(url.as_str()));
                 if url_trusted {
                     t.url = url.clone();
+                    // Origin of the document that is CURRENTLY loaded. The
+                    // `leaving` fallback needs it: by the time pagehide arrives
+                    // `trusted_origin` already describes the DESTINATION, so
+                    // comparing against that dropped the history entry of every
+                    // page that left cross-origin (the common case).
+                    t.page_origin = Some(url_origin(url));
                     // History is recorded once per finished navigation. The
                     // bridge re-reports meta on every load event and SPA
                     // title change, which used to add a near-duplicate entry
@@ -541,21 +582,6 @@ fn report_meta_inner(
         }
         break;
     }
-    let info: Vec<TabInfo> = tabs
-        .iter()
-        .map(|t| TabInfo {
-            id: t.id.clone(),
-            title: t.title.clone(),
-            url: t.url.clone(),
-            can_go_back: t.history_pos > 0,
-            can_go_forward: t.history_pos < t.history_len - 1,
-            loading: t.loading,
-            is_newtab: t.is_newtab,
-            pinned: t.pinned,
-            ua_mobile: t.ua_mobile,
-            zoom: t.zoom,
-        })
-        .collect();
     drop(tabs);
     if let Some(wv) = automation_wv {
         let _ = wv.eval("window.__xbr && window.__xbr.setAutomation(true)");
@@ -575,7 +601,7 @@ fn report_meta_inner(
             let _ = wv.eval("window.__xbr && window.__xbr.disableLinkage()");
         }
     }
-    let _ = app.emit("xbr://tab-updated", &info);
+    state.emit_tabs(app);
 
     if let Some((url, title)) = record {
         let app = app.clone();

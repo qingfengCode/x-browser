@@ -345,7 +345,7 @@ pub(super) fn first_answer_text(answers: &serde_json::Value) -> String {
 }
 
 /// Completes once the given task is marked cancelled (or never).
-async fn cancel_poll(controller: &crate::agent::AgentController, task_id: &str) {
+pub(super) async fn cancel_poll(controller: &crate::agent::AgentController, task_id: &str) {
     loop {
         if controller.is_cancelled(task_id) {
             return;
@@ -391,6 +391,209 @@ pub(crate) async fn maybe_confirm(
         ConfirmOutcome::Declined => Err("User declined this action. Choose a different one.".into()),
         ConfirmOutcome::Cancelled => Err("用户已停止任务。".into()),
         ConfirmOutcome::TimedOut => Err("Confirmation timed out; action skipped.".into()),
+    }
+}
+
+/// Outcome of the dangerous-target gate shared by every element-resolving
+/// interaction (`click` / `double_click` / `drag`).
+pub(super) enum TargetGate {
+    /// Go ahead. `unverified`: the target could not be inspected (bridge not
+    /// ready, or the element left the index) — callers say so in the result.
+    /// `confirmed`: a confirmation dialog was shown and allowed, so the
+    /// highlight was already shown and cleared (don't flash it again).
+    Proceed { unverified: bool, confirmed: bool },
+    /// Do not act — the payload is the model-facing tool result.
+    Refuse(String),
+}
+
+/// The danger-keyword confirmation every element-resolving interaction shares.
+///
+/// `click` used to own this flow alone while its siblings reached the page with
+/// no gate at all, so a prompt-injected page could get a destructive click
+/// through by naming the sibling tool instead — `double_click` even escalates
+/// to a REAL OS double click. Every target's label and href are read from the
+/// page (shadow DOM included) and the user is asked whenever one matches a
+/// danger keyword.
+///
+/// `blanket` is `cfg.gate_required(tool)` ONLY for tools whose registry policy
+/// is `Confirm::Custom` (click): for `Confirm::Scene` tools the generic gate in
+/// `execute_tool` has already asked under the scene's blanket policy, and
+/// passing `true` here would show a second dialog for the same call. Under
+/// `blanket` an unverifiable target is refused instead of acted on blind.
+#[allow(clippy::too_many_arguments)] // internal loop interface — a param struct would just mirror these 1:1
+pub(super) async fn gate_dangerous_targets(
+    app: &AppHandle,
+    state: &WebviewManager,
+    controller: &crate::agent::AgentController,
+    task_id: &str,
+    tab_id: &str,
+    step: u32,
+    tc_index: usize,
+    action: &str,
+    eids: &[&str],
+    blanket: bool,
+) -> TargetGate {
+    let mut dangerous: Option<(String, String)> = None;
+    let mut unverified = false;
+    let mut labels: Vec<String> = Vec::new();
+    for eid in eids {
+        match read_target_info(state, tab_id, eid).await {
+            Ok((label, href, exists)) => {
+                if !exists {
+                    unverified = true;
+                }
+                if !label.is_empty() {
+                    labels.push(label.clone());
+                }
+                if dangerous.is_none() && click_is_dangerous(&label, &href) {
+                    dangerous = Some((label, href));
+                }
+            }
+            Err(_) => {
+                // Bridge not ready (page still loading). Under a blanket
+                // policy refuse rather than act blind; otherwise proceed and
+                // flag the action as unverified.
+                if blanket {
+                    return TargetGate::Refuse(
+                        "Could not verify the target (bridge not ready); action declined. \
+                         Retry once the page has finished loading."
+                            .into(),
+                    );
+                }
+                unverified = true;
+            }
+        }
+    }
+    // A read that SUCCEEDED but reported the element gone (a failed read
+    // already returned above under `blanket`): the ids are stale.
+    if unverified && blanket {
+        return TargetGate::Refuse(
+            "Target no longer exists (page updated). Call get_state() to refresh the \
+             element ids, then retry."
+                .into(),
+        );
+    }
+    if dangerous.is_none() && !blanket {
+        return TargetGate::Proceed { unverified, confirmed: false };
+    }
+    // Under a blanket policy the generic gate in `execute_tool` ALREADY asked
+    // the user about this very call — with the SAME request id, so the second
+    // dialog also resolved the first one's promise. Two dialogs per action is
+    // exactly the confirmation fatigue that trains users to click "allow"
+    // without reading.
+    if blanket {
+        return TargetGate::Proceed { unverified, confirmed: true };
+    }
+
+    // Highlight the target(s) while the user decides — they should see
+    // exactly what they're approving (v8).
+    highlight_on(state, tab_id, eids).await;
+    let (label, href) = match dangerous {
+        Some((label, href)) => (label, href),
+        None => (labels.join(" / "), String::new()),
+    };
+    let (reason, is_dangerous) = confirm_reason(&label, &href, blanket);
+    // Task id + tab + turn + call index + action → unique even across
+    // parallel tool calls in one turn and concurrent runs.
+    let req_id = format!("{}-{}-{}-{}-{}", task_id, tab_id, step, action, tc_index);
+    let rx = controller.register(&req_id);
+    AgentConfirmEvent {
+        request_id: req_id.clone(),
+        task_id: task_id.to_string(),
+        element_id: eids.first().copied().unwrap_or("").trim_matches('"').to_string(),
+        label,
+        action: action.to_string(),
+        reason,
+        dangerous: is_dangerous,
+    }
+    .emit(app);
+    // Await the verdict, but never longer than 120s and never past a
+    // user-initiated cancel (both leave the pending entry so a late verdict is
+    // a no-op, and drop it on the way out).
+    let outcome = confirm_wait(controller, task_id, &req_id, rx, 120).await;
+    clear_highlight(state, tab_id).await;
+    match outcome {
+        ConfirmOutcome::Allowed => TargetGate::Proceed { unverified, confirmed: true },
+        ConfirmOutcome::Declined => {
+            TargetGate::Refuse("User declined this action. Choose a different one.".into())
+        }
+        ConfirmOutcome::Cancelled => TargetGate::Refuse("用户已停止任务。".into()),
+        ConfirmOutcome::TimedOut => {
+            TargetGate::Refuse("Confirmation timed out; action skipped.".into())
+        }
+    }
+}
+
+/// Danger gate for the REAL-input tools, which carry page coordinates (or
+/// nothing at all, for the keyboard) instead of an element id: the hit target
+/// is resolved in the page and judged by the same keyword tables `click` uses.
+/// Without it, `mouse_click(x, y)` on a "删除账户" button ran with no
+/// confirmation in Auto mode while `click(element_id)` on the same button
+/// asked — the id-based gate's bypass, one tool over.
+///
+/// `at` is the page point for the mouse tools; `None` resolves the FOCUSED
+/// element (key_press / type_text).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn gate_dangerous_point(
+    app: &AppHandle,
+    state: &WebviewManager,
+    controller: &crate::agent::AgentController,
+    task_id: &str,
+    tab_id: &str,
+    step: u32,
+    tc_index: usize,
+    action: &str,
+    at: Option<(f64, f64)>,
+) -> TargetGate {
+    let Ok(wv) = state.tab_webview(tab_id) else {
+        return TargetGate::Proceed { unverified: true, confirmed: false };
+    };
+    let (x, y) = match at {
+        Some((x, y)) => (x.to_string(), y.to_string()),
+        None => ("null".to_string(), "null".to_string()),
+    };
+    let expr = format!("JSON.stringify(window.__xbr.elementInfoAt({}, {}))", x, y);
+    // Bridge not ready / eval failed: proceed, flagged — the real-input paths
+    // have their own active-tab and foreground checks.
+    let Ok(info) = crate::webview_manager::eval_webview(&wv, &expr).await else {
+        return TargetGate::Proceed { unverified: true, confirmed: false };
+    };
+    let arr = match info {
+        serde_json::Value::String(s) => {
+            serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::Value::Null)
+        }
+        other => other,
+    };
+    let arr = arr.as_array().cloned().unwrap_or_default();
+    let label = arr.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let href = arr.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let exists = arr.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
+    if !click_is_dangerous(&label, &href) {
+        return TargetGate::Proceed { unverified: !exists, confirmed: false };
+    }
+    let (reason, is_dangerous) = confirm_reason(&label, &href, false);
+    let req_id = format!("{}-{}-{}-{}-{}", task_id, tab_id, step, action, tc_index);
+    let rx = controller.register(&req_id);
+    AgentConfirmEvent {
+        request_id: req_id.clone(),
+        task_id: task_id.to_string(),
+        element_id: String::new(),
+        label,
+        action: action.to_string(),
+        reason,
+        dangerous: is_dangerous,
+    }
+    .emit(app);
+    let outcome = confirm_wait(controller, task_id, &req_id, rx, 120).await;
+    match outcome {
+        ConfirmOutcome::Allowed => TargetGate::Proceed { unverified: !exists, confirmed: true },
+        ConfirmOutcome::Declined => {
+            TargetGate::Refuse("User declined this action. Choose a different one.".into())
+        }
+        ConfirmOutcome::Cancelled => TargetGate::Refuse("用户已停止任务。".into()),
+        ConfirmOutcome::TimedOut => {
+            TargetGate::Refuse("Confirmation timed out; action skipped.".into())
+        }
     }
 }
 
@@ -580,11 +783,11 @@ pub(super) async fn with_probe(
     } else {
         serde_json::to_string(eid).unwrap_or_else(|_| "null".into())
     };
-    let val_lit = if value.is_empty() {
-        "null".to_string()
-    } else {
-        serde_json::to_string(value).unwrap_or_else(|_| "null".into())
-    };
+    // An EMPTY value is a real value here — `fill(element_id, "")` clears the
+    // field. Sending `null` made the bridge compare `el.value === null`, false
+    // for the cleared `""`, so clearing a field always reported
+    // "值未写入（可能被页面回滚）" and the probe waited out its full window.
+    let val_lit = serde_json::to_string(value).unwrap_or_else(|_| "null".into());
     // Adaptive window: check at 300ms, then poll every 250ms up to 1500ms.
     // Slow SPA renders (or a framework rolling a fill back after a late
     // re-render) need longer than one fixed 300ms sample to show up.

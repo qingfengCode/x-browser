@@ -361,7 +361,11 @@ pub async fn agent_chat(
         // Trim old tool turns so long multi-tool turns stay inside the context
         // window (react_loop/autonomous compact the same way; the chat loop
         // used to grow unbounded — with vision, a screenshot per round).
-        compact_messages(&mut messages, provider.context_length);
+        compact_messages(
+            &mut messages,
+            provider.context_length,
+            crate::llm::est_tools_tokens(&tools),
+        );
 
         // Vision modes (screenshot / human) re-observe the page EVERY round:
         // fresh screenshot + element list, superseding the previous round's

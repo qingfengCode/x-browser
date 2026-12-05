@@ -55,7 +55,7 @@ pub async fn run_autonomous_agent_inner(
     // emit agent-status, or the frontend's global "running" badge sticks
     // (see run_agent_task_inner in react_loop for the full rationale).
     controller.try_begin_run(&task_id)?;
-    react_loop::emit_agent_running(app, &task_id, "agent");
+    react_loop::emit_agent_running(app, &task_id, Scene::Agent.mode_label());
     // Cleanup safety net for every exit path (including panics).
     let _run_guard = react_loop::RunGuard::new(controller, &task_id);
     let task_text = params.task.clone();

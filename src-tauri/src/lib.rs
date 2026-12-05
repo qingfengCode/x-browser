@@ -47,6 +47,11 @@ pub fn run() {
             agent::mcp_client::register(app.handle());
             // Load persisted LLM settings into memory.
             init_settings(app.handle());
+            // Restore the persisted page↔AI linkage switch (settings → 划词问 AI).
+            // Tabs opened later apply it when their page reports ready.
+            if let Some(wvm) = app.try_state::<WebviewManager>() {
+                wvm.restore_linkage(webview_manager::load_linkage_mode(app.handle()));
+            }
             // Start the MCP server (lets Claude Desktop / Cursor control this browser).
             mcp::spawn_mcp_server(app.handle().clone());
             Ok(())

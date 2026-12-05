@@ -195,7 +195,7 @@ fn build_registry() -> Vec<ToolSpec> {
           &[Scene::Generic, Scene::Agent, Scene::Test], false, false, Some("search_page"),
           "Type a query into the page's search box and submit it (locates the search box by type/name/placeholder/aria-label heuristics EN+中文, fills it, presses Enter, then waits for results to settle). One call replaces the locate → fill → press_key → wait sequence. Falls back with an error telling you to fill manually when no search box matches. It submits input to the page, so it is NOT available in plan mode.",
           json!({ "type":"object","properties":{ "query":{ "type":"string","description":"The search text to type and submit." } },"required":["query"] })),
-        s("fill_secret", Group::Interaction, Confirm::Scene,
+        s("fill_secret", Group::Interaction, Confirm::Custom,
           &[Scene::Generic, Scene::Agent], false, false, None,
           "Fill a password/secret into an input WITHOUT the secret ever entering your context: the value is fetched from the OS credential vault (Windows Credential Manager) by name and injected directly into the element. Use this for login forms — never ask the user for a password in chat, never type passwords with fill/type. Credentials are managed by the user in Settings.",
           json!({ "type":"object","properties":{
@@ -208,7 +208,7 @@ fn build_registry() -> Vec<ToolSpec> {
           json!({ "type":"object","properties":{ "level":{ "type":"string","enum":["off","fast","balanced","paranoid"] } },"required":["level"] })),
         s("get_request_detail", Group::Observe, Confirm::ReadOnly,
           &[Scene::Generic, Scene::Agent, Scene::Test], true, true, Some("get_request_detail"),
-          "Full detail for ONE network request by its id (the `rid` field, e.g. \"n17\", from get_network_requests / get_state): method, url, status, duration, REQUEST body, and RESPONSE body (captured for text/JSON/XML responses, truncated at 32k). The definitive way to debug API-driven pages — see exactly what the site sent and received.",
+          "Full detail for ONE network request by its id (the `rid` field, e.g. \"n17\", from get_network_requests / get_state): method, url, status, duration, REQUEST body, and RESPONSE body (captured for text/JSON/XML responses, truncated at 12k chars). The definitive way to debug API-driven pages — see exactly what the site sent and received.",
           json!({ "type":"object","properties":{ "request_id":{ "type":"string","description":"Request id like 'n17'." } },"required":["request_id"] })),
         s("get_cookies", Group::Observe, Confirm::ReadOnly,
           &[Scene::Generic, Scene::Agent], true, true, None,
@@ -384,7 +384,11 @@ fn build_registry() -> Vec<ToolSpec> {
           "Open a new browser tab. Optionally navigate it to a URL (`file:` URLs — local files — always ask the user to confirm).",
           json!({ "type":"object","properties":{ "url":{ "type":"string" } } })),
         s("close_tab", Group::Tabs, Confirm::Custom,
-          &[Scene::Generic, Scene::Agent, Scene::Crawler], true, false, Some("close_tab"),
+          // NOT plan-readonly: closing a tab is a mutation of the user's
+          // browser, and its own confirmation only asks when the target is not
+          // one the agent opened — the tab the user handed it is in that set, so
+          // plan mode used to let the model close it with no approval at all.
+          &[Scene::Generic, Scene::Agent, Scene::Crawler], false, false, Some("close_tab"),
           "Close a browser tab by its id (from list_tabs). If the current tab is closed, the agent continues on the newly active tab.",
           json!({ "type":"object","properties":{ "tab_id":{ "type":"string","description":"Tab id; omit or empty to close the current tab." } } })),
         // --- escape hatch ---

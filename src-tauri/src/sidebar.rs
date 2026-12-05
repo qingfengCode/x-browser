@@ -540,7 +540,24 @@ fn shrink_and_dock(app: &AppHandle) -> Result<(), String> {
     let sbw = sb_g.visible.width.max(1.0);
     remember_sidebar_width(sbw);
 
-    let layout = dock_layout(main_g.visible, sbw, MAIN_MIN_INNER_W);
+    let layout = dock_layout(main_g.visible, sbw, {
+        // The OS clamps `set_size` to the window's REAL minimum
+        // (tauri.conf.json `minWidth: 800`); tauri exposes no getter for it, so
+        // read the config. `dock_layout` used the hard-coded 320, so for a
+        // window between 800 and 1180px it asked for e.g. 420, the browser
+        // stayed 800 wide, and docking from that layout put the assistant ON
+        // TOP of the browser's right slice: the page's right part was covered,
+        // the frontend's content rect still spanned the full width, and
+        // real-input coordinates landed on the sidebar window.
+        app.config()
+            .app
+            .windows
+            .iter()
+            .find(|w| w.label == "main")
+            .and_then(|w| w.min_width)
+            .unwrap_or(MAIN_MIN_INNER_W)
+            .max(MAIN_MIN_INNER_W)
+    });
 
     // Shrink the main window to the left slice, keeping its visible top and
     // height. NOTE: set_size cancels maximization — remember whether the

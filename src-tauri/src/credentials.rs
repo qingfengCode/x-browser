@@ -54,17 +54,31 @@ fn save_index(app: &AppHandle, names: &[String]) -> Result<(), String> {
 }
 
 /// Store (create or update) a credential. Returns the stored name.
+///
+/// Async + spawn_blocking: the OS vault call (`set_password` → Windows
+/// Credential Manager) and the index rewrite are blocking, and as sync
+/// commands they ran on the MAIN thread.
 #[tauri::command]
-pub fn save_credential(app: AppHandle, name: String, secret: String) -> Result<String, crate::error::AppError> {
+pub async fn save_credential(
+    app: AppHandle,
+    name: String,
+    secret: String,
+) -> Result<String, crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || save_credential_sync(&app, name, secret))
+        .await
+        .map_err(crate::error::AppError::from)?
+}
+
+fn save_credential_sync(app: &AppHandle, name: String, secret: String) -> Result<String, crate::error::AppError> {
     if secret.is_empty() {
-        return Err("secret is empty".into());
+        return Err(crate::error::AppError::invalid("secret is empty"));
     }
     let name = name.trim().to_string();
     entry(&name)?
         .set_password(&secret)
         .map_err(|e| format!("save credential: {}", e))?;
     let _guard = STORE_WRITE_LOCK.lock();
-    let mut names = match load_index(&app) {
+    let mut names = match load_index(app) {
         Ok(names) => names,
         Err(e) => {
             // Same as a failed index write below: the secret is in the OS
@@ -75,7 +89,7 @@ pub fn save_credential(app: AppHandle, name: String, secret: String) -> Result<S
     };
     if !names.contains(&name) {
         names.push(name.clone());
-        if let Err(e) = save_index(&app, &names) {
+        if let Err(e) = save_index(app, &names) {
             // The secret lives in the OS vault but nothing will ever list it —
             // remove it again so it can't become an undeletable orphan.
             let _ = entry(&name).map(|en| en.delete_credential());
@@ -89,23 +103,32 @@ pub fn save_credential(app: AppHandle, name: String, secret: String) -> Result<S
 /// secret is removed from the OS vault whatever state the index is in; an
 /// unreadable index is reported and left untouched.
 #[tauri::command]
-pub fn delete_credential(app: AppHandle, name: String) -> Result<(), crate::error::AppError> {
+pub async fn delete_credential(app: AppHandle, name: String) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || delete_credential_sync(&app, name))
+        .await
+        .map_err(crate::error::AppError::from)?
+}
+
+fn delete_credential_sync(app: &AppHandle, name: String) -> Result<(), crate::error::AppError> {
     let name = name.trim().to_string();
     match entry(&name)?.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => {}
         Err(e) => return Err(crate::error::AppError::from(format!("delete credential: {}", e))),
     }
     let _guard = STORE_WRITE_LOCK.lock();
-    let names = load_index(&app).map_err(crate::error::AppError::io)?;
+    let names = load_index(app).map_err(crate::error::AppError::io)?;
     let filtered: Vec<String> = names.into_iter().filter(|n| *n != name).collect();
-    save_index(&app, &filtered).map_err(crate::error::AppError::from)
+    save_index(app, &filtered).map_err(crate::error::AppError::from)
 }
 
 /// Names only — secret material never leaves the OS vault through IPC.
 #[tauri::command]
-pub fn list_credentials(app: AppHandle) -> Result<Vec<String>, crate::error::AppError> {
+pub async fn list_credentials(app: AppHandle) -> Result<Vec<String>, crate::error::AppError> {
     // An unreadable index is reported, not shown as "no credentials saved".
-    load_index(&app).map_err(crate::error::AppError::io)
+    tauri::async_runtime::spawn_blocking(move || load_index(&app))
+        .await
+        .map_err(crate::error::AppError::from)?
+        .map_err(crate::error::AppError::io)
 }
 
 /// Read a credential's secret — used ONLY by the engine-side fill_secret

@@ -32,7 +32,9 @@ pub(super) fn is_retryable_llm_error(e: &LlmError) -> bool {
         LlmError::NoProvider
         | LlmError::Parse(_)
         | LlmError::InvalidRequest(_)
-        | LlmError::ContextOverflow(_) => false,
+        | LlmError::ContextOverflow(_)
+        // The request reached the provider (or may have): a retry re-bills it.
+        | LlmError::Interrupted(_) => false,
     }
 }
 

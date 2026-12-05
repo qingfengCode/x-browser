@@ -15,32 +15,49 @@ const emit = defineEmits<{ (e: "open-about"): void; (e: "open-settings"): void }
 const win = getCurrentWindow();
 const maximized = ref(false);
 let unlistenResized: (() => void) | null = null;
+/** `win.onResized()` resolves on an IPC round-trip. If the bar unmounts before
+ *  it lands, the handle arrives AFTER onBeforeUnmount already ran — the
+ *  listener then stays registered for the whole window lifetime, calling into
+ *  a dead component on every resize. */
+let unmounted = false;
 
 async function refreshMaximized() {
-  maximized.value = await win.isMaximized();
+  const m = await win.isMaximized();
+  if (!unmounted) maximized.value = m;
 }
 
 function onDblClick(e: MouseEvent) {
   // Window control buttons shouldn't trigger the maximize toggle.
   if ((e.target as HTMLElement).closest("button")) return;
-  win.toggleMaximize();
+  guard(win.toggleMaximize());
+}
+
+// Window-control calls reject when the window is already gone or not resizable
+// (maximized, closing). An unhandled rejection made the button look dead with
+// nothing the user could act on.
+function guard(p: Promise<unknown>) {
+  p.catch((e) => console.error("[titlebar] window call failed:", e));
 }
 
 // Left-drag on the top strip resizes from the N edge. Tauri's native
 // undecorated resize hit-testing doesn't reach multiwebview windows
 // (tauri-apps/tauri#9268), and the drag region would swallow it anyway.
 function onResizeStart(e: MouseEvent) {
-  if (e.button === 0 && !maximized.value) win.startResizeDragging("North");
+  if (e.button === 0 && !maximized.value) guard(win.startResizeDragging("North"));
 }
 
 onMounted(() => {
   refreshMaximized();
   // Maximizing/restoring fires a resize on Windows, keeping the □/❐ icon in
   // sync (the restore icon needs the state, not just the event).
-  win.onResized(() => refreshMaximized()).then((u) => (unlistenResized = u));
+  win.onResized(() => refreshMaximized()).then((u) => {
+    if (unmounted) u();
+    else unlistenResized = u;
+  });
 });
 
 onBeforeUnmount(() => {
+  unmounted = true;
   unlistenResized?.();
 });
 </script>
@@ -72,12 +89,12 @@ onBeforeUnmount(() => {
           <circle cx="8" cy="5" r="0.9" fill="currentColor" stroke="none" />
         </svg>
       </button>
-      <button class="tb-btn" title="最小化" @click="win.minimize()">
+      <button class="tb-btn" title="最小化" @click="guard(win.minimize())">
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3">
           <path d="M2.5 8h11" stroke-linecap="round" />
         </svg>
       </button>
-      <button class="tb-btn" :title="maximized ? '还原' : '最大化'" @click="win.toggleMaximize()">
+      <button class="tb-btn" :title="maximized ? '还原' : '最大化'" @click="guard(win.toggleMaximize())">
         <svg v-if="!maximized" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3">
           <rect x="3" y="3" width="10" height="10" rx="1" />
         </svg>
@@ -86,7 +103,7 @@ onBeforeUnmount(() => {
           <rect x="3" y="6" width="7" height="7" rx="1" />
         </svg>
       </button>
-      <button class="tb-btn close" title="关闭" @click="win.close()">
+      <button class="tb-btn close" title="关闭" @click="guard(win.close())">
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3">
           <path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round" />
         </svg>

@@ -33,7 +33,11 @@ const pendingPageAsk = ref<api.PageAskPayload | null>(null);
 // render it), so opening settings relays a request through the backend,
 // which focuses the main window and opens the dialog on the agent family.
 provide(OpenSettingsKey, () => {
-  void api.notifyOpenSettings("model");
+  // A rejected relay (main window gone, IPC down) used to be an unhandled
+  // rejection: the button simply did nothing.
+  void api
+    .notifyOpenSettings("model")
+    .catch((e) => console.error("[sidebar] notifyOpenSettings failed:", e));
 });
 provide(RerunJobKey, (scene: string, task: string) => {
   pendingRerun.value = { scene, task };
@@ -109,21 +113,23 @@ onBeforeUnmount(() => {
 // webview — reopening continues the session. The backend widens the main
 // window back and emits xbr://sidebar-closed, which resets the toggle button.
 function closeWindow() {
-  void api.toggleSidebar();
+  void api.toggleSidebar().catch((e) => console.error("[sidebar] toggleSidebar failed:", e));
 }
 
 // Divider handle (left edge): dragging it resizes the MAIN window (the
 // backend starts a native east-edge resize there) — this window is fixed
 // width and just follows the main window's right edge.
 function onDividerDown(e: MouseEvent) {
-  if (e.button === 0) void api.startDividerDrag();
+  if (e.button === 0)
+    void api.startDividerDrag().catch((err) => console.error("[sidebar] divider drag:", err));
 }
 
 // Resize handle (right edge): dragging it starts a native east-edge resize on
 // THIS window — the assistant itself widens/narrows into the space at its
 // right, while the browser (and the divider between them) keeps its size.
 function onResizeDown(e: MouseEvent) {
-  if (e.button === 0) void api.startSidebarResize();
+  if (e.button === 0)
+    void api.startSidebarResize().catch((err) => console.error("[sidebar] resize:", err));
 }
 </script>
 

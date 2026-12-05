@@ -102,6 +102,14 @@ pub async fn screenshot_tab(
     if state.active_id().as_deref() != Some(tab_id.as_str()) {
         return Err("只能截取当前活动标签页的画面（后台标签页无法可靠捕获）".into());
     }
+    // A chrome modal overlay (settings / library / about) parks EVERY tab
+    // webview off-screen and paints itself over the content rect in the MAIN
+    // webview, so PrintWindow would capture the dialog — the settings page
+    // shows the MCP token in plaintext — and hand it to whoever asked for the
+    // screenshot. Real input already refuses in this state.
+    if let Some(why) = crate::webview_manager::content_hidden_blocker(&state) {
+        return Err(why);
+    }
     let webview = state.tab_webview(&tab_id)?;
     // Crop to the tab's effective webview rect (content rect, or the
     // letterboxed viewport when resize_viewport is active).
@@ -287,10 +295,15 @@ fn draw_annotations(buf: &mut [u8], w: u32, h: u32, annos: &[ElementAnno], dpr: 
     let (fr, fg, fb) = (0u8, 230u8, 118u8);
     let (br, bg, bb) = (33u8, 33u8, 52u8);
     for a in annos {
-        let x = (a.x * dpr).round() as i32;
-        let y = (a.y * dpr).round() as i32;
-        let xw = ((a.x + a.w) * dpr).round() as i32;
-        let yh = ((a.y + a.h) * dpr).round() as i32;
+        // The box comes from the page's own getState(), so its coordinates are
+        // untrusted: `vx: 1e9, width: 1e9` made the loops below spin ~2×10⁹
+        // iterations per annotation (set_px returns early out of bounds, so it
+        // was "only" a CPU stall — inside the capture thread). Clamp to the
+        // buffer before iterating; anything outside is clipped, not drawn.
+        let x = (a.x * dpr).round().clamp(0.0, w as f64) as i32;
+        let y = (a.y * dpr).round().clamp(0.0, h as f64) as i32;
+        let xw = ((a.x + a.w) * dpr).round().clamp(0.0, w as f64) as i32;
+        let yh = ((a.y + a.h) * dpr).round().clamp(0.0, h as f64) as i32;
         if xw <= x || yh <= y {
             continue;
         }

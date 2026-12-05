@@ -30,6 +30,24 @@ pub enum Scene {
     Analytics,
 }
 
+impl Scene {
+    /// The run's `mode` for the `xbr://agent-status` payload: a PLAIN
+    /// lowercase id ("generic", "agent", …), never a JSON-quoted string — the
+    /// status emitter used `serde_json::to_string(&scene)`, so the frontend
+    /// received `"\"generic\""` from one entry point and bare labels from the
+    /// others.
+    pub fn mode_label(&self) -> &'static str {
+        match self {
+            Scene::Generic => "generic",
+            Scene::Agent => "agent",
+            Scene::Test => "test",
+            Scene::Security => "security",
+            Scene::Crawler => "crawler",
+            Scene::Analytics => "analytics",
+        }
+    }
+}
+
 
 /// Run-time configuration for a scene.
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -74,7 +74,7 @@ struct Tab {
     /// `on_navigation`. This field tells `record_real_navigation` to apply the
     /// already-counted move instead of counting it as a NEW entry (which used
     /// to re-add the step and systematically break both flags).
-    pending_history_move: Option<i8>,
+    pending_history_move: Option<(i8, std::time::Instant)>,
     /// Monotonic per-tab navigation generation: bumped on every navigate/
     /// real navigation/reload. The loading safety-net timer only clears
     /// `loading` when the generation still matches, so a stale timer from an
@@ -89,6 +89,11 @@ struct Tab {
     /// `xbr-internal://meta?d=<spoofed json>` — so reported URLs are only
     /// trusted when they match this origin (address-bar spoofing guard).
     trusted_origin: Option<String>,
+    /// Origin of the document currently LOADED, recorded when a (non-leaving)
+    /// bridge meta report is accepted. The `pagehide` fallback needs it: by then
+    /// `trusted_origin` already describes the DESTINATION of the navigation, so
+    /// a page leaving cross-origin could never contribute its history entry.
+    page_origin: Option<String>,
     /// Viewport overrides: the user's responsive-testing size (`resize_viewport`)
     /// and the phone-width letterbox of mobile page mode, kept apart so a
     /// mobile round-trip gives the user's size back. What is on screen is
@@ -117,6 +122,9 @@ struct Tab {
 /// Shared browser state managed by the app.
 pub struct WebviewManager {
     tabs: Mutex<Vec<Tab>>,
+    /// Monotonic revision stamped on every emitted tab mirror (see
+    /// [`Self::emit_tabs`]) so the frontend can drop an out-of-order snapshot.
+    tabs_rev: std::sync::atomic::AtomicU64,
     active_id: Mutex<Option<String>>,
     content_rect: Mutex<ContentRect>,
     /// While a chrome-rendered modal overlay (settings / library / about) is
@@ -130,6 +138,10 @@ pub struct WebviewManager {
     /// (console/network/dialog capture) enabled on every tab, including new
     /// ones; drops back to 0 when the last run ends.
     automation_depth: Mutex<u32>,
+    /// Automation switched on by hand through the `set_automation` command /
+    /// MCP tool — separate from the run refcount (see
+    /// [`WebviewManager::set_external_automation`]).
+    external_automation: Mutex<bool>,
     /// Tab ids opened by PAGE-initiated navigations (`window.open` /
     /// `target=_blank`). The agent loop may follow these even though they are
     /// not in its own `agent_tabs` set — they are the direct result of the
@@ -210,11 +222,13 @@ impl WebviewManager {
     pub fn new() -> Self {
         Self {
             tabs: Mutex::new(Vec::new()),
+            tabs_rev: std::sync::atomic::AtomicU64::new(0),
             active_id: Mutex::new(None),
             content_rect: Mutex::new(ContentRect::default()),
             content_hidden: Mutex::new(false),
             linkage_enabled: Mutex::new(false),
             automation_depth: Mutex::new(0),
+            external_automation: Mutex::new(false),
             page_opened: Mutex::new(HashSet::new()),
             default_ua: Mutex::new(None),
             script_lease: Mutex::new(ScriptLease::default()),
@@ -321,9 +335,13 @@ impl WebviewManager {
     }
 
     pub(crate) fn list_info(&self) -> Vec<TabInfo> {
-        self.tabs
-            .lock()
-            .iter()
+        let tabs = self.tabs.lock();
+        Self::list_info_locked(&tabs)
+    }
+
+    /// [`Self::list_info`] for a caller that already holds the tabs lock.
+    fn list_info_locked(tabs: &[Tab]) -> Vec<TabInfo> {
+        tabs.iter()
             .map(|t| TabInfo {
                 id: t.id.clone(),
                 title: t.title.clone(),
@@ -337,6 +355,29 @@ impl WebviewManager {
                 zoom: t.zoom,
             })
             .collect()
+    }
+
+    /// Emit the tab mirror with a monotonic revision.
+    ///
+    /// The revision is taken UNDER the tabs lock, so a snapshot built earlier
+    /// can never overwrite a newer one on the frontend. Two threads emitting
+    /// full snapshots could otherwise land out of order (a meta report that
+    /// eval'd first, a `create_tab` that pushed in between): the mirror then
+    /// lost a just-created tab while `activeId` pointed at an id it no longer
+    /// had — blank address bar, stale start-page overlay, a closed tab
+    /// "resurrected" — until the next event happened to fix it.
+    pub(crate) fn emit_tabs(&self, app: &AppHandle) {
+        let (rev, info) = {
+            let tabs = self.tabs.lock();
+            (
+                self.tabs_rev.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+                Self::list_info_locked(&tabs),
+            )
+        };
+        let _ = app.emit(
+            "xbr://tab-updated",
+            &serde_json::json!({ "rev": rev, "tabs": info }),
+        );
     }
 
     /// The currently active tab id (or None).
@@ -385,9 +426,22 @@ impl WebviewManager {
     }
 
     /// Whether automation mode (console/network/dialog capture) should be
-    /// active: true while any agent/MCP run is in progress.
+    /// active: true while any agent/MCP run is in progress, or while an
+    /// external caller (the `set_automation` command / MCP tool) switched it
+    /// on by hand.
     pub(crate) fn automation_active(&self) -> bool {
-        *self.automation_depth.lock() > 0
+        *self.automation_depth.lock() > 0 || *self.external_automation.lock()
+    }
+
+    /// The `set_automation` COMMAND / MCP tool: a plain on/off switch that is
+    /// kept OUT of the run refcount. It used to increment/decrement the same
+    /// counter the agent runs and the script lease use, so one stray
+    /// `set_automation(false)` from a client turned capture off in the middle
+    /// of a run, and a `true` that outlived its caller kept the counter
+    /// permanently above zero.
+    pub(crate) fn set_external_automation(&self, on: bool) {
+        *self.external_automation.lock() = on;
+        self.apply_automation();
     }
 
     /// Whether a chrome-rendered modal overlay currently hides the page
@@ -402,6 +456,13 @@ impl WebviewManager {
     /// Whether page↔AI linkage mode is active on every tab.
     pub(crate) fn linkage_enabled(&self) -> bool {
         *self.linkage_enabled.lock()
+    }
+
+    /// Restore the persisted linkage switch at startup. No webviews exist yet,
+    /// so nothing is eval'd here — every tab applies the mode when its page
+    /// reports ready (see `report_meta_inner`).
+    pub(crate) fn restore_linkage(&self, enabled: bool) {
+        *self.linkage_enabled.lock() = enabled;
     }
 
     /// Enter/leave automation mode. Reference counted: nested runs keep it on
@@ -506,7 +567,15 @@ fn record_real_navigation(app: &AppHandle, state: &WebviewManager, webview_label
             t.trusted_origin = Some(url_origin(&s));
             if s != t.url {
                 // Position bookkeeping is a pure decision (see `history_effect`).
-                let pending = t.pending_history_move.take().is_some();
+                // A back/forward the engine never performed (nothing to move
+                // through, so no navigation lands) left the marker behind
+                // FOREVER, and the next page-driven navigation was then booked
+                // as that move: the forward stack was no longer truncated and
+                // can_go_back / can_go_forward stayed wrong until a reload.
+                // Expire it — a real back()/forward() lands within a moment.
+                let pending = t.pending_history_move.take().is_some_and(|(_, at)| {
+                    at.elapsed() < std::time::Duration::from_secs(3)
+                });
                 match history_effect(pending, t.loading) {
                     HistoryEffect::AppliedMove => {
                         // The back/forward command already adjusted history_pos
@@ -571,7 +640,7 @@ fn record_real_navigation(app: &AppHandle, state: &WebviewManager, webview_label
     // the old URL with no spinner until the bridge's meta report arrived
     // (seconds later on slow pages). Push the update immediately and arm the
     // same generation-checked loading safety net `navigate` uses.
-    let _ = app.emit("xbr://tab-updated", &state.list_info());
+    state.emit_tabs(app);
     let gen = {
         let tabs = state.tabs.lock();
         tabs.iter().find(|t| t.id == id).map(|t| t.nav_gen).unwrap_or(0)
@@ -602,7 +671,7 @@ fn schedule_loading_safety_net(app: &AppHandle, id: &str, gen: u64) {
         }
         drop(tabs);
         if changed {
-            let _ = app.emit("xbr://tab-updated", &state.list_info());
+            state.emit_tabs(&app);
         }
     });
 }
@@ -682,7 +751,7 @@ mod probe;
 mod session;
 
 // Shared helpers the sibling modules reach through their `use super::*`.
-use geometry::{effective_rect, place, place_tab};
+use geometry::{effective_rect, place};
 use navigation::handle_bridge_report;
 
 // Glob re-exports: `#[tauri::command]` also emits hidden `__cmd__*` items that
@@ -700,7 +769,7 @@ pub(crate) use geometry::activate_tab_inner;
 pub(crate) use probe::{
     as_number_or_string, click_with_probe, content_hidden_blocker, double_click_with_probe,
     eval_promise_poll, eval_promise_poll_submit, eval_promise_poll_wait, eval_webview,
-    hover_with_probe, real_input_blocker, unwrap_json_string,
+    hover_with_probe, press_key_with_probe, real_input_blocker, unwrap_json_string,
 };
 pub(crate) use session::clear_site_data_inner;
 

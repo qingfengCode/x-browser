@@ -72,6 +72,28 @@ pub async fn chat_stream(
     let task_id = task_id.unwrap_or_else(|| format!("chat-{}", uuid::Uuid::new_v4()));
     app.state::<crate::agent::AgentController>()
         .clear_cancel(&task_id);
+    // Global "AI running" badge + stop button: this entry point (ask-mode
+    // chat) emitted neither status nor done, so the tab bar never showed the
+    // badge and its stop button could not cancel a stream — only the sidebar's
+    // own button could, and that one is gone whenever the sidebar is hidden.
+    crate::agent::react_loop::emit_agent_running(&app, &task_id, "chat");
+    // Emits `xbr://agent-done` on EVERY exit path (including an early `?`), so
+    // the badge can never stick.
+    struct DoneGuard<'a> {
+        app: &'a AppHandle,
+        task_id: String,
+        outcome: &'static str,
+    }
+    impl Drop for DoneGuard<'_> {
+        fn drop(&mut self) {
+            crate::agent::react_loop::emit_agent_done(self.app, &self.task_id, "", self.outcome);
+        }
+    }
+    let mut done_guard = DoneGuard {
+        app: &app,
+        task_id: task_id.clone(),
+        outcome: "error",
+    };
 
     let mut msgs = Vec::new();
     if let Some(ctx) = page_context.filter(|c| !c.trim().is_empty()) {
@@ -91,13 +113,13 @@ pub async fn chat_stream(
 
     // Channel::send needs to be callable from inside the streaming callback and
     // again here on error, so clone it. Once the user cancels, drop further
-    // chunks (the provider request itself keeps running to completion).
+    // chunks — and the select below aborts the request itself.
     let chan = on_event.clone();
     let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let st = stopped.clone();
     let app2 = app.clone();
     let tid = task_id.clone();
-    let result = super::chat_stream(&app, &req, move |evt| {
+    let stream_fut = super::chat_stream(&app, &req, move |evt| {
         if st.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -113,13 +135,45 @@ pub async fn chat_stream(
         if chan.send(evt).is_err() {
             st.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-    })
-    .await;
+    });
+    tokio::pin!(stream_fut);
+    let mut result = None;
+    let mut aborted = false;
+    loop {
+        tokio::select! {
+            r = &mut stream_fut => { result = Some(r); break; }
+            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
+                if app
+                    .state::<crate::agent::AgentController>()
+                    .is_cancelled(&task_id)
+                {
+                    // Dropping the future aborts the in-flight HTTP request (and
+                    // any retry / summarize call inside it). Before, a cancel only
+                    // muted the events: the request ran to completion — tokens
+                    // billed — and the tab bar's "AI 运行中" badge stayed lit until
+                    // the stream finally ended.
+                    aborted = true;
+                    break;
+                }
+            }
+        }
+    }
+    if aborted {
+        done_guard.outcome = "cancelled";
+        let _ = on_event.send(StreamEvent::Error {
+            message: "已取消".to_string(),
+        });
+        app.state::<crate::agent::AgentController>()
+            .clear_cancel(&task_id);
+        return Ok(task_id);
+    }
+    let result = result.expect("the stream future resolved");
     // The provider stream ignores our cancel flag (an in-flight request can't
     // be interrupted), so a cancelled turn suppresses events until the stream
     // ends — a terminal event must still go out so listeners always see a
     // finish instead of hanging on the channel.
     if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+        done_guard.outcome = "cancelled";
         let _ = on_event.send(StreamEvent::Error {
             message: "已取消".to_string(),
         });
@@ -131,6 +185,7 @@ pub async fn chat_stream(
     }
     match result {
         Ok(()) => {
+            done_guard.outcome = "completed";
             app.state::<crate::agent::AgentController>()
                 .clear_cancel(&task_id);
             Ok(task_id)

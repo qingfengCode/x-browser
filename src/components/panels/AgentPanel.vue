@@ -197,7 +197,8 @@ const {
 } = useAgentDialogs({
   isCurrent: (taskId) => !!currentJob.value && taskId === currentJob.value,
 });
-const expanded = ref<Record<number, boolean>>({});
+/** Expanded action results, keyed by `expandKey` (turn + round + item index). */
+const expanded = ref<Record<string, boolean>>({});
 // --- Task checklist (update_plan tool) — rendered top-right -----------------
 /** Latest checklist from the model (full-list replacement per update). */
 const planItems = ref<PlanItem[]>([]);
@@ -245,6 +246,23 @@ function removeTurn(i: number) {
     nextR[idx > i ? idx - 1 : idx] = v;
   }
   rOpen.value = nextR;
+  // The expanded-result keys embed the turn INDEX (`turn:round:j`), so the
+  // surviving turns shifting down left every key pointing at a different
+  // action — the user opened one result and saw another's. Drop the deleted
+  // turn's keys and shift the rest.
+  const nextE: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(expanded.value)) {
+    const parts = k.split(":");
+    const idx = Number(parts[0]);
+    if (!Number.isFinite(idx) || idx === i) continue;
+    parts[0] = String(idx > i ? idx - 1 : idx);
+    nextE[parts.join(":")] = v;
+  }
+  expanded.value = nextE;
+  // The checklist panel came from a turn that may be the one just deleted.
+  const last = [...turns.value].reverse().find((t) => t.plan && t.plan.length);
+  planItems.value = last?.plan ? [...last.plan] : [];
+  planOpen.value = planItems.value.length > 0;
   emit("turnDone");
 }
 
@@ -414,7 +432,14 @@ async function send() {
         }
       } else if (e.kind === "error") {
         flushNow();
-        turn.error = friendlyError(e.message);
+        // A stop from the TAB BAR's global button cancels the backend task
+        // without going through cancelTask(), so it arrives as a terminal error
+        // event — render it as the stop it is instead of a failed turn.
+        if (/已取消|cancelled/i.test(e.message || "")) {
+          turn.cancelled = true;
+        } else {
+          turn.error = friendlyError(e.message);
+        }
         turn.pending = false;
       }
     }, mode.value, jobId);
@@ -513,7 +538,17 @@ const setupPromise = setupListeners().catch((e: unknown) => {
 useSceneRun("agent", {
   onRerun: (t) => {
     input.value = t;
-    send();
+    // `send()` returns silently while a turn is running or when there is no
+    // tab — the task text would just sit in the input with nothing happening.
+    if (busy.value) {
+      toast.error("当前有任务在运行", "等这一轮结束再重跑，或先点停止。");
+      return;
+    }
+    if (!props.tabId) {
+      toast.error("没有可操作的标签页", "先打开一个网页再重跑。");
+      return;
+    }
+    void send();
   },
 });
 onMounted(() => {
@@ -576,8 +611,16 @@ function argsOf(a: TurnItem): string {
   if (a.name === "page_source") return a2.scripts ? "含脚本" : "";
   try { return JSON.stringify(a2); } catch { return ""; }
 }
-function toggleExpand(round: number) {
-  expanded.value[round] = !expanded.value[round];
+/** Stable key for one action's expanded result. `round` restarts at 1 for every
+ *  user turn (see the backend's `for round in 1..=max_rounds`), so the turn
+ *  index has to be part of the key: `(round * 100 + j)` alone made expanding
+ *  one result open the same-positioned action in EVERY other turn — and `j`
+ *  beyond 99 collided with the next round. */
+function expandKey(turn: number, round: number | undefined, j: number): string {
+  return `${turn}:${round ?? 0}:${j}`;
+}
+function toggleExpand(key: string) {
+  expanded.value[key] = !expanded.value[key];
 }
 
 // --- Conversation lifecycle (driven by the sidebar's session history) -------
@@ -717,16 +760,16 @@ defineExpose({
               class="action"
               :class="{ ok: item.ok === true, fail: item.ok === false }"
             >
-              <div class="action-head" @click="toggleExpand((item.round ?? 0) * 100 + j)">
+              <div class="action-head" @click="toggleExpand(expandKey(i, item.round, j))">
                 <span class="action-icon"><Icon :name="item.pending ? 'clock' : item.ok === false ? 'alert' : 'check'" :size="11" /></span>
                 <span class="action-name">{{ labelOf(item.name ?? "") }}</span>
                 <span v-if="argsOf(item)" class="action-args">{{ argsOf(item) }}</span>
-                <span v-if="item.result" class="action-expand"><Icon :name="expanded[(item.round ?? 0) * 100 + j] ? 'chevron-down' : 'chevron-right'" :size="10" /></span>
+                <span v-if="item.result" class="action-expand"><Icon :name="expanded[expandKey(i, item.round, j)] ? 'chevron-down' : 'chevron-right'" :size="10" /></span>
               </div>
               <div v-if="item.shot" class="action-shot">
                 <img :src="convertFileSrc(item.shot)" />
               </div>
-              <div v-if="item.result && expanded[(item.round ?? 0) * 100 + j]" class="action-result">{{ item.result }}</div>
+              <div v-if="item.result && expanded[expandKey(i, item.round, j)]" class="action-result">{{ item.result }}</div>
             </div>
           </template>
 

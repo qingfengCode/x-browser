@@ -21,8 +21,60 @@ pub const STORE_FILE: &str = "settings.json";
 use super::STORE_WRITE_LOCK;
 
 /// Open the shared store, if available.
+///
+/// Auto-save is disabled on purpose. The plugin's default debounced writer
+/// (`fs::write` — truncate + write — running 100ms after any `set()`, outside
+/// our lock) raced the explicit `save()` every storage module already performs
+/// under `STORE_WRITE_LOCK`, and a kill / full disk / AV interruption during
+/// either write leaves a truncated `settings.json`.
 pub(crate) fn open_store(app: &AppHandle) -> Option<std::sync::Arc<Store<tauri::Wry>>> {
-    app.store(STORE_FILE).ok()
+    // Once per process, before the plugin reads the file for the first time.
+    if !STORE_QUARANTINE_DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        quarantine_corrupt_store(app);
+    }
+    app.store_builder(STORE_FILE).disable_auto_save().build().ok()
+}
+
+static STORE_QUARANTINE_DONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// A truncated / unparseable `settings.json` must not be silently replaced by
+/// an empty config: the plugin's loader swallows parse errors
+/// (`let _ = store_inner.load()`), so the app would boot with EMPTY settings and
+/// the first save would overwrite the only copy — providers, API keys, the
+/// credential index (orphaning every keyring entry), bookmarks, templates,
+/// procedures, site knowledge and the workspace dir. Move the file aside
+/// (keeping the newest few) so the data survives and the app starts clean.
+fn quarantine_corrupt_store(app: &AppHandle) {
+    let Ok(dir) = app.path().app_data_dir() else {
+        return;
+    };
+    let path = dir.join(STORE_FILE);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return; // no file yet, or unreadable — nothing to quarantine
+    };
+    if serde_json::from_str::<serde_json::Value>(&raw).is_ok_and(|v| v.is_object()) {
+        return;
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let backup = dir.join(format!(
+        "{CORRUPT_BACKUP_PREFIX}{secs}{CORRUPT_BACKUP_SUFFIX}"
+    ));
+    match std::fs::rename(&path, &backup) {
+        Ok(()) => {
+            log::error!(
+                "settings.json 无法解析（可能被截断），已另存为 {}；本次以默认配置启动",
+                backup.display()
+            );
+            for (_, old) in corrupt_backups(&dir).into_iter().skip(CORRUPT_BACKUPS_KEEP) {
+                let _ = std::fs::remove_file(old);
+            }
+        }
+        Err(e) => log::error!("settings.json 无法解析，且另存失败: {e}"),
+    }
 }
 
 /// The wire format a provider speaks. Only the OpenAI chat protocol remains;
@@ -530,6 +582,47 @@ pub fn agent_exec_settings(app: &AppHandle) -> AgentExecSettings {
         .unwrap_or_default()
 }
 
+/// Shortest bearer token the local MCP server accepts while ENABLED.
+/// Auto-generated tokens are 2×UUIDv4 hex (64 chars); the endpoint can execute
+/// arbitrary JS in tabs and inject OS-level keystrokes, so a guessable token is
+/// a full browser takeover and a 1-character one was accepted until now. A
+/// disabled server needs no token at all (the default config has none).
+pub(crate) const MIN_MCP_TOKEN_LEN: usize = 32;
+
+/// Validate + normalize the local MCP server settings: token strength (only
+/// when the server is enabled), a usable port, and a listen address that can
+/// actually be bound. Shared by the dedicated command and the bulk settings
+/// save, so neither can persist a config the server cannot serve.
+pub(crate) fn normalize_mcp_server(cfg: &mut McpServerSettings) -> Result<(), String> {
+    if cfg.enabled && cfg.api_key.len() < MIN_MCP_TOKEN_LEN {
+        return Err(format!(
+            "MCP 令牌过短（至少 {} 个字符）。该接口可执行任意脚本并发送系统按键，请在「远程控制」中点击「重新生成」",
+            MIN_MCP_TOKEN_LEN
+        ));
+    }
+    if cfg.port == 0 {
+        return Err("端口无效 (1-65535)".into());
+    }
+    let host = cfg.host.trim().to_string();
+    if host.is_empty() {
+        return Err("监听地址不能为空".into());
+    }
+    // A bare IPv6 literal used to be pasted straight into `"{host}:{port}"`,
+    // producing "::1:16699" — an unbindable string with a confusing error (and
+    // an invalid client URL). Bracket it; anything else containing a colon is
+    // not a host we can bind.
+    if host.contains(':') && !host.starts_with('[') {
+        if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            cfg.host = format!("[{}]", host);
+        } else {
+            return Err(format!("监听地址无效：{}（IPv6 地址请写成 [::1] 形式）", host));
+        }
+    } else {
+        cfg.host = host;
+    }
+    Ok(())
+}
+
 /// Update the local MCP server settings in memory and persist them. A token
 /// that is still the scrubbed sentinel ("••••••") keeps the existing value.
 pub fn set_mcp_server_settings(app: &AppHandle, mut cfg: McpServerSettings) -> Result<(), String> {
@@ -541,12 +634,7 @@ pub fn set_mcp_server_settings(app: &AppHandle, mut cfg: McpServerSettings) -> R
     if cfg.api_key == KEY_SENTINEL {
         cfg.api_key = current.mcp_server.api_key.clone();
     }
-    if cfg.port == 0 {
-        return Err("端口无效 (1-65535)".into());
-    }
-    if cfg.host.trim().is_empty() {
-        return Err("监听地址不能为空".into());
-    }
+    normalize_mcp_server(&mut cfg)?;
     current.mcp_server = cfg.clone();
     let to_save = current.clone();
     drop(current);
@@ -576,15 +664,32 @@ pub fn set_workspace_dir(app: &AppHandle, dir: String) -> Result<(), String> {
 /// froze the UI mid-save.
 #[tauri::command]
 pub async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), crate::error::AppError> {
-    tauri::async_runtime::spawn_blocking(move || save_settings_inner(&app, settings))
+    // The MCP server is the one setting whose "saved" state is not its
+    // "applied" state: enabled/host/port need a listener restart while the
+    // token is read live per request. Snapshot it so the save can apply what
+    // it changed (see `mcp::apply_if_changed`).
+    let mcp_before = app
+        .try_state::<SettingsState>()
+        .map(|s| s.0.lock().mcp_server.clone())
+        .unwrap_or_default();
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || save_settings_inner(&app2, settings))
         .await
-        .map_err(crate::error::AppError::from)?
+        .map_err(crate::error::AppError::from)??;
+    crate::mcp::apply_if_changed(app, mcp_before).await
 }
 
 fn save_settings_inner(app: &AppHandle, settings: Settings) -> Result<(), crate::error::AppError> {
     let state = app.state::<SettingsState>();
     let _guard = STORE_WRITE_LOCK.lock();
-    let next = merged_settings(&state.0.lock(), settings, |merged| save_raw(app, merged))?;
+    // Snapshot the mirror and release its lock BEFORE the disk write: the
+    // temporary guard in `merged_settings(&state.0.lock(), …)` lived for the
+    // whole statement, so every save held the mirror lock across
+    // `save_raw` (store events + full file write) and the synchronous
+    // `get_settings` command froze the UI on a slow disk / AV scan.
+    // `STORE_WRITE_LOCK` still serializes all writers, so no update is lost.
+    let current = state.0.lock().clone();
+    let next = merged_settings(&current, settings, |merged| save_raw(app, merged))?;
     // The mirror follows the disk, not the other way round: a failed write
     // used to leave the new settings live until the next launch, where they
     // were gone again.
@@ -762,6 +867,9 @@ fn merge_settings(
         // Never persist the scrubbed placeholder as the real token.
         next_mcp.api_key = current.mcp_server.api_key.clone();
     }
+    // Same validation the dedicated command applies, so the bulk save cannot
+    // persist a listen address / token the server could never serve.
+    normalize_mcp_server(&mut next_mcp).map_err(crate::error::AppError::invalid)?;
     current.mcp_server = next_mcp;
     Ok(())
 }
@@ -1165,5 +1273,88 @@ mod tests {
             "keep"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- local MCP server settings (token strength / listen address) -----------
+
+    fn mcp_cfg(enabled: bool, token: &str, host: &str, port: u16) -> McpServerSettings {
+        McpServerSettings {
+            enabled,
+            host: host.into(),
+            port,
+            api_key: token.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_enabled_mcp_server_refuses_a_short_token() {
+        // The endpoint can run arbitrary JS in tabs and inject OS-level
+        // keystrokes, so a guessable token is a full browser takeover.
+        let mut cfg = mcp_cfg(true, &"a".repeat(MIN_MCP_TOKEN_LEN - 1), "127.0.0.1", 16699);
+        let err = normalize_mcp_server(&mut cfg).unwrap_err();
+        assert!(err.contains("令牌过短"), "err: {err}");
+        // Exactly the minimum passes, untouched.
+        let mut cfg = mcp_cfg(true, &"a".repeat(MIN_MCP_TOKEN_LEN), "127.0.0.1", 16699);
+        normalize_mcp_server(&mut cfg).expect("the minimum length is accepted");
+        assert_eq!(cfg.host, "127.0.0.1");
+        assert_eq!(cfg.port, 16699);
+    }
+
+    #[test]
+    fn a_disabled_mcp_server_needs_no_token() {
+        // The default config carries no token at all; saving the settings page
+        // must not fail just because the server was never enabled.
+        let mut cfg = mcp_cfg(false, "", "127.0.0.1", 16699);
+        normalize_mcp_server(&mut cfg).expect("a disabled server skips the token check");
+    }
+
+    #[test]
+    fn the_mcp_listen_address_and_port_are_validated() {
+        let mut cfg = mcp_cfg(false, "", "127.0.0.1", 0);
+        assert!(normalize_mcp_server(&mut cfg).is_err(), "port 0 is not bindable");
+        let mut cfg = mcp_cfg(false, "", "   ", 16699);
+        assert!(normalize_mcp_server(&mut cfg).is_err(), "empty host");
+        // A bare IPv6 literal used to be pasted into "{host}:{port}" as
+        // "::1:16699" — unbindable, with a confusing error. It comes back
+        // bracketed.
+        let mut cfg = mcp_cfg(false, "", "::1", 16699);
+        normalize_mcp_server(&mut cfg).expect("bare IPv6 is accepted");
+        assert_eq!(cfg.host, "[::1]");
+        let mut cfg = mcp_cfg(false, "", "[::1]", 16699);
+        normalize_mcp_server(&mut cfg).expect("bracketed IPv6 is accepted");
+        assert_eq!(cfg.host, "[::1]");
+        let mut cfg = mcp_cfg(false, "", "local:host", 16699);
+        assert!(
+            normalize_mcp_server(&mut cfg).is_err(),
+            "a colon that is not an IPv6 literal is not a host we can bind"
+        );
+    }
+
+    #[test]
+    fn the_bulk_settings_save_cannot_persist_a_weak_mcp_token() {
+        // `merge_settings` is the settings page's save path. It used to write
+        // the MCP block straight through, so a weak token (and a port 0 that
+        // binds a random port) reached disk even though the dedicated command
+        // rejected it.
+        let mut current = Settings::default();
+        let sent = Settings {
+            mcp_server: mcp_cfg(true, "short", "127.0.0.1", 16699),
+            ..Settings::default()
+        };
+        let err = merge_settings(&mut current, sent).expect_err("a weak token must not be saved");
+        assert_eq!(err.code, AppErrorCode::InvalidInput);
+        // A rejected save leaves the stored MCP block as it was.
+        assert_eq!(current.mcp_server.api_key, "");
+
+        // A valid enabled config still goes through, brackets and all.
+        let mut current = Settings::default();
+        let sent = Settings {
+            mcp_server: mcp_cfg(true, &"b".repeat(MIN_MCP_TOKEN_LEN), "::1", 16699),
+            ..Settings::default()
+        };
+        merge_settings(&mut current, sent).expect("a valid config saves");
+        assert_eq!(current.mcp_server.host, "[::1]");
+        assert_eq!(current.mcp_server.api_key.len(), MIN_MCP_TOKEN_LEN);
     }
 }

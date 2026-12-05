@@ -1464,10 +1464,54 @@ pub(crate) async fn press_key_async(key: String) -> Result<(), String> {
         .map_err(|e| format!("输入任务失败: {}", e))?
 }
 
-/// [`mouse_drag`] with a caller-held abort token (see [`InputSeq`]) — each
-/// interpolated step sleeps, so a long drag needs the timeout-abort path.
-pub(crate) async fn mouse_drag_with(
+/// Run one blocking real-input step on the blocking pool.
+///
+/// The Win32 helpers sleep between events (`pause`, plus `ensure_foreground`'s
+/// two 50ms probes), so calling them straight from an async fn parked a tokio
+/// worker for the whole sequence — every real click cost a worker ~150–250ms,
+/// and that worker is shared with the MCP server, timers and other commands.
+pub(crate) async fn blocking_input<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("输入任务失败: {}", e))?
+}
+
+/// The three real-input wrappers below run [`ensure_foreground`] INSIDE the same
+/// blocking step as the input itself.
+///
+/// `ensure_foreground` exists so a failed window switch aborts instead of
+/// sending events into whatever app the user is actually looking at. Calling it
+/// in a separate `await` left a window — the user Alt-Tabs between the check and
+/// the input — in which that guarantee did not hold, and the keystrokes landed
+/// in another application. `mouse_click`/`mouse_move`/`mouse_wheel` already do
+/// it atomically inside one closure.
+pub(crate) async fn press_key_with_foreground(wv: Webview, key: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_foreground(&wv)?;
+        press_key(&key)
+    })
+    .await
+    .map_err(|e| format!("输入任务失败: {}", e))?
+}
+
+pub(crate) async fn type_text_with_foreground(
     seq: InputSeq,
+    wv: Webview,
+    text: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        ensure_foreground(&wv)?;
+        run_with_seq(&seq, || type_text(&text))
+    })
+    .await
+    .map_err(|e| format!("输入任务失败: {}", e))?
+}
+
+pub(crate) async fn mouse_drag_with_foreground(
+    seq: InputSeq,
+    wv: Webview,
     x1: i32,
     y1: i32,
     x2: i32,
@@ -1475,6 +1519,7 @@ pub(crate) async fn mouse_drag_with(
     steps: i32,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        ensure_foreground(&wv)?;
         run_with_seq(&seq, || mouse_drag(x1, y1, x2, y2, steps))
     })
     .await

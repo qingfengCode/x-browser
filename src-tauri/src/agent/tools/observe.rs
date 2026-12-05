@@ -275,21 +275,26 @@ pub(super) async fn run(
                 .unwrap_or(10000)
                 .min(MAX_WAIT_TIMEOUT_MS);
             let wv = state.tab_webview(tab_id)?;
-            let r = crate::webview_manager::eval_promise_poll(
+            // Stop-responsive poll (see `wait_poll`): this scan can run for the
+            // full timeout, and the Action flavour used here ignored "stop" —
+            // the user waited out up to 120s for a search they had cancelled.
+            let r = wait_poll(
                 &wv,
-                &format!(
+                format!(
                     "window.__xbr.findElement({}, {{by: {}, timeout: {}}})",
                     serde_json::to_string(&query).unwrap_or_else(|_| "''".into()),
                     serde_json::to_string(&by).unwrap_or_else(|_| "\"text\"".into()),
                     to
                 ),
                 to,
+                controller,
+                task_id,
             )
             .await?;
-            Ok(truncate_json(
-                &serde_json::to_string(&r).unwrap_or_default(),
-                4000,
-            ))
+            // A cancelled scan must not read like a failed lookup on a page
+            // that was never looked at — every other wait tool routes its poll
+            // result through wait_observation.
+            Ok(wait_observation(&format!("find_element {}", query), &r))
         }
         "zoom_region" => {
             let rid = arg("region_id");
@@ -474,6 +479,13 @@ async fn screenshot_tool(
             "screenshot unavailable: 标签页不在前台（后台标签页无法可靠截图，坐标会错位）。请先 switch_tab 到该标签页，或改用 get_state 读取页面状态。"
                 .into(),
         );
+    }
+    // A chrome modal overlay parks every tab webview off-screen and paints
+    // itself over the content rect: capturing would return the settings dialog
+    // (plaintext MCP token included) instead of the page, and that image goes
+    // into the model context and the job record.
+    if let Some(why) = crate::webview_manager::content_hidden_blocker(state) {
+        return Ok(format!("screenshot unavailable: {why}"));
     }
     let wv = state.tab_webview(tab_id)?;
     let rect = state

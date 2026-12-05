@@ -69,8 +69,18 @@ function choose(o: DropdownOption) {
 function onDocClick(e: MouseEvent) {
   if (root.value && !root.value.contains(e.target as Node)) open.value = false;
 }
+// Esc must close the menu: without it a keyboard user who opened it with Enter
+// could only get out by tabbing to a hidden-behind-the-menu control or clicking
+// elsewhere.
+function onDocKey(e: KeyboardEvent) {
+  if (e.key === "Escape" && open.value) open.value = false;
+}
 document.addEventListener("mousedown", onDocClick);
-onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
+document.addEventListener("keydown", onDocKey);
+onBeforeUnmount(() => {
+  document.removeEventListener("mousedown", onDocClick);
+  document.removeEventListener("keydown", onDocKey);
+});
 </script>
 
 <template>
@@ -79,6 +89,8 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocClick));
       class="trigger"
       :class="{ on: open }"
       :disabled="disabled"
+      :aria-expanded="open"
+      aria-haspopup="listbox"
       :title="title || selected()?.label"
       @click="toggle"
     >

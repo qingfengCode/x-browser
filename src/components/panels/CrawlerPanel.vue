@@ -3,7 +3,7 @@
 // 1) Agent mode: natural-language task, AI infers selectors & paginates.
 // 2) Direct mode: list URLs + explicit schema, runs batch_crawl, previews + exports.
 
-import { computed, ref } from "vue";
+import { computed, onBeforeUnmount, ref } from "vue";
 import { errorMessage } from "../../lib/errors";
 import SceneRunner from "../SceneRunner.vue";
 import InputBox from "../InputBox.vue";
@@ -96,6 +96,13 @@ async function cancelBatch() {
     batchErr.value = errorMessage(e);
   }
 }
+
+// A batch crawl keeps running in the backend after this panel is gone (a mode
+// or scene switch unmounts it): no progress, no stop button, and the tabs it
+// opens keep coming. Cancel on the way out.
+onBeforeUnmount(() => {
+  if (batchBusy.value) void api.cancelBatchCrawl().catch(() => {});
+});
 
 function exportData(fmt: "json" | "csv") {
   if (!batchResult.value) return;

@@ -44,7 +44,18 @@ pub fn effective_context_length(context_length: u32) -> u32 {
 /// runtime-context supersession). The provider's budget trimming must never
 /// fold or drop it: the model needs the current state on every request, and
 /// it's the one message whose content is always freshest.
+///
+/// The role check is load-bearing, not cosmetic: the loops locate the slot with
+/// `rposition(is_page_observation)`, and a TOOL result can carry the same
+/// prefix — `extract` returns the page's own text verbatim, so a page whose
+/// body starts with "Current page" produced a tool-role message that matched.
+/// Replacing it with the next observation left its assistant `tool_calls`
+/// without a result, which every OpenAI-compatible API rejects with a 400 and
+/// the run died. Only the loop's own user-role observation may match.
 pub fn is_page_observation(m: &Message) -> bool {
+    if m.role != Role::User {
+        return false;
+    }
     match &m.content {
         Some(Content::Text(t)) => t.starts_with("Current page"),
         Some(Content::Parts(parts)) => parts
@@ -252,6 +263,20 @@ async fn summarize_text(provider: &crate::storage::ProviderConfig, text: String)
          只输出总结正文，不要解释。\n\n{}",
         text
     );
+    // This request deliberately bypasses `trim_request`, so nothing else keeps
+    // it inside the window: a 40k-char prompt on a 32k model is a guaranteed
+    // 400, and the caller then silently fell back to plain trimming — every
+    // round, after a doomed HTTP round-trip (up to the 300s request timeout).
+    let window = effective_context_length(provider.context_length) as usize;
+    let output = crate::llm::openai::max_output_tokens(provider) as usize;
+    let prompt_tokens = super::types::est_text_tokens(&prompt);
+    if prompt_tokens + output > window {
+        eprintln!(
+            "[summarize_text] skipped: {} prompt tokens + {} output tokens exceed the {}-token window",
+            prompt_tokens, output, window
+        );
+        return None;
+    }
     let req = ChatRequest {
         messages: vec![Message::system(&prompt)],
         tools: vec![],
@@ -300,9 +325,16 @@ pub async fn summarize_to_context(
     // re-pay) the same LLM call every round — up to once per agent round. A
     // small prefix-hash cache makes repeats free; it resets when full (the
     // prefix grows forward, so old entries age out naturally).
+    //
+    // The key includes the provider + model: a summary produced by one model
+    // was being replayed into ANOTHER provider's request after a model switch
+    // (the summary is conversation content, and the two models' output is not
+    // interchangeable).
     let cache_key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
+        provider.base_url.hash(&mut h);
+        provider.model.hash(&mut h);
         text.hash(&mut h);
         h.finish()
     };
@@ -311,9 +343,18 @@ pub async fn summarize_to_context(
     // non-Send.
     let cached = SUMMARY_CACHE.lock().get(&cache_key).cloned();
     let summary = match cached {
+        // An empty entry is a remembered FAILURE (a prompt that cannot fit the
+        // window, or one the provider refused): without it the same doomed
+        // request was re-sent on every round.
+        Some(s) if s.is_empty() => return messages,
         Some(s) => s,
         None => {
             let Some(summary) = summarize_text(provider, text).await else {
+                let mut cache = SUMMARY_CACHE.lock();
+                if cache.len() >= SUMMARY_CACHE_MAX {
+                    cache.clear();
+                }
+                cache.insert(cache_key, String::new());
                 return messages;
             };
             let mut cache = SUMMARY_CACHE.lock();

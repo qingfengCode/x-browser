@@ -181,6 +181,10 @@ impl<'a> RunGuard<'a> {
 impl Drop for RunGuard<'_> {
     fn drop(&mut self) {
         self.controller.clear_cancel(&self.task_id);
+        // Dialogs this run never got a verdict for (its future was dropped
+        // mid-await, e.g. an MCP client disconnecting) would otherwise stay in
+        // the pending maps forever — nothing else ever sweeps them.
+        self.controller.clear_pending_for_task(&self.task_id);
         crate::agent::todo::clear(&self.task_id);
         crate::agent::plan::clear(&self.task_id);
         crate::agent::goal::clear(&self.task_id);
@@ -205,7 +209,7 @@ pub async fn run_agent_task_inner(
         .job_id
         .clone()
         .unwrap_or_else(|| format!("task-{}", uuid::Uuid::new_v4()));
-    let scene_label = serde_json::to_string(&params.scene).unwrap_or_default();
+    let scene_label = params.scene.mode_label();
     // Concurrency cap (UI / MCP / script / chat all flow through here or the
     // sibling entries): too many simultaneous runs interleave page actions on
     // the same tabs faster than a human can supervise. Checked BEFORE the
@@ -213,7 +217,7 @@ pub async fn run_agent_task_inner(
     // frontend's global "running" badge would stick forever (its done handler
     // ignores events from other task ids, so no later done would clear it).
     controller.try_begin_run(&task_id)?;
-    emit_agent_running(app, &task_id, &scene_label);
+    emit_agent_running(app, &task_id, scene_label);
     // Cleanup safety net for every exit path (including panics).
     let _run_guard = RunGuard::new(controller, &task_id);
     // Capture before the params are moved into the core loop (job persistence
@@ -500,7 +504,22 @@ pub(crate) async fn run_agent_loop(
 
         // 2. Get current page state and supersede the loop's observation
         //    message with it (one authoritative snapshot, not a growing pile).
-        let page_state = get_state(state, &current_tab).await?;
+        // A page the bridge cannot reach (PDF, an embedded/plugin document, a
+        // `file:` page, an error page, a tab that just closed) must not kill
+        // the whole run: feed the failure in as this round's observation so the
+        // model can navigate away, open another tab or finish. `?` here turned
+        // one unreadable page into `AgentRunResult::error` — chat already
+        // degrades the same way.
+        let page_state = match get_state(state, &current_tab).await {
+            Ok(s) => s,
+            Err(e) => serde_json::json!({
+                "error": e,
+                "url": "",
+                "title": "",
+                "text": "",
+                "elements": [],
+            }),
+        };
         let observation = match obs_mode {
             ObsMode::Text => Message::user(format_observation(
                 "Current page (freshest state, supersedes earlier snapshots)",
@@ -537,6 +556,15 @@ pub(crate) async fn run_agent_loop(
                     match reusable {
                         Some(uri) => Message::user_with_images(text, vec![uri]),
                         None => {
+                            // A chrome modal overlay (settings / library / about)
+                            // parks EVERY tab webview off-screen and paints itself
+                            // over the content rect in the MAIN webview, so the
+                            // capture would be the dialog — including the
+                            // plaintext MCP token — and not the page. Real input
+                            // already refuses in this state; go text-only instead.
+                            if crate::webview_manager::content_hidden_blocker(state).is_some() {
+                                Message::user(text)
+                            } else {
                             let wv = state.tab_webview(&current_tab)?;
                             let rect = state
                                 .webview_rect(&current_tab)
@@ -571,6 +599,7 @@ pub(crate) async fn run_agent_loop(
                                 // text-only this turn; retry capturing next turn.
                                 Err(_) => Message::user(text),
                             }
+                            }
                         }
                     }
                 }
@@ -579,8 +608,10 @@ pub(crate) async fn run_agent_loop(
         upsert_observation(&mut messages, &mut current_page_idx, observation);
         // Bound the conversation: once the estimated tokens cross ~80% of the
         // context window, drop the oldest tool turns (balanced cuts) and prune
-        // oversized messages (the model re-reads via get_state).
-        compact_messages(&mut messages, context_window);
+        // oversized messages (the model re-reads via get_state). The tool
+        // schemas count too — the provider's own trimmer bills them.
+        let tools_tokens = crate::llm::est_tools_tokens(&tools);
+        compact_messages(&mut messages, context_window, tools_tokens);
 
         // 2. Ask the model what to do.
         let req = ChatRequest {
@@ -602,7 +633,7 @@ pub(crate) async fn run_agent_loop(
                 // bearing for recovery.
                 if crate::llm::llm_error_is_context_overflow(&e)
                     && overflow_retries < MAX_OVERFLOW_RETRIES
-                    && force_compact(&mut messages, context_window)
+                    && force_compact(&mut messages, context_window, tools_tokens)
                 {
                     overflow_retries += 1;
                     emit_step(
@@ -755,6 +786,16 @@ pub(crate) async fn run_agent_loop(
                     (i, args, tc)
                 })
                 .collect();
+            // Announce the actions BEFORE they run — the event's contract is
+            // "the UI can show a pending chip", and the parallel path used to
+            // emit only after the whole batch had finished (the sequential path
+            // and the chat loop both emit first).
+            for (_tc_index, call_args, tc) in &batch {
+                let _ = app.emit(
+                    "xbr://agent-action",
+                    json!({ "taskId": task_id, "step": step_index, "name": tc.function.name, "args": call_args }),
+                );
+            }
             let results = crate::agent::tools::execute_readonly_batch(
                 app,
                 state,
@@ -774,10 +815,6 @@ pub(crate) async fn run_agent_loop(
                     "name": tc.function.name,
                     "args": call_args,
                 });
-                let _ = &app.emit(
-                    "xbr://agent-action",
-                    json!({ "taskId": task_id, "step": step_index, "name": tc.function.name, "args": action.get("args") }),
-                );
                 let mut result_text = match result {
                     Ok(t) => t,
                     Err(e) => format!("error: {}", e),
@@ -791,7 +828,7 @@ pub(crate) async fn run_agent_loop(
                     "index": step_index,
                     "action": tc.function.name,
                     "args": action.get("args"),
-                    "result": result_text,
+                    "result": crate::llm::commands::truncate_utf8(&result_text, 2000),
                     "thought": resp.content,
                     "done": false,
                 }));
@@ -838,7 +875,7 @@ pub(crate) async fn run_agent_loop(
                             "index": step_index,
                             "action": tc.function.name,
                             "args": json!({ "raw": crate::truncate_utf8(&tc.function.arguments, 500) }),
-                            "result": result_text,
+                            "result": crate::llm::commands::truncate_utf8(&result_text, 2000),
                             "thought": resp.content,
                             "done": false,
                         }));
@@ -938,7 +975,17 @@ pub(crate) async fn run_agent_loop(
                         &resp.content,
                         true,
                     );
-                    return Ok(AgentRunResult::completed(summary, step_index));
+                    // A self-reported failure IS a failure. `success` used to be
+                    // dropped here, so `done(success=false)` was persisted as
+                    // JobStatus::Done, announced as outcome "completed" and
+                    // returned to MCP clients with isError:false — every
+                    // consumer read a run the model itself declared failed as a
+                    // success. The reason is already folded into `summary`.
+                    return Ok(if success {
+                        AgentRunResult::completed(summary, step_index)
+                    } else {
+                        AgentRunResult::error(summary, step_index)
+                    });
                 }
 
                 // Emit the action being attempted (nicer than a page snapshot).
@@ -983,7 +1030,7 @@ pub(crate) async fn run_agent_loop(
                     "index": step_index,
                     "action": tc.function.name,
                     "args": action.get("args"),
-                    "result": result_text,
+                    "result": crate::llm::commands::truncate_utf8(&result_text, 2000),
                     "thought": resp.content,
                     "done": false,
                 }));
@@ -1151,7 +1198,7 @@ mod tests {
         msgs.extend(turn("a1"));
         push_goal_round_prompt(&mut msgs, "<goal_round>\nRound: 3/8");
         msgs.extend(turn("b1"));
-        compact_messages(&mut msgs, 1);
+        compact_messages(&mut msgs, 1, 0);
 
         let prompt_at = msgs.iter().position(is_goal_prompt).unwrap();
         let b_at = msgs
@@ -1452,7 +1499,7 @@ mod tests {
             Message::tool_result("t2", "ok"),
         ];
         // Tiny window → compaction must fire; the last turn stays, pairs intact.
-        compact_messages(&mut msgs, 1);
+        compact_messages(&mut msgs, 1, 0);
         assert_eq!(msgs[0].role, Role::System, "system first");
         assert!(
             msgs.iter().skip(1).any(|m| matches!(
@@ -1500,7 +1547,7 @@ mod tests {
             msgs.push(Message::tool_result(&id, "ok"));
         }
         let len_before = msgs.len();
-        compact_messages(&mut msgs, 10_000);
+        compact_messages(&mut msgs, 10_000, 0);
         assert_eq!(
             msgs.len(),
             len_before,

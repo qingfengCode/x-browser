@@ -511,7 +511,7 @@ mod tests {
         // Scene-gated under blanket confirmation.
         for name in [
             "fill", "type", "scroll", "scroll_element", "select_option", "press_key",
-            "fill_secret", "drag", "double_click", "focus_element", "evaluate", "search",
+            "drag", "double_click", "focus_element", "evaluate", "search",
             "dismiss_overlay", "go_back", "go_forward", "set_zoom", "resize_viewport",
             "clear_site_data", "mouse_click", "mouse_move", "mouse_wheel", "mouse_drag",
             "key_press", "type_text", "hover", "set_humanize",
@@ -528,6 +528,10 @@ mod tests {
         for name in [
             "click", "navigate", "upload_file", "curl", "download", "switch_tab", "new_tab",
             "close_tab",
+            // `fill_secret` ALWAYS asks (it hands a vault secret to a page) and
+            // refuses a host the credential doesn't belong to, so it owns its
+            // gate instead of riding the blanket one.
+            "fill_secret",
             // External MCP tools are unknown code with unknown side effects:
             // gated in the dispatch's MCP branch, never treated as a read.
             "mcp_x_y", "mcp_web-search_search", "mcp_",
@@ -572,6 +576,9 @@ mod tests {
             // controls (possibly "accept all cookies") — page mutations even
             // though they look like research helpers; `check` is arbitrary JS.
             "search", "dismiss_overlay", "check",
+            // `close_tab` closes a tab of the USER's browser (its own gate only
+            // asks for tabs the agent did not open).
+            "close_tab",
             // unknown / future tools default to denied:
             "mcp_search_web", "some_future_tool",
         ] {

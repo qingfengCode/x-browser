@@ -235,14 +235,28 @@ pub async fn script_action(
             if state.active_id().as_deref() != Some(id.as_str()) {
                 return Err("只能截取当前活动标签页的画面（后台标签页无法可靠捕获）".into());
             }
+            // A chrome modal overlay hides the page (every tab webview is
+            // parked off-screen): the capture would be the dialog — including
+            // the plaintext MCP token — not the page.
+            if let Some(why) = crate::webview_manager::content_hidden_blocker(&state) {
+                return Err(why);
+            }
             let wv = state.tab_webview(&id)?;
+            // `eval_webview` hands back the JS STRING `JSON.stringify` produced,
+            // so `.to_string()` on it yields a quoted+escaped JSON literal and
+            // `annotations_from_state` parsed a string, found no `elements` and
+            // returned nothing — every script screenshot came back without the
+            // numbered element frames. Unwrap the string layer first (the same
+            // pitfall `react_loop::get_state` documents).
             let annos = crate::agent::screenshot::annotations_from_state(
-                &crate::webview_manager::eval_webview(
-                    &wv,
-                    "JSON.stringify(window.__xbr.getState())",
+                &crate::webview_manager::unwrap_json_string(
+                    crate::webview_manager::eval_webview(
+                        &wv,
+                        "JSON.stringify(window.__xbr.getState())",
+                    )
+                    .await
+                    .unwrap_or_default(),
                 )
-                .await
-                .unwrap_or_default()
                 .to_string(),
             );
             let rect = state.webview_rect(&id).unwrap_or_else(|_| state.content_rect());
@@ -316,7 +330,10 @@ pub async fn script_action(
         "typeText" => {
             let text = get_str(&params, "text").ok_or("缺少参数 text")?;
             let wv = real_input_target(&state, &tab_id)?;
-            crate::agent::input::ensure_foreground(&wv)?;
+            crate::agent::input::blocking_input(move || {
+                crate::agent::input::ensure_foreground(&wv)
+            })
+            .await?;
             // Real keystrokes must be bounded: script stop flags are only
             // checked BETWEEN actions, so an unbounded typeText kept injecting
             // keys for minutes after a stop request.
@@ -339,7 +356,10 @@ pub async fn script_action(
         "pressKey" => {
             let key = get_str(&params, "key").ok_or("缺少参数 key")?;
             let wv = real_input_target(&state, &tab_id)?;
-            crate::agent::input::ensure_foreground(&wv)?;
+            crate::agent::input::blocking_input(move || {
+                crate::agent::input::ensure_foreground(&wv)
+            })
+            .await?;
             tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 crate::agent::input::press_key_async(key.clone()),

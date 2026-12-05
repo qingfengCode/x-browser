@@ -7,9 +7,9 @@
 
 use super::events::AgentConfirmEvent;
 use super::util::{
-    arg, clear_highlight, click_is_dangerous, compact, confirm_reason, confirm_wait, eid_safe,
-    flash_highlight, fmt_action, highlight_on, mime_for_name, read_target_info,
-    refresh_on_stale, with_probe, with_timeout, ConfirmOutcome, INPUT_TOOL_TIMEOUT_SECS,
+    arg, clear_highlight, compact, confirm_wait, eid_safe, flash_highlight, fmt_action,
+    gate_dangerous_point, gate_dangerous_targets, highlight_on, mime_for_name, refresh_on_stale,
+    with_probe, with_timeout, ConfirmOutcome, TargetGate, INPUT_TOOL_TIMEOUT_SECS,
 };
 use super::ToolCtx;
 use crate::llm::ToolCall;
@@ -28,71 +28,28 @@ pub(super) async fn run(
         "click" => {
             let eid = arg("element_id");
             // Safety: dangerous targets require confirmation; scenes with
-            // require_confirmation also gate every click. The target's label
-            // AND href are matched against the danger keywords.
-            let (label, href, exists) = match read_target_info(state, tab_id, &eid).await {
-                Ok(t) => t,
-                Err(_) => {
-                    // Bridge not ready (page still loading). In confirmation
-                    // scenes we refuse rather than click blind; otherwise flag
-                    // the click as unverified.
-                    if cfg.gate_required("click") {
-                        return Ok(
-                            "Could not verify the click target (bridge not ready); action \
-                             declined. Retry once the page has finished loading."
-                                .into(),
-                        );
-                    }
-                    (String::new(), String::new(), false)
-                }
+            // require_confirmation also gate every click (click is
+            // Confirm::Custom, so this arm owns the blanket gate too). The
+            // target's label AND href are matched against the danger keywords
+            // — the same gate double_click / drag share.
+            let (unverified, confirmed) = match gate_dangerous_targets(
+                app,
+                state,
+                controller,
+                task_id,
+                tab_id,
+                step,
+                tc_index,
+                "click",
+                &[&eid],
+                cfg.gate_required("click"),
+            )
+            .await
+            {
+                TargetGate::Proceed { unverified, confirmed } => (unverified, confirmed),
+                TargetGate::Refuse(msg) => return Ok(msg),
             };
-            if !exists && cfg.gate_required("click") {
-                return Ok(
-                    "Click target no longer exists (page updated). Call get_state() to \
-                     refresh the element ids, then retry."
-                        .into(),
-                );
-            }
-            let unverified = !exists;
-            if click_is_dangerous(&label, &href) || cfg.gate_required("click") {
-                // Highlight the target while the user decides — they should see
-                // exactly what they're approving (v8).
-                highlight_on(state, tab_id, &[&eid]).await;
-                // Task id + tab + turn + call index → unique even across
-                // parallel tool calls in one turn and concurrent runs.
-                let req_id = format!("{}-{}-{}-{}", task_id, tab_id, step, tc_index);
-                let rx = controller.register(&req_id);
-                let (reason, dangerous) = confirm_reason(&label, &href, cfg.gate_required("click"));
-                AgentConfirmEvent {
-                    request_id: req_id.clone(),
-                    task_id: task_id.to_string(),
-                    element_id: eid.trim_matches('"').to_string(),
-                    label,
-                    action: "click".into(),
-                    reason,
-                    dangerous,
-                }
-                .emit(app);
-                // Await the verdict, but never longer than 120s and never past
-                // a user-initiated cancel (both leave the pending entry so a
-                // late verdict is a no-op, and drop it on the way out).
-                match confirm_wait(controller, task_id, &req_id, rx, 120).await {
-                    ConfirmOutcome::Allowed => { /* user allowed — proceed */ }
-                    ConfirmOutcome::Declined => {
-                        clear_highlight(state, tab_id).await;
-                        return Ok("User declined this action. Choose a different one.".into());
-                    }
-                    ConfirmOutcome::Cancelled => {
-                        clear_highlight(state, tab_id).await;
-                        return Ok("用户已停止任务。".into());
-                    }
-                    ConfirmOutcome::TimedOut => {
-                        clear_highlight(state, tab_id).await;
-                        return Ok("Confirmation timed out; action skipped.".into());
-                    }
-                }
-                clear_highlight(state, tab_id).await;
-            } else {
+            if !confirmed {
                 // Non-confirmed path: flash the target so the user sees what the
                 // agent is operating on (v8).
                 flash_highlight(state, tab_id, &[&eid]).await;
@@ -168,9 +125,20 @@ pub(super) async fn run(
             let key = arg("key");
             let wv = state.tab_webview(tab_id)?;
             let k = serde_json::to_string(&key).unwrap_or_else(|_| "''".into());
-            let r = crate::webview_manager::unwrap_json_string(crate::webview_manager::eval_webview(&wv, &format!("JSON.stringify(window.__xbr.pressKey({}))", k)).await?);
+            // Probed: a synthetic key only runs what the page LISTENS for, so
+            // "pressed X" alone never proved anything happened.
+            let r = crate::webview_manager::press_key_with_probe(&wv, &k).await?;
             if r.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                Ok(format!("pressed {}", key))
+                let reacted = r.get("urlChanged").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || r.get("domChanged").and_then(|v| v.as_bool()).unwrap_or(false);
+                if reacted {
+                    Ok(format!("pressed {}（页面已响应）", key))
+                } else {
+                    Ok(format!(
+                        "pressed {}，但页面没有可见变化（URL 与 DOM 均未变）。若该按键本应触发操作，请改用 key_press 发送真实键盘事件。",
+                        key
+                    ))
+                }
             } else {
                 let msg = r
                     .get("error")
@@ -197,7 +165,31 @@ pub(super) async fn run(
         "double_click" => {
             let eid = arg("element_id");
             let wv = state.tab_webview(tab_id)?;
-            flash_highlight(state, tab_id, &[&eid]).await;
+            // A double click on a 删除/支付 target is exactly as destructive as
+            // a single one (and escalates to a REAL OS double click), so it
+            // must not be a way around the danger-keyword dialog. Blanket mode
+            // is already covered by the generic gate in execute_tool.
+            match gate_dangerous_targets(
+                app,
+                state,
+                controller,
+                task_id,
+                tab_id,
+                step,
+                tc_index,
+                "double_click",
+                &[&eid],
+                cfg.gate_required("double_click"),
+            )
+            .await
+            {
+                TargetGate::Proceed { confirmed, .. } => {
+                    if !confirmed {
+                        flash_highlight(state, tab_id, &[&eid]).await;
+                    }
+                }
+                TargetGate::Refuse(msg) => return Ok(msg),
+            }
             // Full dblclick sequence + native defaults; escalates to REAL OS
             // double clicks when the synthetic pass shows no effect.
             let r = crate::webview_manager::double_click_with_probe(state, &wv, tab_id, &eid_safe(&eid)).await?;
@@ -217,8 +209,31 @@ pub(super) async fn run(
             let from_id = arg("from_id");
             let to_id = arg("to_id");
             let wv = state.tab_webview(tab_id)?;
-            // Both endpoints are highlighted for a drag (v8).
-            flash_highlight(state, tab_id, &[&from_id, &to_id]).await;
+            // Dragging onto a 删除 drop zone (or dragging a 删除 control) is a
+            // destructive action like a click, so both endpoints go through the
+            // danger-keyword gate. Blanket mode is covered by execute_tool.
+            match gate_dangerous_targets(
+                app,
+                state,
+                controller,
+                task_id,
+                tab_id,
+                step,
+                tc_index,
+                "drag",
+                &[&from_id, &to_id],
+                cfg.gate_required("drag"),
+            )
+            .await
+            {
+                TargetGate::Proceed { confirmed, .. } => {
+                    if !confirmed {
+                        // Both endpoints are highlighted for a drag (v8).
+                        flash_highlight(state, tab_id, &[&from_id, &to_id]).await;
+                    }
+                }
+                TargetGate::Refuse(msg) => return Ok(msg),
+            }
             let r = crate::webview_manager::unwrap_json_string(crate::webview_manager::eval_webview(&wv, &format!("JSON.stringify(window.__xbr.drag({}, {}))", eid_safe(&from_id), eid_safe(&to_id))).await?);
             let r = with_probe(&wv, "drag", &from_id, "", r).await;
             clear_highlight(state, tab_id).await;
@@ -305,6 +320,60 @@ pub(super) async fn run(
                 return Err("fill_secret: credential name is required".into());
             }
             let wv = state.tab_webview(tab_id)?;
+            // The vault is keyed by NAME alone, so nothing tied a secret to the
+            // site it belongs to: a prompt-injected page could name a
+            // credential and have the engine hand its secret to whatever site
+            // the tab was on. Credentials are named `<host>:<name>`, so the
+            // page's own hostname has to be that host (or a subdomain of it).
+            let page_host = match crate::webview_manager::eval_webview(&wv, "location.hostname").await {
+                Ok(serde_json::Value::String(h)) => h,
+                Ok(other) => other.to_string().trim_matches('"').to_string(),
+                Err(e) => return Err(format!("fill_secret: cannot read the page host: {}", e)),
+            };
+            let cred_host = cred.split(':').next().unwrap_or("").trim();
+            if cred_host.is_empty() {
+                return Ok(format!(
+                    "fill_secret refused: credential '{}' carries no site prefix. Name credentials \
+                     `<host>:<name>` (e.g. github.com:login) so the secret can only land on that site.",
+                    cred
+                ));
+            }
+            if !host_matches(&page_host, cred_host) {
+                return Ok(format!(
+                    "fill_secret refused: credential '{}' belongs to {}, but the current page is on {}. \
+                     Navigate to {} first, or save a separate credential for this site.",
+                    cred, cred_host, page_host, cred_host
+                ));
+            }
+            // Shipping a vault secret into a page ALWAYS asks, whatever the
+            // scene's policy — the same standing as upload_file (which ships
+            // local bytes outward). The target stays highlighted while the user
+            // decides.
+            highlight_on(state, tab_id, &[&eid]).await;
+            let req_id = format!("{}-{}-{}-secret-{}", task_id, tab_id, step, tc_index);
+            let rx = controller.register(&req_id);
+            AgentConfirmEvent {
+                request_id: req_id.clone(),
+                task_id: task_id.to_string(),
+                element_id: eid.trim_matches('"').to_string(),
+                label: format!("{} → {}", cred, page_host),
+                action: "fill_secret".into(),
+                reason: "将系统凭据写入当前页面".into(),
+                dangerous: true,
+            }
+            .emit(app);
+            let verdict = confirm_wait(controller, task_id, &req_id, rx, 120).await;
+            clear_highlight(state, tab_id).await;
+            match verdict {
+                ConfirmOutcome::Allowed => { /* user allowed — proceed */ }
+                ConfirmOutcome::Declined => {
+                    return Ok("User declined this action. Choose a different one.".into());
+                }
+                ConfirmOutcome::Cancelled => return Ok("用户已停止任务。".into()),
+                ConfirmOutcome::TimedOut => {
+                    return Ok("Confirmation timed out; action skipped.".into());
+                }
+            }
             let secret = crate::credentials::get_secret(&cred)?;
             if secret.is_empty() {
                 return Err(format!("credential '{}' is empty", cred));
@@ -410,21 +479,51 @@ pub(super) async fn run(
         "mouse_move" | "mouse_click" | "mouse_wheel" | "mouse_drag" => {
             let wv = state.tab_webview(tab_id)?;
             require_active_tab(state, tab_id, &tc.function.name)?;
-            crate::agent::input::ensure_foreground(&wv)?;
+            // The Win32 calls below sleep between events (and
+            // `ensure_foreground` probes twice) — each runs on the blocking
+            // pool, never on a tokio worker.
             match tc.function.name.as_str() {
                 "mouse_move" => {
                     let x = args.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let y = args.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let (sx, sy) = crate::agent::input::page_to_screen(state, &wv, tab_id, x, y).await?;
-                    crate::agent::input::mouse_move_to(sx, sy)?;
+                    let wv2 = wv.clone();
+                    crate::agent::input::blocking_input(move || {
+                        crate::agent::input::ensure_foreground(&wv2)?;
+                        crate::agent::input::mouse_move_to(sx, sy)
+                    })
+                    .await?;
                     Ok(format!("moved mouse to screen ({}, {})", sx, sy))
                 }
                 "mouse_click" => {
                     let x = args.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let y = args.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let button = arg("button");
+                    // Real OS input cannot be inspected after the fact — judge
+                    // what is under the point with the same danger gate the
+                    // id-based click uses.
+                    if let TargetGate::Refuse(msg) = gate_dangerous_point(
+                        app,
+                        state,
+                        controller,
+                        task_id,
+                        tab_id,
+                        step,
+                        tc_index,
+                        "mouse_click",
+                        Some((x, y)),
+                    )
+                    .await
+                    {
+                        return Ok(msg);
+                    }
                     let (sx, sy) = crate::agent::input::page_to_screen(state, &wv, tab_id, x, y).await?;
-                    crate::agent::input::mouse_click_at(sx, sy, &button)?;
+                    let wv2 = wv.clone();
+                    crate::agent::input::blocking_input(move || {
+                        crate::agent::input::ensure_foreground(&wv2)?;
+                        crate::agent::input::mouse_click_at(sx, sy, &button)
+                    })
+                    .await?;
                     Ok(format!("clicked ({}, {})", sx, sy))
                 }
                 "mouse_wheel" => {
@@ -433,7 +532,12 @@ pub(super) async fn run(
                     // as_i64() is None for JSON floats → dy:120.0 became 0.
                     let dy = args.get("dy").and_then(|v| v.as_f64()).map(|f| f.round() as i32).unwrap_or(0);
                     let (sx, sy) = crate::agent::input::page_to_screen(state, &wv, tab_id, x, y).await?;
-                    crate::agent::input::mouse_wheel_at(sx, sy, dy)?;
+                    let wv2 = wv.clone();
+                    crate::agent::input::blocking_input(move || {
+                        crate::agent::input::ensure_foreground(&wv2)?;
+                        crate::agent::input::mouse_wheel_at(sx, sy, dy)
+                    })
+                    .await?;
                     Ok(format!("scrolled wheel {} at ({}, {})", dy, sx, sy))
                 }
                 _ => {
@@ -444,23 +548,47 @@ pub(super) async fn run(
                     // as_i64() is None for JSON floats → steps:10.0 degraded to
                     // a press-and-release "drag".
                     let steps = args.get("steps").and_then(|v| v.as_f64()).map(|f| f.round() as i32).unwrap_or(10);
+                    // Both ends of a drag can be a dangerous control (drag a
+                    // "删除" item onto a drop zone) — gate each.
+                    for at in [(x1, y1), (x2, y2)] {
+                        if let TargetGate::Refuse(msg) = gate_dangerous_point(
+                            app,
+                            state,
+                            controller,
+                            task_id,
+                            tab_id,
+                            step,
+                            tc_index,
+                            "mouse_drag",
+                            Some(at),
+                        )
+                        .await
+                        {
+                            return Ok(msg);
+                        }
+                    }
                     let (s1x, s1y) = crate::agent::input::page_to_screen(state, &wv, tab_id, x1, y1).await?;
                     let (s2x, s2y) = crate::agent::input::page_to_screen(state, &wv, tab_id, x2, y2).await?;
-                    // Own abort token for THIS sequence: a timeout aborts
-                    // exactly this drag, never a concurrent run's input.
+                    // Own abort token for THIS sequence: a timeout or a stop
+                    // aborts exactly this drag, never a concurrent run's input.
                     let seq = crate::agent::input::InputSeq::new();
-                    let res = with_timeout(
+                    let seq2 = seq.clone();
+                    let wv2 = wv.clone();
+                    input_or_cancel(
+                        controller,
+                        task_id,
                         INPUT_TOOL_TIMEOUT_SECS,
                         "mouse drag",
-                        crate::agent::input::mouse_drag_with(seq.clone(), s1x, s1y, s2x, s2y, steps),
+                        async move {
+                            // Foreground check + drag in ONE blocking step.
+                            crate::agent::input::mouse_drag_with_foreground(
+                                seq2, wv2, s1x, s1y, s2x, s2y, steps,
+                            )
+                            .await
+                        },
+                        &seq,
                     )
-                    .await;
-                    if res.is_err() {
-                        // Spawn_blocking can't be aborted — tell the drag loop
-                        // to release the button and stop.
-                        seq.abort();
-                    }
-                    res?;
+                    .await?;
                     Ok(format!("dragged ({}, {}) → ({}, {})", x1, y1, x2, y2))
                 }
             }
@@ -471,11 +599,31 @@ pub(super) async fn run(
             let wv = state.tab_webview(tab_id)?;
             require_active_tab(state, tab_id, "key_press")?;
             let key = arg("key");
-            crate::agent::input::ensure_foreground(&wv)?;
+            // Enter on a focused "删除账户" button is a destructive click with
+            // no element id to gate — judge the focused element.
+            if let TargetGate::Refuse(msg) = gate_dangerous_point(
+                app,
+                state,
+                controller,
+                task_id,
+                tab_id,
+                step,
+                tc_index,
+                "key_press",
+                None,
+            )
+            .await
+            {
+                return Ok(msg);
+            }
+            let wv2 = wv.clone();
+            // Foreground check and the keystroke run in ONE blocking step: two
+            // awaits left a window where the user could Alt-Tab away and the
+            // key would land in another application.
             with_timeout(
                 INPUT_TOOL_TIMEOUT_SECS,
                 &format!("press {}", key),
-                crate::agent::input::press_key_async(key.clone()),
+                crate::agent::input::press_key_with_foreground(wv2, key.clone()),
             )
             .await?;
             Ok(format!("pressed {}", key))
@@ -484,25 +632,79 @@ pub(super) async fn run(
             let wv = state.tab_webview(tab_id)?;
             require_active_tab(state, tab_id, "type_text")?;
             let text = arg("text");
-            crate::agent::input::ensure_foreground(&wv)?;
+            // Typing into a focused destructive control (a search box that
+            // submits on Enter, a "确认删除" field) is the keyboard equivalent
+            // of the click the gate would have asked about.
+            if let TargetGate::Refuse(msg) = gate_dangerous_point(
+                app,
+                state,
+                controller,
+                task_id,
+                tab_id,
+                step,
+                tc_index,
+                "type_text",
+                None,
+            )
+            .await
+            {
+                return Ok(msg);
+            }
+            let wv2 = wv.clone();
             // Own abort token for THIS sequence (see the drag arm above).
             let seq = crate::agent::input::InputSeq::new();
-            let res = with_timeout(
+            input_or_cancel(
+                controller,
+                task_id,
                 INPUT_TOOL_TIMEOUT_SECS,
                 "type_text",
-                crate::agent::input::type_text_with(seq.clone(), text.clone()),
+                // Foreground check + typing in ONE blocking step (see key_press).
+                crate::agent::input::type_text_with_foreground(seq.clone(), wv2, text.clone()),
+                &seq,
             )
-            .await;
-            if res.is_err() {
-                // The blocking typing loop keeps injecting real keystrokes
-                // after a timeout; stop it within one character.
-                seq.abort();
-            }
-            res?;
+            .await?;
             Ok(format!("typed {} chars", text.chars().count()))
         }
         other => Err(format!("interaction: unknown tool {}", other)),
     }
+}
+
+/// Race a REAL OS-input sequence against both the tool timeout and a user stop.
+///
+/// The sequence runs on the blocking pool, which cannot be aborted from here —
+/// its own [`InputSeq::abort`] is what stops the injection (within one
+/// character / one mouse step). Before this, only the 30s timeout called
+/// `abort()`: pressing "stop" left real keystrokes and mouse events going into
+/// the user's machine for up to half a minute.
+async fn input_or_cancel<T>(
+    controller: &crate::agent::AgentController,
+    task_id: &str,
+    timeout_secs: u64,
+    label: &str,
+    fut: impl std::future::Future<Output = Result<T, String>>,
+    seq: &crate::agent::input::InputSeq,
+) -> Result<T, String> {
+    tokio::select! {
+        res = with_timeout(timeout_secs, label, fut) => {
+            if res.is_err() {
+                seq.abort();
+            }
+            res
+        }
+        _ = super::util::cancel_poll(controller, task_id) => {
+            seq.abort();
+            Err("用户已停止任务。".into())
+        }
+    }
+}
+
+/// Whether `page_host` is `cred_host` or one of its subdomains
+/// (`www.github.com` / `gist.github.com` for `github.com`). Case-insensitive,
+/// and a trailing dot on either side (the DNS root form) is ignored.
+fn host_matches(page_host: &str, cred_host: &str) -> bool {
+    let page = page_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let cred = cred_host.trim().trim_end_matches('.').to_ascii_lowercase();
+    !cred.is_empty() && (page == cred || page.ends_with(&format!(".{}", cred)))
 }
 
 /// Refuse REAL OS input unless the named tab is the active one.
@@ -525,4 +727,25 @@ fn require_active_tab(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_matches;
+
+    #[test]
+    fn a_credential_only_fills_its_own_site() {
+        assert!(host_matches("github.com", "github.com"));
+        assert!(host_matches("GitHub.com", "github.com"));
+        assert!(host_matches("www.github.com", "github.com"));
+        assert!(host_matches("gist.github.com", "github.com"));
+        assert!(host_matches("github.com.", "github.com"));
+        // Look-alike hosts must NOT match: a suffix that isn't a label
+        // boundary, and a domain that merely contains the credential host.
+        assert!(!host_matches("notgithub.com", "github.com"));
+        assert!(!host_matches("github.com.evil.example", "github.com"));
+        assert!(!host_matches("evil.example", "github.com"));
+        assert!(!host_matches("", "github.com"));
+        assert!(!host_matches("github.com", ""));
+    }
 }

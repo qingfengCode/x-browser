@@ -144,11 +144,23 @@ pub(super) async fn run(
                         continue;
                     }
                 };
-                let Some(chunk) = chunk.map_err(|e| e.to_string())? else {
-                    break;
+                let chunk = match chunk {
+                    Ok(Some(c)) => c,
+                    Ok(None) => break,
+                    Err(e) => {
+                        // A truncated file is not a download: close and remove
+                        // it before reporting the failure (the cancel path
+                        // above already did this; the error paths did not, so
+                        // list_downloads later showed a random-sized stub).
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&path).await;
+                        return Err(format!("下载中断: {e}"));
+                    }
                 };
                 total += chunk.len() as u64;
                 if total > 512 * 1024 * 1024 {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&path).await;
                     return Err("download too large (max 512MB)".into());
                 }
                 tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
@@ -390,6 +402,38 @@ pub(super) async fn run(
                 }
             }
             let wv = state.tab_webview(tab_id)?;
+            // A URL that is not the current page's origin wipes ANOTHER site's
+            // cookies and storage — the user is logged out there and nothing
+            // says so beforehand. That asks in every mode, like the
+            // whole-profile wipe (and only when the blanket gate has not
+            // already asked).
+            if !all && !cfg.gate_required("clear_site_data") {
+                let target = url.trim();
+                if !target.is_empty() {
+                    let current = match crate::webview_manager::eval_webview(&wv, "location.href").await {
+                        Ok(serde_json::Value::String(s)) => s,
+                        Ok(other) => other.to_string().trim_matches('"').to_string(),
+                        Err(_) => String::new(),
+                    };
+                    if foreign_site_needs_confirm(target, &current) {
+                        if let Err(msg) = maybe_confirm(
+                            app,
+                            controller,
+                            task_id,
+                            tab_id,
+                            step,
+                            tc_index,
+                            "clear_site_data",
+                            &format!("清除站点 {} 的数据", target),
+                            "将删除该站点的 Cookie 与本地存储（该站点退出登录），无法恢复",
+                        )
+                        .await
+                        {
+                            return Ok(msg);
+                        }
+                    }
+                }
+            }
             let r = crate::webview_manager::clear_site_data_inner(
                 &wv,
                 if url.trim().is_empty() { None } else { Some(url) },
@@ -630,7 +674,13 @@ async fn read_body_capped(resp: reqwest::Response, max_bytes: usize) -> String {
                 }
                 buf.extend_from_slice(&bytes);
             }
-            Err(_) => break,
+            Err(e) => {
+                // A mid-stream failure (connection reset, truncated chunked
+                // body) is NOT a short body: without a marker the model reads a
+                // cut-off JSON/HTML response as a complete one.
+                buf.extend_from_slice(format!("\n…(读取中断，响应体不完整: {e})").as_bytes());
+                break;
+            }
         }
     }
     String::from_utf8_lossy(&buf).into_owned()
@@ -680,15 +730,50 @@ fn wipe_needs_own_confirm(all: bool, already_gated: bool) -> bool {
     all && !already_gated
 }
 
+/// Whether `clear_site_data(url)` targets a site other than the one the tab is
+/// on. An empty target means "the current site" (no confirmation beyond the
+/// scene's policy); a target whose origin differs from the page's — or one we
+/// cannot parse, so we cannot prove it is the current site — does.
+fn foreign_site_needs_confirm(target: &str, current_href: &str) -> bool {
+    let origin = |u: &str| {
+        url::Url::parse(u.trim())
+            .ok()
+            .map(|p| p.origin().ascii_serialization())
+    };
+    match (origin(target), origin(current_href)) {
+        (Some(target_origin), Some(current_origin)) => target_origin != current_origin,
+        _ => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         civil_from_days, curl_body_allowed, curl_confirm_reason, curl_method, curl_needs_confirm,
-        download_needs_confirm, fetch_page_resources_within, format_utc, is_credential_header,
-        json_type_name, newest_downloads, read_body_capped, unique_download_path,
-        wipe_needs_own_confirm, DownloadEntry, PAGE_SOURCE_FETCH_BUDGET_SECS,
+        download_needs_confirm, fetch_page_resources_within, foreign_site_needs_confirm, format_utc,
+        is_credential_header, json_type_name, newest_downloads, read_body_capped,
+        unique_download_path, wipe_needs_own_confirm, DownloadEntry, PAGE_SOURCE_FETCH_BUDGET_SECS,
         PAGE_SOURCE_MAX_RESOURCES, PAGE_SOURCE_RESOURCE_MAX_BYTES, PAGE_SOURCE_RESOURCE_MAX_CHARS,
     };
+
+    /// Clearing the CURRENT site's data is what the tool is for; a target on
+    /// another origin wipes somebody else's cookies and storage, so it asks.
+    #[test]
+    fn clearing_another_origin_asks() {
+        let current = "https://shop.example/cart?x=1";
+        assert!(!foreign_site_needs_confirm("https://shop.example", current));
+        assert!(!foreign_site_needs_confirm("https://shop.example/other", current));
+        assert!(foreign_site_needs_confirm("https://bank.example", current));
+        // Same host, different scheme/port is a different origin.
+        assert!(foreign_site_needs_confirm("http://shop.example", current));
+        assert!(foreign_site_needs_confirm("https://shop.example:8443", current));
+        // A subdomain is a different site (its own cookies).
+        assert!(foreign_site_needs_confirm("https://admin.shop.example", current));
+        // Unparseable target / unknown current page: cannot prove it is the
+        // current site, so ask.
+        assert!(foreign_site_needs_confirm("not a url", current));
+        assert!(foreign_site_needs_confirm("https://shop.example", ""));
+    }
 
     /// The listing promises "most recent first": newest on top, the oldest
     /// dropped past the limit (it used to be name-sorted, so the file a

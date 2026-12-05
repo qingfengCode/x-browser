@@ -76,7 +76,16 @@ pub(super) async fn run(
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            match crate::workspace::workspace_list_sync(app.clone(), dir) {
+            // Directory walk on the blocking pool: called straight from this
+            // async fn it stalled a tokio worker for the whole walk (and
+            // `list_files` is parallel-safe, so a batch could stall several).
+            let app2 = app.clone();
+            let listed = tauri::async_runtime::spawn_blocking(move || {
+                crate::workspace::workspace_list_sync(app2, dir)
+            })
+            .await
+            .map_err(|e| format!("list task failed: {}", e))?;
+            match listed {
                 Ok(entries) => {
                     // Hide generated/vendored dirs so the model sees source.
                     let entries: Vec<_> = entries
@@ -117,7 +126,15 @@ pub(super) async fn run(
                 // fallthrough silently dumped the full content (up to 40k)
                 // into the prompt on bad args.
                 Some(e) if e >= start => {
-                    match crate::workspace::workspace_read_lines(app, &path, start, e) {
+                    // Disk read on the blocking pool (see `list_files`).
+                    let app2 = app.clone();
+                    let path2 = path.clone();
+                    let read = tauri::async_runtime::spawn_blocking(move || {
+                        crate::workspace::workspace_read_lines(&app2, &path2, start, e)
+                    })
+                    .await
+                    .map_err(|err| format!("read task failed: {}", err))?;
+                    match read {
                         Ok(content) if content.is_empty() => {
                             format!("=== {} ===\n(no lines in range)", path)
                         }
@@ -130,23 +147,46 @@ pub(super) async fn run(
                 }
                 Some(_) => format!("=== {} ===\n(no lines in range)", path),
                 // Whole file: truncate to protect the prompt budget.
-                _ => match crate::workspace::workspace_read_sync(app, path.clone()) {
-                    Ok(content) => {
-                        if content.len() > 40000 {
-                            format!("{}…(truncated)", crate::truncate_utf8(&content, 40000))
-                        } else {
-                            content
+                _ => {
+                    let app2 = app.clone();
+                    let path2 = path.clone();
+                    let read = tauri::async_runtime::spawn_blocking(move || {
+                        crate::workspace::workspace_read_sync(&app2, path2)
+                    })
+                    .await
+                    .map_err(|err| format!("read task failed: {}", err))?;
+                    match read {
+                        Ok(content) => {
+                            // 40k CHARACTERS, as the tool description promises:
+                            // the byte-based cut landed at ~13k chars in CJK
+                            // source, so the model was told "40k" and got a
+                            // third of it.
+                            if content.chars().count() > 40000 {
+                                let cut: String = content.chars().take(40000).collect();
+                                format!("{cut}…(truncated)")
+                            } else {
+                                content
+                            }
                         }
+                        Err(e) => format!("workspace unavailable: {}", e),
                     }
-                    Err(e) => format!("workspace unavailable: {}", e),
-                },
+                }
             };
             Ok(body)
         }
         "search_files" => {
             let query = arg("query");
             let limit = arg_u64(args, "limit").unwrap_or(60).clamp(1, 200) as usize;
-            match crate::workspace::workspace_search(app, &query, limit) {
+            // Recursive walk that reads every file ≤512KB — the heaviest of the
+            // four, and it used to run on a tokio worker (see `list_files`).
+            let app2 = app.clone();
+            let query2 = query.clone();
+            let found = tauri::async_runtime::spawn_blocking(move || {
+                crate::workspace::workspace_search(&app2, &query2, limit)
+            })
+            .await
+            .map_err(|e| format!("search task failed: {}", e))?;
+            match found {
                 Ok(m) => Ok(m),
                 Err(e) => Ok(format!("search unavailable: {}", e)),
             }

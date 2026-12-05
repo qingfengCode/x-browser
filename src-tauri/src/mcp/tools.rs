@@ -15,10 +15,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::agent::tools::{
     tabs::explicit_tab_ref,
-    util::{
-        click_is_dangerous, confirm_reason, is_file_url, nav_confirm_reason, read_target_info,
-        FILE_URL_REASON,
-    },
+    util::{click_is_dangerous, confirm_reason, nav_confirm_reason, read_target_info},
 };
 use crate::storage::SettingsState;
 use crate::webview_manager::WebviewManager;
@@ -118,6 +115,42 @@ impl BrowserMcp {
     /// `xbr://agent-confirm` + `resolve_agent_action`) under the synthetic
     /// task id "mcp" — unknown to the cancel map, so only the 120s dialog
     /// timeout bounds the external client's wait.
+    /// The agent's danger-keyword contract for element-resolving tools: a
+    /// target whose text OR href matches 支付/删除/转账… asks in EVERY exec
+    /// mode, everything else falls through to the blanket [`Self::exec_gate`].
+    ///
+    /// `double_click` used to ride `exec_gate` alone, so under Auto an external
+    /// client could double-click a 删除 button with no dialog at all — and a
+    /// synthetic double click with no observable effect escalates to a REAL OS
+    /// one.
+    async fn danger_gate_element(
+        &self,
+        tool: &str,
+        desc: &str,
+        id: &str,
+        element_id: &ElementId,
+    ) -> Result<(), CallToolResult> {
+        let state = self.app.state::<WebviewManager>();
+        let eid_text = match element_id {
+            ElementId::Num(n) => n.to_string(),
+            ElementId::Str(s) => s.clone(),
+        };
+        // The target is inspected first so a dangerous click gets ONE dialog
+        // (the specific one) instead of two; when the bridge cannot be reached
+        // the blanket gate still applies.
+        let danger = match read_target_info(&state, id, &eid_text).await {
+            Ok((label, href, _)) if click_is_dangerous(&label, &href) => {
+                let (reason, _) = confirm_reason(&label, &href, false);
+                Some((label, reason))
+            }
+            _ => None,
+        };
+        match danger {
+            Some((label, reason)) => self.ask_user(tool, label, &reason).await,
+            None => self.exec_gate(tool, desc).await,
+        }
+    }
+
     async fn ask_user(&self, tool: &str, label: String, reason: &str) -> Result<(), CallToolResult> {
         let controller = self.app.state::<crate::agent::AgentController>();
         // Fresh per-call nonce for the step dimension of the confirmation
@@ -194,6 +227,22 @@ impl BrowserMcp {
 
     fn json(v: &serde_json::Value) -> CallToolResult {
         Self::text(serde_json::to_string_pretty(v).unwrap_or_default())
+    }
+
+    /// Like [`Self::json`], but a payload that reports a failure becomes a real
+    /// `isError` result. The engine's wait/probe helpers answer a timeout or a
+    /// stop with `{"error": …}` / `{"cancelled": true}` inside an `Ok`, so
+    /// wrapping that in `success` told external clients a timed-out wait had
+    /// succeeded — and clients branch on `isError`, not on the body.
+    fn json_checked(v: &serde_json::Value) -> CallToolResult {
+        let text = serde_json::to_string_pretty(v).unwrap_or_default();
+        let failed = v.get("error").is_some()
+            || v.get("cancelled").and_then(|c| c.as_bool()) == Some(true);
+        if failed {
+            CallToolResult::error(vec![ContentBlock::text(text)])
+        } else {
+            CallToolResult::success(vec![ContentBlock::text(text)])
+        }
     }
 
     fn err(msg: impl Into<String>) -> CallToolResult {
@@ -294,7 +343,7 @@ impl BrowserMcp {
             Err(e) => return Err(e),
         };
         match crate::webview_manager::get_tab_state(self.app.state::<WebviewManager>(), id).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -317,32 +366,12 @@ impl BrowserMcp {
         let state = self.app.state::<WebviewManager>();
         // Danger keywords (支付/删除/转账…) in the target's text OR href
         // confirm in EVERY exec mode — the agent's own click contract, which
-        // the MCP surface skipped under Auto. The target is inspected first
-        // so a dangerous click gets ONE dialog (the specific one) instead of
-        // two; when the bridge cannot be reached the blanket gate still
-        // applies.
-        let eid_text = match &element_id {
-            ElementId::Num(n) => n.to_string(),
-            ElementId::Str(s) => s.clone(),
-        };
-        let danger = match read_target_info(&state, &id, &eid_text).await {
-            Ok((label, href, _)) if click_is_dangerous(&label, &href) => {
-                let (reason, _) = confirm_reason(&label, &href, false);
-                Some((label, reason))
-            }
-            _ => None,
-        };
-        match danger {
-            Some((label, reason)) => {
-                if let Err(r) = self.ask_user("click_element", label, &reason).await {
-                    return Ok(r);
-                }
-            }
-            None => {
-                if let Err(r) = self.exec_gate("click_element", "点击页面元素").await {
-                    return Ok(r);
-                }
-            }
+        // the MCP surface skipped under Auto.
+        if let Err(r) = self
+            .danger_gate_element("click_element", "点击页面元素", &id, &element_id)
+            .await
+        {
+            return Ok(r);
         }
         // JSON-encode so a string id becomes a quoted JS literal — a bare
         // splice like window.__xbr.click(abc) is a ReferenceError.
@@ -351,7 +380,7 @@ impl BrowserMcp {
         // click + 300ms effect probe (urlChanged/targetGone/focused) + real-input
         // fallback when the synthetic click has no observable effect.
         match crate::webview_manager::click_with_probe(&state, &wv, &id, &eid).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -380,7 +409,7 @@ impl BrowserMcp {
         )
         .await
         {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -400,7 +429,7 @@ impl BrowserMcp {
         match crate::webview_manager::scroll_tab(self.app.state::<WebviewManager>(), id, direction)
             .await
         {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -415,7 +444,7 @@ impl BrowserMcp {
             Err(e) => return Err(e),
         };
         match crate::webview_manager::extract_tab(self.app.state::<WebviewManager>(), id).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -438,7 +467,7 @@ impl BrowserMcp {
         )
         .await
         {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -457,7 +486,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::find_in_page(state, id, query, forward).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -472,7 +501,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::extract_links(state, id, selector).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -494,7 +523,7 @@ impl BrowserMcp {
         match crate::webview_manager::wait_for_selector(state, id, selector, timeout, wait_state)
             .await
         {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -513,7 +542,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::wait_for_text(state, id, text, timeout).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -532,7 +561,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::wait_for_network_idle(state, id, timeout, quiet_ms).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -552,7 +581,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::locate_element(state, id, query, by, limit).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -577,7 +606,7 @@ impl BrowserMcp {
         match crate::webview_manager::select_option(state, id, element_id.into_value(), value, label)
             .await
         {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -595,7 +624,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::press_key(state, id, key).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -613,7 +642,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::hover_element(state, id, element_id.into_value()).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -637,17 +666,31 @@ impl BrowserMcp {
                 "screenshot unavailable: 目标标签页不在前台（后台标签页无法可靠截图，坐标会错位）。请先 switch_tab 切换到该标签页再截图。",
             ));
         }
+        // A chrome modal overlay parks every tab webview off-screen and paints
+        // itself over the content rect: the capture would be the settings
+        // dialog — including the plaintext MCP token — and it would be handed
+        // to the external client.
+        if let Some(why) = crate::webview_manager::content_hidden_blocker(&state) {
+            return Ok(Self::err(format!("screenshot unavailable: {why}")));
+        }
         let wv = match self.webview_for(&tab_id).await {
             Ok(w) => w,
             Err(r) => return Ok(r),
         };
         // Numbered element frames on the screenshot: the model matches the
         // badge numbers against the element list from get_page_state.
+        // `eval_webview` returns the JS STRING `JSON.stringify` produced, so
+        // `.to_string()` on it is a quoted+escaped literal and
+        // `annotations_from_state` parsed a string, found no `elements` and
+        // returned none — the MCP screenshot never carried the frames. Unwrap
+        // the string layer first.
         let annos = crate::agent::screenshot::annotations_from_state(
-            &crate::webview_manager::eval_webview(&wv, "JSON.stringify(window.__xbr.getState())")
-                .await
-                .unwrap_or_default()
-                .to_string(),
+            &crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(&wv, "JSON.stringify(window.__xbr.getState())")
+                    .await
+                    .unwrap_or_default(),
+            )
+            .to_string(),
         );
         // Crop to the tab's effective webview rect (letterboxed viewport when
         // resize_viewport is active), so pixels ↔ element coordinates align.
@@ -725,9 +768,19 @@ impl BrowserMcp {
             .await
         };
         match result {
-            Ok(r) => Ok(Self::text(
-                serde_json::to_string_pretty(&r).unwrap_or_default(),
-            )),
+            Ok(r) => {
+                let body = serde_json::to_string_pretty(&r).unwrap_or_default();
+                // A run that ended in `error` (step limit, a crash, or the
+                // model reporting done(success=false)) or was cancelled is NOT
+                // a success: an external client branching on `isError` read
+                // every such result as one. `json_checked` covers the other
+                // mutating tools; this arm had no equivalent.
+                if r.outcome == "completed" {
+                    Ok(Self::text(body))
+                } else {
+                    Ok(Self::err(body))
+                }
+            }
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -739,16 +792,20 @@ impl BrowserMcp {
         &self,
         Parameters(NewTabParams { url }): Parameters<NewTabParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        // A `file:` URL opens a LOCAL file in the new tab — confirm it in
-        // EVERY exec mode, like the agent's new_tab. Checked on the resolved
-        // target: that is what the tab really loads.
+        // Standing dangers confirm in EVERY exec mode, exactly like MCP
+        // `navigate` and the agent's own `new_tab`: a `file:` target (a local
+        // file) AND a payment / destructive URL. Checking only `file:` here made
+        // new_tab an unconfirmed equivalent of navigate for /checkout, /pay/…,
+        // /delete/… and /transfer/… targets. Checked on the resolved target:
+        // that is what the tab really loads.
         let target = crate::webview_manager::resolve_input(
             url.as_deref().unwrap_or(""),
             &crate::storage::search_template(&self.app),
         );
-        if is_file_url(&target) {
+        let (reason, dangerous) = nav_confirm_reason(&target, false);
+        if dangerous {
             let label = format!("打开新标签页 {}", url.as_deref().unwrap_or(""));
-            if let Err(r) = self.ask_user("new_tab", label, FILE_URL_REASON).await {
+            if let Err(r) = self.ask_user("new_tab", label, &reason).await {
                 return Ok(r);
             }
         } else if let Err(r) = self.exec_gate("new_tab", "打开新标签页").await {
@@ -836,7 +893,7 @@ impl BrowserMcp {
             serde_json::to_string(&expression).unwrap_or_else(|_| "\"\"".into())
         );
         match crate::webview_manager::eval_webview(&wv, &js).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -859,7 +916,7 @@ impl BrowserMcp {
             "fields": serde_json::to_value(fields.unwrap_or_default()).unwrap_or_default(),
         });
         match crate::webview_manager::extract_all(state, id, opts).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -882,7 +939,7 @@ impl BrowserMcp {
             "fields": serde_json::to_value(fields.unwrap_or_default()).unwrap_or_default(),
         });
         match crate::webview_manager::extract_structured(state, id, opts).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -898,12 +955,20 @@ impl BrowserMcp {
             Ok(w) => w,
             Err(r) => return Ok(r),
         };
-        let to = timeout.unwrap_or(15000);
-        // Promise polled by eval_promise_poll (ExecuteScript doesn't await
-        // promises; the helper stashes the result in its own per-call slot).
+        // Every other wait path caps the client's timeout (interaction.rs's
+        // MAX_WAIT_TIMEOUT_MS); this one took it verbatim, so `u64::MAX` made
+        // the poll deadline `Instant + Duration` overflow (a panic in the tool
+        // task) and any large value pinned the call for years.
+        let to = timeout
+            .unwrap_or(15000)
+            .min(crate::webview_manager::MAX_WAIT_TIMEOUT_MS);
+        // Promise polled by the WAIT flavour (ExecuteScript doesn't await
+        // promises; the helper stashes the result in its own per-call slot) —
+        // the same one the `wait_for_load` command uses, which re-arms across a
+        // navigation instead of giving up on the document that armed it.
         let promise = format!("window.__xbr.waitForLoad({})", to);
-        match crate::webview_manager::eval_promise_poll(&wv, &promise, to).await {
-            Ok(v) => Ok(Self::json(&v)),
+        match crate::webview_manager::eval_promise_poll_wait(&wv, &promise, to, || false).await {
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -942,7 +1007,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::get_console_messages(state, id, level, limit).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -962,7 +1027,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::get_network_requests(state, id, url, status, limit).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -977,7 +1042,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::get_aria_snapshot(state, id, max_nodes).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -992,7 +1057,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::check_accessibility(state, id).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1007,7 +1072,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::get_dialogs(state, id).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1027,7 +1092,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::find_element(state, id, query, by, timeout_ms).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1045,7 +1110,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::dismiss_overlay(state, id).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1060,7 +1125,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::zoom_region(state, id, region_id).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1075,7 +1140,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::get_request_detail(state, id, request_id).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1093,7 +1158,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::search_page(state, id, query).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1122,7 +1187,7 @@ impl BrowserMcp {
         )
         .await
         {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1216,15 +1281,21 @@ impl BrowserMcp {
         &self,
         Parameters(ElementParams { element_id, tab_id }): Parameters<ElementParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if let Err(r) = self.exec_gate("double_click", "双击元素").await {
+        let id = self.resolve_tab(&tab_id)?;
+        // A double click on a 删除/支付 target is as destructive as a single
+        // one, so it goes through the same danger-keyword gate as
+        // `click_element` instead of the blanket gate alone.
+        if let Err(r) = self
+            .danger_gate_element("double_click", "双击元素", &id, &element_id)
+            .await
+        {
             return Ok(r);
         }
-        let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::double_click_element(state, id, element_id.into_value())
             .await
         {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1242,7 +1313,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::focus_element(state, id, element_id.into_value()).await {
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1264,7 +1335,12 @@ impl BrowserMcp {
         if let Err(e) = self.activate_for_real_input(&tab_id).await {
             return Ok(Self::err(e));
         }
-        if let Err(e) = crate::agent::input::ensure_foreground(&wv) {
+        let wv2 = wv.clone();
+        if let Err(e) = crate::agent::input::blocking_input(move || {
+            crate::agent::input::ensure_foreground(&wv2)
+        })
+        .await
+        {
             return Ok(Self::err(e));
         }
         match crate::agent::input::type_text_async(text.clone()).await {
@@ -1277,14 +1353,14 @@ impl BrowserMcp {
     }
 
     #[tool(
-        description = "Turn automation mode on/off for the whole browser. While on, console/network/dialog capture runs on every tab so get_console_messages / get_network_requests / get_dialogs see activity (agent runs enable it automatically). Turn it off when your session is done so manual browsing is unaffected. Reference counted: safe to call repeatedly."
+        description = "Turn automation mode on/off for the whole browser. While on, console/network/dialog capture runs on every tab so get_console_messages / get_network_requests / get_dialogs see activity (agent runs enable it automatically). Turn it off when your session is done so manual browsing is unaffected. This is a plain switch: it does not interfere with an agent run's own capture, and calling it repeatedly is safe."
     )]
     async fn set_automation(
         &self,
         Parameters(AutomationParams { on }): Parameters<AutomationParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let state = self.app.state::<WebviewManager>();
-        state.set_automation(on);
+        state.set_external_automation(on);
         Ok(Self::text(if on {
             "Automation mode ON: capturing console/network/dialogs on all tabs"
         } else {
@@ -1309,7 +1385,12 @@ impl BrowserMcp {
         if let Err(e) = self.activate_for_real_input(&tab_id).await {
             return Ok(Self::err(e));
         }
-        if let Err(e) = crate::agent::input::ensure_foreground(&wv) {
+        let wv2 = wv.clone();
+        if let Err(e) = crate::agent::input::blocking_input(move || {
+            crate::agent::input::ensure_foreground(&wv2)
+        })
+        .await
+        {
             return Ok(Self::err(e));
         }
         match crate::agent::input::press_key_async(key.clone()).await {

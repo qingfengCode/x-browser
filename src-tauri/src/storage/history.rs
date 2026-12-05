@@ -50,26 +50,27 @@ fn add_history_sync(app: AppHandle, url: String, title: String) -> Result<(), St
 }
 
 /// Return recent history (most recent first), up to `limit` entries.
+///
+/// A database failure is an ERROR, not an empty list: the command used to log
+/// it and hand back `Vec::new()`, so a locked or corrupt database rendered as
+/// "no history" with nothing telling the user otherwise.
 #[tauri::command]
-pub async fn list_history(app: AppHandle, limit: Option<usize>) -> Vec<HistoryEntry> {
+pub async fn list_history(
+    app: AppHandle,
+    limit: Option<usize>,
+) -> Result<Vec<HistoryEntry>, crate::error::AppError> {
     tauri::async_runtime::spawn_blocking(move || list_history_sync(app, limit))
         .await
-        .unwrap_or_else(|e| {
-            log::error!("list_history task failed: {e}");
-            Vec::new()
-        })
+        .map_err(crate::error::AppError::from)?
+        .map_err(crate::error::AppError::from)
 }
 
-fn list_history_sync(app: AppHandle, limit: Option<usize>) -> Vec<HistoryEntry> {
-    // Failure must not be indistinguishable from "no history": log it loudly
-    // so a broken database shows up in diagnostics instead of silently
-    // rendering an empty list.
+fn list_history_sync(app: AppHandle, limit: Option<usize>) -> Result<Vec<HistoryEntry>, String> {
     sqlite::with_conn(&app, |c| {
-        sqlite::list_history(c, limit.unwrap_or(200) as i64)
-    })
-    .unwrap_or_else(|e| {
-        log::error!("list_history failed: {e}");
-        Vec::new()
+        // `usize as i64` wraps: `usize::MAX` became -1, and SQLite reads
+        // `LIMIT -1` as "no limit" — the whole table (CAP rows) instead of an
+        // error. The table never holds more than CAP anyway.
+        sqlite::list_history(c, limit.unwrap_or(200).min(CAP) as i64)
     })
 }
 

@@ -97,23 +97,35 @@ pub fn upsert(app: &AppHandle, proc_: Procedure) -> Result<(), String> {
 
 /// All procedures (UI listing). An unreadable list is reported rather than
 /// shown as "no procedures".
+///
+/// Async + spawn_blocking: the store read/write must not run on the main
+/// thread (see `add_bookmark`).
 #[tauri::command]
-pub fn list_procedures(app: AppHandle) -> Result<Vec<Procedure>, crate::error::AppError> {
-    load_checked(&app).map_err(crate::error::AppError::io)
+pub async fn list_procedures(app: AppHandle) -> Result<Vec<Procedure>, crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || load_checked(&app))
+        .await
+        .map_err(crate::error::AppError::from)?
+        .map_err(crate::error::AppError::io)
 }
 
 /// Delete a procedure by id. Refused while the stored list is unreadable —
 /// deleting one entry used to save the empty result of that failed read over
 /// the whole list.
 #[tauri::command]
-pub fn delete_procedure(app: AppHandle, id: String) -> Result<(), crate::error::AppError> {
+pub async fn delete_procedure(app: AppHandle, id: String) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || delete_procedure_sync(&app, id))
+        .await
+        .map_err(crate::error::AppError::from)?
+}
+
+fn delete_procedure_sync(app: &AppHandle, id: String) -> Result<(), crate::error::AppError> {
     let _guard = STORE_WRITE_LOCK.lock();
-    let filtered: Vec<_> = load_checked(&app)
+    let filtered: Vec<_> = load_checked(app)
         .map_err(crate::error::AppError::io)?
         .into_iter()
         .filter(|p| p.id != id)
         .collect();
-    save(&app, &filtered).map_err(crate::error::AppError::from)
+    save(app, &filtered).map_err(crate::error::AppError::from)
 }
 
 /// Heuristic: is this string shaped like a secret (password / API token)?

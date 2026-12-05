@@ -4,7 +4,7 @@
 // stops/restarts the server immediately. Reports live running state to the
 // shell (nav dot) via the "running" event.
 
-import { reactive, ref, watch } from "vue";
+import { onBeforeUnmount, reactive, ref, watch } from "vue";
 import { errorMessage } from "../../lib/errors";
 import { useSettingsStore } from "../../stores/settings";
 import * as api from "../../lib/tauri";
@@ -271,6 +271,8 @@ const mcpServerStatus = ref<api.McpServerStatus | null>(null);
 const mcpApplyBusy = ref(false);
 const mcpApplyError = ref("");
 const mcpCopied = ref(false);
+/** Handle for the "已复制" reset — cleared on unmount. */
+let mcpCopiedTimer = 0;
 
 /** Refresh the runtime status (running / host / port / url / tools). */
 async function refreshMcpStatus() {
@@ -372,17 +374,35 @@ async function copyMcpConfig() {
   }
   if (ok) {
     mcpCopied.value = true;
-    setTimeout(() => (mcpCopied.value = false), 1500);
+    clearTimeout(mcpCopiedTimer);
+    mcpCopiedTimer = window.setTimeout(() => (mcpCopied.value = false), 1500);
   } else {
     mcpApplyError.value = "复制失败，请手动选择复制";
   }
 }
 
-/** Hand the local draft to the shell for saving (port normalized). */
+/** Hand the local draft to the shell for saving (port normalized).
+ *
+ *  A cleared port field must fall back to the SAME default `applyLocalMcp`
+ *  uses: persisting 0 stored "no port" (the backend then kept the last valid
+ *  one) while the form showed an empty field and the running server was never
+ *  restarted — the status and the stored config disagreed. */
 function collect(): McpServerSettings {
-  return { ...localMcp, port: Number(localMcp.port) || 0 };
+  const out = { ...localMcp, port: Number(localMcp.port) || 16699 };
+  // An empty saved list means "expose everything" on the backend. The footer
+  // save bypasses `applyLocalMcp`'s guard, so "全不选" + 保存 used to persist
+  // FULL exposure (evaluate / key_press / run_agent_task …) while the checklist
+  // showed 0 / 48. Keep the last saved list instead of widening it.
+  if (out.enabled && !out.exposedTools.length) {
+    out.exposedTools = [...props.initial.exposedTools];
+  }
+  return out;
 }
 defineExpose({ collect });
+
+onBeforeUnmount(() => {
+  clearTimeout(mcpCopiedTimer);
+});
 </script>
 
 <template>

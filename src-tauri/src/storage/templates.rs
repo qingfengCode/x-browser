@@ -40,10 +40,19 @@ fn save(app: &AppHandle, items: &[TaskTemplate]) -> Result<(), String> {
 
 /// Save a template (upsert by id). Refused while the stored list is
 /// unreadable: saving over it would replace every template with this one.
+///
+/// Async + spawn_blocking: each call rewrites the whole JSON store, which as a
+/// sync command ran on the MAIN thread (see `add_bookmark`).
 #[tauri::command]
-pub fn save_template(app: AppHandle, template: TaskTemplate) -> Result<(), crate::error::AppError> {
+pub async fn save_template(app: AppHandle, template: TaskTemplate) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || save_template_sync(&app, template))
+        .await
+        .map_err(crate::error::AppError::from)?
+}
+
+fn save_template_sync(app: &AppHandle, template: TaskTemplate) -> Result<(), crate::error::AppError> {
     let _guard = STORE_WRITE_LOCK.lock();
-    let mut items = load(&app).map_err(crate::error::AppError::io)?;
+    let mut items = load(app).map_err(crate::error::AppError::io)?;
     if let Some(pos) = items.iter().position(|t| t.id == template.id) {
         items[pos] = template;
     } else {
@@ -52,14 +61,20 @@ pub fn save_template(app: AppHandle, template: TaskTemplate) -> Result<(), crate
             items.truncate(CAP);
         }
     }
-    save(&app, &items).map_err(crate::error::AppError::from)
+    save(app, &items).map_err(crate::error::AppError::from)
 }
 
 /// List templates, optionally filtered by scene. An unreadable list is
 /// reported rather than shown as "no templates".
 #[tauri::command]
-pub fn list_templates(app: AppHandle, scene: Option<String>) -> Result<Vec<TaskTemplate>, crate::error::AppError> {
-    let templates = load(&app).map_err(crate::error::AppError::io)?;
+pub async fn list_templates(app: AppHandle, scene: Option<String>) -> Result<Vec<TaskTemplate>, crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || list_templates_sync(&app, scene))
+        .await
+        .map_err(crate::error::AppError::from)?
+}
+
+fn list_templates_sync(app: &AppHandle, scene: Option<String>) -> Result<Vec<TaskTemplate>, crate::error::AppError> {
+    let templates = load(app).map_err(crate::error::AppError::io)?;
     Ok(templates
         .into_iter()
         .filter(|t| scene.as_ref().map(|s| &t.scene == s).unwrap_or(true))
@@ -70,12 +85,18 @@ pub fn list_templates(app: AppHandle, scene: Option<String>) -> Result<Vec<TaskT
 /// deleting one entry used to save the empty result of that failed read over
 /// the whole list.
 #[tauri::command]
-pub fn delete_template(app: AppHandle, id: String) -> Result<(), crate::error::AppError> {
+pub async fn delete_template(app: AppHandle, id: String) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || delete_template_sync(&app, id))
+        .await
+        .map_err(crate::error::AppError::from)?
+}
+
+fn delete_template_sync(app: &AppHandle, id: String) -> Result<(), crate::error::AppError> {
     let _guard = STORE_WRITE_LOCK.lock();
-    let items: Vec<TaskTemplate> = load(&app)
+    let items: Vec<TaskTemplate> = load(app)
         .map_err(crate::error::AppError::io)?
         .into_iter()
         .filter(|t| t.id != id)
         .collect();
-    save(&app, &items).map_err(crate::error::AppError::from)
+    save(app, &items).map_err(crate::error::AppError::from)
 }

@@ -35,9 +35,6 @@ export function onPageAskAi(cb: (p: PageAskPayload) => void): Promise<UnlistenFn
  *  edge). Resolves to true when the window ends up open. */
 export const toggleSidebar = () => invoke<boolean>("toggle_sidebar");
 
-/** Create the sidebar window if it isn't open yet (idempotent). */
-export const openSidebarIfClosed = () => invoke<void>("open_sidebar_if_closed");
-
 /** Begin dragging the divider (the sidebar's left edge): starts a native
  *  east-edge resize on the MAIN window — the assistant keeps its fixed width
  *  and just follows the main window's right edge. */
@@ -47,10 +44,6 @@ export const startDividerDrag = () => invoke<void>("start_divider_drag");
  *  resize on the SIDEBAR window itself — the assistant widens/narrows into
  *  the space at its right while the main window keeps its size. */
 export const startSidebarResize = () => invoke<void>("start_sidebar_resize");
-
-/** Relay a rerun request across windows via the backend. */
-export const notifyRerun = (scene: string, task: string) =>
-  invoke<void>("notify_rerun", { scene, task });
 
 /** Rerun request payload relayed by the backend. */
 export interface RerunRequest {

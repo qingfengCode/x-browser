@@ -18,6 +18,7 @@ const bookmarks = ref<Bookmark[]>([]);
 const query = ref("");
 const loading = ref(true);
 const clearErr = ref("");
+const loadErr = ref("");
 
 const items = computed(() => {
   const list =
@@ -44,11 +45,16 @@ function initial(url: string): string {
 
 async function refresh() {
   loading.value = true;
+  loadErr.value = "";
   try {
     if (tab.value === "history") history.value = await api.listHistory();
     else bookmarks.value = await api.listBookmarks();
   } catch (e) {
+    // A read failure is NOT "no history" any more (the backend rejects
+    // instead of returning an empty list) — say so instead of rendering the
+    // empty state as if the list were simply empty.
     console.error("[library] refresh failed:", e);
+    loadErr.value = "加载失败：" + errorMessage(e);
   } finally {
     loading.value = false;
   }
@@ -115,6 +121,8 @@ onBeforeUnmount(() => window.clearTimeout(confirmClearTimer));
         <input v-model="query" class="search" placeholder="搜索…" />
         <button class="close" aria-label="关闭" @click="emit('close')"><Icon name="close" :size="16" /></button>
       </header>
+
+      <div v-if="loadErr" class="clear-err">{{ loadErr }}</div>
 
       <div class="list">
         <div v-if="loading && !items.length" class="skeleton-list">

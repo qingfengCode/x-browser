@@ -33,12 +33,18 @@ const value = ref("");
 const focused = ref(false);
 const starred = ref(false);
 
+// Watch a STABLE key, not a fresh array literal: a getter that returns a new
+// array is never `Object.is`-equal to the previous one, so the callback re-ran
+// on EVERY `xbr://tab-updated` (each navigation, title change, loading flip,
+// zoom step, pin…) — one extra `is_bookmarked` IPC round-trip per event. The
+// stale-reply guard below kept it correct, just wasteful.
 watch(
-  () => [tabs.active?.url, tabs.active?.isNewtab] as const,
-  async ([url, isNewtab]) => {
+  () => `${tabs.active?.url ?? ""}\u0000${tabs.active?.isNewtab ? 1 : 0}`,
+  async () => {
+    const url = tabs.active?.url;
     // The start page shows an empty address bar (keyed off isNewtab, since the
     // underlying webview is about:blank).
-    const shown = isNewtab ? "" : url;
+    const shown = tabs.active?.isNewtab ? "" : url;
     if (!focused.value) value.value = shown ?? "";
     // Refresh bookmark state for the current url. The await can resolve AFTER
     // the user has switched to another tab — only apply the result if the

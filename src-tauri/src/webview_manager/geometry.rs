@@ -31,21 +31,6 @@ pub(super) fn effective_rect(t: &Tab, rect: &ContentRect) -> (f64, f64, f64, f64
     }
 }
 
-/// Position a tab for display. An *active* real page covers the content rect
-/// (or its letterboxed viewport override); an active *new-tab* page is pushed
-/// off-screen so the start-page overlay (rendered in the main webview, which
-/// sits *below* the tab webview) shows through. Inactive tabs are off-screen.
-pub(super) fn place_tab(t: &Tab, rect: &ContentRect, is_active: bool) {
-    let w = rect.width.max(1.0);
-    let h = rect.height.max(1.0);
-    if is_active && !t.is_newtab {
-        let (x, y, vw, vh) = effective_rect(t, rect);
-        place(&t.webview, x, y, vw, vh);
-    } else {
-        place(&t.webview, OFFSCREEN_X, rect.y, w, h);
-    }
-}
-
 /// Activate a tab by id — place it in the content rect, others off-screen.
 /// Free function form (pub(crate)) so both Tauri commands and the agent/MCP
 /// layers can call it with a borrowed WebviewManager.

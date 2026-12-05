@@ -322,6 +322,9 @@ function deleteSession(id: string) {
 const { skills, addSkill, removeSkill, updateSkill } = useSkills();
 const skillBusy = ref(false);
 const skillSaved = ref(false);
+/** Handle for the "已总结 ✓" reset — cleared on unmount so a stray timer can't
+ *  outlive the sidebar window. */
+let skillSavedTimer = 0;
 /** 技能管理 popup (⋯ menu) — full CRUD over the library. */
 const showSkills = ref(false);
 
@@ -374,7 +377,8 @@ ${text.slice(0, 12000)}
     const resp = await api.chat([{ role: "user", content: prompt }]);
     addSkill(parseSkill(resp, convTitle.value), convTitle.value);
     skillSaved.value = true;
-    setTimeout(() => (skillSaved.value = false), 2000);
+    clearTimeout(skillSavedTimer);
+    skillSavedTimer = window.setTimeout(() => (skillSaved.value = false), 2000);
   } catch (e) {
     // The button just stops spinning otherwise — no trace of a failure.
     console.error("[skill] 总结失败:", e);
@@ -426,6 +430,16 @@ document.addEventListener("mousedown", onDocDown);
 
 onBeforeUnmount(() => {
   document.removeEventListener("mousedown", onDocDown);
+  clearTimeout(skillSavedTimer);
+  // The debounced auto-archive (1.2s quiet beat) must not be silently dropped
+  // when the sidebar window closes right after a turn: flush it now instead of
+  // just cancelling, otherwise the last exchange never reaches history.
+  try {
+    clearScheduledSave();
+    saveCurrent();
+  } catch (e) {
+    console.error("[sidebar] 归档失败:", e);
+  }
 });
 
 // Top-level mode: chat, scene-based automation, the autonomous agent, or the
@@ -603,6 +617,10 @@ function removeMsgAt(i: number) {
 function pairIndex(i: number): number | null {
   const m = messages.value[i];
   if (!m) return null;
+  // A hint bubble is the app's own notice — it has neither a question nor a
+  // reply. Pairing it with the NEXT user message made "delete" silently remove
+  // the user's following question (and its reply was left orphaned).
+  if (m.kind === "hint") return null;
   const want = m.role === "user" ? "assistant" : "user";
   const order = m.role === "user" ? [i + 1, i - 1] : [i - 1, i + 1];
   for (const j of order) {
@@ -672,6 +690,11 @@ async function addFiles(files: FileList | File[]) {
     pendingReads.push(p);
     try {
       await p;
+    } catch (e) {
+      // A FileReader failure rejects `p`; without this the callers (which do
+      // not await) saw an unhandled rejection and the attachment silently
+      // never appeared.
+      toast.error("图片读取失败", e);
     } finally {
       pendingReads = pendingReads.filter((x) => x !== p);
     }
@@ -684,13 +707,13 @@ function onPaste(e: ClipboardEvent) {
   const files = e.clipboardData?.files;
   if (files && files.length && multimodal.value) {
     e.preventDefault();
-    addFiles(files);
+    void addFiles(files);
   }
 }
 
 function onFilePick(e: Event) {
   const t = e.target as HTMLInputElement;
-  if (t.files) addFiles(t.files);
+  if (t.files) void addFiles(t.files);
   t.value = "";
 }
 
@@ -851,8 +874,19 @@ async function send() {
           }
         } else if (e.kind === "error") {
           flushNow();
-          placeholder.content = "出错了：" + friendlyError(e.message || "");
-          placeholder.kind = "hint";
+          // The tab bar's global stop cancels the backend task WITHOUT going
+          // through cancelTask(), so the stop arrives as a terminal error event.
+          // Render it as the stop it is, not as "出错了：已取消".
+          if (/已取消|cancelled/i.test(e.message || "")) {
+            placeholder.cancelled = true;
+            if (!placeholder.content) {
+              placeholder.content = "⏹ 已终止";
+              placeholder.kind = "hint";
+            }
+          } else {
+            placeholder.content = "出错了：" + friendlyError(e.message || "");
+            placeholder.kind = "hint";
+          }
         }
       }, jobId);
       if (!placeholder.content) {
@@ -861,8 +895,16 @@ async function send() {
       }
     } catch (e) {
       flushNow();
-      placeholder.content = "出错了：" + friendlyError(errorMessage(e));
-      placeholder.kind = "hint";
+      if (/已取消|cancelled/i.test(errorMessage(e))) {
+        placeholder.cancelled = true;
+        if (!placeholder.content) {
+          placeholder.content = "⏹ 已终止";
+          placeholder.kind = "hint";
+        }
+      } else {
+        placeholder.content = "出错了：" + friendlyError(errorMessage(e));
+        placeholder.kind = "hint";
+      }
     } finally {
       // Apply trailing buffered deltas BEFORE the final (markdown) render.
       flushNow();

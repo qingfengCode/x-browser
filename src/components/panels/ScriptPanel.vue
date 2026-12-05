@@ -4,7 +4,7 @@
 // needed) with an injected `xbr` object whose methods drive the browser via
 // the `script_action` backend command — the same logic the MCP server uses.
 
-import { computed, nextTick, onMounted, ref } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { errorMessage } from "../../lib/errors";
 import * as api from "../../lib/tauri";
 import type { WorkspaceEntry } from "../../lib/tauri";
@@ -37,6 +37,10 @@ const newFileName = ref("");
 const confirmDelete = ref<string | null>(null); // file path the 🗑 confirmation is armed for
 // Guards loadFile against out-of-order workspaceRead replies (see loadFile).
 let loadSeq = 0;
+// Handles for the "已保存" flash and the 🗑 confirmation window (cleared on
+// unmount — see onBeforeUnmount).
+let savedTimer = 0;
+let confirmTimer = 0;
 
 const output = ref<{ kind: "log" | "info" | "warn" | "error" | "done"; text: string }[]>([]);
 const running = ref(false);
@@ -69,7 +73,7 @@ function fmtArg(a: unknown): string {
 
 // --- workspace ---------------------------------------------------------------
 
-async function refreshWorkspace() {
+async function refreshWorkspace(bootstrap = true) {
   workspaceLoading.value = true;
   try {
     try {
@@ -88,8 +92,11 @@ async function refreshWorkspace() {
     }
     try {
       files.value = await api.workspaceList();
-      // First-time bootstrap: an empty workspace gets a demo script.
-      if (!files.value.length) {
+      // First-time bootstrap: an empty workspace gets a demo script. NOT after a
+      // delete — deleting the last script used to "resurrect" demo.js, select it
+      // and replace whatever was in the editor, so the delete looked like it
+      // never happened.
+      if (!files.value.length && bootstrap) {
         await api.workspaceWrite("demo.js", DEMO_SCRIPT);
         files.value = await api.workspaceList();
         currentFile.value = "demo.js";
@@ -148,7 +155,8 @@ async function saveFile(flash = true) {
     await api.workspaceWrite(currentFile.value, script.value);
     if (flash) {
       saved.value = true;
-      setTimeout(() => (saved.value = false), 1200);
+      clearTimeout(savedTimer);
+      savedTimer = window.setTimeout(() => (saved.value = false), 1200);
     }
     workspaceError.value = "";
   } catch (e) {
@@ -182,7 +190,8 @@ async function deleteFile() {
   if (confirmDelete.value !== currentFile.value) {
     const armed = currentFile.value;
     confirmDelete.value = armed;
-    setTimeout(() => {
+    clearTimeout(confirmTimer);
+    confirmTimer = window.setTimeout(() => {
       if (confirmDelete.value === armed) confirmDelete.value = null;
     }, 2500);
     return;
@@ -192,7 +201,7 @@ async function deleteFile() {
     confirmDelete.value = null;
     currentFile.value = null;
     script.value = "";
-    await refreshWorkspace();
+    await refreshWorkspace(false);
   } catch (e) {
     workspaceError.value = errorMessage(e);
   }
@@ -249,7 +258,22 @@ function buildXbr(): Record<string, unknown> {
     getNetworkRequests: (opts?: { url?: string; status?: number; limit?: number }, tabId?: string) =>
       act("getNetworkRequests", { ...opts, tabId }),
     // waiting
-    wait: (ms: number) => new Promise((r) => setTimeout(r, ms)),
+    // `wait` sleeps in the webview, so it has no backend call to check the
+    // stop flag on: slice it and poll, or `await xbr.wait(60000)` kept running
+    // to completion after the user hit 停止.
+    wait: (ms: number) =>
+      new Promise<void>((resolve, reject) => {
+        const end = Date.now() + Math.max(0, Number(ms) || 0);
+        const tick = () => {
+          if (abortFlag.value) {
+            reject(new Error("脚本已停止"));
+            return;
+          }
+          if (Date.now() >= end) resolve();
+          else setTimeout(tick, 100);
+        };
+        tick();
+      }),
     waitForSelector: (selector: string, opts?: { timeout?: number; state?: string }, tabId?: string) =>
       act("waitForSelector", { selector, ...opts, tabId }),
     waitForLoad: (timeout?: number, tabId?: string) => act("waitForLoad", { timeout, tabId }),
@@ -296,8 +320,13 @@ async function run() {
   try {
     if (currentFile.value) await saveFile(false);
     output.value = [];
-    // `AsyncFunction` = the constructor of async functions (avoids CSP-irrelevant
-    // direct eval); scripts get `xbr` + a sandbox console as parameters.
+    // `AsyncFunction` = the constructor of async functions; scripts get `xbr`
+    // + a sandbox console as parameters. NOTE: the Function constructor is an
+    // eval sink under CSP exactly like `eval` — direct vs. indirect makes no
+    // difference — so the app's `script-src` must carry `'unsafe-eval'`
+    // (tauri.conf.json) or every run dies with an EvalError in a packaged
+    // build. Dev mode is unaffected: the page comes from the Vite dev server,
+    // which serves no CSP header.
     type AsyncFunctionCtor = new (...args: string[]) => (...args: unknown[]) => Promise<unknown>;
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as AsyncFunctionCtor;
     const fn = new AsyncFunction(
@@ -364,6 +393,13 @@ defineExpose({
 });
 
 onMounted(refreshWorkspace);
+
+// Both UI timers are tracked so unmount can cancel them: an armed delete
+// confirmation that outlives the panel would still fire into a dead component.
+onBeforeUnmount(() => {
+  clearTimeout(savedTimer);
+  clearTimeout(confirmTimer);
+});
 
 // --- demo script -------------------------------------------------------------
 
@@ -438,7 +474,7 @@ console.log("截图已保存到工作区 screenshot.txt");
       <template v-if="workspaceDir && !editingWorkspace">
         <span class="ws-path" :title="workspaceDir">{{ shortPath }}</span>
         <button class="mini" @click="startEditWorkspace" title="更改工作区">更改</button>
-        <button class="mini" @click="refreshWorkspace" title="刷新">
+        <button class="mini" @click="refreshWorkspace()" title="刷新">
           <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
             <path d="M13.5 8a5.5 5.5 0 1 1-1.62-3.9" />
             <path d="M13.65 2.3v3.2h-3.2" />

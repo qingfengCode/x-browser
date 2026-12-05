@@ -211,7 +211,11 @@ async function run() {
   error.value = "";
   shots.value = {};
   running.value = true;
-  jobId.value = "job-" + Date.now();
+  // A unique id per run: the backend keys the cancel flag, the run slot and
+  // the confirmation dialogs by it, and now REJECTS a second run that reuses a
+  // live id — `Date.now()` collided for two panels started in the same ms.
+  jobId.value =
+    "job-" + (crypto.randomUUID ? crypto.randomUUID() : Date.now() + "-" + Math.random().toString(36).slice(2));
   foreignTaskId = ""; // our own run takes over the panel
 
   try {

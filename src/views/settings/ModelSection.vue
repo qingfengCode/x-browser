@@ -112,6 +112,16 @@ async function testOne(id: string) {
   }
 }
 
+/** Clamp a numeric tuning field to what the Rust side can deserialize
+ *  (`u32`): a typo like `-5` or `99999999999` used to fail the WHOLE save with
+ *  a raw serde message ("invalid value: integer `-5`, expected u32") and no
+ *  indication of which field. Empty / non-numeric stays 0 (= built-in
+ *  default). */
+function clampU32(v: unknown): number {
+  const n = Math.round(Number(v) || 0);
+  return Math.max(0, Math.min(4294967295, n));
+}
+
 /** Hand the local draft to the shell for saving. Normalizes the numeric
  *  tuning fields (empty input yields "") so they always serialize as numbers
  *  for the Rust side (0 = built-in default). */
@@ -120,10 +130,10 @@ function collect(): { providers: Record<string, ProviderConfig>; active: string 
   for (const [k, p] of Object.entries(providers)) {
     out[k] = {
       ...p,
-      maxRounds: Number(p.maxRounds) || 0,
-      maxOutputTokens: Number(p.maxOutputTokens) || 0,
-      contextLength: Number(p.contextLength) || 0,
-      requestTimeout: Number(p.requestTimeout) || 0,
+      maxRounds: clampU32(p.maxRounds),
+      maxOutputTokens: clampU32(p.maxOutputTokens),
+      contextLength: clampU32(p.contextLength),
+      requestTimeout: clampU32(p.requestTimeout),
     };
   }
   return { providers: out, active: active.value };
