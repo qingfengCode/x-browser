@@ -160,7 +160,14 @@ impl From<crate::llm::LlmError> for AppError {
                 }
             }
             LlmError::Api { status, body } => {
-                let message = format!("provider returned error ({status}): {}", llm_error_body(&body));
+                // A success status has nothing to add ("error (200)"): the
+                // provider wrapped the failure in a 200 (see
+                // `openai::wrapped_error`), and the body is the whole message.
+                let message = if status >= 400 {
+                    format!("provider returned error ({status}): {}", llm_error_body(&body))
+                } else {
+                    format!("provider returned error: {}", llm_error_body(&body))
+                };
                 match status {
                     401 | 403 => Self::permission(message),
                     429 => Self::not_ready(message),
@@ -242,6 +249,11 @@ mod tests {
         assert_eq!(e.code, AppErrorCode::NotReady);
         let e: AppError = LlmError::Api { status: 500, body: "boom".into() }.into();
         assert_eq!(e.code, AppErrorCode::Unknown);
+        // An error the provider wrapped in a success status: the body is the
+        // message — "(200)" would only read as a contradiction.
+        let e: AppError = LlmError::Api { status: 200, body: "余额不足".into() }.into();
+        assert_eq!(e.code, AppErrorCode::Unknown);
+        assert_eq!(e.message, "provider returned error: 余额不足");
 
         // Timeouts are timeouts; other transport failures and the remaining
         // variants stay `unknown` — and every message still carries the

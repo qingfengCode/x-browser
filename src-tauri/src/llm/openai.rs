@@ -174,6 +174,203 @@ fn transport_error(e: reqwest::Error) -> LlmError {
     }
 }
 
+/// The `Content-Type` of a response, lowercased and without its parameters
+/// (`text/html; charset=utf-8` → `text/html`). Empty when absent.
+fn content_type(headers: &reqwest::header::HeaderMap) -> String {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// Longest excerpt of a provider body quoted in an error message.
+const BODY_EXCERPT_CHARS: usize = 200;
+
+/// Longest body kept while waiting for the first SSE `data:` line. A gateway
+/// that ignores `stream: true` answers with a plain (non-streamed)
+/// completion, which has to stay whole to be parsed — hence far more than
+/// the error cap, and still a bound: only a body that never turns out to be
+/// an event stream is buffered this way, never a real one.
+const NON_STREAM_BODY_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// The first [`BODY_EXCERPT_CHARS`] characters of a provider body as one
+/// readable line: whitespace collapsed, control characters dropped (an HTML
+/// error page arrives with newlines and indentation), URLs without their
+/// query string (see [`redact_urls`]).
+fn body_excerpt(body: &str) -> String {
+    let mut out = String::new();
+    let mut kept = 0usize;
+    let mut gap = false;
+    for ch in body.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            gap = kept > 0;
+            continue;
+        }
+        if kept == BODY_EXCERPT_CHARS {
+            out.push('…');
+            break;
+        }
+        if gap {
+            out.push(' ');
+            gap = false;
+        }
+        out.push(ch);
+        kept += 1;
+    }
+    redact_urls(&out)
+}
+
+/// A JSON scalar as it reads in a message — strings unquoted.
+fn scalar(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// The provider's error inside a body that came with a SUCCESS status.
+/// Gateways answer a failed request with 200 and the error as JSON, in two
+/// shapes: OpenAI's `{"error": {"message": …}}` and the `{"code": 1002,
+/// "message"/"msg": "…"}` of many domestic backends. Read as a success,
+/// such a body was an empty reply with the reason thrown away. `None` for
+/// anything that is not such an error — a completion has `choices`, and
+/// `code: 0` marks an envelope rather than a failure.
+fn wrapped_error(body: &serde_json::Value) -> Option<String> {
+    let obj = body.as_object()?;
+    let error = obj.get("error").filter(|e| is_stream_error_value(e));
+    if error.is_none() && (obj.contains_key("choices") || obj.get("code").is_some_and(|c| scalar(c) == "0")) {
+        return None;
+    }
+    // The message sits in the error object, or beside the code at the top.
+    let source = error.unwrap_or(body);
+    let text = ["message", "msg", "detail", "error_msg"]
+        .iter()
+        .filter_map(|key| source.get(*key).or_else(|| obj.get(*key)))
+        .filter_map(|m| m.as_str())
+        .map(str::trim)
+        .find(|m| !m.is_empty())
+        .map(str::to_string);
+    let message = match (text, error) {
+        (Some(text), _) => text,
+        (None, Some(e)) => stream_error_message(e),
+        (None, None) => return None,
+    };
+    let code = source
+        .get("code")
+        .or_else(|| source.get("error_code"))
+        .filter(|c| !c.is_null());
+    Some(match code {
+        Some(code) => format!("{message} (code {})", scalar(code)),
+        None => message,
+    })
+}
+
+/// What a body that arrived with a success status turned out to be — the
+/// status alone doesn't say (see [`wrapped_error`]).
+#[derive(Debug)]
+enum BodyVerdict {
+    /// A complete, non-streamed completion.
+    Completion(RespBody),
+    /// The provider's own error.
+    Error(String),
+    /// Anything else: an empty body, an HTML page, JSON of an unknown shape.
+    Unusable,
+}
+
+fn classify_body(body: &str) -> BodyVerdict {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim_start_matches('\u{feff}')) else {
+        return BodyVerdict::Unusable;
+    };
+    if let Some(message) = wrapped_error(&value) {
+        return BodyVerdict::Error(message);
+    }
+    match serde_json::from_value(value) {
+        Ok(parsed) => BodyVerdict::Completion(parsed),
+        Err(_) => BodyVerdict::Unusable,
+    }
+}
+
+/// The error message for a success-status body that is neither what the
+/// request asked for (`expected`) nor a provider error. Quoted, because the
+/// body is the only thing that can tell an HTML block page from a JSON of
+/// an unexpected shape.
+fn unusable_body(expected: &str, status: u16, content_type: &str, body: &str, len: usize) -> String {
+    let kind = if content_type.is_empty() {
+        "未声明 Content-Type"
+    } else {
+        content_type
+    };
+    if body.trim().is_empty() {
+        return format!("模型服务返回了空响应（HTTP {status}，{kind}），期望的是「{expected}」");
+    }
+    let size = if len >= NON_STREAM_BODY_MAX_BYTES {
+        format!("超过 {} MB，仅显示开头部分", NON_STREAM_BODY_MAX_BYTES / (1024 * 1024))
+    } else {
+        format!("{len} 字节")
+    };
+    format!(
+        "模型服务返回的不是「{expected}」（HTTP {status}，{kind}，{size}）：{}",
+        body_excerpt(body)
+    )
+}
+
+/// A parsed completion body as the canonical response. Shared by the
+/// non-streaming call and by the streaming one's fallback for a server that
+/// answered `stream: true` with a plain completion.
+fn completion_response(parsed: RespBody) -> Result<ChatResponse, LlmError> {
+    let usage = parsed.usage.map(|u| Usage {
+        prompt_tokens: u.prompt_tokens.unwrap_or(0),
+        completion_tokens: u.completion_tokens.unwrap_or(0),
+    });
+    let choice = parsed
+        .choices
+        .into_iter()
+        .next()
+        .ok_or_else(|| LlmError::Parse("no choices in response".into()))?;
+    let msg = choice.message;
+
+    let tool_calls = msg
+        .tool_calls
+        .into_iter()
+        .map(|t| ToolCall {
+            id: t.id,
+            kind: t.kind,
+            function: FunctionCall {
+                name: t.function.name,
+                arguments: t.function.arguments,
+            },
+        })
+        .collect();
+
+    let reasoning = msg.reasoning_content.clone().or(msg.reasoning.clone());
+
+    Ok(ChatResponse {
+        content: msg.content.unwrap_or_default(),
+        reasoning: reasoning.filter(|r| !r.trim().is_empty()),
+        tool_calls,
+        truncated: choice.finish_reason.as_deref().is_some_and(is_output_limit),
+        usage,
+    })
+}
+
+/// `finish_reason` values that mean the reply ran into the output cap. Most
+/// servers say `length`; Anthropic-compatible ones say `max_tokens`.
+fn is_output_limit(reason: &str) -> bool {
+    matches!(reason.trim().to_ascii_lowercase().as_str(), "length" | "max_tokens")
+}
+
+/// `finish_reason` values that mean the provider gave up on the reply — a
+/// content filter, a refusal, a failure on its side. Only KNOWN failures
+/// are listed: a value this doesn't recognise stays an (empty) answer rather
+/// than failing a server whose wording differs.
+fn is_failed_finish(reason: &str) -> bool {
+    matches!(
+        reason.trim().to_ascii_lowercase().as_str(),
+        "content_filter" | "sensitive" | "error" | "network_error" | "abort" | "refusal" | "recitation" | "safety"
+    )
+}
+
 /// Wire request body (OpenAI shape). Our canonical `Message` already matches.
 #[derive(Debug, Serialize)]
 struct ReqBody<'a> {
@@ -348,43 +545,27 @@ pub async fn chat(
             body: text,
         });
     }
-    let parsed: RespBody = resp
-        .json()
-        .await
-        .map_err(|e| LlmError::Parse(e.to_string()))?;
-    let usage = parsed.usage.map(|u| Usage {
-        prompt_tokens: u.prompt_tokens.unwrap_or(0),
-        completion_tokens: u.completion_tokens.unwrap_or(0),
-    });
-    let choice = parsed
-        .choices
-        .into_iter()
-        .next()
-        .ok_or_else(|| LlmError::Parse("no choices in response".into()))?;
-    let msg = choice.message;
-
-    let tool_calls = msg
-        .tool_calls
-        .into_iter()
-        .map(|t| ToolCall {
-            id: t.id,
-            kind: t.kind,
-            function: FunctionCall {
-                name: t.function.name,
-                arguments: t.function.arguments,
-            },
-        })
-        .collect();
-
-    let reasoning = msg.reasoning_content.clone().or(msg.reasoning.clone());
-
-    Ok(ChatResponse {
-        content: msg.content.unwrap_or_default(),
-        reasoning: reasoning.filter(|r| !r.trim().is_empty()),
-        tool_calls,
-        truncated: choice.finish_reason.as_deref() == Some("length"),
-        usage,
-    })
+    // The body is judged, not just decoded (see `BodyVerdict`): a bare
+    // `resp.json()` reported the provider's error object as "missing field
+    // `choices`" and an HTML page as "expected value at line 1 column 1" —
+    // whatever said what went wrong, discarded.
+    let content_type = content_type(resp.headers());
+    let bytes = resp.bytes().await.map_err(transport_error)?;
+    let body = String::from_utf8_lossy(&bytes);
+    match classify_body(&body) {
+        BodyVerdict::Completion(parsed) => completion_response(parsed),
+        BodyVerdict::Error(message) => Err(LlmError::Api {
+            status: status.as_u16(),
+            body: message,
+        }),
+        BodyVerdict::Unusable => Err(LlmError::Parse(unusable_body(
+            "对话补全结果",
+            status.as_u16(),
+            &content_type,
+            &body,
+            bytes.len(),
+        ))),
+    }
 }
 
 // --- streaming ---------------------------------------------------------------
@@ -504,6 +685,12 @@ fn stream_client(read_timeout_secs: u64) -> Result<reqwest::Client, LlmError> {
 }
 
 /// Stream tokens via `on_event`. Aggregates the full text and emits `Done`.
+///
+/// A success status is no proof of an answer. An error the provider wrapped
+/// in a 200, a body that is not an event stream at all, a stream that ends
+/// without producing anything — each used to leave here as a `Done` with
+/// empty text, which the UI showed as "(空回复)". Each is now reported as
+/// the failure it is (see [`BodyVerdict`] and the verdict at the end).
 pub async fn chat_stream(
     provider: &ProviderConfig,
     req: &ChatRequest,
@@ -530,6 +717,7 @@ pub async fn chat_stream(
             body: text,
         });
     }
+    let content_type = content_type(resp.headers());
 
     let mut full = String::new();
     let mut stream = resp.bytes_stream();
@@ -548,6 +736,18 @@ pub async fn chat_stream(
     let mut truncated = false;
     // Usage from a final frame that carries it (see StreamChunk::usage).
     let mut stream_usage: Option<super::provider::Usage> = None;
+    // What the stream amounted to, for the verdict on one that produced
+    // nothing: the frames that carried a choice, the first `data:` payload,
+    // and a finish reason that names a failure.
+    let mut choice_frames = 0usize;
+    let mut first_payload: Option<String> = None;
+    let mut failed_finish: Option<String> = None;
+    // Read by the loop between frames (it decides whether to keep buffering
+    // the raw body). An atomic rather than another captured variable: the
+    // closure borrows its captures exclusively until its last use, and this
+    // one has to stay readable in between. (`Cell` would do, but it isn't
+    // `Sync`, which a command future holding it across an await must be.)
+    let data_lines = std::sync::atomic::AtomicUsize::new(0);
     // Process one SSE frame. Returns true when the stream must stop (the
     // `[DONE]` marker was seen, or an error frame was captured).
     let mut handle_frame = |frame: &str| -> bool {
@@ -557,8 +757,12 @@ pub async fn chat_stream(
                 continue;
             }
             let data = line["data:".len()..].trim();
+            data_lines.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if data == "[DONE]" {
                 return true;
+            }
+            if first_payload.is_none() {
+                first_payload = Some(body_excerpt(data));
             }
             match serde_json::from_str::<StreamChunk>(data) {
                 Ok(parsed) => {
@@ -580,8 +784,12 @@ pub async fn chat_stream(
                         });
                     }
                     if let Some(choice) = parsed.choices.into_iter().next() {
-                        if choice.finish_reason.as_deref() == Some("length") {
-                            truncated = true;
+                        choice_frames += 1;
+                        if let Some(reason) = choice.finish_reason {
+                            truncated |= is_output_limit(&reason);
+                            if is_failed_finish(&reason) {
+                                failed_finish = Some(reason);
+                            }
                         }
                         let delta = choice.delta;
                         if let Some(text) = delta.content {
@@ -651,9 +859,20 @@ pub async fn chat_stream(
     // from the front and shifting the remainder after EVERY frame made a
     // large chunk of small frames quadratic).
     let mut framer = SseFramer::default();
+    // Until the first `data:` line proves this is an event stream, the body
+    // is kept (bounded): if none ever comes, the whole response is whatever
+    // this is — an error JSON, a non-streamed completion, an HTML page — and
+    // the verdict below has to read it.
+    let mut raw: Vec<u8> = Vec::new();
     let mut stopped = false;
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(transport_error)?;
+        if data_lines.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            let room = NON_STREAM_BODY_MAX_BYTES - raw.len();
+            raw.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        } else if !raw.is_empty() {
+            raw = Vec::new();
+        }
         if framer.push(&chunk, &mut handle_frame) {
             stopped = true;
             break;
@@ -677,9 +896,70 @@ pub async fn chat_stream(
         // reached the UI as permission / not-ready.
         return Err(LlmError::Interrupted(err));
     }
+    let tool_calls = assemble_stream_tool_calls(std::mem::take(&mut pending_tool_calls));
+    // No `data:` line ever came, so this never was an event stream. Whatever
+    // the body is, it isn't an empty answer: nothing has been emitted yet, so
+    // failing here (or handing over a completion) leaves no half reply behind.
+    if data_lines.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        let body = String::from_utf8_lossy(&raw);
+        return match classify_body(&body) {
+            // A gateway that ignored `stream: true`: deliver the completion
+            // as the one-shot stream it should have been.
+            BodyVerdict::Completion(parsed) => {
+                let response = completion_response(parsed)?;
+                if let Some(text) = response.reasoning {
+                    on_event(StreamEvent::Thinking { text });
+                }
+                if !response.content.is_empty() {
+                    on_event(StreamEvent::Delta {
+                        text: response.content.clone(),
+                    });
+                }
+                on_event(StreamEvent::Done {
+                    full: response.content,
+                    tool_calls: response.tool_calls,
+                    truncated: response.truncated,
+                    usage: response.usage,
+                });
+                Ok(())
+            }
+            // `Api`, not `Parse`: the retry policy and the error categories
+            // then read this body exactly like an error the provider sent
+            // with a failing status. Nothing was produced, so a retry
+            // (rate limit wording only) cannot re-bill an answer.
+            BodyVerdict::Error(message) => Err(LlmError::Api {
+                status: status.as_u16(),
+                body: message,
+            }),
+            BodyVerdict::Unusable => Err(LlmError::Parse(unusable_body(
+                "SSE 事件流或对话补全结果",
+                status.as_u16(),
+                &content_type,
+                &body,
+                raw.len(),
+            ))),
+        };
+    }
+    // An event stream that produced nothing. A finish reason that names a
+    // failure (a content filter…) is that failure; a stream in which no frame
+    // carried a choice isn't this protocol at all (a base URL pointing at a
+    // non-OpenAI API). Both used to end as an empty "Done".
+    if full.is_empty() && tool_calls.is_empty() {
+        if let Some(reason) = failed_finish {
+            return Err(LlmError::Interrupted(format!(
+                "模型服务以异常原因结束了输出（finish_reason: {reason}），没有返回任何内容"
+            )));
+        }
+        if choice_frames == 0 {
+            let first = first_payload.as_deref().unwrap_or("");
+            return Err(LlmError::Parse(format!(
+                "流式响应里没有可识别的对话数据（共 {} 帧）：{first}",
+                data_lines.load(std::sync::atomic::Ordering::Relaxed)
+            )));
+        }
+    }
     // Stream ended — via an explicit [DONE], or clean EOF (some compatible
     // endpoints omit the marker). Either way the assembled tool calls go out.
-    let tool_calls = assemble_stream_tool_calls(std::mem::take(&mut pending_tool_calls));
     on_event(StreamEvent::Done {
         full: full.clone(),
         tool_calls,
@@ -943,5 +1223,403 @@ mod stream_error_tests {
         let object: StreamChunk =
             serde_json::from_str(r#"{"error":{"message":"boom"}}"#).unwrap();
         assert!(is_stream_error_value(object.error.as_ref().unwrap()));
+    }
+}
+
+#[cfg(test)]
+mod body_verdict_tests {
+    use super::*;
+
+    #[test]
+    fn errors_wrapped_in_a_success_status_are_recognised() {
+        // OpenAI's shape, a bare string, and the code/message envelopes of
+        // domestic gateways — every one used to read as an empty completion.
+        let error = |body: &str| match classify_body(body) {
+            BodyVerdict::Error(message) => message,
+            other => panic!("{body} → {other:?}"),
+        };
+        assert_eq!(
+            error(r#"{"error":{"message":"余额不足","type":"new_api_error"}}"#),
+            "余额不足"
+        );
+        assert_eq!(error(r#"{"error":"quota exhausted"}"#), "quota exhausted");
+        assert_eq!(
+            error(r#"{"code":1002,"msg":"Authorization Token非法"}"#),
+            "Authorization Token非法 (code 1002)"
+        );
+        assert_eq!(
+            error(r#"{"error":{"code":"1301"}}"#),
+            "unknown stream error (code 1301)"
+        );
+        assert_eq!(error(r#"{"detail":"Not authenticated"}"#), "Not authenticated");
+    }
+
+    #[test]
+    fn completions_and_envelopes_are_not_errors() {
+        let completion = r#"{"choices":[{"message":{"content":"hi"},"finish_reason":"stop"}]}"#;
+        let BodyVerdict::Completion(parsed) = classify_body(completion) else {
+            panic!("a completion must stay one");
+        };
+        assert_eq!(parsed.choices.len(), 1);
+        // Successful chunks of some servers carry an empty `error` object.
+        assert!(matches!(
+            classify_body(r#"{"error":{},"choices":[]}"#),
+            BodyVerdict::Completion(_)
+        ));
+        // `code: 0` says success: an envelope this doesn't unwrap — reported
+        // with its content, not passed off as an error.
+        assert!(matches!(
+            classify_body(r#"{"code":0,"message":"success","data":{"choices":[]}}"#),
+            BodyVerdict::Unusable
+        ));
+    }
+
+    #[test]
+    fn empty_html_and_foreign_bodies_are_unusable() {
+        for body in [
+            "",
+            "   ",
+            "<html><head><title>403 Forbidden</title></head><body>blocked</body></html>",
+            "[1,2,3]",
+            r#"{"object":"list"}"#,
+            "\u{feff}",
+        ] {
+            assert!(
+                matches!(classify_body(body), BodyVerdict::Unusable),
+                "{body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_unusable_body_message_names_type_size_and_content() {
+        assert_eq!(
+            unusable_body(
+                "SSE 事件流或对话补全结果",
+                200,
+                "text/html",
+                "<html>\n  <head><title>Blocked</title></head>\n</html>",
+                48,
+            ),
+            "模型服务返回的不是「SSE 事件流或对话补全结果」（HTTP 200，text/html，48 字节）：\
+             <html> <head><title>Blocked</title></head> </html>"
+        );
+        assert_eq!(
+            unusable_body("对话补全结果", 200, "text/event-stream", "", 0),
+            "模型服务返回了空响应（HTTP 200，text/event-stream），期望的是「对话补全结果」"
+        );
+        assert_eq!(
+            unusable_body("对话补全结果", 200, "", "{}", 2),
+            "模型服务返回的不是「对话补全结果」（HTTP 200，未声明 Content-Type，2 字节）：{}"
+        );
+    }
+
+    #[test]
+    fn excerpts_are_one_bounded_line() {
+        // Whitespace collapsed, control characters dropped.
+        assert_eq!(
+            body_excerpt("<html>\n\t<head>  <title>X</title>\r\n</html>"),
+            "<html> <head> <title>X</title> </html>"
+        );
+        // Cut on a character boundary and marked as cut.
+        let cut = body_excerpt(&"中文abc".repeat(100));
+        assert_eq!(cut.chars().count(), BODY_EXCERPT_CHARS + 1);
+        assert!(cut.ends_with('…'));
+        assert_eq!(body_excerpt(" \n "), "");
+        // A URL keeps its path but loses the query string (it may carry a key).
+        assert_eq!(
+            body_excerpt("see https://x.test/v1/chat?key=sk-1 ok"),
+            "see https://x.test/v1/chat?<redacted> ok"
+        );
+    }
+
+    #[test]
+    fn output_limits_and_failed_finishes_are_told_from_normal_ones() {
+        assert!(is_output_limit("length"));
+        assert!(is_output_limit("MAX_TOKENS"));
+        assert!(!is_output_limit("stop"));
+        for reason in ["content_filter", "Sensitive", "network_error", "error", "abort"] {
+            assert!(is_failed_finish(reason), "{reason}");
+        }
+        // Wording this doesn't know stays an answer, not a failure.
+        for reason in ["stop", "length", "tool_calls", "end_turn", "eos"] {
+            assert!(!is_failed_finish(reason), "{reason}");
+        }
+    }
+}
+
+/// The stream and the non-streaming call against a loopback server: these
+/// are the responses that used to end as an empty "Done" — the "(空回复)".
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+    use crate::storage::ApiFormat;
+
+    /// A loopback server answering every request with the same canned
+    /// response, then holding the connection until the client goes away
+    /// (closing first can reset a socket that still holds unread request
+    /// bytes — same as the fetch tests in `agent::tools::net`).
+    async fn serve(status: &'static str, content_type: &'static str, body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut scratch = [0u8; 4096];
+                    let _ = socket.read(&mut scratch).await;
+                    let head = format!(
+                        "{status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(body.as_bytes()).await;
+                    let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+                });
+            }
+        });
+        base
+    }
+
+    /// Each test picks its own read timeout, so each gets a stream client of
+    /// its own (they are cached per timeout) rather than sharing one across
+    /// test threads' runtimes.
+    fn provider(base: &str, timeout: u32) -> ProviderConfig {
+        ProviderConfig {
+            name: "t".into(),
+            format: ApiFormat::Openai,
+            base_url: format!("{base}/v1"),
+            api_key: String::new(),
+            model: "m".into(),
+            max_rounds: 0,
+            max_output_tokens: 0,
+            context_length: 0,
+            request_timeout: timeout,
+            multimodal: false,
+            thinking: ThinkingMode::Auto,
+        }
+    }
+
+    fn request() -> ChatRequest {
+        ChatRequest {
+            messages: vec![Message::user("你好")],
+            tools: vec![],
+            temperature: 0.7,
+        }
+    }
+
+    /// Stream once against `base`: the result, and the events that reached
+    /// the caller, in order, as their Debug text.
+    async fn stream(base: &str, timeout: u32) -> (Result<(), LlmError>, Vec<String>) {
+        let events = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let result = chat_stream(&provider(base, timeout), &request(), Arc::new(move |event| {
+            sink.lock().push(format!("{event:?}"));
+        }))
+        .await;
+        // Bind first: the guard temporary would otherwise outlive `events`.
+        let emitted = events.lock().drain(..).collect();
+        (result, emitted)
+    }
+
+    #[tokio::test]
+    async fn a_normal_event_stream_still_assembles_and_completes() {
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream; charset=utf-8",
+            concat!(
+                ": keep-alive\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"你\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"好\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        let (result, events) = stream(&base, 301).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            events,
+            [
+                r#"Thinking { text: "thinking" }"#,
+                r#"Delta { text: "你" }"#,
+                r#"Delta { text: "好" }"#,
+                r#"Done { full: "你好", tool_calls: [], truncated: false, usage: None }"#,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_wrapped_in_a_200_fails_the_stream_instead_of_ending_empty() {
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "application/json",
+            r#"{"error":{"message":"余额不足","type":"new_api_error"}}"#,
+        )
+        .await;
+        let (result, events) = stream(&base, 302).await;
+        // Nothing was produced, so nothing is emitted and nothing is left
+        // half-shown.
+        assert!(events.is_empty(), "{events:?}");
+        match result {
+            Err(LlmError::Api { status: 200, body }) => assert_eq!(body, "余额不足"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_gateway_that_ignores_streaming_still_gets_its_answer_through() {
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "application/json",
+            r#"{"choices":[{"message":{"role":"assistant","content":"你好！有什么可以帮你的吗？",
+                "reasoning_content":"用户在打招呼"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":5,"completion_tokens":9}}"#,
+        )
+        .await;
+        let (result, events) = stream(&base, 303).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            events,
+            [
+                r#"Thinking { text: "用户在打招呼" }"#,
+                r#"Delta { text: "你好！有什么可以帮你的吗？" }"#,
+                r#"Done { full: "你好！有什么可以帮你的吗？", tool_calls: [], truncated: false, usage: Some(Usage { prompt_tokens: 5, completion_tokens: 9 }) }"#,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_that_is_no_answer_at_all_is_reported_with_its_content() {
+        // An HTML block page and an empty body: both arrive as HTTP 200, and
+        // both used to end as an empty "Done".
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/html; charset=utf-8",
+            "<html>\n  <head><title>403 Forbidden</title></head>\n  <body>blocked by WAF</body>\n</html>",
+        )
+        .await;
+        let (result, events) = stream(&base, 304).await;
+        assert!(events.is_empty(), "{events:?}");
+        match result {
+            Err(LlmError::Parse(message)) => {
+                assert!(message.contains("HTTP 200，text/html"), "{message}");
+                assert!(
+                    message.ends_with(
+                        "<html> <head><title>403 Forbidden</title></head> <body>blocked by WAF</body> </html>"
+                    ),
+                    "{message}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let base = serve("HTTP/1.1 200 OK", "text/event-stream", "").await;
+        let (result, events) = stream(&base, 305).await;
+        assert!(events.is_empty(), "{events:?}");
+        match result {
+            Err(LlmError::Parse(message)) => assert!(message.contains("空响应"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_ends_on_a_failed_finish_reason_is_an_error() {
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        let (result, events) = stream(&base, 306).await;
+        assert!(events.is_empty(), "{events:?}");
+        match result {
+            Err(LlmError::Interrupted(message)) => {
+                assert!(message.contains("content_filter"), "{message}")
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_speaking_another_protocol_is_reported() {
+        // Anthropic-native frames parse as empty chunks: a base URL pointed
+        // at the wrong API used to end as an empty reply.
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{}}\n\n",
+        )
+        .await;
+        let (result, _) = stream(&base, 307).await;
+        match result {
+            Err(LlmError::Parse(message)) => assert!(message.contains("message_start"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_is_only_thinking_or_cut_off_still_completes() {
+        // Thinking with no text is a (thin) answer, not an error.
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"let me think\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        let (result, events) = stream(&base, 308).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            events.last().map(String::as_str),
+            Some(r#"Done { full: "", tool_calls: [], truncated: false, usage: None }"#)
+        );
+
+        // An output cap under another name still marks the cut — and a final
+        // frame that arrives without its closing blank line is still read.
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"半\"},\"finish_reason\":\"MAX_TOKENS\"}]}\n",
+        )
+        .await;
+        let (result, events) = stream(&base, 309).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(events.last().unwrap().contains("truncated: true"), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn the_non_streaming_call_reports_a_wrapped_error_too() {
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "application/json",
+            r#"{"code":1002,"msg":"Authorization Token非法"}"#,
+        )
+        .await;
+        match chat(&provider(&base, 310), &request()).await {
+            Err(LlmError::Api { status: 200, body }) => {
+                assert_eq!(body, "Authorization Token非法 (code 1002)")
+            }
+            other => panic!("{other:?}"),
+        }
+        // …while a real completion still parses.
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "application/json",
+            r#"{"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]}"#,
+        )
+        .await;
+        assert_eq!(
+            chat(&provider(&base, 311), &request()).await.unwrap().content,
+            "ok"
+        );
     }
 }

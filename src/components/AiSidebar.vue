@@ -16,6 +16,7 @@ import SkillManager from "./SkillManager.vue";
 import { fmtTime } from "../lib/format";
 import * as api from "../lib/tauri";
 import { errorMessage, friendlyError } from "../lib/errors";
+import { settleReply } from "../lib/chatReply";
 import {
   GenericTaskKey,
   PendingRerunKey,
@@ -852,27 +853,31 @@ async function send() {
       }
     };
 
+    // How the stream ended. An error is shown as one; a turn that ends
+    // WITHOUT a reply says which kind of nothing it was (`settleReply`) —
+    // it used to read "(空回复)" whether the provider said nothing, thought
+    // without answering, was cut off, or never answered at all.
+    const end = { sawEvent: false, sawDone: false, sawThinking: false, truncated: false, failed: false };
     try {
       await api.chatStream(history, pageContext, (e) => {
         // Ignore everything after the user hit stop.
         if (placeholder.cancelled) return;
+        end.sawEvent = true;
         if (e.kind === "thinking") {
+          end.sawThinking = true;
           thinkingBuf += e.text;
           queueFlush();
         } else if (e.kind === "delta") {
           deltaBuf += e.text;
           queueFlush();
         } else if (e.kind === "done") {
+          end.sawDone = true;
+          end.truncated = !!e.truncated;
           // Land any buffered deltas first, then the canonical full text.
           flushNow();
-          const streamed = placeholder.content;
-          placeholder.content = e.full || streamed || "(空回复)";
-          // "(空回复)" is our placeholder, not a reply.
-          if (!e.full && !streamed) placeholder.kind = "hint";
-          if (e.truncated) {
-            placeholder.content += "\n\n⚠️ 回复因达到输出长度上限被截断，可能不完整。";
-          }
+          placeholder.content = e.full || placeholder.content;
         } else if (e.kind === "error") {
+          end.failed = true;
           flushNow();
           // The tab bar's global stop cancels the backend task WITHOUT going
           // through cancelTask(), so the stop arrives as a terminal error event.
@@ -889,11 +894,8 @@ async function send() {
           }
         }
       }, jobId);
-      if (!placeholder.content) {
-        placeholder.content = "(空回复)";
-        placeholder.kind = "hint";
-      }
     } catch (e) {
+      end.failed = true;
       flushNow();
       if (/已取消|cancelled/i.test(errorMessage(e))) {
         placeholder.cancelled = true;
@@ -908,6 +910,13 @@ async function send() {
     } finally {
       // Apply trailing buffered deltas BEFORE the final (markdown) render.
       flushNow();
+      // Errors and stops already said what they are; everything else that
+      // ended without a reply gets its own notice (never a bare bubble).
+      if (!placeholder.cancelled && !end.failed) {
+        const settled = settleReply(placeholder.content, end);
+        placeholder.content = settled.content;
+        if (settled.hint) placeholder.kind = "hint";
+      }
       placeholder.pending = false;
       // Only clear the job if this stream still owns it (a stop may have already
       // cleared it, or a newer send may have taken over).
@@ -1147,7 +1156,8 @@ watch(
               <template v-else>{{ m.content }}</template>
             </div>
           </div>
-          <!-- Hover toolbar (SVG icons, pill-shaped) beside the bubble. -->
+          <!-- Hover toolbar (SVG icons, pill-shaped) floating at the bubble's
+               bottom-right corner. -->
           <div v-if="!m.pending && m.content" class="msg-actions">
             <template v-if="m.role === 'assistant'">
               <button
@@ -1372,7 +1382,10 @@ watch(
   padding: var(--space-2);
   display: flex;
   flex-direction: column;
-  gap: var(--space-2);
+  /* Room for the toolbar hanging off each finished message (see
+     `.msg-actions`): at 8px it reached through the next bubble's top
+     padding to within a pixel of its text. */
+  gap: var(--space-3);
 }
 .empty {
   color: var(--text-faint);
@@ -1486,7 +1499,13 @@ watch(
 .msg.user .msg-main {
   align-items: flex-end;
 }
+/* Anchor of the floating toolbar (`.msg-actions`). */
+.msg {
+  position: relative;
+}
 .msg.assistant .bubble {
+  /* The reply is the content: it gets the whole row next to the avatar. */
+  max-width: 100%;
   background: var(--chrome-bg-2);
   border: 1px solid var(--border);
   border-bottom-left-radius: 2px;
@@ -1551,28 +1570,51 @@ watch(
   border-radius: var(--radius);
   border: 1px solid var(--border);
 }
-/* AI→Page action toolbar: hover-revealed pill docked at the bubble's foot. */
+/* AI→Page action toolbar: a hover-revealed pill floating off the bubble's
+   bottom-right corner.
+   Out of the row's flow on purpose. Laid out beside the bubble it reserved
+   its 105–130px even while invisible, and with the bubble capped at 86% of
+   what was left, a reply wrapped at about half the sidebar width. It
+   straddles the bubble's bottom border, living only in padding. Measured
+   against the text's line boxes: its top stays 2–3px clear of the last
+   line of its own bubble (8px of padding and border plus the line's
+   leading), and of the 19px hanging below, the row gap (`.messages`) takes
+   12px and the next bubble's top padding the rest, 2px short of that
+   bubble's first line — so it covers no text, before or after. */
 .msg-actions {
+  position: absolute;
+  right: 0;
+  bottom: -19px;
+  /* Above the rows that follow (they are positioned, see `.msg`). */
+  z-index: 1;
   display: flex;
   align-items: center;
   gap: 1px;
-  flex: 0 0 auto;
-  align-self: flex-end;
-  margin: 0 0 3px;
-  padding: 2px;
+  padding: 0;
   background: var(--chrome-bg-2);
   border: 1px solid var(--border);
   border-radius: var(--radius-full);
   box-shadow: var(--shadow-1);
   opacity: 0;
+  /* Hidden, it must not be there for the pointer either. Its area lies over
+     the next bubble's corner, which is that message's to hover and select —
+     left clickable, the corner answered to the row above instead. A hovered
+     or focused row makes it live again, and the pill overlaps its own row's
+     bottom 6px, so the pointer reaches it without leaving the row. */
+  pointer-events: none;
   transition: opacity var(--dur-fast), border-color var(--dur-fast);
 }
 .msg:hover .msg-actions,
 .msg:focus-within .msg-actions {
   opacity: 1;
+  pointer-events: auto;
 }
+/* Touch has no hover to reveal or to arm it: shown, and tappable, as is. */
 @media (pointer: coarse) {
-  .msg-actions { opacity: 0.65; }
+  .msg-actions {
+    opacity: 0.65;
+    pointer-events: auto;
+  }
 }
 .msg-actions:hover {
   border-color: var(--border-light);
