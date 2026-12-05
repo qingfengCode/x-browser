@@ -5,6 +5,12 @@
 // those events so the tab bar can show a running badge with a stop button that
 // survives panel switches — the old per-component refs were lost whenever the
 // user left a panel mid-run.
+//
+// Runs overlap: an MCP-driven task can be working while the user chats with
+// the sidebar, and both emit these events. So the mirror tracks every run it
+// has seen start and not yet finish (`runningIds`, oldest first) rather than
+// the single latest event — with one slot, the end of the chat turn cleared
+// the badge and the stop button of the task that was still going.
 
 import { defineStore } from "pinia";
 import { onAgentStatus, onAgentDone, cancelAgentTask } from "../lib/tauri";
@@ -16,11 +22,15 @@ let unlisteners: UnlistenFn[] = [];
 
 export const useAgentStore = defineStore("agent", {
   state: () => ({
+    /** Whether any run is going — the tab bar's badge. */
     running: false,
+    /** The run the stop button targets: the most recent one still going. */
     taskId: "",
     mode: "",
     lastSummary: "",
     listenersReady: false,
+    /** Every run seen starting and not yet seen finishing, oldest first. */
+    runningIds: [] as string[],
   }),
 
   actions: {
@@ -35,20 +45,16 @@ export const useAgentStore = defineStore("agent", {
       try {
         unlisteners.push(
           await onAgentStatus((s) => {
-            this.running = s.running;
-            this.taskId = s.taskId;
-            this.mode = s.mode;
+            if (s.running) this.track(s.taskId, s.mode);
+            else this.release(s.taskId);
           }),
         );
         unlisteners.push(
           await onAgentDone((d) => {
             // A cancelled run still drains events after a new run has started —
-            // a stale done must not clear the NEW run's state (the tab bar's
-            // stop button would die and scene panels would lose their taskId
-            // match).
-            if (d.taskId && this.taskId && d.taskId !== this.taskId) return;
-            this.running = false;
-            this.taskId = "";
+            // the done only settles ITS run; the newer one keeps the badge and
+            // the stop button (scene panels keep their taskId match).
+            this.release(d.taskId);
             this.lastSummary = d.summary;
           }),
         );
@@ -68,18 +74,38 @@ export const useAgentStore = defineStore("agent", {
       this.listenersReady = false;
     },
 
+    /** A run started. It becomes the one the stop button targets. */
+    track(id: string, mode: string) {
+      if (!id) return;
+      this.runningIds = this.runningIds.filter((x) => x !== id);
+      this.runningIds.push(id);
+      this.taskId = id;
+      this.mode = mode;
+      this.running = true;
+    },
+
+    /** A run ended (or was stopped from here): drop it, and hand the badge
+     *  and the stop button to whichever run is still going. A done without a
+     *  task id (older builds) can only mean that nothing is running. */
+    release(id: string) {
+      this.runningIds = id ? this.runningIds.filter((x) => x !== id) : [];
+      this.taskId = this.runningIds[this.runningIds.length - 1] ?? "";
+      this.running = this.runningIds.length > 0;
+    },
+
     async stop() {
-      if (!this.taskId) return;
+      const id = this.taskId;
+      if (!id) return;
       // The click handler calls this without awaiting: a rejected cancel must
       // not become an unhandled rejection.
       try {
-        await cancelAgentTask(this.taskId);
+        await cancelAgentTask(id);
       } catch (e) {
         console.error("[agent] cancel failed:", e);
       }
-      // The backend's done event clears the badge too; clear locally as well
-      // so the UI reacts instantly.
-      this.running = false;
+      // The backend's done event clears the badge too; drop the run locally
+      // as well so the UI reacts instantly.
+      this.release(id);
     },
   },
 });

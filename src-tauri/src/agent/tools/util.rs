@@ -5,6 +5,7 @@
 use tauri::AppHandle;
 
 use super::events::{AgentAskEvent, AgentConfirmEvent};
+use crate::agent::scenes::RunConfig;
 use crate::webview_manager::WebviewManager;
 
 /// Ceiling on external MCP tool calls (arbitrary network I/O — the one call
@@ -406,6 +407,48 @@ pub(super) enum TargetGate {
     Refuse(String),
 }
 
+/// What [`gate_dangerous_targets`] does once every target has been inspected.
+/// Pure, so the policy is unit-tested without a webview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateNext {
+    /// Act without another dialog. `unverified`: a target could not be
+    /// inspected. `confirmed`: a dialog has already been answered for this
+    /// call, so the caller must not flash the highlight again.
+    Proceed { unverified: bool, confirmed: bool },
+    /// Show the dialog before acting.
+    Ask,
+}
+
+/// The decision behind the danger gate.
+///
+/// - `strict`: the blanket policy wants this tool confirmed whatever the
+///   target is (`cfg.gate_required`).
+/// - `pre_asked`: the generic gate in `execute_tool` already showed its dialog
+///   for this very call ([`super::generic_gate_asks`]).
+/// - `dangerous`: a target matched a danger keyword.
+///
+/// The two flags are NOT the same question, and treating them as one is how
+/// `click` lost its manual-mode confirmation: `click` is a `Confirm::Custom`
+/// tool, so the generic gate never asks for it — under the blanket policy the
+/// dialog below is the ONLY one the user gets.
+fn gate_next(strict: bool, pre_asked: bool, dangerous: bool, unverified: bool) -> GateNext {
+    if pre_asked {
+        // The generic gate asked about this very call — with the SAME request
+        // id, so a second dialog also resolved the first one's promise. Two
+        // dialogs per action is exactly the confirmation fatigue that trains
+        // users to click "allow" without reading.
+        return GateNext::Proceed { unverified, confirmed: true };
+    }
+    if dangerous || strict {
+        GateNext::Ask
+    } else {
+        GateNext::Proceed {
+            unverified,
+            confirmed: false,
+        }
+    }
+}
+
 /// The danger-keyword confirmation every element-resolving interaction shares.
 ///
 /// `click` used to own this flow alone while its siblings reached the page with
@@ -415,11 +458,12 @@ pub(super) enum TargetGate {
 /// page (shadow DOM included) and the user is asked whenever one matches a
 /// danger keyword.
 ///
-/// `blanket` is `cfg.gate_required(tool)` ONLY for tools whose registry policy
-/// is `Confirm::Custom` (click): for `Confirm::Scene` tools the generic gate in
-/// `execute_tool` has already asked under the scene's blanket policy, and
-/// passing `true` here would show a second dialog for the same call. Under
-/// `blanket` an unverifiable target is refused instead of acted on blind.
+/// `cfg` + `action` decide the rest. Under the blanket policy
+/// (`cfg.gate_required(action)`) an unverifiable target is refused instead of
+/// acted on blind, and the dialog is shown for ANY target. When the generic
+/// gate in `execute_tool` has already asked for this call (`Confirm::Scene`
+/// tools — drag / double_click) that dialog is the only one, whatever the
+/// target looks like; a `Confirm::Custom` tool (click) asks here.
 #[allow(clippy::too_many_arguments)] // internal loop interface — a param struct would just mirror these 1:1
 pub(super) async fn gate_dangerous_targets(
     app: &AppHandle,
@@ -431,8 +475,10 @@ pub(super) async fn gate_dangerous_targets(
     tc_index: usize,
     action: &str,
     eids: &[&str],
-    blanket: bool,
+    cfg: &RunConfig,
 ) -> TargetGate {
+    let strict = cfg.gate_required(action);
+    let pre_asked = super::generic_gate_asks(cfg, action);
     let mut dangerous: Option<(String, String)> = None;
     let mut unverified = false;
     let mut labels: Vec<String> = Vec::new();
@@ -450,10 +496,10 @@ pub(super) async fn gate_dangerous_targets(
                 }
             }
             Err(_) => {
-                // Bridge not ready (page still loading). Under a blanket
+                // Bridge not ready (page still loading). Under the blanket
                 // policy refuse rather than act blind; otherwise proceed and
                 // flag the action as unverified.
-                if blanket {
+                if strict {
                     return TargetGate::Refuse(
                         "Could not verify the target (bridge not ready); action declined. \
                          Retry once the page has finished loading."
@@ -465,24 +511,19 @@ pub(super) async fn gate_dangerous_targets(
         }
     }
     // A read that SUCCEEDED but reported the element gone (a failed read
-    // already returned above under `blanket`): the ids are stale.
-    if unverified && blanket {
+    // already returned above under the blanket policy): the ids are stale.
+    if unverified && strict {
         return TargetGate::Refuse(
             "Target no longer exists (page updated). Call get_state() to refresh the \
              element ids, then retry."
                 .into(),
         );
     }
-    if dangerous.is_none() && !blanket {
-        return TargetGate::Proceed { unverified, confirmed: false };
-    }
-    // Under a blanket policy the generic gate in `execute_tool` ALREADY asked
-    // the user about this very call — with the SAME request id, so the second
-    // dialog also resolved the first one's promise. Two dialogs per action is
-    // exactly the confirmation fatigue that trains users to click "allow"
-    // without reading.
-    if blanket {
-        return TargetGate::Proceed { unverified, confirmed: true };
+    match gate_next(strict, pre_asked, dangerous.is_some(), unverified) {
+        GateNext::Proceed { unverified, confirmed } => {
+            return TargetGate::Proceed { unverified, confirmed }
+        }
+        GateNext::Ask => {}
     }
 
     // Highlight the target(s) while the user decides — they should see
@@ -492,7 +533,7 @@ pub(super) async fn gate_dangerous_targets(
         Some((label, href)) => (label, href),
         None => (labels.join(" / "), String::new()),
     };
-    let (reason, is_dangerous) = confirm_reason(&label, &href, blanket);
+    let (reason, is_dangerous) = confirm_reason(&label, &href, strict);
     // Task id + tab + turn + call index + action → unique even across
     // parallel tool calls in one turn and concurrent runs.
     let req_id = format!("{}-{}-{}-{}-{}", task_id, tab_id, step, action, tc_index);
@@ -533,6 +574,10 @@ pub(super) async fn gate_dangerous_targets(
 ///
 /// `at` is the page point for the mouse tools; `None` resolves the FOCUSED
 /// element (key_press / type_text).
+///
+/// These tools are `Confirm::Scene`, so under the blanket policy the generic
+/// gate in `execute_tool` has already asked about the call: a dangerous target
+/// then does not ask a second time (`cfg` + `action` tell whether it did).
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn gate_dangerous_point(
     app: &AppHandle,
@@ -544,6 +589,7 @@ pub(super) async fn gate_dangerous_point(
     tc_index: usize,
     action: &str,
     at: Option<(f64, f64)>,
+    cfg: &RunConfig,
 ) -> TargetGate {
     let Ok(wv) = state.tab_webview(tab_id) else {
         return TargetGate::Proceed { unverified: true, confirmed: false };
@@ -570,6 +616,9 @@ pub(super) async fn gate_dangerous_point(
     let exists = arr.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
     if !click_is_dangerous(&label, &href) {
         return TargetGate::Proceed { unverified: !exists, confirmed: false };
+    }
+    if super::generic_gate_asks(cfg, action) {
+        return TargetGate::Proceed { unverified: !exists, confirmed: true };
     }
     let (reason, is_dangerous) = confirm_reason(&label, &href, false);
     let req_id = format!("{}-{}-{}-{}-{}", task_id, tab_id, step, action, tc_index);
@@ -939,6 +988,42 @@ pub(super) fn mime_for_name(name: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The target gate's whole policy, without a webview. What matters is that
+    /// "the blanket policy applies" and "a dialog was already shown for this
+    /// call" are two different questions.
+    #[test]
+    fn target_gate_asks_exactly_once() {
+        use GateNext::{Ask, Proceed};
+        // click (Confirm::Custom: the generic gate never asks for it).
+        // Auto mode, harmless target: act, flash the highlight.
+        assert_eq!(
+            gate_next(false, false, false, false),
+            Proceed { unverified: false, confirmed: false }
+        );
+        // Auto mode, target that could not be inspected: act, flagged.
+        assert_eq!(
+            gate_next(false, false, false, true),
+            Proceed { unverified: true, confirmed: false }
+        );
+        // Auto mode, dangerous target: the danger dialog.
+        assert_eq!(gate_next(false, false, true, false), Ask);
+        // Manual mode / whitelist / the Test scene: the blanket dialog for ANY
+        // target — the confirmation a conflated flag pair used to skip.
+        assert_eq!(gate_next(true, false, false, false), Ask);
+        assert_eq!(gate_next(true, false, true, false), Ask);
+
+        // drag / double_click (Confirm::Scene: the generic gate asked first).
+        // One dialog per action: act, and don't flash the highlight again.
+        assert_eq!(
+            gate_next(true, true, false, false),
+            Proceed { unverified: false, confirmed: true }
+        );
+        assert_eq!(
+            gate_next(true, true, true, false),
+            Proceed { unverified: false, confirmed: true }
+        );
+    }
 
     #[tokio::test]
     async fn with_timeout_expires_with_structured_error() {

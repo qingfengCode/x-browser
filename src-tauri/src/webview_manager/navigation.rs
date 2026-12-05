@@ -503,7 +503,13 @@ fn report_meta_inner(
                     t.last_history_url = Some(url.to_string());
                     record = Some((
                         url.to_string(),
-                        title.clone().unwrap_or_else(|| t.title.clone()),
+                        // This title is page-controlled like any other report
+                        // (see `sanitize_title`); the ledger's copy already
+                        // went through it.
+                        title
+                            .as_deref()
+                            .map(sanitize_title)
+                            .unwrap_or_else(|| t.title.clone()),
                     ));
                 }
             }
@@ -628,6 +634,20 @@ fn loading_after_report(current: bool, reported: Option<bool>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page-reported title is page-controlled: control characters (a newline
+    /// breaks the tab strip) become spaces and the length is capped.
+    #[test]
+    fn a_page_title_is_sanitized_before_it_reaches_the_tab_or_the_history() {
+        assert_eq!(sanitize_title("  Example Domain  "), "Example Domain");
+        assert_eq!(sanitize_title("a\nb\tc"), "a b c");
+        // At the cap: untouched, no ellipsis.
+        assert_eq!(sanitize_title(&"标".repeat(200)), "标".repeat(200));
+        // Past it: 200 characters + an ellipsis.
+        let long = sanitize_title(&"标".repeat(300));
+        assert_eq!(long.chars().count(), 201);
+        assert!(long.ends_with('…'));
+    }
 
     #[test]
     fn a_report_clears_the_spinner_but_never_restarts_it() {

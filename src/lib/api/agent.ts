@@ -195,8 +195,9 @@ export interface AgentDone {
   running: false;
   taskId: string;
   summary: string;
-  /** Factual end state: "completed" | "cancelled" | "error". The engine does
-   *  not judge success — read the summary for that. */
+  /** How the run ended: "completed" | "cancelled" | "error". A run the agent
+   *  itself reported as failed (done with success=false) ends as "error"; a
+   *  "completed" run only means it finished — read `summary` for the result. */
   outcome: "completed" | "cancelled" | "error";
 }
 export function onAgentDone(cb: (d: AgentDone) => void): Promise<UnlistenFn> {

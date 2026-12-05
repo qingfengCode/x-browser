@@ -35,6 +35,25 @@ function formatBytes(n: number): string {
   return `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
+/** Ctrl+key zoom steps by PHYSICAL key code (Equal is "=" — and "+" with
+ *  Shift; Digit0 is the reset). Checked first: a physical key is unambiguous. */
+const ZOOM_BY_CODE: Record<string, number | undefined> = {
+  Equal: 1,
+  NumpadAdd: 1,
+  Minus: -1,
+  NumpadSubtract: -1,
+  Digit0: 0,
+  Numpad0: 0,
+};
+/** The same by the CHARACTER the key produced — the fallback for layouts
+ *  where "+" / "=" / "-" / "0" do not sit on those physical keys. */
+const ZOOM_BY_KEY: Record<string, number | undefined> = {
+  "+": 1,
+  "=": 1,
+  "-": -1,
+  "0": 0,
+};
+
 const showSettings = ref(false);
 // Starting section for the unified settings dialog. The sidebar's relayed
 // requests always land on the agent family; the TitleBar gear reopens the
@@ -233,15 +252,10 @@ function onKeyDown(e: KeyboardEvent) {
   // physical "+" zoom-in, same as Chrome); Alt is excluded because AltGr =
   // Ctrl+Alt on Windows and European layouts type []{} with AltGr+these keys.
   if (ctrl && !e.altKey) {
-    const c = e.code;
-    const delta =
-      c === "Equal" || c === "NumpadAdd"
-        ? 1
-        : c === "Minus" || c === "NumpadSubtract"
-          ? -1
-          : c === "Digit0" || c === "Numpad0"
-            ? 0
-            : null;
+    // `code` is the PHYSICAL key and matches on US-style layouts; `key` is the
+    // character it produced, which is what other layouts need — German "+" is
+    // its own key (IntlBackslash), Spanish "+" is Shift+3 (Digit3).
+    const delta = ZOOM_BY_CODE[e.code] ?? ZOOM_BY_KEY[e.key] ?? null;
     if (delta !== null) {
       e.preventDefault();
       if (tabs.activeId) tabs.zoomStep(tabs.activeId, delta);

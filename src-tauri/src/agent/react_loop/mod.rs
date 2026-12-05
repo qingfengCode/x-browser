@@ -76,15 +76,17 @@ pub struct AgentStep {
     pub task_id: Option<String>,
 }
 
-/// Structured outcome of an agent run. The engine reports FACTS only — how
-/// the run ended and the full result content — and deliberately does NOT judge
-/// success: whether the task actually succeeded is for the caller to decide
-/// from `summary`.
+/// Structured outcome of an agent run: how the run ended and the full result
+/// content. The engine does not judge the task itself — it passes on what the
+/// model reported. A `done(success=false)` ends the run as `"error"` (the Job
+/// is stored as failed, MCP clients get `isError`); a plain text reply ends it
+/// as `"completed"` whatever that reply says. Read `summary` for the result.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentRunResult {
-    /// How the run ended: "completed" (normal end with final content),
-    /// "cancelled" (user stopped it), "error" (system failure / step limit).
+    /// How the run ended: "completed" (the model's final content, or a
+    /// `done(success=true)`), "cancelled" (user stopped it), "error" (system
+    /// failure, step limit, or the model reporting `done(success=false)`).
     pub outcome: String,
     /// The final result content: the model's done() summary, its last plain
     /// reply, or the error/limit message when the run ended without a result.
@@ -107,7 +109,8 @@ impl AgentRunResult {
             usage: None,
         }
     }
-    /// Ended without a usable result (system error, step limit).
+    /// Ended without a usable result (system error, step limit, or the model
+    /// reporting `done(success=false)`).
     pub(crate) fn error(summary: String, steps: u32) -> Self {
         Self {
             outcome: "error".into(),
@@ -123,6 +126,26 @@ impl AgentRunResult {
             steps,
             usage: None,
         }
+    }
+}
+
+/// Longest step result kept in a run's step records — the `steps` that land in
+/// the persisted Job. The model still gets the full result; the history keeps
+/// a bounded excerpt of it.
+const JOB_STEP_RESULT_MAX_BYTES: usize = 2000;
+
+/// A tool result as the Job record keeps it: bounded, and saying so when it
+/// was cut. The history view renders this text as is, so a bare cut read as
+/// if it were the whole result.
+fn job_step_result(result: &str) -> String {
+    if result.len() <= JOB_STEP_RESULT_MAX_BYTES {
+        result.to_string()
+    } else {
+        format!(
+            "{}…(已截断，完整结果共 {} 字节)",
+            crate::llm::commands::truncate_utf8(result, JOB_STEP_RESULT_MAX_BYTES),
+            result.len()
+        )
     }
 }
 
@@ -565,40 +588,43 @@ pub(crate) async fn run_agent_loop(
                             if crate::webview_manager::content_hidden_blocker(state).is_some() {
                                 Message::user(text)
                             } else {
-                            let wv = state.tab_webview(&current_tab)?;
-                            let rect = state
-                                .webview_rect(&current_tab)
-                                .unwrap_or_else(|_| state.content_rect());
-                            // Numbered element frames on the screenshot: the
-                            // vision model matches the badge numbers against
-                            // the element list's ids. ONE capture serves the
-                            // model (base64), the frontend evidence display
-                            // and the job record.
-                            let annos =
-                                crate::agent::screenshot::annotations_from_state(&state_json);
-                            match crate::agent::screenshot::capture_bytes_and_save(
-                                &wv, &rect, &annos,
-                            )
-                            .await
-                            {
-                                Ok((bytes, path)) => {
-                                    let uri =
-                                        format!("data:image/png;base64,{}", base64_encode(&bytes));
-                                    if let Some(p) = path {
-                                        screenshots.push(p.clone());
-                                        let _ = app.emit(
-                                            "xbr://agent-screenshot",
-                                            json!({ "taskId": task_id, "step": step_index, "path": p }),
+                                let wv = state.tab_webview(&current_tab)?;
+                                let rect = state
+                                    .webview_rect(&current_tab)
+                                    .unwrap_or_else(|_| state.content_rect());
+                                // Numbered element frames on the screenshot: the
+                                // vision model matches the badge numbers against
+                                // the element list's ids. ONE capture serves the
+                                // model (base64), the frontend evidence display
+                                // and the job record.
+                                let annos = crate::agent::screenshot::annotations_from_state(
+                                    &state_json,
+                                );
+                                match crate::agent::screenshot::capture_bytes_and_save(
+                                    &wv, &rect, &annos,
+                                )
+                                .await
+                                {
+                                    Ok((bytes, path)) => {
+                                        let uri = format!(
+                                            "data:image/png;base64,{}",
+                                            base64_encode(&bytes)
                                         );
+                                        if let Some(p) = path {
+                                            screenshots.push(p.clone());
+                                            let _ = app.emit(
+                                                "xbr://agent-screenshot",
+                                                json!({ "taskId": task_id, "step": step_index, "path": p }),
+                                            );
+                                        }
+                                        last_state_json = state_json;
+                                        last_screenshot_uri = Some(uri.clone());
+                                        Message::user_with_images(text, vec![uri])
                                     }
-                                    last_state_json = state_json;
-                                    last_screenshot_uri = Some(uri.clone());
-                                    Message::user_with_images(text, vec![uri])
+                                    // Capture failure (non-Windows, busy surface):
+                                    // text-only this turn; retry capturing next turn.
+                                    Err(_) => Message::user(text),
                                 }
-                                // Capture failure (non-Windows, busy surface):
-                                // text-only this turn; retry capturing next turn.
-                                Err(_) => Message::user(text),
-                            }
                             }
                         }
                     }
@@ -828,7 +854,7 @@ pub(crate) async fn run_agent_loop(
                     "index": step_index,
                     "action": tc.function.name,
                     "args": action.get("args"),
-                    "result": crate::llm::commands::truncate_utf8(&result_text, 2000),
+                    "result": job_step_result(&result_text),
                     "thought": resp.content,
                     "done": false,
                 }));
@@ -875,7 +901,7 @@ pub(crate) async fn run_agent_loop(
                             "index": step_index,
                             "action": tc.function.name,
                             "args": json!({ "raw": crate::truncate_utf8(&tc.function.arguments, 500) }),
-                            "result": crate::llm::commands::truncate_utf8(&result_text, 2000),
+                            "result": job_step_result(&result_text),
                             "thought": resp.content,
                             "done": false,
                         }));
@@ -905,9 +931,10 @@ pub(crate) async fn run_agent_loop(
                         .and_then(|s| s.as_str())
                         .unwrap_or("done")
                         .to_string();
-                    // The model may self-report failure via success=false — its
-                    // reason is folded into the summary so the caller can judge;
-                    // the engine itself does not decide success.
+                    // The model may self-report failure via success=false —
+                    // its reason is folded into the summary. The engine adds
+                    // no verdict of its own; it does pass the model's on
+                    // instead of dropping it (see the return below).
                     let success = args
                         .get("success")
                         .and_then(|s| s.as_bool())
@@ -1030,7 +1057,7 @@ pub(crate) async fn run_agent_loop(
                     "index": step_index,
                     "action": tc.function.name,
                     "args": action.get("args"),
-                    "result": crate::llm::commands::truncate_utf8(&result_text, 2000),
+                    "result": job_step_result(&result_text),
                     "thought": resp.content,
                     "done": false,
                 }));
@@ -1115,6 +1142,25 @@ pub(crate) fn readonly_batch_allowed(
 mod tests {
     use super::*;
     use crate::llm::{Content, FunctionCall, Role};
+
+    /// The Job record's copy of a step result is bounded, and says so when it
+    /// was cut — the history view shows this text as is.
+    #[test]
+    fn a_job_step_result_is_bounded_and_marks_the_cut() {
+        let short = "ok".repeat(500);
+        assert_eq!(job_step_result(&short), short);
+        // ASCII: cut to the byte budget, with the marker after it.
+        let kept = job_step_result(&"x".repeat(10_000));
+        assert!(kept.starts_with(&"x".repeat(JOB_STEP_RESULT_MAX_BYTES)));
+        assert!(kept.ends_with("…(已截断，完整结果共 10000 字节)"), "{kept}");
+        // CJK: the cut lands between characters, never inside one.
+        let cjk = job_step_result(&"中".repeat(5_000));
+        assert!(cjk.contains("…(已截断，完整结果共 15000 字节)"), "{cjk}");
+        assert!(
+            cjk.chars().all(|c| c == '中' || "…(已截断，完整结果共 字节)0123456789".contains(c)),
+            "no half character may survive the cut: {cjk}"
+        );
+    }
 
     /// The round prompt belongs AFTER the round it comments on: each new one
     /// drops the previous and lands at the tail. (An in-place supersede put

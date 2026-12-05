@@ -721,7 +721,7 @@ impl BrowserMcp {
     }
 
     #[tool(
-        description = "Run an autonomous AI agent task on the browser. The agent navigates, clicks, fills, extracts, screenshots, and reasons step-by-step to accomplish the task. Optionally specify a scene (generic/agent/test/security/crawler/analytics) for tailored behavior. Returns structured JSON {outcome, summary, steps} — outcome is \"completed\" (the run ended with the model's final content) / \"cancelled\" (user stopped it) / \"error\" (system failure or step limit). The engine does NOT judge whether the task succeeded — read `summary` and judge it yourself."
+        description = "Run an autonomous AI agent task on the browser. The agent navigates, clicks, fills, extracts, screenshots, and reasons step-by-step to accomplish the task. Optionally specify a scene (generic/agent/test/security/crawler/analytics) for tailored behavior. Returns structured JSON {outcome, summary, steps} — outcome is \"completed\" (the run ended with the model's final content) / \"cancelled\" (user stopped it) / \"error\" (system failure, step limit, or the agent itself reporting the task as failed — this result then also carries isError). The engine does NOT verify the result: read `summary` and judge it yourself."
     )]
     async fn run_agent_task(
         &self,

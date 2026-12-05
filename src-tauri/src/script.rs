@@ -447,8 +447,9 @@ pub async fn script_action(
                 .await
             }
             .map_err(|e| e.to_string())?;
-            // Factual outcome (completed/cancelled/error) + full result content
-            // — scripts judge success themselves from the summary.
+            // How the run ended (completed/cancelled/error) + the full result
+            // content. A `done(success=false)` from the model comes back as
+            // outcome "error" — branch on `outcome` or read `summary`.
             Ok(json!({
                 "summary": run_result.summary,
                 "outcome": run_result.outcome,

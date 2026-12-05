@@ -394,7 +394,17 @@ function collect(): McpServerSettings {
   // FULL exposure (evaluate / key_press / run_agent_task …) while the checklist
   // showed 0 / 48. Keep the last saved list instead of widening it.
   if (out.enabled && !out.exposedTools.length) {
-    out.exposedTools = [...props.initial.exposedTools];
+    // The settings store mirrors what was last persisted — by a footer save
+    // or by this section's own 应用 (which syncs it). `props.initial` is a
+    // mount-time snapshot: once a tighter list had been applied, falling back
+    // to it widened the exposure back to the older one.
+    const saved = settings.mcpServer.exposedTools ?? [];
+    out.exposedTools = [...saved];
+    // …and the checklist shows what that really exposes from now on — for a
+    // config that never had a list, everything — instead of a selection the
+    // save did not honour.
+    localMcp.exposedTools = saved.length ? [...saved] : [...ALL_TOOL_NAMES];
+    activePreset.value = matchPreset(localMcp.exposedTools);
   }
   return out;
 }

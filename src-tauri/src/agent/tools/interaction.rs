@@ -29,7 +29,8 @@ pub(super) async fn run(
             let eid = arg("element_id");
             // Safety: dangerous targets require confirmation; scenes with
             // require_confirmation also gate every click (click is
-            // Confirm::Custom, so this arm owns the blanket gate too). The
+            // Confirm::Custom, so the generic gate in execute_tool never asks
+            // for it — the dialog this gate shows is the only one). The
             // target's label AND href are matched against the danger keywords
             // — the same gate double_click / drag share.
             let (unverified, confirmed) = match gate_dangerous_targets(
@@ -42,7 +43,7 @@ pub(super) async fn run(
                 tc_index,
                 "click",
                 &[&eid],
-                cfg.gate_required("click"),
+                cfg,
             )
             .await
             {
@@ -179,7 +180,7 @@ pub(super) async fn run(
                 tc_index,
                 "double_click",
                 &[&eid],
-                cfg.gate_required("double_click"),
+                cfg,
             )
             .await
             {
@@ -222,7 +223,7 @@ pub(super) async fn run(
                 tc_index,
                 "drag",
                 &[&from_id, &to_id],
-                cfg.gate_required("drag"),
+                cfg,
             )
             .await
             {
@@ -320,30 +321,50 @@ pub(super) async fn run(
                 return Err("fill_secret: credential name is required".into());
             }
             let wv = state.tab_webview(tab_id)?;
-            // The vault is keyed by NAME alone, so nothing tied a secret to the
-            // site it belongs to: a prompt-injected page could name a
-            // credential and have the engine hand its secret to whatever site
-            // the tab was on. Credentials are named `<host>:<name>`, so the
-            // page's own hostname has to be that host (or a subdomain of it).
+            // Nothing to fill → no dialog either. The name is checked against
+            // the credential index BEFORE the user is asked to approve (a
+            // typo'd or unsaved name used to get the confirmation first and
+            // "not found" only after the user had allowed it). The secret
+            // itself is still read only after the approval. An unreadable
+            // index proves nothing, so only a definitive "not listed" stops.
+            // The store read runs on the blocking pool: its lock is held
+            // while another writer flushes the file.
+            let listed = {
+                // `(*app)`: the ctx destructure leaves a double reference, and
+                // cloning that copies the reference, not the handle.
+                let app2 = (*app).clone();
+                let name2 = cred.clone();
+                tauri::async_runtime::spawn_blocking(move || crate::credentials::is_listed(&app2, &name2))
+                    .await
+                    .unwrap_or(None)
+            };
+            if listed == Some(false) {
+                return Err(crate::credentials::not_found(&cred));
+            }
             let page_host = match crate::webview_manager::eval_webview(&wv, "location.hostname").await {
                 Ok(serde_json::Value::String(h)) => h,
                 Ok(other) => other.to_string().trim_matches('"').to_string(),
                 Err(e) => return Err(format!("fill_secret: cannot read the page host: {}", e)),
             };
-            let cred_host = cred.split(':').next().unwrap_or("").trim();
-            if cred_host.is_empty() {
-                return Ok(format!(
-                    "fill_secret refused: credential '{}' carries no site prefix. Name credentials \
-                     `<host>:<name>` (e.g. github.com:login) so the secret can only land on that site.",
-                    cred
-                ));
-            }
-            if !host_matches(&page_host, cred_host) {
-                return Ok(format!(
-                    "fill_secret refused: credential '{}' belongs to {}, but the current page is on {}. \
-                     Navigate to {} first, or save a separate credential for this site.",
-                    cred, cred_host, page_host, cred_host
-                ));
+            // A credential named `<host>:<name>` (github.com:login) is bound to
+            // that site: the vault is keyed by NAME alone, so without this a
+            // prompt-injected page could name the credential and have the
+            // engine hand its secret to whatever site the tab was on. The
+            // page's hostname has to be that host or a subdomain of it.
+            //
+            // A name WITHOUT a host prefix makes no claim about a site — there
+            // is nothing to check it against. Refusing those outright made
+            // every credential saved under a free-form name unusable; they go
+            // through the confirmation below instead, which says so.
+            let cred_host = site_scope(&cred);
+            if let Some(cred_host) = cred_host {
+                if !host_matches(&page_host, cred_host) {
+                    return Ok(format!(
+                        "fill_secret refused: credential '{}' belongs to {}, but the current page is on {}. \
+                         Navigate to {} first, or save a separate credential for this site.",
+                        cred, cred_host, page_host, cred_host
+                    ));
+                }
             }
             // Shipping a vault secret into a page ALWAYS asks, whatever the
             // scene's policy — the same standing as upload_file (which ships
@@ -358,7 +379,11 @@ pub(super) async fn run(
                 element_id: eid.trim_matches('"').to_string(),
                 label: format!("{} → {}", cred, page_host),
                 action: "fill_secret".into(),
-                reason: "将系统凭据写入当前页面".into(),
+                reason: if cred_host.is_some() {
+                    "将系统凭据写入当前页面".into()
+                } else {
+                    "将系统凭据写入当前页面（该凭据名未绑定站点，任何页面都能请求填入，请核对站点）".into()
+                },
                 dangerous: true,
             }
             .emit(app);
@@ -512,6 +537,7 @@ pub(super) async fn run(
                         tc_index,
                         "mouse_click",
                         Some((x, y)),
+                        cfg,
                     )
                     .await
                     {
@@ -561,6 +587,7 @@ pub(super) async fn run(
                             tc_index,
                             "mouse_drag",
                             Some(at),
+                            cfg,
                         )
                         .await
                         {
@@ -611,6 +638,7 @@ pub(super) async fn run(
                 tc_index,
                 "key_press",
                 None,
+                cfg,
             )
             .await
             {
@@ -645,6 +673,7 @@ pub(super) async fn run(
                 tc_index,
                 "type_text",
                 None,
+                cfg,
             )
             .await
             {
@@ -707,6 +736,14 @@ fn host_matches(page_host: &str, cred_host: &str) -> bool {
     !cred.is_empty() && (page == cred || page.ends_with(&format!(".{}", cred)))
 }
 
+/// The site a credential name is bound to: the text before the first colon,
+/// when that is a DNS name (it contains a dot) — `github.com:login` belongs to
+/// github.com. A name without such a prefix (`github:login`, a free-form name)
+/// makes no claim about a site, so there is nothing to check it against.
+fn site_scope(cred: &str) -> Option<&str> {
+    cred.split(':').next().filter(|h| h.contains('.')).map(str::trim)
+}
+
 /// Refuse REAL OS input unless the named tab is the active one.
 ///
 /// Native mouse/keyboard events land in whatever page is foregrounded, not in
@@ -731,7 +768,25 @@ fn require_active_tab(
 
 #[cfg(test)]
 mod tests {
-    use super::host_matches;
+    use super::{host_matches, site_scope};
+
+    /// Only a DNS-name prefix binds a credential to a site. Anything else is a
+    /// free-form name: refusing it outright made every credential saved before
+    /// the convention existed unusable.
+    #[test]
+    fn a_credential_is_bound_to_a_site_only_by_a_host_prefix() {
+        assert_eq!(site_scope("github.com:login"), Some("github.com"));
+        assert_eq!(site_scope("shop.example:card"), Some("shop.example"));
+        assert_eq!(site_scope(" GitHub.com :login"), Some("GitHub.com"));
+        assert_eq!(site_scope("192.168.1.10:admin"), Some("192.168.1.10"));
+        // No claim about a site: nothing to check against the page's host.
+        for free_form in ["github", "github:login", "邮箱密码", ":login"] {
+            assert_eq!(site_scope(free_form), None, "{free_form}");
+        }
+        // A name that is only a host still binds — to itself.
+        assert_eq!(site_scope("github.com"), Some("github.com"));
+        assert!(host_matches("www.github.com", "github.com"));
+    }
 
     #[test]
     fn a_credential_only_fills_its_own_site() {

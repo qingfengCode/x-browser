@@ -131,16 +131,35 @@ pub async fn list_credentials(app: AppHandle) -> Result<Vec<String>, crate::erro
         .map_err(crate::error::AppError::io)
 }
 
+/// The "no such credential" message `fill_secret` answers with.
+pub(crate) fn not_found(name: &str) -> String {
+    format!(
+        "credential '{}' not found — save it first (settings → credentials)",
+        name.trim()
+    )
+}
+
+/// Whether the credential index — the list Settings shows — carries this
+/// exact name. `None` when the index cannot be read: the vault may still hold
+/// the name, so a caller must not conclude anything from that.
+///
+/// `fill_secret` asks this BEFORE putting up its confirmation dialog: a typo'd
+/// or unsaved name has nothing to fill, so the user should not be asked to
+/// approve it first and be told "not found" only afterwards.
+pub(crate) fn is_listed(app: &AppHandle, name: &str) -> Option<bool> {
+    let name = name.trim();
+    load_index(app)
+        .ok()
+        .map(|names| names.iter().any(|n| n == name))
+}
+
 /// Read a credential's secret — used ONLY by the engine-side fill_secret
 /// (never exposed as an agent tool; the secret must not reach the model).
 pub(crate) fn get_secret(name: &str) -> Result<String, String> {
     entry(name)?
         .get_password()
         .map_err(|e| match e {
-            keyring::Error::NoEntry => format!(
-                "credential '{}' not found — save it first (settings → credentials)",
-                name.trim()
-            ),
+            keyring::Error::NoEntry => not_found(name),
             other => format!("read credential: {}", other),
         })
 }
@@ -149,6 +168,11 @@ pub(crate) fn get_secret(name: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_not_found_message_names_the_credential() {
+        assert!(not_found("  github.com:login ").contains("'github.com:login'"));
+    }
 
     #[test]
     fn an_index_is_only_written_over_one_that_read_back() {

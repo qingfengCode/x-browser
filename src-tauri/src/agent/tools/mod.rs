@@ -183,9 +183,7 @@ pub(crate) async fn execute_tool(
     // pass untouched. This replaces the per-arm
     // `if cfg.require_confirmation` blocks that were easy to forget when
     // adding a tool.
-    if cfg.gate_required(&tc.function.name)
-        && matches!(confirm_policy(&tc.function.name), registry::Confirm::Scene)
-    {
+    if generic_gate_asks(cfg, &tc.function.name) {
         let eids: Vec<String> = ["element_id", "from_id"]
             .iter()
             .filter_map(|k| {
@@ -387,6 +385,19 @@ pub(crate) fn confirm_policy(name: &str) -> registry::Confirm {
     registry::confirm_of(name)
 }
 
+/// Whether the generic gate in [`execute_tool`] shows its dialog for this
+/// call: only `Confirm::Scene` tools under the blanket policy pass through it.
+/// Tools with bespoke gating (`Confirm::Custom`) and read-only tools are left
+/// untouched by that gate.
+///
+/// An in-arm gate asks this to learn whether the user has ALREADY been shown
+/// a dialog for the same call. It is not the same question as "does the
+/// blanket policy apply": a `Custom` tool (click) answers `false` here and
+/// has to run its own blanket dialog.
+pub(crate) fn generic_gate_asks(cfg: &RunConfig, name: &str) -> bool {
+    cfg.gate_required(name) && matches!(confirm_policy(name), registry::Confirm::Scene)
+}
+
 /// Human label for the generic confirmation dialog (the texts the per-tool
 /// blocks used to build inline).
 fn confirm_label(name: &str, args: &serde_json::Value) -> String {
@@ -554,6 +565,32 @@ mod tests {
                 "{name} must be ReadOnly"
             );
         }
+    }
+
+    /// The generic dialog covers Scene tools only. `click` is Custom: under
+    /// the blanket policy it owns its dialog, so an in-arm gate told "the
+    /// generic gate already asked" for click let every manual-mode click
+    /// through with no confirmation at all.
+    #[test]
+    fn the_generic_gate_asks_for_scene_tools_only() {
+        let blanket = RunConfig {
+            require_confirmation: true,
+            ..RunConfig::default()
+        };
+        assert!(generic_gate_asks(&blanket, "drag"));
+        assert!(generic_gate_asks(&blanket, "double_click"));
+        assert!(
+            !generic_gate_asks(&blanket, "click"),
+            "click is Confirm::Custom: nobody asks for it but its own arm"
+        );
+        // Auto mode, or a tool the user whitelisted: nothing asks.
+        assert!(!generic_gate_asks(&RunConfig::default(), "drag"));
+        let whitelist = RunConfig {
+            auto_approve: vec!["drag".into()],
+            ..blanket
+        };
+        assert!(!generic_gate_asks(&whitelist, "drag"));
+        assert!(generic_gate_asks(&whitelist, "double_click"));
     }
 
     #[test]

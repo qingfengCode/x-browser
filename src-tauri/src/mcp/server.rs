@@ -391,8 +391,9 @@ pub fn get_mcp_server_status(app: AppHandle) -> McpServerStatus {
 }
 
 /// Whether two configs differ in a way that needs the listener restarted.
-/// `exposed_tools` (per connection) and `exec_mode` (per call) are read from
-/// settings on every request, so only enabled/host/port/token matter here.
+/// `exec_mode` and the per-call approve list are read from settings on every
+/// request, so they are not compared; `exposed_tools` is snapshotted per
+/// connection, so it is.
 fn needs_restart(before: &McpServerSettings, after: &McpServerSettings) -> bool {
     before.enabled != after.enabled
         || before.host != after.host

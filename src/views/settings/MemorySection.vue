@@ -101,8 +101,8 @@ async function removeProcedure(id: string) {
         <strong>凭据库（{{ credentials.length }}）</strong>
       </div>
       <p class="hint">
-        命名建议 <code>域名:用途</code>（如 <code>github.com:login</code>）。保存后密码即写入
-        Windows 凭据管理器，界面不再显示明文；智能体通过 fill_secret 按名称引用。
+        命名建议 <code>域名:用途</code>（如 <code>github.com:login</code>）：带域名的凭据只会被填入该站点。
+        保存后密码即写入 Windows 凭据管理器，界面不再显示明文；智能体通过 fill_secret 按名称引用。
       </p>
       <div v-for="c in credentials" :key="c" class="prov-head">
         <code>{{ c }}</code>
