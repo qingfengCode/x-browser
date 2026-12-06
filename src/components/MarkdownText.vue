@@ -55,6 +55,13 @@ function onClick(e: MouseEvent) {
   line-height: 1.6;
   word-break: break-word;
   min-width: 0;
+  /* This is rendered HTML, not source text. The bubble around it keeps its
+     line breaks (`white-space: pre-wrap`, for plain-text bubbles) and used to
+     pass that on: every newline markdown-it writes BETWEEN block tags
+     (`</p>\n<p>`, `</li>\n<li>`…) then showed as a blank line, and a hard
+     line break (`<br>\n`) broke twice. The streaming span below opts back
+     in — that one IS source text. */
+  white-space: normal;
 }
 .md :deep(p) { margin: 0 0 6px; }
 .md :deep(p:last-child) { margin-bottom: 0; }

@@ -462,6 +462,19 @@ impl<'a> ReqBody<'a> {
     }
 }
 
+/// Deserializer for a field that has a default. `#[serde(default)]` only
+/// covers a field that is MISSING; OpenAI-compatible servers — vLLM, and the
+/// gateways in front of it — also write those very fields as an explicit
+/// JSON `null`. `"tool_calls": null` on every delta failed the WHOLE frame,
+/// so a reply arrived as 143 unreadable chunks and an empty bubble.
+fn default_when_null<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Deserialize)]
 struct RespBody {
     choices: Vec<Choice>,
@@ -496,7 +509,7 @@ struct RespMessage {
     /// OpenAI o-series non-streaming `reasoning` field.
     #[serde(default)]
     reasoning: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "default_when_null")]
     tool_calls: Vec<RespToolCall>,
 }
 
@@ -505,7 +518,7 @@ struct RespToolCall {
     /// Some OpenAI-compatible servers omit the id on non-streaming responses
     /// too — default to empty (the caller's history pairs by it, and an empty
     /// id used to fail deserialization of an otherwise complete answer).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "default_when_null")]
     id: String,
     #[serde(rename = "type")]
     kind: String,
@@ -515,7 +528,7 @@ struct RespToolCall {
 #[derive(Debug, Deserialize)]
 struct RespFunction {
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "default_when_null")]
     arguments: String,
 }
 
@@ -582,7 +595,7 @@ struct StreamChunk {
     /// real field rather than something parsed out of the raw JSON.
     #[serde(default)]
     error: Option<serde_json::Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "default_when_null")]
     choices: Vec<StreamChoice>,
     /// Token usage — some servers attach it to a final chunk with empty
     /// `choices` (usually only when `stream_options.include_usage` was asked;
@@ -618,6 +631,9 @@ fn stream_error_message(error: &serde_json::Value) -> String {
 
 #[derive(Debug, Deserialize)]
 struct StreamChoice {
+    /// A final frame may carry only the finish reason; `delta` is then `{}` —
+    /// or, on the same servers, `null`.
+    #[serde(default, deserialize_with = "default_when_null")]
     delta: StreamDelta,
     /// `finish_reason: "length"` on the final frame = output was cut off.
     #[serde(default)]
@@ -636,14 +652,15 @@ struct StreamDelta {
     reasoning: Option<String>,
     /// Streamed tool calls (OpenAI shape): fragments arrive per index —
     /// `function.name` once (usually in the first fragment) and
-    /// `function.arguments` incrementally across fragments.
-    #[serde(default)]
+    /// `function.arguments` incrementally across fragments. The field every
+    /// text delta of a vLLM-backed gateway carries as `null`.
+    #[serde(default, deserialize_with = "default_when_null")]
     tool_calls: Vec<StreamToolCall>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct StreamToolCall {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "default_when_null")]
     index: usize,
     #[serde(default)]
     id: Option<String>,
@@ -738,10 +755,15 @@ pub async fn chat_stream(
     let mut stream_usage: Option<super::provider::Usage> = None;
     // What the stream amounted to, for the verdict on one that produced
     // nothing: the frames that carried a choice, the first `data:` payload,
-    // and a finish reason that names a failure.
+    // a finish reason that names a failure — and chat chunks that did not
+    // fit our schema (see `default_when_null`): how many, and why the first
+    // one failed. That is a bug on THIS side wearing a provider's face, so
+    // it gets to say so.
     let mut choice_frames = 0usize;
     let mut first_payload: Option<String> = None;
     let mut failed_finish: Option<String> = None;
+    let mut unparsed_chunks = 0usize;
+    let mut first_parse_error: Option<String> = None;
     // Read by the loop between frames (it decides whether to keep buffering
     // the raw body). An atomic rather than another captured variable: the
     // closure borrows its captures exclusively until its last use, and this
@@ -834,13 +856,22 @@ pub async fn chat_stream(
                         }
                     }
                 }
-                Err(_) => {
+                Err(e) => {
                     // Not a chunk — check for the error shape before ignoring
                     // it (keep-alive comments and unknown frames stay skipped).
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
                         if let Some(e) = v.get("error").filter(|e| is_stream_error_value(e)) {
                             stream_error = Some(stream_error_message(e));
                             return true;
+                        }
+                        // It IS a chat chunk (`choices`), only not one this
+                        // parser understands. Every frame of a reply can be
+                        // one of these, so remember why the first one failed.
+                        if v.get("choices").is_some() {
+                            unparsed_chunks += 1;
+                            first_parse_error.get_or_insert_with(|| {
+                                format!("{e}；帧内容：{}", body_excerpt(data))
+                            });
                         }
                     }
                 }
@@ -940,14 +971,20 @@ pub async fn chat_stream(
             ))),
         };
     }
-    // An event stream that produced nothing. A finish reason that names a
-    // failure (a content filter…) is that failure; a stream in which no frame
-    // carried a choice isn't this protocol at all (a base URL pointing at a
-    // non-OpenAI API). Both used to end as an empty "Done".
+    // An event stream that produced nothing. Three different nothings, and
+    // each says which: a finish reason that names a failure (a content
+    // filter…); chat chunks this parser could not read; a stream in which no
+    // frame even looked like this protocol (a base URL pointing at a
+    // non-OpenAI API). All three used to end as an empty "Done".
     if full.is_empty() && tool_calls.is_empty() {
         if let Some(reason) = failed_finish {
             return Err(LlmError::Interrupted(format!(
                 "模型服务以异常原因结束了输出（finish_reason: {reason}），没有返回任何内容"
+            )));
+        }
+        if let Some(reason) = first_parse_error {
+            return Err(LlmError::Parse(format!(
+                "流式响应里有 {unparsed_chunks} 帧对话数据无法解析：{reason}"
             )));
         }
         if choice_frames == 0 {
@@ -1621,5 +1658,178 @@ mod wire_tests {
             chat(&provider(&base, 311), &request()).await.unwrap().content,
             "ok"
         );
+    }
+
+    /// The stream as a vLLM-backed gateway writes it: every frame says
+    /// `null` where other servers say nothing. All 143 frames of one reply
+    /// were dropped this way, and the bubble stayed "(空回复)".
+    #[tokio::test]
+    async fn a_stream_that_writes_its_empty_fields_as_null_is_read() {
+        // One frame as that gateway writes it; `delta` and the finish reason vary.
+        let frame = |delta: serde_json::Value, finish: serde_json::Value| {
+            format!(
+                "data: {}\n\n",
+                serde_json::json!({
+                    "id": "ed9dc135-6ca2-481b-af95-ad44b667c335",
+                    "object": "chat.completion.chunk",
+                    "created": 1762300000_u64,
+                    "model": "deepseek-v4-flash",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish, "logprobs": null}],
+                    "usage": null,
+                })
+            )
+        };
+        let delta = |content: &str| {
+            serde_json::json!({"content": content, "role": "assistant", "tool_calls": null, "reasoning_content": null})
+        };
+        let body: &'static str = Box::leak(
+            [
+                frame(delta(""), serde_json::Value::Null),
+                frame(delta("你好"), serde_json::Value::Null),
+                frame(delta("！有什么可以帮你的吗？"), serde_json::json!("stop")),
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":9,\"total_tokens\":14}}\n\n".to_string(),
+                "data: [DONE]\n\n".to_string(),
+            ]
+            .join("")
+            .into_boxed_str(),
+        );
+        let base = serve("HTTP/1.1 200 OK", "text/event-stream", body).await;
+        let (result, events) = stream(&base, 312).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            events,
+            [
+                r#"Delta { text: "你好" }"#,
+                r#"Delta { text: "！有什么可以帮你的吗？" }"#,
+                r#"Done { full: "你好！有什么可以帮你的吗？", tool_calls: [], truncated: false, usage: Some(Usage { prompt_tokens: 5, completion_tokens: 9 }) }"#,
+            ]
+        );
+    }
+
+    /// A tool call from the same kind of server: its fragments come with
+    /// `null`s of their own and still assemble.
+    #[tokio::test]
+    async fn tool_call_fragments_with_null_fields_still_assemble() {
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"click\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":null,\"function\":{\"name\":null,\"arguments\":\"{\\\"selector\\\":\\\"#search\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":null,\"tool_calls\":null},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            ),
+        )
+        .await;
+        let (result, events) = stream(&base, 313).await;
+        assert!(result.is_ok(), "{result:?}");
+        let done = events.last().unwrap();
+        assert!(
+            done.contains("tool_calls: [ToolCall { id: \"call_1\", kind: \"function\", function: FunctionCall { name: \"click\", arguments: \"{\\\"selector\\\":\\\"#search\\\"}\" } }"),
+            "{done}"
+        );
+    }
+
+    /// And when a chat chunk really is unreadable, the error says why.
+    #[tokio::test]
+    async fn an_unreadable_chat_chunk_names_the_parse_error() {
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"id\":\"x\",\"choices\":[{\"delta\":5,\"finish_reason\":null}]}\n\n",
+                "data: {\"id\":\"x\",\"choices\":[{\"delta\":5,\"finish_reason\":null}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        let (result, events) = stream(&base, 314).await;
+        assert!(events.is_empty(), "{events:?}");
+        match result {
+            Err(LlmError::Parse(message)) => {
+                assert!(message.starts_with("流式响应里有 2 帧对话数据无法解析："), "{message}");
+                assert!(message.contains("StreamDelta"), "{message}");
+                assert!(message.contains("帧内容：{"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The non-streaming call reads the same `null`s.
+    #[tokio::test]
+    async fn the_non_streaming_call_reads_null_fields_too() {
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "application/json",
+            r#"{"id":"chatcmpl-x","choices":[{"index":0,"message":{"role":"assistant","content":"ok","tool_calls":null,"reasoning_content":null},"finish_reason":"stop","logprobs":null}],"usage":null}"#,
+        )
+        .await;
+        assert_eq!(
+            chat(&provider(&base, 315), &request()).await.unwrap().content,
+            "ok"
+        );
+    }
+}
+
+#[cfg(test)]
+mod null_field_tests {
+    use super::*;
+
+    /// The first frame of a reply that arrived as "(空回复)" — a gateway
+    /// fronting vLLM, which writes the fields it has no value for as JSON
+    /// `null` instead of leaving them out.
+    const GATEWAY_ROLE_FRAME: &str = concat!(
+        r#"{"id":"ed9dc135-6ca2-481b-af95-ad44b667c335_2srmhgg6en2vxof4e8_c61b0b9d09b8480794ddaa50f8dc9889","#,
+        r#""object":"chat.completion.chunk","created":1762300000,"model":"deepseek-v4-flash","#,
+        r#""choices":[{"index":0,"delta":{"content":"","role":"assistant","tool_calls":null,"reasoning_content":null},"#,
+        r#""finish_reason":null,"logprobs":null}],"usage":null}"#
+    );
+
+    #[test]
+    fn a_frame_with_null_tool_calls_is_a_chunk() {
+        let chunk: StreamChunk = serde_json::from_str(GATEWAY_ROLE_FRAME)
+            .expect("a `null` where a default belongs must not fail the frame");
+        assert_eq!(chunk.choices.len(), 1);
+        assert_eq!(chunk.choices[0].delta.tool_calls.len(), 0);
+        assert!(chunk.choices[0].finish_reason.is_none());
+    }
+
+    #[test]
+    fn a_text_frame_with_null_tool_calls_keeps_its_text() {
+        let chunk: StreamChunk = serde_json::from_str(
+            r#"{"choices":[{"index":0,"delta":{"content":"你好！","tool_calls":null,"reasoning_content":null},"finish_reason":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(chunk.choices[0].delta.content.as_deref(), Some("你好！"));
+    }
+
+    #[test]
+    fn a_completion_with_null_tool_calls_is_a_completion() {
+        let parsed = serde_json::from_value::<RespBody>(serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "ok", "tool_calls": null},
+                         "finish_reason": "stop"}]
+        }))
+        .expect("the non-streaming shape has the same `null`");
+        assert_eq!(parsed.choices[0].message.content.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn every_field_with_a_default_takes_null_as_missing() {
+        // A final frame that carries no delta at all, and a chunk whose
+        // `choices` is null rather than absent.
+        let no_delta: StreamChunk =
+            serde_json::from_str(r#"{"choices":[{"delta":null,"finish_reason":"stop"}],"usage":null}"#)
+                .unwrap();
+        assert_eq!(no_delta.choices[0].finish_reason.as_deref(), Some("stop"));
+        let no_choices: StreamChunk = serde_json::from_str(r#"{"choices":null,"usage":{"completion_tokens":3}}"#).unwrap();
+        assert!(no_choices.choices.is_empty());
+        assert_eq!(no_choices.usage.unwrap().completion_tokens, Some(3));
+        // Tool-call fragments: an index or an id that is null.
+        let fragment: StreamChunk = serde_json::from_str(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":null,"id":null,"function":{"arguments":null}}]}}]}"#,
+        )
+        .unwrap();
+        let call = &fragment.choices[0].delta.tool_calls[0];
+        assert_eq!(call.index, 0);
+        assert!(call.id.is_none());
     }
 }
