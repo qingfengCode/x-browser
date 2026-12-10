@@ -305,6 +305,51 @@ fn crop_bgra(
     (cw, ch, out)
 }
 
+/// Where the client area sits in a picture of the WHOLE window (physical px).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClientArea {
+    /// The size of that picture.
+    window_w: i32,
+    window_h: i32,
+    /// The client area's top-left corner inside it …
+    x: i32,
+    y: i32,
+    /// … and the client area's own size.
+    w: i32,
+    h: i32,
+}
+
+/// `PrintWindow` draws the WHOLE window at (0,0) of the DC — its rectangle,
+/// which for a chromeless window includes the invisible frame Windows keeps
+/// around it (measured on this app's window: 8px on the left, the right and
+/// below; none above). The chrome measures in CLIENT coordinates, and the
+/// crop pipeline expects the client area to begin at the picture's origin:
+/// inside the picture it begins at `client origin − window origin`. Read as
+/// if it began at the picture's, that frame was the left edge of every still
+/// and screenshot — a black band down the page, 8px of the page cut off on
+/// the right — and a one-row shift more on Windows 11, whose frame has a top.
+///
+/// `window` is the window rectangle and `client_origin` the client area's
+/// origin, both in screen pixels; `client_size` the client area's size. The
+/// picture is never read outside itself (a rect measured while the window
+/// changed under it).
+fn client_in_window(window: [i32; 4], client_origin: [i32; 2], client_size: [i32; 2]) -> ClientArea {
+    let [left, top, right, bottom] = window;
+    let (window_w, window_h) = ((right - left).max(1), (bottom - top).max(1));
+    let (w, h) = (
+        client_size[0].clamp(1, window_w),
+        client_size[1].clamp(1, window_h),
+    );
+    ClientArea {
+        x: (client_origin[0] - left).clamp(0, window_w - w),
+        y: (client_origin[1] - top).clamp(0, window_h - h),
+        w,
+        h,
+        window_w,
+        window_h,
+    }
+}
+
 // --- annotation drawing (numbered element frames) ---------------------------
 
 // 5x7 bitmap digits for the badge numbers (one u8 per column, low 5 bits).
@@ -673,18 +718,41 @@ fn force_foreground(hwnd: windows_sys::Win32::Foundation::HWND) {
 /// into the HDC of a GDI+ 32bpp bitmap renders correctly — empirically verified
 /// side-by-side. GDI+ scanlines are top-down, so rows are flipped on copy to
 /// keep the shared bottom-up BGRA pipeline unchanged.
-/// Returns (w, h, BGRA bottom-up).
+///
+/// `PrintWindow` draws the whole window, invisible frame and all (see
+/// `client_in_window`): the bitmap is sized to that, and only the client area
+/// is read out of it.
+/// Returns (w, h, BGRA bottom-up) of the CLIENT area.
 #[cfg(windows)]
 fn printwindow_pixels(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<(u32, u32, Vec<u8>), String> {
-    use windows_sys::Win32::Foundation::RECT;
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
 
-    let mut rect2 = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    unsafe {
-        let _ = GetClientRect(hwnd, &mut rect2);
-    }
-    let w = (rect2.right - rect2.left).max(1);
-    let h = (rect2.bottom - rect2.top).max(1);
+    // Measured in the thread's own DPI context, like the sizes always were:
+    // physical pixels — the pixels of the picture too.
+    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut window = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut origin = POINT { x: 0, y: 0 };
+    let measured = unsafe {
+        let _ = GetClientRect(hwnd, &mut client);
+        GetWindowRect(hwnd, &mut window) != 0 && ClientToScreen(hwnd, &mut origin) != 0
+    };
+    let size = [
+        (client.right - client.left).max(1),
+        (client.bottom - client.top).max(1),
+    ];
+    // Not measurable (no such window any more): a picture that is the client
+    // area and nothing else — what the capture used to assume anyway.
+    let area = if measured {
+        client_in_window(
+            [window.left, window.top, window.right, window.bottom],
+            [origin.x, origin.y],
+            size,
+        )
+    } else {
+        ClientArea { x: 0, y: 0, w: size[0], h: size[1], window_w: size[0], window_h: size[1] }
+    };
 
     let Some(_token) = gdiplus_token() else {
         return Err("GDI+ failed to initialize".into());
@@ -696,19 +764,19 @@ fn printwindow_pixels(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<(u32
     // context, then restore. `DPI_AWARENESS_CONTEXT_UNAWARE` == -1.
     unsafe {
         let _dpi = windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(-1isize as _);
-        let result = capture_into_gdiplus(hwnd, w, h);
+        let result = capture_into_gdiplus(hwnd, area);
         let _ = windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(_dpi);
         result
     }
 }
 
 /// The actual GDI+ PrintWindow capture (kept in its own fn so the DPI-context
-/// wrapper above stays obvious). Returns (w, h, BGRA bottom-up).
+/// wrapper above stays obvious): a picture of the whole window, of which only
+/// the client area is handed on. Returns (w, h, BGRA bottom-up) of the client area.
 #[cfg(windows)]
 unsafe fn capture_into_gdiplus(
     hwnd: windows_sys::Win32::Foundation::HWND,
-    w: i32,
-    h: i32,
+    area: ClientArea,
 ) -> Result<(u32, u32, Vec<u8>), String> {
     use windows_sys::Win32::Graphics::GdiPlus::{
         BitmapData, GdipBitmapLockBits, GdipBitmapUnlockBits, GdipCreateBitmapFromScan0,
@@ -716,11 +784,14 @@ unsafe fn capture_into_gdiplus(
         GpBitmap, GpGraphics, GpImage, ImageLockModeRead, Rect,
     };
     use windows_sys::Win32::Storage::Xps::PrintWindow;
+    let (w, h) = (area.w, area.h);
     unsafe {
         let mut bitmap: *mut GpBitmap = std::ptr::null_mut();
         let status = GdipCreateBitmapFromScan0(
-            w,
-            h,
+            // The WHOLE window: that is what PrintWindow draws, and the
+            // client area is picked out of it below.
+            area.window_w,
+            area.window_h,
             0, // stride 0 → GDI+ picks a 4-byte-aligned stride
             GDI_PLUS_PF_32BPP_ARGB,
             std::ptr::null(),
@@ -758,9 +829,12 @@ unsafe fn capture_into_gdiplus(
             Scan0: std::ptr::null_mut(),
             Reserved: 0,
         };
+        // Only the client area is locked out of the picture of the whole
+        // window: `Scan0` is its first pixel, and `Stride` remains that of the
+        // whole bitmap (checked against a plain capture of the same window).
         let status = GdipBitmapLockBits(
             bitmap,
-            &Rect { X: 0, Y: 0, Width: w, Height: h },
+            &Rect { X: area.x, Y: area.y, Width: w, Height: h },
             ImageLockModeRead as u32,
             GDI_PLUS_PF_32BPP_ARGB,
             &mut data,
@@ -1017,8 +1091,42 @@ fn write_png_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bmp_bytes, crop_bgra};
+    use super::{bmp_bytes, client_in_window, crop_bgra, ClientArea};
     use crate::webview_manager::ContentRect;
+
+    /// `PrintWindow` draws the whole window rect, the invisible frame around a
+    /// chromeless window included; the client area sits inside that picture.
+    /// (The first set of numbers is the main window's, measured: a 1200×800
+    /// client area, the frame 8px wide on the left.)
+    #[test]
+    fn the_client_area_is_found_inside_a_picture_of_the_whole_window() {
+        let area = client_in_window([45, 149, 1261, 957], [53, 149], [1200, 800]);
+        assert_eq!(
+            area,
+            ClientArea { x: 8, y: 0, w: 1200, h: 800, window_w: 1216, window_h: 808 }
+        );
+        // Maximized: the window rect hangs over the work area on every side.
+        assert_eq!(
+            client_in_window([-8, -8, 1928, 1048], [0, 0], [1920, 1040]),
+            ClientArea { x: 8, y: 8, w: 1920, h: 1040, window_w: 1936, window_h: 1056 }
+        );
+        // No frame at all: the picture IS the client area.
+        assert_eq!(
+            client_in_window([0, 0, 640, 480], [0, 0], [640, 480]),
+            ClientArea { x: 0, y: 0, w: 640, h: 480, window_w: 640, window_h: 480 }
+        );
+        // Never read outside the picture — a rect measured while the window
+        // changed under it is pulled back in, not indexed past the edge.
+        let clamped = client_in_window([0, 0, 100, 100], [10, -20], [80, 60]);
+        assert_eq!((clamped.x, clamped.y, clamped.w, clamped.h), (10, 0, 80, 60));
+        let oversized = client_in_window([0, 0, 100, 100], [90, 0], [120, 60]);
+        assert_eq!((oversized.x, oversized.y, oversized.w, oversized.h), (0, 0, 100, 60));
+        let nothing = client_in_window([0, 0, 0, 0], [0, 0], [0, 0]);
+        assert_eq!(
+            nothing,
+            ClientArea { x: 0, y: 0, w: 1, h: 1, window_w: 1, window_h: 1 }
+        );
+    }
 
     /// The crop rect is in top-down viewport coordinates; the captured buffer
     /// is bottom-up. A crop taken off the start of the buffer instead of its
