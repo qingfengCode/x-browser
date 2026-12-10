@@ -6,7 +6,7 @@
 //! a ROUND rather than the end of the run: a fresh `<goal_round>` prompt is
 //! injected and the next round starts automatically, until the goal completes,
 //! is blocked, or `max_rounds` is exhausted (harness maxGoalRounds, default
-//! here 64 given the 200-step hard cap). Failure rounds count consecutively —
+//! here 64 given the 500-step hard cap). Failure rounds count consecutively —
 //! after 3 (harness blockedAfterConsecutiveRounds) the goal is auto-blocked
 //! with a `<goal_blocked>` wrap-up prompt. State is per-task and cleared when
 //! the run ends, mirroring todo.rs.
@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::LazyLock;
 use parking_lot::Mutex;
 
-/// Default round budget (harness uses 256; this loop's hard step cap is 200,
+/// Default round budget (harness uses 256; the agent's hard step cap is 500,
 /// so 64 rounds of work is already a very long run).
 pub const DEFAULT_MAX_ROUNDS: u32 = 64;
 /// Consecutive failed rounds after which the goal is auto-blocked.

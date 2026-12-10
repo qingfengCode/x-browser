@@ -3,7 +3,9 @@ import { ref } from "vue";
 import { useTabsStore } from "../stores/tabs";
 import { useAgentStore } from "../stores/agent";
 import { useToastStore } from "../stores/toast";
+import * as api from "../lib/tauri";
 import ContextMenu, { type MenuItem } from "./ContextMenu.vue";
+import Favicon from "./Favicon.vue";
 import type { TabInfo } from "../lib/tauri";
 
 const tabs = useTabsStore();
@@ -11,9 +13,11 @@ const agent = useAgentStore();
 const toast = useToastStore();
 
 const menu = ref<{ x: number; y: number; items: MenuItem[] } | null>(null);
+const strip = ref<HTMLElement | null>(null);
 
 function onContext(t: TabInfo, e: MouseEvent) {
   e.preventDefault();
+  const isPage = t.url.startsWith("http");
   const items: MenuItem[] = [
     {
       label: t.pinned ? "取消固定标签页" : "固定标签页",
@@ -34,8 +38,23 @@ function onContext(t: TabInfo, e: MouseEvent) {
       action: () => tabs.setUa(t.id, !t.uaMobile),
     },
     {
+      label: "复制标签页",
+      action: () => void tabs.newTab(isPage ? t.url : null),
+    },
+    {
       label: "复制链接",
-      action: () => navigator.clipboard?.writeText(t.url).catch(() => {}),
+      disabled: !isPage,
+      action: () => void navigator.clipboard?.writeText(t.url).catch(() => {}),
+    },
+    {
+      // For the page that will not behave in this browser: a bank, a video
+      // site, a download the engine refuses.
+      label: "在外部浏览器中打开",
+      disabled: !isPage,
+      action: () =>
+        api.openInExternalBrowser(t.url).catch((err: unknown) => {
+          toast.error("无法打开外部浏览器", err);
+        }),
     },
     { label: "", action: () => {}, separator: true },
     {
@@ -59,10 +78,29 @@ function onAuxClick(t: TabInfo, e: MouseEvent) {
     tabs.close(t.id);
   }
 }
+
+// A double-click on the strip's empty space opens a tab — the standard
+// gesture; the + button used to be the only way to get one with the mouse.
+function onStripDblClick(e: MouseEvent) {
+  if ((e.target as HTMLElement).closest(".tab, button")) return;
+  void tabs.newTab();
+}
+
+// The wheel scrolls the strip sideways once the tabs no longer fit. A
+// vertical wheel over a horizontal scroller does nothing on its own, and
+// the strip's scrollbar is hidden.
+function onWheel(e: WheelEvent) {
+  const el = strip.value;
+  if (!el || el.scrollWidth <= el.clientWidth) return;
+  // A horizontal gesture (trackpad) already scrolls it: leave it alone.
+  if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+  el.scrollLeft += e.deltaY;
+  e.preventDefault();
+}
 </script>
 
 <template>
-  <div class="tabbar">
+  <div ref="strip" class="tabbar" @dblclick="onStripDblClick" @wheel="onWheel">
     <div
       v-for="t in tabs.tabs"
       :key="t.id"
@@ -91,20 +129,7 @@ function onAuxClick(t: TabInfo, e: MouseEvent) {
         </svg>
       </span>
       <span v-else class="favicon">
-        <svg
-          viewBox="0 0 16 16"
-          width="8"
-          height="8"
-          fill="none"
-          stroke="rgba(255,255,255,0.55)"
-          stroke-width="1.6"
-        >
-          <circle cx="8" cy="8" r="5.6" />
-          <path d="M2.4 8h11.2" />
-          <path
-            d="M8 2.4c1.5 1.6 2.2 3.5 2.2 5.6S9.5 12 8 13.6C6.5 12 5.8 10.1 5.8 8S6.5 4 8 2.4z"
-          />
-        </svg>
+        <Favicon :page-url="t.url" :icon="t.icon" />
       </span>
       <span class="title">{{ t.title || t.url || "新标签页" }}</span>
       <button v-if="!t.pinned" class="close" title="关闭标签页" @click.stop="tabs.close(t.id)">
@@ -145,7 +170,16 @@ function onAuxClick(t: TabInfo, e: MouseEvent) {
         </svg>
       </button>
     </span>
-    <ContextMenu v-if="menu" :x="menu.x" :y="menu.y" :items="menu.items" @close="menu = null" />
+    <!-- `over-page`: this menu hangs into the page area, which would cover
+         everything below the toolbar — the page is stilled while it is open. -->
+    <ContextMenu
+      v-if="menu"
+      :x="menu.x"
+      :y="menu.y"
+      :items="menu.items"
+      over-page
+      @close="menu = null"
+    />
   </div>
 </template>
 
@@ -225,16 +259,20 @@ function onAuxClick(t: TabInfo, e: MouseEvent) {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-/* Neutral site chip until real favicons arrive; carries a tiny globe glyph
-   so it reads as "website" rather than a bare square. */
+/* The site's chip: 14px always, so the title does not shift when the icon
+   arrives. Until it has loaded — and for a site that has none — it is the
+   neutral square with a tiny globe, so it reads as "website", not a blank. */
 .favicon {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 12px;
-  height: 12px;
+  width: 14px;
+  height: 14px;
   border-radius: 4px;
+  color: rgba(255, 255, 255, 0.55);
+}
+.favicon:not(:has(img)) {
   background: linear-gradient(135deg, #6b7686 0%, #464e5a 100%);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
 }

@@ -140,15 +140,18 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub model: String,
     /// Max tool-call rounds per user message in agent chat (also overrides the
-    /// auto/autonomous step limits when set). 0 = use the built-in default.
+    /// auto/autonomous step limits when set). 0 = use the built-in default
+    /// (500).
     #[serde(default)]
     pub max_rounds: u32,
-    /// Max output tokens per request. 0 = use the built-in default (8192).
+    /// Max output tokens per request. 0 = use the built-in default (32000;
+    /// a provider that refuses it is sent 8192 instead — see
+    /// `llm::openai::SAFE_MAX_TOKENS`).
     #[serde(default)]
     pub max_output_tokens: u32,
     /// Context window size in tokens. When set (>0), request histories that
     /// exceed ~85% of it are trimmed (oldest plain messages dropped first).
-    /// 0 = use the built-in default window (184k).
+    /// 0 = use the built-in default window (500k).
     #[serde(default)]
     pub context_length: u32,
     /// Request timeout in seconds. Applies to the total request timeout for

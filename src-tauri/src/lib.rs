@@ -51,6 +51,9 @@ pub fn run() {
             // Tabs opened later apply it when their page reports ready.
             if let Some(wvm) = app.try_state::<WebviewManager>() {
                 wvm.restore_linkage(webview_manager::load_linkage_mode(app.handle()));
+                // The browser's own preferences (设置 → 下载), before any tab
+                // can start a download.
+                webview_manager::load_prefs(app.handle(), &wvm);
             }
             // Start the MCP server (lets Claude Desktop / Cursor control this browser).
             mcp::spawn_mcp_server(app.handle().clone());
@@ -119,8 +122,33 @@ pub fn run() {
             webview_manager::set_linkage_mode,
             webview_manager::get_linkage_mode,
             webview_manager::insert_to_page,
+            // Downloads the page starts (progress, pause/cancel, open)
+            webview_manager::list_downloads,
+            webview_manager::cancel_download,
+            webview_manager::pause_download,
+            webview_manager::open_download,
+            webview_manager::show_download_in_folder,
+            webview_manager::open_downloads_folder,
+            webview_manager::remove_download,
+            webview_manager::clear_downloads,
+            // Keyboard focus between the chrome and a page (shortcuts)
+            webview_manager::focus_tab,
+            webview_manager::focus_chrome,
+            // Full screen / leaving a page to the default browser
+            webview_manager::exit_page_fullscreen,
+            webview_manager::open_in_external_browser,
+            // Session restore (设置 → 启动)
+            webview_manager::get_session_restore,
+            webview_manager::set_session_restore,
+            webview_manager::startup_info,
+            // The browser's own preferences (设置 → 下载)
+            webview_manager::get_browser_prefs,
+            webview_manager::set_browser_prefs,
             // Screenshot (A2)
             agent::screenshot::screenshot_tab,
+            // The page as a still while a chrome menu hangs over it
+            agent::screenshot::capture_page_frame,
+            agent::screenshot::discard_page_frame,
             // Credential vault (fill_secret, phase 2)
             credentials::save_credential,
             credentials::delete_credential,
@@ -147,6 +175,7 @@ pub fn run() {
             storage::list_history,
             storage::clear_history,
             storage::add_bookmark,
+            storage::update_bookmark,
             storage::remove_bookmark,
             storage::list_bookmarks,
             storage::is_bookmarked,
@@ -200,26 +229,21 @@ pub fn run() {
             if let tauri::RunEvent::WindowEvent { label, event, .. } = &event {
                 sidebar::on_window_event(app_handle, label, event);
             }
-            // Open the first tab once the event loop is actually running.
-            // `add_child` dispatches to the main thread and waits for it, so
-            // `create_tab_inner` must NOT run on the main thread itself —
-            // `setup` runs inside the event loop and calling it there could
-            // hang startup (and the old code swallowed the failure silently).
-            // Spawn onto the async runtime like the window.open handler does.
+            // Open the tabs once the event loop is actually running. `add_child`
+            // dispatches to the main thread and waits for it, so this must NOT
+            // run on the main thread itself — `setup` runs inside the event
+            // loop and calling it there could hang startup (and the old code
+            // swallowed the failure silently). Spawn onto the async runtime
+            // like the window.open handler does. `restore::start` brings back
+            // the previous session's tabs, or opens a start page when there is
+            // none to bring back.
             if matches!(event, tauri::RunEvent::Ready)
                 && !first_tab_opened.swap(true, std::sync::atomic::Ordering::Relaxed)
             {
                 let handle = app_handle.clone();
                 tauri::async_runtime::spawn(async move {
                     let state = handle.state::<WebviewManager>();
-                    if let Err(e) = webview_manager::create_tab_inner(
-                        &handle,
-                        &state,
-                        None, // about:newtab — the start-page overlay shows here
-                        Some(true),
-                    ) {
-                        eprintln!("[x-browser] failed to open the first tab: {}", e);
-                    }
+                    webview_manager::restore_at_startup(&handle, &state).await;
                 });
             }
         });

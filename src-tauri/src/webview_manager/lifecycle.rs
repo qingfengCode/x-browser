@@ -50,9 +50,25 @@ pub fn create_tab_inner(
     // later index the page and execute actions. It is inert until invoked.
     let app_for_nav = app.clone();
     let app_for_new = app.clone();
+    let app_for_load = app.clone();
     let nav_label = label.clone();
+    let load_label = label.clone();
     let mut builder = WebviewBuilder::new(&label, webview_url)
         .initialization_script(crate::injection::AGENT_BRIDGE_JS)
+        // The page zooms itself the way every browser page does — Ctrl+wheel,
+        // a trackpad pinch, Ctrl + `=`/`-`/`0` — natively, i.e. in ANY frame,
+        // while it is still loading and whatever a page does with its own
+        // wheel listeners. (The bridge used to emulate the gesture in
+        // JavaScript, which only ever reached the top document once it had
+        // finished loading.) `native::attach` mirrors the factor into the tab
+        // ledger so the address bar keeps showing the truth.
+        .zoom_hotkeys_enabled(true)
+        // Tauri's own drag-drop handling replaces WebView2's: wry switches
+        // external drops OFF on the webview so its handler can see them —
+        // which meant a file could not be dragged from Explorer into a page
+        // (attachments, chat windows, upload areas), nor a link from another
+        // program. A browser page needs the engine's own drag and drop.
+        .disable_drag_drop_handler()
         .on_navigation(move |url| {
             // Intercept the bridge's xbr-internal: report URLs: parse them and
             // apply the update to this webview's tab (nav_label identifies us).
@@ -109,6 +125,18 @@ pub fn create_tab_inner(
             }
             // Always Deny the native popup: we've handled it ourselves.
             NewWindowResponse::Deny
+        })
+        // Every new document re-runs the bridge, which starts without the
+        // tickets its browser-shortcut reports are honoured against. Hand it
+        // a batch as soon as the document begins loading.
+        .on_page_load(move |_, payload| {
+            if !matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                return;
+            }
+            if let Some(state) = app_for_load.try_state::<WebviewManager>() {
+                let tab_id = load_label.strip_prefix("tab-").unwrap_or(&load_label).to_string();
+                shortcuts::arm_shortcuts(&state, &tab_id);
+            }
         });
     // Proxy is fixed at webview creation time (WebView2 limitation), so read
     // the current setting here — only tabs opened after a proxy change pick it
@@ -124,6 +152,10 @@ pub fn create_tab_inner(
     let webview = window
         .add_child(builder, LogicalPosition::new(OFFSCREEN_X, 0.0), LogicalSize::new(1.0, 1.0))
         .map_err(|e| e.to_string())?;
+    // The webview exists from here on: give it the hooks Tauri does not
+    // expose (zoom mirror, downloads). Before the ledger entry, because a
+    // download may start any moment after and needs the entry to fix up.
+    native::attach(app, &webview, &id);
 
     let rect = *state.content_rect.lock();
     let make_active = active.unwrap_or(true);
@@ -143,6 +175,8 @@ pub fn create_tab_inner(
         pinned: false,
         ua_mobile: false,
         zoom: 1.0,
+        fullscreen: false,
+        icon: None,
     };
 
     // The tab's first page is its trusted origin baseline; a fresh new-tab
@@ -168,6 +202,10 @@ pub fn create_tab_inner(
         page_origin: None,
         ua_mobile: false,
         zoom: 1.0,
+        fullscreen: false,
+        icon: None,
+        pre_nav: None,
+        shortcut_tickets: Vec::new(),
     });
     // The webview starts navigating the moment `add_child` returns, so an
     // initial redirect (http→https, bare domain → www, a login hop) can raise
@@ -278,6 +316,10 @@ pub(crate) async fn close_tab_inner(
             }
         }
     };
+    // The webview's downloads die with it: close their records now, and let
+    // go of the engine objects on the main thread — queued ahead of the
+    // webview's own destruction just below.
+    downloads::tab_closing(app, state, id);
     if let Some(wv) = closed {
         // A failed close leaves the native webview parked off-screen with no
         // ledger entry to retry it — at least make the failure visible.

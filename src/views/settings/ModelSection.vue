@@ -214,29 +214,31 @@ defineExpose({ collect });
           </div>
           <template v-if="showAdvanced">
             <label
-              title="智能体对话中，每条消息最多进行的模型↔工具交互轮数；自动/自主模式的步数上限同样被覆盖。0 = 内置默认 (200)"
+              title="智能体对话中，每条消息最多进行的模型↔工具交互轮数；自动/自主模式的步数上限同样被覆盖。0 = 内置默认 (500)"
             >
               工具调用轮数上限
-              <input v-model.number="form.maxRounds" type="number" min="0" placeholder="默认 200" />
+              <input v-model.number="form.maxRounds" type="number" min="0" placeholder="默认 500" />
             </label>
-            <label title="每次请求允许的最大输出 tokens。0 = 内置默认 (16000)">
+            <label
+              title="每次请求允许的最大输出 tokens。0 = 内置默认 (32000)；模型服务不支持这么大的值时，会自动改用 8192 重试"
+            >
               最大输出 tokens
               <input
                 v-model.number="form.maxOutputTokens"
                 type="number"
                 min="0"
-                placeholder="默认 16000"
+                placeholder="默认 32000"
               />
             </label>
             <label
-              title="上下文窗口长度 (tokens)：请求历史超出约 80% 时自动总结、85% 时丢弃最旧消息。0 = 默认 184000"
+              title="上下文窗口长度 (tokens)：请求历史超出约 80% 时自动总结、85% 时丢弃最旧消息。0 = 默认 500000（模型实际窗口更小时，请填写真实值）"
             >
               上下文长度 (tokens)
               <input
                 v-model.number="form.contextLength"
                 type="number"
                 min="0"
-                placeholder="0 = 默认 184000"
+                placeholder="0 = 默认 500000"
               />
             </label>
             <label

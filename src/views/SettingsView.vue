@@ -28,6 +28,8 @@ import SearchSection from "./settings/SearchSection.vue";
 import ProxySection from "./settings/ProxySection.vue";
 import RemoteSection from "./settings/RemoteSection.vue";
 import LinkageSection from "./settings/LinkageSection.vue";
+import StartupSection from "./settings/StartupSection.vue";
+import DownloadSection from "./settings/DownloadSection.vue";
 import Icon from "../components/Icon.vue";
 
 const emit = defineEmits<{ (e: "close"): void }>();
@@ -41,7 +43,18 @@ const saveErr = ref("");
  *  within 1.5s of a save used to leave a timer writing to a dead component). */
 let savedTimer = 0;
 
-const TABS = ["model", "mcp", "memory", "exec", "search", "proxy", "linkage", "remote"] as const;
+const TABS = [
+  "model",
+  "mcp",
+  "memory",
+  "exec",
+  "search",
+  "proxy",
+  "downloads",
+  "startup",
+  "linkage",
+  "remote",
+] as const;
 type TabId = (typeof TABS)[number];
 const tab = ref<TabId>(
   TABS.includes(props.initialTab as TabId) ? (props.initialTab as TabId) : "model",
@@ -177,6 +190,8 @@ onBeforeUnmount(() => {
           <div class="nav-group">浏览器</div>
           <button :class="{ on: tab === 'search' }" @click="tab = 'search'">搜索引擎</button>
           <button :class="{ on: tab === 'proxy' }" @click="tab = 'proxy'">网络代理</button>
+          <button :class="{ on: tab === 'downloads' }" @click="tab = 'downloads'">下载</button>
+          <button :class="{ on: tab === 'startup' }" @click="tab = 'startup'">启动</button>
           <button :class="{ on: tab === 'linkage' }" @click="tab = 'linkage'">划词问 AI</button>
           <button :class="{ on: tab === 'remote' }" @click="tab = 'remote'">
             远程控制<span v-if="remoteRunning" class="nav-dot" title="服务运行中"></span>
@@ -208,8 +223,11 @@ onBeforeUnmount(() => {
             />
             <SearchSection v-show="tab === 'search'" v-model="searchEngineUrl" />
             <ProxySection v-show="tab === 'proxy'" ref="proxyRef" :initial="snapshot.proxy" />
-            <!-- 划词问 AI applies itself immediately (no collect()/footer save). -->
+            <!-- 划词问 AI / 启动 / 下载 apply themselves immediately (no
+                 collect()/footer save). -->
             <LinkageSection v-show="tab === 'linkage'" />
+            <StartupSection v-show="tab === 'startup'" />
+            <DownloadSection v-show="tab === 'downloads'" />
             <RemoteSection
               v-show="tab === 'remote'"
               ref="remoteRef"

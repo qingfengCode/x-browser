@@ -1,0 +1,1083 @@
+//! Page-triggered downloads — a link, a form, "Save image as", `a[download]`.
+//!
+//! Left to WebView2, a download went into its default folder and showed its
+//! own flyout: no progress in the chrome, no way to cancel or pause from here,
+//! no word on where the file went — and the navigation that started it stayed
+//! booked in the tab ledger (see `restore_after_download`). The webview hands
+//! every download to us instead (`Handled`): the file goes to the system
+//! Downloads folder, the chrome gets a live mirror (`xbr://downloads`) and the
+//! commands below act on it.
+//!
+//! Progress and control are WebView2's own `ICoreWebView2DownloadOperation`.
+//! Those objects belong to the thread that raised `DownloadStarting` — the
+//! main thread — so they never leave it: they live in a thread-local map that
+//! a small ticker reads from the main thread.
+
+use std::path::{Path, PathBuf};
+
+use super::*;
+use crate::error::AppError;
+use tauri::Emitter;
+
+#[cfg(windows)]
+use webview2_com::{
+    take_pwstr,
+    Microsoft::Web::WebView2::Win32::{
+        ICoreWebView2DownloadOperation, ICoreWebView2DownloadStartingEventArgs,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED,
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED, COREWEBVIEW2_DOWNLOAD_STATE,
+        COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED, COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+    },
+    StateChangedEventHandler,
+};
+
+/// How often the bytes of a running download are read for the mirror.
+const POLL_EVERY: std::time::Duration = std::time::Duration::from_millis(400);
+/// Downloads kept in the mirror, newest first.
+const MAX_RECORDS: usize = 200;
+/// A download URL is display material (it can be a megabyte of `data:` URL).
+const MAX_URL_CHARS: usize = 512;
+/// File names are capped so the full path stays well under Windows' limits.
+const MAX_FILE_NAME_CHARS: usize = 120;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadState {
+    InProgress,
+    Completed,
+    /// Stopped on the user's request (cancel, or the tab closing).
+    Cancelled,
+    /// Stopped for another reason — network, disk, server.
+    Interrupted,
+}
+
+/// One download, mirrored to the chrome. Everything in it is what the page
+/// and the engine reported; nothing is trusted beyond display and a path the
+/// engine itself was given.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadInfo {
+    pub id: String,
+    pub tab_id: String,
+    pub url: String,
+    pub state: DownloadState,
+    /// Where the file is being written / was written.
+    pub path: String,
+    pub file_name: String,
+    pub received: i64,
+    /// Total size when the server announced one, else 0.
+    pub total: i64,
+    pub paused: bool,
+    /// Unix milliseconds.
+    pub started_at: u64,
+    /// Unix milliseconds, once the download left `in_progress`.
+    pub finished_at: Option<u64>,
+    /// Why an interrupted download stopped.
+    pub error: Option<String>,
+    /// Set by `cancel_download` before the engine reports the stop, so that
+    /// the record reads "cancelled" whatever reason the engine gives.
+    #[serde(skip)]
+    cancel_requested: bool,
+}
+
+impl DownloadInfo {
+    /// Still moving on its own — as opposed to paused or finished.
+    fn active(&self) -> bool {
+        self.state == DownloadState::InProgress && !self.paused
+    }
+
+    fn stop(&mut self, state: DownloadState, error: Option<String>) {
+        self.state = state;
+        self.error = error;
+        self.paused = false;
+        self.finished_at = Some(unix_ms());
+    }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// The ledger of downloads, as the chrome sees it. Every change emits a full
+/// snapshot with a monotonic revision (the same out-of-order guard the tab
+/// mirror uses), so a late snapshot can never roll the list back.
+impl WebviewManager {
+    fn emit_downloads(&self, app: &AppHandle) {
+        let (rev, list) = {
+            let list = self.downloads.lock();
+            (
+                self.downloads_rev
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1,
+                list.clone(),
+            )
+        };
+        let _ = app.emit(
+            "xbr://downloads",
+            serde_json::json!({ "rev": rev, "downloads": list }),
+        );
+    }
+
+    /// Open the record of a download that just started, and make sure its
+    /// progress is read.
+    fn download_started(&self, app: &AppHandle, info: DownloadInfo) {
+        {
+            let mut list = self.downloads.lock();
+            list.insert(0, info);
+            list.truncate(MAX_RECORDS);
+        }
+        self.emit_downloads(app);
+        self.ensure_download_ticker(app);
+    }
+
+    /// Start the progress ticker unless one is running. The flag is only ever
+    /// flipped on the main thread — here and in `tick` — so a download that
+    /// starts while the ticker is noticing an empty list cannot be missed.
+    fn ensure_download_ticker(&self, app: &AppHandle) {
+        if !self
+            .download_ticker
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            tauri::async_runtime::spawn(download_ticker(app.clone()));
+        }
+    }
+
+    fn download_in_progress(&self, id: &str) -> bool {
+        self.downloads
+            .lock()
+            .iter()
+            .any(|d| d.id == id && d.state == DownloadState::InProgress)
+    }
+
+    /// Whether at least one download is moving on its own.
+    fn downloads_active(&self) -> bool {
+        self.downloads.lock().iter().any(DownloadInfo::active)
+    }
+
+    /// Record the bytes of a running (or paused) download. Returns whether
+    /// anything changed — callers decide whether that is worth an emission.
+    fn download_progress(&self, id: &str, received: i64, total: i64, paused: bool) -> bool {
+        let mut list = self.downloads.lock();
+        let Some(info) = list.iter_mut().find(|d| d.id == id) else {
+            return false;
+        };
+        if info.state != DownloadState::InProgress {
+            return false;
+        }
+        let total = if total > 0 { total } else { info.total };
+        let changed = info.received != received || info.total != total || info.paused != paused;
+        info.received = received;
+        info.total = total;
+        info.paused = paused;
+        changed
+    }
+
+    /// Take a running download out of `in_progress`. A record that is already
+    /// finished (or gone) is left alone: the engine's late word on a download
+    /// the user was told had ended would only rewrite its outcome.
+    fn finish_download(&self, id: &str, settle: impl FnOnce(&mut DownloadInfo)) -> bool {
+        let mut list = self.downloads.lock();
+        let Some(info) = list.iter_mut().find(|d| d.id == id) else {
+            return false;
+        };
+        if info.state != DownloadState::InProgress {
+            return false;
+        }
+        info.paused = false;
+        settle(info);
+        info.finished_at = Some(unix_ms());
+        true
+    }
+
+    /// The path of a FINISHED (completed) download, checked to still exist.
+    fn completed_path(&self, id: &str) -> Result<PathBuf, AppError> {
+        let list = self.downloads.lock();
+        let info = list
+            .iter()
+            .find(|d| d.id == id)
+            .ok_or_else(|| AppError::not_found("下载记录不存在"))?;
+        if info.state != DownloadState::Completed {
+            return Err(AppError::not_ready("文件尚未下载完成，无法打开"));
+        }
+        Ok(PathBuf::from(&info.path))
+    }
+}
+
+/// Read the bytes of every running download a few times a second until none
+/// is left. The read itself runs on the main thread (`tick`); this task only
+/// paces it — and never decides on its own that the work is done.
+async fn download_ticker(app: AppHandle) {
+    loop {
+        tokio::time::sleep(POLL_EVERY).await;
+        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+        let app2 = app.clone();
+        let dispatched = app
+            .run_on_main_thread(move || {
+                let _ = tx.send(tick(&app2));
+            })
+            .is_ok();
+        // `true`: the main thread found work left to read. `false`: it found
+        // none, and has already cleared the running flag. A dropped reply (the
+        // task could not be delivered) leaves it set — clear it here so the
+        // next download starts a fresh ticker.
+        match (dispatched, rx.await) {
+            (_, Ok(true)) => {}
+            (true, Ok(false)) => break,
+            _ => {
+                if let Some(state) = app.try_state::<WebviewManager>() {
+                    state
+                        .download_ticker
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                break;
+            }
+        }
+    }
+}
+
+// --- commands ---------------------------------------------------------------
+
+/// The download mirror, newest first.
+#[tauri::command]
+pub fn list_downloads(state: State<'_, WebviewManager>) -> Vec<DownloadInfo> {
+    state.downloads.lock().clone()
+}
+
+/// Cancel a running download. The record changes when the engine reports the
+/// stop (`state_changed`), not here.
+#[tauri::command]
+pub async fn cancel_download(
+    app: AppHandle,
+    state: State<'_, WebviewManager>,
+    id: String,
+) -> Result<(), AppError> {
+    {
+        let mut list = state.downloads.lock();
+        let info = list
+            .iter_mut()
+            .find(|d| d.id == id)
+            .ok_or_else(|| AppError::not_found("下载记录不存在"))?;
+        if info.state != DownloadState::InProgress {
+            return Err(AppError::invalid("该下载已结束，无法取消"));
+        }
+        // First: the engine reports the stop from inside `Cancel()`, and the
+        // record must already say who asked for it by then.
+        info.cancel_requested = true;
+    }
+    // The engine handle belongs to the main thread — go there to use it,
+    // wherever this command happened to run.
+    on_main_thread(&app, move || cancel_engine(&id)).await?
+}
+
+/// Pause a running download, or continue a paused one.
+#[tauri::command]
+pub async fn pause_download(
+    app: AppHandle,
+    state: State<'_, WebviewManager>,
+    id: String,
+    paused: bool,
+) -> Result<(), AppError> {
+    let already = {
+        let list = state.downloads.lock();
+        let info = list
+            .iter()
+            .find(|d| d.id == id)
+            .ok_or_else(|| AppError::not_found("下载记录不存在"))?;
+        if info.state != DownloadState::InProgress {
+            return Err(AppError::invalid("该下载已结束，无法暂停或继续"));
+        }
+        info.paused
+    };
+    if already == paused {
+        return Ok(());
+    }
+    // The engine first: a download that cannot be paused must not be shown
+    // as paused.
+    let target = id.clone();
+    on_main_thread(&app, move || set_engine_paused(&target, paused)).await??;
+    {
+        let mut list = state.downloads.lock();
+        if let Some(info) = list.iter_mut().find(|d| d.id == id) {
+            info.paused = paused;
+        }
+    }
+    // A resumed download must be read again — the ticker stops while every
+    // download is paused.
+    if !paused {
+        state.ensure_download_ticker(&app);
+    }
+    state.emit_downloads(&app);
+    Ok(())
+}
+
+/// Run something on the main thread — where the download handles live — and
+/// bring its result back. An async command may run on any worker; the WebView2
+/// objects may not.
+async fn on_main_thread<T: Send + 'static>(
+    app: &AppHandle,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, AppError> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(work());
+    })
+    .map_err(|e| AppError::from(format!("主线程调度失败：{e}")))?;
+    rx.await.map_err(|_| AppError::from("下载操作未能执行"))
+}
+
+/// Open a finished download with whatever program handles its type. The file
+/// is exactly the one the engine wrote for the given download — the command
+/// takes the record's id, never a path, so nothing else can be launched
+/// through it.
+#[tauri::command]
+pub async fn open_download(state: State<'_, WebviewManager>, id: String) -> Result<(), AppError> {
+    let path = state.completed_path(&id)?;
+    let opened = tauri::async_runtime::spawn_blocking(move || {
+        if !path.is_file() {
+            return Err("文件已不存在（可能被移动或删除）".to_string());
+        }
+        tauri_plugin_opener::open_path(path, None::<&str>).map_err(|e| format!("打开文件失败：{e}"))
+    })
+    .await
+    .map_err(|e| AppError::from(format!("打开文件任务失败：{e}")))?;
+    opened.map_err(AppError::from)
+}
+
+/// Show where a download's file lives, with the file selected.
+#[tauri::command]
+pub async fn show_download_in_folder(
+    state: State<'_, WebviewManager>,
+    id: String,
+) -> Result<(), AppError> {
+    let path = {
+        let list = state.downloads.lock();
+        let info = list
+            .iter()
+            .find(|d| d.id == id)
+            .ok_or_else(|| AppError::not_found("下载记录不存在"))?;
+        PathBuf::from(&info.path)
+    };
+    let shown = tauri::async_runtime::spawn_blocking(move || {
+        if !path.exists() {
+            return Err("文件已不存在（可能被移动或删除）".to_string());
+        }
+        tauri_plugin_opener::reveal_item_in_dir(&path)
+            .map_err(|e| format!("打开所在文件夹失败：{e}"))
+    })
+    .await
+    .map_err(|e| AppError::from(format!("打开文件夹任务失败：{e}")))?;
+    shown.map_err(AppError::from)
+}
+
+/// Open the folder downloads are saved to.
+#[tauri::command]
+pub async fn open_downloads_folder(app: AppHandle) -> Result<(), AppError> {
+    let dir = download_dir(&app).ok_or_else(|| AppError::io("无法确定下载文件夹"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _ = std::fs::create_dir_all(&dir);
+        tauri_plugin_opener::open_path(dir, None::<&str>)
+            .map_err(|e| format!("打开下载文件夹失败：{e}"))
+    })
+    .await
+    .map_err(|e| AppError::from(format!("打开文件夹任务失败：{e}")))?
+    .map_err(AppError::from)
+}
+
+/// Forget one finished download. The file stays where it is.
+#[tauri::command]
+pub fn remove_download(
+    app: AppHandle,
+    state: State<'_, WebviewManager>,
+    id: String,
+) -> Result<(), AppError> {
+    let mut list = state.downloads.lock();
+    let info = list
+        .iter()
+        .find(|d| d.id == id)
+        .ok_or_else(|| AppError::not_found("下载记录不存在"))?;
+    if info.state == DownloadState::InProgress {
+        return Err(AppError::invalid("下载仍在进行，请先取消再移除"));
+    }
+    list.retain(|d| d.id != id);
+    drop(list);
+    state.emit_downloads(&app);
+    Ok(())
+}
+
+/// Forget every finished download; running ones stay in the list.
+#[tauri::command]
+pub fn clear_downloads(app: AppHandle, state: State<'_, WebviewManager>) -> Result<(), AppError> {
+    let removed = {
+        let mut list = state.downloads.lock();
+        let before = list.len();
+        list.retain(|d| d.state == DownloadState::InProgress);
+        before != list.len()
+    };
+    if removed {
+        state.emit_downloads(&app);
+    }
+    Ok(())
+}
+
+/// The webview of `tab_id` is about to close: its downloads cannot complete
+/// any more. Close their records here, and — queued onto the main thread
+/// ahead of the webview's own destruction — let go of the engine objects.
+pub(crate) fn tab_closing(app: &AppHandle, state: &WebviewManager, tab_id: &str) {
+    let ids: Vec<String> = {
+        let list = state.downloads.lock();
+        list.iter()
+            .filter(|d| d.tab_id == tab_id && d.state == DownloadState::InProgress)
+            .map(|d| d.id.clone())
+            .collect()
+    };
+    for id in &ids {
+        state.finish_download(id, |info| info.stop(DownloadState::Cancelled, None));
+    }
+    if ids.is_empty() {
+        return;
+    }
+    state.emit_downloads(app);
+    #[cfg(windows)]
+    let _ = app.run_on_main_thread(move || forget_operations(&ids));
+}
+
+// --- pure helpers: where a file goes ----------------------------------------
+
+/// The system Downloads folder — where every browser puts files by default.
+/// `None` when it cannot be resolved; the engine's own default is used then.
+fn download_dir(app: &AppHandle) -> Option<PathBuf> {
+    let dir = app.path().download_dir().ok()?;
+    dir.is_absolute().then_some(dir)
+}
+
+/// Where a download goes: `dir`, under the name the engine suggested (what
+/// the page or the server asked for), made safe for the file system and
+/// unique in that folder. `suggested` is the full default path the engine
+/// computed — only its file name is used. `taken` also knows the paths this
+/// session already handed out, so two downloads that start within a moment
+/// of each other cannot pick the same file before either has created it.
+fn destination_in(dir: &Path, suggested: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    let name = Path::new(suggested)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    unique_in(dir, &safe_file_name(name), taken)
+}
+
+/// `name`, made valid for the Windows file system:
+///
+/// - the characters no name may contain become `_`;
+/// - control characters go, and so do leading spaces and trailing
+///   dots/spaces (the shell drops those silently, which would rename the file);
+/// - a reserved device name (`CON`, `NUL`, `COM1`…) gets a `_` prefix;
+/// - an over-long name is cut at its stem, keeping the extension;
+/// - nothing left reads as "download".
+pub(crate) fn safe_file_name(raw: &str) -> String {
+    let mut name: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    name = name
+        .trim_start_matches(' ')
+        .trim_end_matches([' ', '.'])
+        .to_string();
+    // Nothing usable — or only placeholders where every character was
+    // rejected.
+    if name.is_empty() || name.chars().all(|c| c == '_') {
+        return "download".into();
+    }
+    // Windows reads the device name up to the FIRST dot: "nul.txt" and
+    // "COM1.tar.gz" are both the device, not files.
+    if is_reserved_device_name(name.split('.').next().unwrap_or("")) {
+        name = format!("_{name}");
+    }
+    if name.chars().count() > MAX_FILE_NAME_CHARS {
+        let (stem, ext) = split_extension(&name);
+        let ext_len = ext.chars().count();
+        // The stem is cut, the extension kept — unless the "extension" is so
+        // long that it is really the name: then the whole of it is cut.
+        name = if ext_len < MAX_FILE_NAME_CHARS / 2 {
+            let stem: String = stem.chars().take(MAX_FILE_NAME_CHARS - ext_len).collect();
+            format!("{stem}{ext}")
+        } else {
+            name.chars().take(MAX_FILE_NAME_CHARS).collect()
+        };
+        name = name.trim_end_matches([' ', '.']).to_string();
+    }
+    name
+}
+
+/// `name` split into stem and extension *with* its dot ("archive" / ".tar.gz"
+/// is "archive" + ".gz"); no dot, or a dot-only name, has no extension.
+fn split_extension(name: &str) -> (&str, &str) {
+    match (name.rfind('.'), name) {
+        // ".bashrc" / "." / "..": a leading dot is part of the name.
+        (Some(0) | None, _) => (name, ""),
+        (Some(i), _) if name[i + 1..].is_empty() => (name, ""),
+        (Some(i), _) => (&name[..i], &name[i..]),
+    }
+}
+
+fn is_reserved_device_name(stem: &str) -> bool {
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r))
+}
+
+/// `dir/name`, or `dir/<stem> (n)<ext>` with the first `n` that is free —
+/// on disk or among the paths `taken` knows about.
+fn unique_in(dir: &Path, name: &str, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    let candidate = dir.join(name);
+    if !candidate.exists() && !taken(&candidate) {
+        return candidate;
+    }
+    let (stem, ext) = split_extension(name);
+    for n in 1..10_000u32 {
+        let candidate = dir.join(format!("{stem} ({n}){ext}"));
+        if !candidate.exists() && !taken(&candidate) {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem} ({}){ext}", uuid::Uuid::new_v4().simple()))
+}
+
+/// A download URL as shown in the list: cut to a sane length.
+fn display_url(url: &str) -> String {
+    if url.chars().count() <= MAX_URL_CHARS {
+        return url.to_string();
+    }
+    let mut out: String = url.chars().take(MAX_URL_CHARS).collect();
+    out.push('…');
+    out
+}
+
+// --- ask where to save --------------------------------------------------------
+
+/// The main window's handle, as the save dialog's owner: the dialog is then
+/// modal to the browser, the way a Save As dialog is in any program.
+#[cfg(windows)]
+fn main_window_handle(app: &AppHandle) -> isize {
+    use tauri::Manager;
+    app.get_webview_window("main")
+        .and_then(|w| w.hwnd().ok())
+        .map(|h| h.0 as isize)
+        .unwrap_or(0)
+}
+
+/// The system's Save dialog, opened on `dir` with `suggested` filled in: the
+/// path the user chose, or `None` when they backed out.
+///
+/// Shown on the main thread, from inside `DownloadStarting` — the download
+/// waits for exactly as long as the dialog is up, which is what a Save As
+/// dialog is for. The dialog runs its own message loop meanwhile, so the
+/// window keeps painting; the browser itself is not to be used until it is
+/// answered (the dialog owns it).
+#[cfg(windows)]
+fn ask_where_to_save(owner: isize, dir: &Path, suggested: &str) -> Option<PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    /// Room for the longest path Windows takes — and then some.
+    const FILE_BUF: usize = 32_768;
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let mut file = wide(suggested);
+    file.resize(FILE_BUF, 0);
+    // Filter pairs, closed by a second NUL (the one `wide` appends).
+    let filter = wide("所有文件 (*.*)\0*.*\0");
+    let title = wide("保存下载");
+    let initial = wide(&dir.to_string_lossy());
+    // An extension the suggested name had comes back on a name typed without
+    // one ("report" is saved as "report.pdf", like every Save As dialog).
+    let (_, ext) = split_extension(suggested);
+    let def_ext = wide(ext.trim_start_matches('.'));
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner as *mut _;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = file.as_mut_ptr();
+    ofn.nMaxFile = FILE_BUF as u32;
+    ofn.lpstrInitialDir = initial.as_ptr();
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
+    if def_ext.len() > 1 {
+        ofn.lpstrDefExt = def_ext.as_ptr();
+    }
+    // Zero: backed out (or an error of the dialog's own — either way nothing
+    // was chosen).
+    if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let end = file.iter().position(|&u| u == 0).unwrap_or(0);
+    Some(PathBuf::from(String::from_utf16_lossy(&file[..end])))
+}
+
+/// Windows only — see the Windows twin.
+#[cfg(not(windows))]
+fn main_window_handle(_app: &AppHandle) -> isize {
+    0
+}
+
+/// Windows only — see the Windows twin. Nothing can be chosen, so a download
+/// is never held back for it.
+#[cfg(not(windows))]
+fn ask_where_to_save(_owner: isize, _dir: &Path, _suggested: &str) -> Option<PathBuf> {
+    None
+}
+
+// --- WebView2 (the engine side) ---------------------------------------------
+//
+// `DownloadStarting` and `StateChanged` are raised on the main thread, and
+// the operation objects are apartment-bound to it. They are kept in a
+// thread-local map that only main-thread code touches; the ticker hops onto
+// the main thread to read them.
+
+#[cfg(windows)]
+thread_local! {
+    /// The engine's handle of every running download, by download id.
+    static LIVE_OPERATIONS: std::cell::RefCell<
+        std::collections::HashMap<String, ICoreWebView2DownloadOperation>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// `DownloadStarting` of a tab webview (main thread): take the download over,
+/// hand the tab ledger back if a navigation started it, and open its record.
+#[cfg(windows)]
+pub(super) fn download_starting(
+    app: &AppHandle,
+    tab_id: &str,
+    args: Option<&ICoreWebView2DownloadStartingEventArgs>,
+) -> windows_core::Result<()> {
+    use windows_core::PWSTR;
+
+    let Some(args) = args else { return Ok(()) };
+    let op = unsafe { args.DownloadOperation()? };
+    let (url, suggested) = unsafe {
+        let mut p = PWSTR::null();
+        op.Uri(&mut p)?;
+        let url = take_pwstr(p);
+        let mut p = PWSTR::null();
+        args.ResultFilePath(&mut p)?;
+        (url, take_pwstr(p))
+    };
+
+    let Some(state) = app.try_state::<WebviewManager>() else {
+        return Ok(());
+    };
+    // A link, a form, a typed URL: the navigation that led here was booked
+    // like any other, but the page never moved.
+    restore_after_download(app, &state, tab_id);
+
+    // Where the file goes. Without a resolvable Downloads folder the engine's
+    // own default stands — the download must not fail over bookkeeping.
+    let path = match download_dir(app) {
+        Some(dir) => {
+            let _ = std::fs::create_dir_all(&dir);
+            let automatic = destination_in(&dir, &suggested, |p| {
+                // Windows file names are case-insensitive: "Setup.exe" and
+                // "setup.exe" are one file, and two downloads starting within
+                // a moment of each other must not both pick it.
+                let wanted = p.to_string_lossy().to_lowercase();
+                state
+                    .downloads
+                    .lock()
+                    .iter()
+                    .any(|d| d.path.to_lowercase() == wanted)
+            });
+            if !state.ask_where_to_save() {
+                automatic
+            } else {
+                // The user names the file and the folder (设置 → 下载).
+                let name = automatic
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                match ask_where_to_save(main_window_handle(app), &dir, &name) {
+                    Some(path) => path,
+                    None => {
+                        // Backed out: there is no download — not one that
+                        // failed, and nothing for the chrome to list.
+                        unsafe {
+                            let _ = args.SetCancel(true);
+                            let _ = args.SetHandled(true);
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        None => PathBuf::from(&suggested),
+    };
+    let wide = windows_core::HSTRING::from(path.to_string_lossy().to_string());
+    unsafe {
+        args.SetResultFilePath(&wide)?;
+        // From here on the download is ours: no WebView2 flyout, no prompt.
+        args.SetHandled(true)?;
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    // The end of a download is learned from its own event, so it is settled
+    // at once; the bytes in between are read by the ticker (this event also
+    // fires for intermediate steps).
+    let app2 = app.clone();
+    let id2 = id.clone();
+    unsafe {
+        op.add_StateChanged(
+            &StateChangedEventHandler::create(Box::new(move |_, _| {
+                state_changed(&app2, &id2);
+                Ok(())
+            })),
+            &mut 0,
+        )?;
+    }
+    LIVE_OPERATIONS.with(|m| m.borrow_mut().insert(id.clone(), op));
+    state.download_started(
+        app,
+        DownloadInfo {
+            id,
+            tab_id: tab_id.to_string(),
+            url: display_url(&url),
+            state: DownloadState::InProgress,
+            file_name: path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            path: path.to_string_lossy().into_owned(),
+            received: 0,
+            total: 0,
+            paused: false,
+            started_at: unix_ms(),
+            finished_at: None,
+            error: None,
+            cancel_requested: false,
+        },
+    );
+    Ok(())
+}
+
+/// What the engine says about a download right now.
+#[cfg(windows)]
+enum Engine {
+    InProgress,
+    /// Reported as interrupted — with a reason that says "paused" — until it
+    /// is continued.
+    Paused,
+    Completed,
+    Cancelled,
+    Interrupted(String),
+}
+
+#[cfg(windows)]
+impl Engine {
+    fn read(op: &ICoreWebView2DownloadOperation, received: &mut i64, total: &mut i64) -> Engine {
+        unsafe {
+            op.BytesReceived(received).ok();
+            op.TotalBytesToReceive(total).ok();
+            let mut st = COREWEBVIEW2_DOWNLOAD_STATE::default();
+            if op.State(&mut st).is_err() {
+                return Engine::Interrupted("无法读取下载状态".into());
+            }
+            if st == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+                return Engine::InProgress;
+            }
+            if st == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED {
+                return Engine::Completed;
+            }
+            let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON::default();
+            if op.InterruptReason(&mut reason).is_err() {
+                return Engine::Interrupted("下载中断".into());
+            }
+            match reason {
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_PAUSED => Engine::Paused,
+                COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED => Engine::Cancelled,
+                other => Engine::Interrupted(interrupt_text(other)),
+            }
+        }
+    }
+}
+
+/// Why an interrupted download stopped, as a person reads it.
+#[cfg(windows)]
+fn interrupt_text(reason: COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON) -> String {
+    use webview2_com::Microsoft::Web::WebView2::Win32::*;
+    match reason {
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_ACCESS_DENIED => "没有写入目标位置的权限",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NO_SPACE => "磁盘空间不足",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_NAME_TOO_LONG => "文件名过长",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_BLOCKED_BY_POLICY => "文件被安全策略阻止",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_SECURITY_CHECK_FAILED => "文件未通过安全检查",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_MALICIOUS => "文件被判定为恶意程序",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_TOO_LARGE => "文件超过大小限制",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_FILE_FAILED => "文件写入失败",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_DISCONNECTED => "网络已断开",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_TIMEOUT => "网络连接超时",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_FAILED => "网络错误",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NETWORK_SERVER_DOWN => "无法连接到服务器",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_FAILED => "服务器出错",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_SERVER_BAD_CONTENT => "服务器返回的内容无法下载",
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_SHUTDOWN => "浏览器正在关闭",
+        _ => "下载中断",
+    }
+    .to_string()
+}
+
+/// Read one running download and settle whatever changed in its record.
+/// Returns whether the record changed. Main thread.
+#[cfg(windows)]
+fn poll_download(state: &WebviewManager, id: &str) -> bool {
+    let Some(op) = LIVE_OPERATIONS.with(|m| m.borrow().get(id).cloned()) else {
+        // No engine handle left (its webview went first): the record must not
+        // stay "in progress" forever.
+        return state.finish_download(id, |info| info.stop(DownloadState::Cancelled, None));
+    };
+    let (mut received, mut total) = (0, 0);
+    let changed = match Engine::read(&op, &mut received, &mut total) {
+        Engine::InProgress => state.download_progress(id, received, total, false),
+        Engine::Paused => state.download_progress(id, received, total, true),
+        Engine::Completed => state.finish_download(id, |info| {
+            info.received = received;
+            info.total = if total > 0 {
+                total
+            } else {
+                received.max(info.total)
+            };
+            info.stop(DownloadState::Completed, None)
+        }),
+        Engine::Cancelled => state.finish_download(id, |info| {
+            info.received = received;
+            info.stop(DownloadState::Cancelled, None)
+        }),
+        Engine::Interrupted(why) => state.finish_download(id, |info| {
+            info.received = received;
+            if info.cancel_requested {
+                info.stop(DownloadState::Cancelled, None)
+            } else {
+                info.stop(DownloadState::Interrupted, Some(why))
+            }
+        }),
+    };
+    if !state.download_in_progress(id) {
+        forget_operations(&[id.to_string()]);
+    }
+    changed
+}
+
+/// `StateChanged` of one download (main thread). Decides only whether the
+/// download has ENDED — the event also fires for steps along the way, and the
+/// bytes in between are the ticker's to report.
+#[cfg(windows)]
+fn state_changed(app: &AppHandle, id: &str) {
+    let Some(state) = app.try_state::<WebviewManager>() else {
+        return;
+    };
+    if !state.download_in_progress(id) {
+        return;
+    }
+    poll_download(&state, id);
+    if !state.download_in_progress(id) {
+        state.emit_downloads(app);
+    }
+}
+
+/// One pass over every running download. Main thread. Returns whether there
+/// is anything left to read.
+#[cfg(windows)]
+fn tick(app: &AppHandle) -> bool {
+    let Some(state) = app.try_state::<WebviewManager>() else {
+        return false;
+    };
+    let ids: Vec<String> = {
+        let list = state.downloads.lock();
+        list.iter()
+            .filter(|d| d.state == DownloadState::InProgress)
+            .map(|d| d.id.clone())
+            .collect()
+    };
+    let mut changed = false;
+    for id in &ids {
+        changed |= poll_download(&state, id);
+    }
+    if changed {
+        state.emit_downloads(app);
+    }
+    if !state.downloads_active() {
+        state
+            .download_ticker
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
+/// Let go of the engine handles of downloads that are over.
+#[cfg(windows)]
+fn forget_operations(ids: &[String]) {
+    LIVE_OPERATIONS.with(|m| {
+        let mut m = m.borrow_mut();
+        for id in ids {
+            m.remove(id);
+        }
+    });
+}
+
+/// Run one engine call on a download's operation. Main thread only — the
+/// commands reach it through `on_main_thread`.
+#[cfg(windows)]
+fn with_operation(
+    id: &str,
+    call: impl FnOnce(&ICoreWebView2DownloadOperation) -> windows_core::Result<()>,
+) -> Result<(), AppError> {
+    let op = LIVE_OPERATIONS
+        .with(|m| m.borrow().get(id).cloned())
+        .ok_or_else(|| AppError::not_found("该下载已结束"))?;
+    call(&op).map_err(|e| AppError::from(format!("下载操作失败：{e}")))
+}
+
+#[cfg(windows)]
+fn cancel_engine(id: &str) -> Result<(), AppError> {
+    with_operation(id, |op| unsafe { op.Cancel() })
+}
+
+#[cfg(not(windows))]
+fn cancel_engine(_id: &str) -> Result<(), AppError> {
+    Err(AppError::invalid("下载管理仅支持 Windows (WebView2)"))
+}
+
+#[cfg(windows)]
+fn set_engine_paused(id: &str, paused: bool) -> Result<(), AppError> {
+    with_operation(id, |op| unsafe {
+        if paused {
+            op.Pause()
+        } else {
+            op.Resume()
+        }
+    })
+}
+
+#[cfg(not(windows))]
+fn set_engine_paused(_id: &str, _paused: bool) -> Result<(), AppError> {
+    Err(AppError::invalid("下载管理仅支持 Windows (WebView2)"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_suggested_name_is_kept_and_made_safe() {
+        assert_eq!(safe_file_name("report.pdf"), "report.pdf");
+        assert_eq!(safe_file_name("季度 汇总.xlsx"), "季度 汇总.xlsx");
+        // Path separators, the ADS colon and the other reserved characters.
+        assert_eq!(
+            safe_file_name("a/b\\c:d*e?f\"g<h>i|j.txt"),
+            "a_b_c_d_e_f_g_h_i_j.txt"
+        );
+        // Control characters go; trailing dots and spaces would be dropped by
+        // the shell and rename the file.
+        assert_eq!(safe_file_name("  name.\u{7}.  "), "name._");
+        assert_eq!(safe_file_name("report.pdf. . "), "report.pdf");
+    }
+
+    #[test]
+    fn names_the_file_system_would_not_take_are_replaced() {
+        // Reserved device names, whatever their case or extension.
+        assert_eq!(safe_file_name("CON"), "_CON");
+        assert_eq!(safe_file_name("nul.txt"), "_nul.txt");
+        assert_eq!(safe_file_name("Com1.tar.gz"), "_Com1.tar.gz");
+        // "console.txt" merely starts like one.
+        assert_eq!(safe_file_name("console.txt"), "console.txt");
+        // Nothing usable at all.
+        assert_eq!(safe_file_name(""), "download");
+        assert_eq!(safe_file_name("..."), "download");
+        assert_eq!(safe_file_name("\u{1}\u{2}"), "download");
+    }
+
+    #[test]
+    fn an_over_long_name_is_cut_at_its_stem() {
+        let long = "z".repeat(300);
+        let name = safe_file_name(&format!("{long}.zip"));
+        assert_eq!(name.chars().count(), MAX_FILE_NAME_CHARS);
+        assert!(name.ends_with(".zip"), "{name}");
+        // No extension to keep: cut to the cap, not to an empty stem.
+        let name = safe_file_name(&long);
+        assert_eq!(name.chars().count(), MAX_FILE_NAME_CHARS);
+        // An "extension" as long as the whole budget is the name: cut it all.
+        let name = safe_file_name(&format!("a.{long}"));
+        assert_eq!(name.chars().count(), MAX_FILE_NAME_CHARS);
+        assert!(name.starts_with("a.zzz"), "{name}");
+        // Counted in characters: 119 CJK characters and an extension fit.
+        let name = safe_file_name(&format!("{}.png", "标".repeat(119)));
+        assert_eq!(name.chars().count(), MAX_FILE_NAME_CHARS);
+        assert!(name.ends_with(".png"));
+    }
+
+    #[test]
+    fn the_extension_is_the_last_dot_that_starts_a_name_piece() {
+        assert_eq!(split_extension("a.tar.gz"), ("a.tar", ".gz"));
+        assert_eq!(split_extension("noext"), ("noext", ""));
+        assert_eq!(split_extension(".bashrc"), (".bashrc", ""));
+        assert_eq!(split_extension("trailing."), ("trailing.", ""));
+        assert_eq!(split_extension(".."), ("..", ""));
+    }
+
+    #[test]
+    fn a_taken_name_gets_a_numbered_twin() {
+        let dir = Path::new("C:/Users/u/Downloads");
+        // Free on disk and unknown to the session: verbatim.
+        assert_eq!(
+            destination_in(dir, "C:/Users/u/Downloads/setup.exe", |_| false),
+            dir.join("setup.exe")
+        );
+        // Only the file name of the suggested path counts.
+        assert_eq!(
+            destination_in(dir, "X:/elsewhere/report v2.pdf", |_| false),
+            dir.join("report v2.pdf")
+        );
+        // Another download of this session is already writing that file.
+        let first = dir.join("setup.exe");
+        assert_eq!(
+            destination_in(dir, "setup.exe", |p| *p == first),
+            dir.join("setup (1).exe")
+        );
+        let second = dir.join("setup (1).exe");
+        let taken = |p: &Path| *p == first || *p == second;
+        assert_eq!(
+            destination_in(dir, "setup.exe", taken),
+            dir.join("setup (2).exe")
+        );
+        // No usable suggestion at all.
+        assert_eq!(destination_in(dir, "", |_| false), dir.join("download"));
+    }
+
+    #[test]
+    fn a_download_url_is_cut_for_display() {
+        assert_eq!(
+            display_url("https://a.example/f.zip"),
+            "https://a.example/f.zip"
+        );
+        let long = format!(
+            "data:application/octet-stream;base64,{}",
+            "QUJD".repeat(300)
+        );
+        let shown = display_url(&long);
+        assert_eq!(shown.chars().count(), MAX_URL_CHARS + 1);
+        assert!(shown.ends_with('…'));
+    }
+}

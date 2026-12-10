@@ -47,6 +47,7 @@ interface EngineBridge {
   actionProbe: (kind: string, id: string, value: string) => BridgeFillResult;
   click: (id: string) => { ok: boolean; error?: string };
   reportMeta: (opts?: { leaving?: boolean; allowEarly?: boolean }) => void;
+  armShortcuts: (tickets: string[]) => void;
   intentSearch: (query: string) => Promise<unknown>;
   setSlot: (name: string, value: unknown) => void;
   getSlot: (name: string) => unknown;
@@ -603,8 +604,19 @@ describe("agent bridge (production file, jsdom)", () => {
       // parsed and usable, subresources still outstanding (so still loading).
       stuck.loadingImage(false);
       stuck.timers[stuck.timers.length - 1]?.run();
+      // `needArm`: this bridge was never handed shortcut tickets, so its
+      // report asks for them.
       expect(stuck.reports).toEqual([
-        { title: "Stuck", url: "https://stuck.example/", loading: true, ready: true, leaving: false },
+        {
+          title: "Stuck",
+          url: "https://stuck.example/",
+          // No website icon declared.
+          icon: "",
+          loading: true,
+          ready: true,
+          leaving: false,
+          needArm: true,
+        },
       ]);
       // It never finished loading: leaving the page still owes the engine the
       // report that puts it into history.
@@ -631,6 +643,336 @@ describe("agent bridge (production file, jsdom)", () => {
       expect(loaded.reports).toHaveLength(1);
     } finally {
       loaded.win.close();
+    }
+  });
+
+  // --- browser shortcuts from a focused page ---------------------------------
+
+  /** A keydown the way the bridge reads it. `isTrusted` cannot be faked on a
+   *  real Event (it is unforgeable by design), so the listener is handed a
+   *  plain object shaped like one. */
+  interface FakeKeydown {
+    isTrusted: boolean;
+    repeat: boolean;
+    code: string;
+    key: string;
+    ctrlKey: boolean;
+    altKey: boolean;
+    metaKey: boolean;
+    shiftKey: boolean;
+    prevented: boolean;
+    stopped: boolean;
+    preventDefault(): void;
+    stopImmediatePropagation(): void;
+  }
+
+  function keydown(over: Partial<FakeKeydown> = {}): FakeKeydown {
+    return {
+      isTrusted: true,
+      repeat: false,
+      code: "",
+      key: "",
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      shiftKey: false,
+      prevented: false,
+      stopped: false,
+      preventDefault() {
+        this.prevented = true;
+      },
+      stopImmediatePropagation() {
+        this.stopped = true;
+      },
+      ...over,
+    };
+  }
+
+  /** A pointer event the way the bridge reads it: `isTrusted` cannot be faked
+   *  on a real Event (it is unforgeable by design), so the listener is handed
+   *  a plain object shaped like one. */
+  interface FakePointer {
+    target: unknown;
+    isTrusted: boolean;
+    /** Absent where a real mouseover has none to speak of. */
+    relatedTarget?: unknown;
+  }
+
+  /** A fresh, FINISHED document with the bridge installed: its capture-phase
+   *  keydown listener is intercepted, so are its pointer ones (`pointer`:
+   *  the mouseover listener, then the mouseout one), and every report `send`
+   *  makes recorded. */
+  async function shortcutPage() {
+    // @ts-expect-error — untyped package
+    const { JSDOM, VirtualConsole } = (await import("jsdom")) as JsdomModule;
+    const dom = new JSDOM("<!doctype html><title>Keys</title><p>text</p>", {
+      runScripts: "outside-only",
+      url: "https://keys.example/",
+      virtualConsole: new VirtualConsole(), // no "navigation not implemented" noise
+    });
+    const win = dom.window as unknown as FreshWindow & {
+      __xbr: EngineBridge;
+    };
+    win.setTimeout = () => 0;
+    win.setInterval = () => 0;
+    const pressers: Array<(e: FakeKeydown) => void> = [];
+    const pointers: Array<(e: FakePointer) => void> = [];
+    const listened: string[] = [];
+    const doc = win.document as unknown as {
+      addEventListener: (
+        type: string,
+        fn: ((e: FakeKeydown) => void) | ((e: FakePointer) => void),
+        options?: unknown,
+      ) => void;
+    };
+    const realAdd = doc.addEventListener.bind(doc);
+    doc.addEventListener = (type, fn, options) => {
+      listened.push(type);
+      if (options === true) {
+        if (type === "keydown") pressers.push(fn as (e: FakeKeydown) => void);
+        if (type === "mouseover" || type === "mouseout") pointers.push(fn as (e: FakePointer) => void);
+      }
+      realAdd(type, fn, options);
+    };
+    win.eval(bridgeSource);
+    const reports: Array<Record<string, unknown>> = [];
+    const realEncode = win.encodeURIComponent;
+    win.encodeURIComponent = (value) => {
+      if (value.startsWith("{")) reports.push(JSON.parse(value) as Record<string, unknown>);
+      return realEncode(value);
+    };
+    Object.defineProperty(win.document, "readyState", {
+      configurable: true,
+      get: () => "complete",
+    });
+    return { win, press: pressers[0], pointer: pointers, listened, reports };
+  }
+
+  it("reports a browser shortcut from the page — at the price of a ticket, and never without one", async () => {
+    const page = await shortcutPage();
+    try {
+      // Ctrl+T with the user's real keystroke belongs to the BROWSER, not the
+      // page: it is swallowed …
+      const first = keydown({ code: "KeyT", key: "t", ctrlKey: true });
+      page.press(first);
+      expect(first).toMatchObject({ prevented: true, stopped: true });
+      // … but nothing is claimed without a ticket (this bridge was never
+      // handed one) — a page cannot talk the browser into anything.
+      expect(page.reports).toEqual([]);
+
+      // A batch this small is already under the refill threshold, so every
+      // report is followed by a request for the next batch (`{}`).
+      page.win.__xbr.armShortcuts(["t1", "t2"]);
+      page.press(keydown({ code: "KeyT", key: "t", ctrlKey: true }));
+      expect(page.reports).toEqual([{ c: "ctrl+t", t: "t1" }, {}]);
+      page.reports.length = 0;
+      // Every ticket dies with its one report: the next shortcut spends the
+      // next one.
+      page.press(keydown({ code: "KeyW", key: "w", ctrlKey: true }));
+      expect(page.reports).toEqual([{ c: "ctrl+w", t: "t2" }, {}]);
+    } finally {
+      page.win.close();
+    }
+  });
+
+  it("takes only the user's real keystrokes, and only the browser's own combos", async () => {
+    const page = await shortcutPage();
+    try {
+      page.win.__xbr.armShortcuts(["t1"]);
+      // A keydown the page dispatched itself is not the user's.
+      const synthetic = keydown({ code: "KeyT", key: "t", ctrlKey: true, isTrusted: false });
+      page.press(synthetic);
+      expect(synthetic).toMatchObject({ prevented: false, stopped: false });
+      // A held key must not repeat a shortcut (Ctrl+W closing tab after tab).
+      page.press(keydown({ code: "KeyW", key: "w", ctrlKey: true, repeat: true }));
+      // Plain typing, AltGr (Ctrl+Alt), the Windows key, Ctrl+Shift+W and
+      // what the engine answers natively (reload, the zoom keys) are the
+      // page's / the engine's — and F11 with a modifier is the OS's.
+      for (const own of [
+        { code: "KeyT", key: "t" },
+        { code: "KeyT", key: "ŧ", ctrlKey: true, altKey: true },
+        { code: "KeyD", key: "d", metaKey: true },
+        { code: "KeyW", key: "W", ctrlKey: true, shiftKey: true },
+        { code: "F11", key: "F11", ctrlKey: true },
+        { code: "KeyR", key: "r", ctrlKey: true },
+        { code: "Equal", key: "=", ctrlKey: true },
+        { code: "Minus", key: "-", ctrlKey: true },
+        { code: "Digit0", key: "0", ctrlKey: true },
+      ]) {
+        const e = keydown(own);
+        page.press(e);
+        expect(e, JSON.stringify(own)).toMatchObject({ prevented: false, stopped: false });
+      }
+      expect(page.reports).toEqual([]);
+      // Nothing was spent: the ticket is still there for a real browser combo
+      // (followed by the refill request a one-ticket batch always asks for).
+      page.press(keydown({ code: "Tab", key: "Tab", ctrlKey: true, shiftKey: true }));
+      expect(page.reports).toEqual([{ c: "ctrl+shift+tab", t: "t1" }, {}]);
+    } finally {
+      page.win.close();
+    }
+  });
+
+  it("reports full screen and reopen-closed-tab: the engine has neither", async () => {
+    const page = await shortcutPage();
+    try {
+      // Eight tickets: two reports stay above the refill threshold, so none
+      // is followed by a refill request.
+      page.win.__xbr.armShortcuts(["a", "b", "c", "d", "e", "f", "g", "h"]);
+      // F11, bare: full screen belongs to the browser.
+      page.press(keydown({ code: "F11", key: "F11" }));
+      expect(page.reports[0]).toEqual({ c: "f11", t: "a" });
+      // Ctrl+Shift+T: the tab that was closed last.
+      page.press(keydown({ code: "KeyT", key: "T", ctrlKey: true, shiftKey: true }));
+      expect(page.reports).toEqual([{ c: "f11", t: "a" }, { c: "ctrl+shift+t", t: "b" }]);
+    } finally {
+      page.win.close();
+    }
+  });
+
+  it("asks for the next batch of tickets before it runs out", async () => {
+    const page = await shortcutPage();
+    try {
+      // Five tickets against a refill threshold of four: the very first
+      // report already asks for more.
+      page.win.__xbr.armShortcuts(["a", "b", "c", "d", "e"]);
+      page.press(keydown({ code: "KeyL", key: "l", ctrlKey: true }));
+      expect(page.reports).toEqual([{ c: "ctrl+l", t: "a" }, {}]);
+    } finally {
+      page.win.close();
+    }
+  });
+
+  it("asks for tickets through its meta report while it has none", async () => {
+    const page = await shortcutPage();
+    try {
+      page.win.eval("window.__xbr.reportMeta()");
+      expect(page.reports[page.reports.length - 1]).toMatchObject({ needArm: true });
+      page.win.__xbr.armShortcuts(["t1"]);
+      page.win.eval("window.__xbr.reportMeta()");
+      expect(page.reports[page.reports.length - 1]).toMatchObject({ needArm: false });
+    } finally {
+      page.win.close();
+    }
+  });
+
+  it("never hands the page its unspent tickets through patched array builtins", async () => {
+    const page = await shortcutPage();
+    try {
+      // A hostile page can patch `Array` after the bridge is installed. The
+      // bridge must not pass the ticket list through any builtin that can
+      // then observe it — every ticket it learns is a shortcut it can forge.
+      const win = page.win as unknown as {
+        Array: { isArray: (value: unknown) => boolean };
+      };
+      const realIsArray = win.Array.isArray;
+      const seen: unknown[] = [];
+      win.Array.isArray = (value) => {
+        seen.push(value);
+        return realIsArray(value);
+      };
+      page.win.__xbr.armShortcuts(["secret-a", "secret-b"]);
+      page.press(keydown({ code: "KeyT", key: "t", ctrlKey: true }));
+      expect(JSON.stringify(seen)).not.toContain("secret-a");
+    } finally {
+      page.win.close();
+    }
+  });
+
+  it("leaves zoom to the engine: no zoom keys taken, no wheel listener at all", async () => {
+    const page = await shortcutPage();
+    try {
+      page.win.__xbr.armShortcuts(["t1"]);
+      const ctrlWheelZoomIn = keydown({ code: "Equal", key: "+", ctrlKey: true, shiftKey: true });
+      page.press(ctrlWheelZoomIn);
+      expect(ctrlWheelZoomIn.prevented).toBe(false);
+      // The old emulation intercepted Ctrl+wheel in the top document only and
+      // only once the page had loaded; the engine's own zoom control reaches
+      // every frame.
+      expect(page.listened).not.toContain("wheel");
+      expect(page.reports).toEqual([]);
+    } finally {
+      page.win.close();
+    }
+  });
+
+  // --- the link under the pointer ----------------------------------------------
+
+  it("reports where the link under the pointer goes — on a change of link only", async () => {
+    const page = await shortcutPage();
+    try {
+      const doc = page.win.document;
+      const a = doc.createElement("a");
+      a.href = "/next";
+      const inner = doc.createElement("span");
+      inner.textContent = "go";
+      a.appendChild(inner);
+      const b = doc.createElement("a");
+      b.href = "https://other.example/";
+      const script = doc.createElement("a");
+      script.href = "javascript:void(0)";
+      doc.body.append(a, b, script);
+      const [over, out] = page.pointer;
+      expect(page.pointer).toHaveLength(2);
+
+      // Onto the link: the absolute URL a click would follow.
+      over({ target: a, isTrusted: true });
+      expect(page.reports).toEqual([{ u: "https://keys.example/next" }]);
+      // Inside the same link nothing changes: `mouseover` fires for every
+      // element a link contains, and each would be a report.
+      over({ target: inner, isTrusted: true });
+      expect(page.reports).toHaveLength(1);
+      // Straight onto the neighbouring link: that one now.
+      over({ target: b, isTrusted: true });
+      expect(page.reports[1]).toEqual({ u: "https://other.example/" });
+      // Off it, onto the page: gone.
+      over({ target: doc.body, isTrusted: true });
+      expect(page.reports[2]).toEqual({ u: "" });
+      // A `javascript:` link goes nowhere: nothing to show, as in every browser.
+      over({ target: script, isTrusted: true });
+      expect(page.reports).toHaveLength(3);
+      // Out of the window: no mouseover follows, so the link is reported gone
+      // here — or it would stay in the address bar.
+      over({ target: b, isTrusted: true });
+      out({ target: b, isTrusted: true, relatedTarget: null });
+      expect(page.reports.slice(3)).toEqual([{ u: "https://other.example/" }, { u: "" }]);
+      // A hover the page dispatched itself is not the user's pointer.
+      over({ target: a, isTrusted: false });
+      expect(page.reports).toHaveLength(5);
+    } finally {
+      page.win.close();
+    }
+  });
+
+  it("reports the website icon the page declares — a small one when there is a choice", async () => {
+    const page = await shortcutPage();
+    const last = () => page.reports[page.reports.length - 1];
+    try {
+      const head = page.win.document.head;
+      // Nothing declared.
+      page.win.eval("window.__xbr.reportMeta()");
+      expect(last()).toMatchObject({ icon: "" });
+      // An apple-touch-icon is not the website icon.
+      const apple = head.appendChild(page.win.document.createElement("link"));
+      apple.rel = "apple-touch-icon";
+      apple.href = "/apple.png";
+      page.win.eval("window.__xbr.reportMeta()");
+      expect(last()).toMatchObject({ icon: "" });
+      // What is declared, resolved to an absolute address.
+      const big = head.appendChild(page.win.document.createElement("link"));
+      big.rel = "icon";
+      big.href = "/icon-512.png";
+      page.win.eval("window.__xbr.reportMeta()");
+      expect(last()).toMatchObject({ icon: "https://keys.example/icon-512.png" });
+      // A tab shows 16px: of several, a small one is preferred.
+      const small = head.appendChild(page.win.document.createElement("link"));
+      small.rel = "shortcut icon";
+      small.href = "/icon-32.png";
+      small.setAttribute("sizes", "32x32");
+      page.win.eval("window.__xbr.reportMeta()");
+      expect(last()).toMatchObject({ icon: "https://keys.example/icon-32.png" });
+    } finally {
+      page.win.close();
     }
   });
 });

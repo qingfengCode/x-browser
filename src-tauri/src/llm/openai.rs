@@ -15,19 +15,78 @@ use super::provider::{
 use crate::storage::{ProviderConfig, ThinkingMode};
 
 /// Built-in output cap when the provider doesn't set `max_output_tokens`.
-/// 8192 fits the common OpenAI-compatible maxima (DeepSeek 8192, GLM ≤8192,
-/// Kimi/Qwen ≤8192); providers that allow more can raise it per-config.
-const DEFAULT_MAX_TOKENS: u32 = 8192;
+/// Current models answer and reason well past the old 8192, and a reply cut
+/// at the cap is half an answer or a truncated tool call.
+const DEFAULT_MAX_TOKENS: u32 = 32_000;
+
+/// The cap a provider that REFUSED the one it was sent gets instead: 8192
+/// fits the common OpenAI-compatible maxima (DeepSeek 8192, GLM ≤8192,
+/// Kimi/Qwen ≤8192), which turn down anything larger — with an HTTP 400, so
+/// every request failed. Such a provider keeps the safe cap for the rest of
+/// the session ([`REFUSED_CAPS`]) and pays one failed request to teach us.
+const SAFE_MAX_TOKENS: u32 = 8192;
+
+/// Output caps providers have refused, keyed by endpoint + model: what
+/// requests to them are sent with from then on. Session-only — a restart
+/// forgets, and the first request teaches again.
+static REFUSED_CAPS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, u32>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
 
 /// The output cap a request is sent with — the provider's setting, else
-/// [`DEFAULT_MAX_TOKENS`]. The context budgeting reserves the same amount for
-/// the reply, so both have to agree on it.
+/// [`DEFAULT_MAX_TOKENS`], never above a cap this provider has refused. The
+/// context budgeting reserves the same amount for the reply, so both have to
+/// agree on it.
 pub(super) fn max_output_tokens(provider: &ProviderConfig) -> u32 {
-    if provider.max_output_tokens > 0 {
+    let wanted = if provider.max_output_tokens > 0 {
         provider.max_output_tokens
     } else {
         DEFAULT_MAX_TOKENS
+    };
+    wanted.min(REFUSED_CAPS.lock().get(&cap_key(provider)).copied().unwrap_or(u32::MAX))
+}
+
+fn cap_key(provider: &ProviderConfig) -> String {
+    format!("{}\n{}", provider.base_url.trim(), provider.model.trim())
+}
+
+/// Whether a failed request is the provider refusing the OUTPUT CAP it was
+/// sent. Every provider words that differently, so this goes by the
+/// parameter's name plus a cue about its size. It must not match "Unsupported
+/// parameter: 'max_tokens'" (a reasoning model that wants
+/// `max_completion_tokens`): a lower cap wouldn't help there, and the
+/// provider would be stuck on it for the session.
+fn refuses_output_cap(status: u16, body: &str) -> bool {
+    const SIZE_CUES: [&str; 11] = [
+        "too large",
+        "at most",
+        "less than",
+        "no more than",
+        "greater than",
+        "larger than",
+        "exceed",
+        "maximum",
+        "range",
+        "between",
+        "不合法",
+    ];
+    if !matches!(status, 400 | 422) {
+        return false;
     }
+    let lower = body.to_ascii_lowercase();
+    (lower.contains("max_tokens") || lower.contains("max_completion_tokens"))
+        && SIZE_CUES.iter().any(|cue| lower.contains(cue))
+}
+
+/// Bring a provider that just refused its output cap down to
+/// [`SAFE_MAX_TOKENS`]. `false` when its cap was already that low or lower —
+/// a retry would send the same request, so the refusal is ours to report.
+fn lower_output_cap(provider: &ProviderConfig) -> bool {
+    if max_output_tokens(provider) <= SAFE_MAX_TOKENS {
+        return false;
+    }
+    REFUSED_CAPS.lock().insert(cap_key(provider), SAFE_MAX_TOKENS);
+    true
 }
 
 /// OpenAI's newer reasoning models (o1/o3/o4-mini/gpt-5…) REJECT the classic
@@ -385,8 +444,8 @@ struct ReqBody<'a> {
     /// Cap output tokens. Many OpenAI-compatible endpoints default to a small
     /// cap (512–4096); long tool-call JSON then gets truncated mid-call and
     /// the model returns an empty reply — a common silent agent stop. The
-    /// provider's setting wins; 8192 (fits DeepSeek/GLM/Kimi/Qwen maxima)
-    /// is the built-in default.
+    /// provider's setting wins; otherwise `DEFAULT_MAX_TOKENS`, cut to
+    /// `SAFE_MAX_TOKENS` where the provider has refused more (see `send`).
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
     /// Same cap under the reasoning-model parameter name (see
@@ -532,32 +591,65 @@ struct RespFunction {
     arguments: String,
 }
 
-pub async fn chat(
+/// Send one chat-completions request and hand back its (2xx) response. Any
+/// other status is the provider's error, as [`LlmError::Api`] — with one
+/// exception: a provider that refuses the OUTPUT CAP it was sent
+/// ([`refuses_output_cap`]) gets the same request again with
+/// [`SAFE_MAX_TOKENS`], and keeps that cap for the session
+/// ([`REFUSED_CAPS`]). The retry is `lower_output_cap`'s to allow, and it
+/// allows it once, so this cannot loop.
+async fn send(
     provider: &ProviderConfig,
     req: &ChatRequest,
-) -> Result<ChatResponse, LlmError> {
+    stream: bool,
+) -> Result<reqwest::Response, LlmError> {
     let url = chat_completions_url(&provider.base_url)?;
-    let body = ReqBody::build(provider, req, false);
-
-    // Pooled client (see net.rs): the agent loops call this per step, and a
-    // per-call Client paid a fresh TCP+TLS handshake every turn. The total
-    // timeout rides on the request builder.
-    let mut rb = crate::net::client()
-        .post(url)
-        .timeout(std::time::Duration::from_secs(request_timeout_secs(provider, 300)))
-        .json(&body);
-    if !provider.api_key.is_empty() {
-        rb = rb.bearer_auth(&provider.api_key);
-    }
-    let resp = rb.send().await.map_err(transport_error)?;
-    let status = resp.status();
-    if !status.is_success() {
+    // Streaming: a connect timeout plus a *read* (idle) timeout, not an
+    // overall one — long replies (long document summarization) can stream
+    // well past any fixed cap, but a stalled connection must not hang the
+    // agent loop forever (cancel can't interrupt an in-flight request).
+    // Non-streaming uses the pooled client (see net.rs) — the agent loops
+    // call this per step — with the total timeout on the request builder.
+    let streaming_client;
+    let client: &reqwest::Client = if stream {
+        streaming_client = stream_client(request_timeout_secs(provider, 300))?;
+        &streaming_client
+    } else {
+        crate::net::client()
+    };
+    loop {
+        let body = ReqBody::build(provider, req, stream);
+        let mut rb = client.post(url.clone()).json(&body);
+        if !stream {
+            rb = rb.timeout(std::time::Duration::from_secs(request_timeout_secs(
+                provider, 300,
+            )));
+        }
+        if !provider.api_key.is_empty() {
+            rb = rb.bearer_auth(&provider.api_key);
+        }
+        let resp = rb.send().await.map_err(transport_error)?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
         let text = error_body(resp).await;
+        if refuses_output_cap(status.as_u16(), &text) && lower_output_cap(provider) {
+            continue;
+        }
         return Err(LlmError::Api {
             status: status.as_u16(),
             body: text,
         });
     }
+}
+
+pub async fn chat(
+    provider: &ProviderConfig,
+    req: &ChatRequest,
+) -> Result<ChatResponse, LlmError> {
+    let resp = send(provider, req, false).await?;
+    let status = resp.status().as_u16();
     // The body is judged, not just decoded (see `BodyVerdict`): a bare
     // `resp.json()` reported the provider's error object as "missing field
     // `choices`" and an HTML page as "expected value at line 1 column 1" —
@@ -568,12 +660,12 @@ pub async fn chat(
     match classify_body(&body) {
         BodyVerdict::Completion(parsed) => completion_response(parsed),
         BodyVerdict::Error(message) => Err(LlmError::Api {
-            status: status.as_u16(),
+            status,
             body: message,
         }),
         BodyVerdict::Unusable => Err(LlmError::Parse(unusable_body(
             "对话补全结果",
-            status.as_u16(),
+            status,
             &content_type,
             &body,
             bytes.len(),
@@ -713,27 +805,8 @@ pub async fn chat_stream(
     req: &ChatRequest,
     on_event: Arc<dyn Fn(StreamEvent) + Send + Sync>,
 ) -> Result<(), LlmError> {
-    let url = chat_completions_url(&provider.base_url)?;
-    let body = ReqBody::build(provider, req, true);
-
-    // Streaming: a connect timeout plus a *read* (idle) timeout, not an
-    // overall one — long replies (long document summarization) can stream
-    // well past any fixed cap, but a stalled connection must not hang the
-    // agent loop forever (cancel can't interrupt an in-flight request).
-    let client = stream_client(request_timeout_secs(provider, 300))?;
-    let mut rb = client.post(url).json(&body);
-    if !provider.api_key.is_empty() {
-        rb = rb.bearer_auth(&provider.api_key);
-    }
-    let resp = rb.send().await.map_err(transport_error)?;
+    let resp = send(provider, req, true).await?;
     let status = resp.status();
-    if !status.is_success() {
-        let text = error_body(resp).await;
-        return Err(LlmError::Api {
-            status: status.as_u16(),
-            body: text,
-        });
-    }
     let content_type = content_type(resp.headers());
 
     let mut full = String::new();
@@ -1768,6 +1841,120 @@ mod wire_tests {
             "ok"
         );
     }
+
+    /// A loopback server that turns down any output cap above `limit` the way
+    /// DeepSeek does (and records the cap of every request it received).
+    async fn cap_server(limit: u64) -> (String, Arc<parking_lot::Mutex<Vec<u64>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let caps = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = caps.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let log = log.clone();
+                tokio::spawn(async move {
+                    // The whole request: head, then as many body bytes as
+                    // Content-Length announces.
+                    let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                    let head_end = loop {
+                        let Ok(n) = socket.read(&mut chunk).await else { break None };
+                        if n == 0 {
+                            break None;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(at) = buf.windows(4).position(|w| w == &b"\r\n\r\n"[..]) {
+                            let head = String::from_utf8_lossy(&buf[..at]).to_ascii_lowercase();
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            if buf.len() >= at + 4 + len {
+                                break Some(at + 4);
+                            }
+                        }
+                    };
+                    let cap = head_end
+                        .and_then(|at| serde_json::from_slice::<serde_json::Value>(&buf[at..]).ok())
+                        .and_then(|v| v["max_tokens"].as_u64())
+                        .unwrap_or(0);
+                    log.lock().push(cap);
+                    let (status, body) = if cap > limit {
+                        (
+                            "HTTP/1.1 400 Bad Request",
+                            r#"{"error":{"message":"Invalid max_tokens value, the valid range of max_tokens is [1, 8192]","type":"invalid_request_error"}}"#,
+                        )
+                    } else {
+                        (
+                            "HTTP/1.1 200 OK",
+                            r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#,
+                        )
+                    };
+                    let head = format!(
+                        "{status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(body.as_bytes()).await;
+                    let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+                });
+            }
+        });
+        (base, caps)
+    }
+
+    /// The built-in cap is 32000, and a provider that allows only 8192 still
+    /// answers: it refuses once, gets 8192, and is sent 8192 from then on —
+    /// for that model only.
+    #[tokio::test]
+    async fn a_refused_output_cap_is_lowered_once_and_remembered() {
+        let (base, caps) = cap_server(8192).await;
+        assert_eq!(
+            chat(&provider(&base, 316), &request()).await.unwrap().content,
+            "ok"
+        );
+        assert_eq!(*caps.lock(), vec![32_000, 8192], "refused, then lowered");
+
+        // Remembered: the next request goes out with 8192 straight away.
+        chat(&provider(&base, 316), &request()).await.unwrap();
+        assert_eq!(*caps.lock(), vec![32_000, 8192, 8192]);
+        // …the streaming call too, and the context budget agrees.
+        let (result, events) = stream(&base, 316).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(events.last().unwrap().contains(r#"full: "ok""#), "{events:?}");
+        assert_eq!(max_output_tokens(&provider(&base, 316)), SAFE_MAX_TOKENS);
+
+        // Another model on the same endpoint starts over.
+        let mut other = provider(&base, 316);
+        other.model = "another-model".into();
+        chat(&other, &request()).await.unwrap();
+        assert_eq!(*caps.lock(), vec![32_000, 8192, 8192, 8192, 32_000, 8192]);
+    }
+
+    /// When even the safe cap is refused, or the cap was already that low, the
+    /// refusal is reported — after a retry only where one could have helped.
+    #[tokio::test]
+    async fn an_output_cap_with_nothing_left_to_lower_is_reported() {
+        let (base, caps) = cap_server(0).await;
+        match chat(&provider(&base, 317), &request()).await {
+            Err(LlmError::Api { status: 400, body }) => {
+                assert!(body.contains("valid range of max_tokens"), "{body}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(*caps.lock(), vec![32_000, 8192], "one retry, then the error");
+
+        let (base, caps) = cap_server(0).await;
+        let mut small = provider(&base, 318);
+        small.max_output_tokens = 4096;
+        assert!(matches!(
+            chat(&small, &request()).await,
+            Err(LlmError::Api { status: 400, .. })
+        ));
+        assert_eq!(*caps.lock(), vec![4096], "nothing to lower: no retry");
+    }
 }
 
 #[cfg(test)]
@@ -1831,5 +2018,69 @@ mod null_field_tests {
         let call = &fragment.choices[0].delta.tool_calls[0];
         assert_eq!(call.index, 0);
         assert!(call.id.is_none());
+    }
+}
+
+#[cfg(test)]
+mod output_cap_tests {
+    use super::*;
+
+    /// How various providers word a refusal of the output cap — one request
+    /// in each dialect must be enough to fall back to `SAFE_MAX_TOKENS`.
+    #[test]
+    fn a_refused_output_cap_is_recognised_in_every_dialect() {
+        for (status, body) in [
+            // OpenAI
+            (400, r#"{"error":{"message":"max_tokens is too large: 32000. This model supports at most 16384 completion tokens, whereas you provided 32000.","type":"invalid_request_error"}}"#),
+            (400, r#"{"error":{"message":"Invalid 'max_completion_tokens': integer too large. Expected a value <= 16384.","type":"invalid_request_error"}}"#),
+            // DeepSeek, Qwen — and a gateway that answers 422 instead
+            (400, r#"{"error":{"message":"Invalid max_tokens value, the valid range of max_tokens is [1, 8192] for deepseek-chat.","type":"invalid_request_error"}}"#),
+            (400, r#"{"code":"invalid_parameter","message":"Range of max_tokens should be [1, 8192]"}"#),
+            (422, r#"{"error":{"message":"max_tokens must be between 1 and 4096 for this model"}}"#),
+        ] {
+            assert!(refuses_output_cap(status, body), "{status} {body}");
+        }
+    }
+
+    #[test]
+    fn other_failures_that_mention_the_cap_are_not_mistaken_for_one() {
+        // A reasoning model that wants the other parameter name: lowering the
+        // cap cannot help, and remembering a lower one would cripple it.
+        assert!(!refuses_output_cap(
+            400,
+            r#"{"error":{"message":"Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead."}}"#
+        ));
+        // The context window, not the output cap.
+        assert!(!refuses_output_cap(
+            400,
+            r#"{"error":{"message":"This model's maximum context length is 128000 tokens. However, you requested 132000 tokens (128000 in the messages, 4000 in the completion)."}}"#
+        ));
+        // The cap's name in a failure that is not a refusal of its size.
+        assert!(!refuses_output_cap(401, r#"{"error":{"message":"invalid api key (max_tokens=32000)"}}"#));
+        assert!(!refuses_output_cap(
+            500,
+            r#"{"error":{"message":"max_tokens out of range while replaying the request"}}"#
+        ));
+        assert!(!refuses_output_cap(400, ""));
+    }
+
+    #[test]
+    fn the_default_cap_is_the_new_one_until_a_provider_refuses_it() {
+        let provider = crate::storage::ProviderConfig {
+            name: "t".into(),
+            format: crate::storage::ApiFormat::Openai,
+            base_url: "http://127.0.0.1:1".into(),
+            api_key: String::new(),
+            model: "never-configured-model".into(),
+            max_rounds: 0,
+            max_output_tokens: 0,
+            context_length: 0,
+            request_timeout: 0,
+            multimodal: false,
+            thinking: ThinkingMode::Auto,
+        };
+        assert_eq!(max_output_tokens(&provider), 32_000);
+        assert_eq!(DEFAULT_MAX_TOKENS, 32_000);
+        assert_eq!(SAFE_MAX_TOKENS, 8192);
     }
 }

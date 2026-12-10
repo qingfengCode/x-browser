@@ -61,6 +61,16 @@ function open(url: string) {
   if (id) tabs.navigate(id, url);
 }
 
+// The start page's own search box. Enter goes through the same resolver as
+// the address bar: a URL opens, anything else is searched with the
+// configured engine.
+const query = ref("");
+
+function search() {
+  const q = query.value.trim();
+  if (q) open(q);
+}
+
 onMounted(() => loadBookmarks());
 </script>
 
@@ -78,7 +88,22 @@ onMounted(() => loadBookmarks());
         </span>
         <h1 class="logo">x-<span>browser</span></h1>
       </div>
-      <p class="hint">在上方地址栏输入网址或搜索，或点击下方快捷入口</p>
+      <!-- A search box of its own: every browser's start page has one, and
+           plenty of people reach for it before the address bar. -->
+      <form class="search" @submit.prevent="search">
+        <svg class="search-icon" viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+          <circle cx="7" cy="7" r="4.4" />
+          <path d="M10.4 10.4L14 14" />
+        </svg>
+        <input
+          v-model="query"
+          type="text"
+          placeholder="搜索或输入网址"
+          spellcheck="false"
+          autocomplete="off"
+        />
+      </form>
+      <p class="hint">也可使用上方地址栏，或点击下方快捷入口</p>
       <!-- User bookmarks first (they're the user's own shortcuts). -->
       <div v-if="bookmarkLinks.length" class="section">
         <div class="section-label">我的书签</div>
@@ -182,7 +207,44 @@ onMounted(() => loadBookmarks());
 .hint {
   font-size: 13px;
   color: var(--nt-muted);
-  margin: 0 0 32px;
+  margin: 0 0 30px;
+}
+/* The start page's search box: a white pill on the light page, focused with
+   the same accent ring as the address bar. */
+.search {
+  position: relative;
+  width: 100%;
+  margin: 6px 0 12px;
+  color: var(--nt-muted);
+}
+.search-icon {
+  position: absolute;
+  left: 14px;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+.search input {
+  width: 100%;
+  height: 42px;
+  border: 1px solid var(--nt-line);
+  border-radius: var(--radius-full);
+  background: #fff;
+  color: var(--nt-text);
+  padding: 0 16px 0 40px;
+  font-size: 13.5px;
+  outline: none;
+  box-shadow: 0 1px 2px var(--nt-hover-shadow);
+  transition:
+    border-color var(--dur-fast),
+    box-shadow var(--dur-fast);
+}
+.search input::placeholder {
+  color: var(--nt-muted);
+}
+.search input:focus {
+  border-color: var(--accent-strong);
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb) / 0.18);
 }
 .section { width: 100%; margin-bottom: 22px; }
 .section-label {

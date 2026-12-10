@@ -37,6 +37,9 @@ const toast = useToastStore();
     >
       <div class="toast" :class="toast.current.kind" :title="toast.current.text" role="status">
         <span class="toast-text">{{ toast.current.text }}</span>
+        <button v-if="toast.current.action" class="toast-action" @click="toast.runAction()">
+          {{ toast.current.action.label }}
+        </button>
         <button class="toast-close" title="关闭" aria-label="关闭" @click="toast.dismiss()">×</button>
       </div>
     </div>
@@ -90,6 +93,25 @@ const toast = useToastStore();
   white-space: nowrap;
   text-overflow: ellipsis;
   max-height: none;
+}
+/* The notice's optional action ("打开" a finished download): a small accent
+   pill that survives the 24px single-line strip. */
+.toast-action {
+  flex: 0 0 auto;
+  align-self: center;
+  border: 1px solid rgba(var(--accent-rgb) / 0.45);
+  background: rgba(var(--accent-rgb) / 0.12);
+  color: var(--accent);
+  font-size: 11.5px;
+  line-height: 1;
+  padding: 3px 8px;
+  border-radius: var(--radius-full);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.toast-action:hover {
+  background: rgba(var(--accent-rgb) / 0.22);
+  color: var(--accent-strong);
 }
 .toast-close {
   flex: 0 0 auto;

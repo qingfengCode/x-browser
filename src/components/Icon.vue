@@ -69,6 +69,7 @@ const ICONS: Record<string, IconDef> = {
     ],
   },
   clock: { d: ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z", "M12 7v5l3 2"] },
+  download: { d: ["M12 3v11", "M7.5 9.5L12 14l4.5-4.5", "M4 17v3h16v-3"] },
   target: {
     d: [
       "M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18z",

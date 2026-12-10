@@ -7,6 +7,7 @@
 // convention (and every existing import) is unchanged.
 
 export * from "./api/tabs";
+export * from "./api/downloads";
 export * from "./api/settings";
 export * from "./api/workspace";
 export * from "./api/chat";

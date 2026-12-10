@@ -1,6 +1,6 @@
 [package]
 name = "x-browser"
-version = "0.1.28"
+version = "0.1.29"
 description = "AI Browser built with Tauri"
 authors = ["you"]
 edition = "2021"
@@ -102,6 +102,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Memory",
     "Win32_System_SystemServices",
     "Win32_Storage_Xps",
+    "Win32_UI_Controls_Dialogs",
 ] }
 
 [dev-dependencies]

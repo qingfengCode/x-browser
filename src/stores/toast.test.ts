@@ -61,4 +61,37 @@ describe("toast store", () => {
     toast.error("保存失败", "disk full");
     expect(toast.current?.text).toBe("保存失败：disk full");
   });
+
+  it("carries an action the user can run straight from the notice", () => {
+    const toast = useToastStore();
+    const run = vi.fn();
+    toast.show("下载完成：a.zip", "info", { label: "打开", run });
+    expect(toast.current?.action?.label).toBe("打开");
+    // Running it takes the notice down first (it may raise the next one)…
+    toast.runAction();
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(toast.current).toBeNull();
+
+    // …and a notice without an action simply has none.
+    toast.show("出错了");
+    expect(toast.current?.action).toBeUndefined();
+    // Nothing to run: not an error, and the notice stays.
+    toast.runAction();
+    expect(toast.current?.text).toBe("出错了");
+  });
+
+  it("the same text again follows the latest subject's action", () => {
+    const toast = useToastStore();
+    const first = vi.fn();
+    const second = vi.fn();
+    toast.show("下载完成：a.zip", "info", { label: "打开", run: first });
+    const id = toast.current!.id;
+    // The same file name, downloaded again: no flash (same notice)…
+    toast.show("下载完成：a.zip", "info", { label: "打开", run: second });
+    expect(toast.current!.id).toBe(id);
+    // …but "打开" must now open the NEW file, not the one from before.
+    toast.runAction();
+    expect(first).not.toHaveBeenCalled();
+    expect(second).toHaveBeenCalledTimes(1);
+  });
 });

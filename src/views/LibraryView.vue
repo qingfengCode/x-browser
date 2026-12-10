@@ -1,18 +1,33 @@
 <script setup lang="ts">
-// Library: browsing history + bookmarks, with search. Clicking an item opens it
-// in the active tab (or a new tab if none).
+// Library: browsing history + bookmarks + downloads, with search. Clicking a
+// history/bookmark item opens it in the active tab (or a new tab if none).
 
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, inject, onBeforeUnmount, onMounted, ref } from "vue";
 import { useTabsStore } from "../stores/tabs";
 import * as api from "../lib/tauri";
 import type { Bookmark, HistoryEntry } from "../lib/tauri";
 import { errorMessage } from "../lib/errors";
+import { RefreshBookmarksKey } from "../lib/injection-keys";
 import Icon from "../components/Icon.vue";
+import Favicon from "../components/Favicon.vue";
+import BookmarkDialog from "../components/BookmarkDialog.vue";
+import ContextMenu, { type MenuItem } from "../components/ContextMenu.vue";
+import DownloadsList from "../components/DownloadsList.vue";
+import { useToastStore } from "../stores/toast";
 
+type LibraryTab = "history" | "bookmarks" | "downloads";
+
+const props = withDefaults(defineProps<{ initialTab?: LibraryTab }>(), {
+  initialTab: "history",
+});
 const emit = defineEmits<{ (e: "close"): void }>();
 const tabs = useTabsStore();
+const toast = useToastStore();
+// The bookmarks bar and the address bar's star only re-check when this
+// signal bumps (the shell's handler reloads the bar as well).
+const refreshBookmarks = inject(RefreshBookmarksKey, () => {});
 
-const tab = ref<"history" | "bookmarks">("history");
+const tab = ref<LibraryTab>(props.initialTab);
 const history = ref<HistoryEntry[]>([]);
 const bookmarks = ref<Bookmark[]>([]);
 const query = ref("");
@@ -32,8 +47,8 @@ const items = computed(() => {
   );
 });
 
-/** Leading letter chip — gives a text-only row a visual anchor without
- *  fetching third-party favicons. */
+/** Leading letter chip — stands in for the site's icon until it has loaded,
+ *  and for a site that has none. */
 function initial(url: string): string {
   try {
     const host = new URL(url).hostname.replace(/^www\./, "");
@@ -43,12 +58,19 @@ function initial(url: string): string {
   }
 }
 
+function switchTo(next: LibraryTab) {
+  tab.value = next;
+  refresh();
+}
+
 async function refresh() {
   loading.value = true;
   loadErr.value = "";
   try {
     if (tab.value === "history") history.value = await api.listHistory();
-    else bookmarks.value = await api.listBookmarks();
+    else if (tab.value === "bookmarks") bookmarks.value = await api.listBookmarks();
+    // Downloads are not fetched: their store follows the backend's own
+    // snapshots (lib/stores/downloads.ts).
   } catch (e) {
     // A read failure is NOT "no history" any more (the backend rejects
     // instead of returning an empty list) — say so instead of rendering the
@@ -67,6 +89,48 @@ async function open(url: string) {
     await tabs.newTab(url);
   }
   emit("close");
+}
+
+// --- bookmark rows: edit / remove ---------------------------------------------
+// A row of the 书签 tab answers a right-click. The library is a dialog of the
+// chrome's own: nothing of the page is under these menus.
+const menu = ref<{ x: number; y: number; items: MenuItem[] } | null>(null);
+const editing = ref<Bookmark | null>(null);
+
+function onContext(url: string, e: MouseEvent) {
+  e.preventDefault();
+  const mark = bookmarks.value.find((b) => b.url === url);
+  if (!mark) return;
+  menu.value = {
+    x: e.clientX,
+    y: e.clientY,
+    items: [
+      {
+        label: "编辑…",
+        action: () => {
+          editing.value = { ...mark };
+        },
+      },
+      {
+        label: "删除书签",
+        // ContextMenu drops the action's return value: a failure must be
+        // caught here, or it is an unhandled rejection and the list stays as
+        // it was with nothing said.
+        action: async () => {
+          try {
+            await api.removeBookmark(mark.url);
+            await refresh();
+            // The bookmarks bar and the address bar's star follow suit.
+            refreshBookmarks();
+          } catch (e) {
+            console.error("[library] removeBookmark failed:", e);
+            toast.error("删除书签失败", e);
+          }
+        },
+        danger: true,
+      },
+    ],
+  };
 }
 
 // "清除全部浏览历史" is irreversible and one click away: the first click
@@ -115,16 +179,25 @@ onBeforeUnmount(() => window.clearTimeout(confirmClearTimer));
     <div class="lib-modal modal-card">
       <header>
         <div class="lib-tabs">
-          <button :class="{ on: tab === 'history' }" @click="(tab = 'history'), refresh()">浏览历史</button>
-          <button :class="{ on: tab === 'bookmarks' }" @click="(tab = 'bookmarks'), refresh()">书签</button>
+          <button :class="{ on: tab === 'history' }" @click="switchTo('history')">浏览历史</button>
+          <button :class="{ on: tab === 'bookmarks' }" @click="switchTo('bookmarks')">书签</button>
+          <button :class="{ on: tab === 'downloads' }" @click="switchTo('downloads')">
+            下载内容
+          </button>
         </div>
-        <input v-model="query" class="search" placeholder="搜索…" />
+        <input
+          v-model="query"
+          class="search"
+          :placeholder="tab === 'downloads' ? '搜索文件名或网址…' : '搜索…'"
+        />
         <button class="close" aria-label="关闭" @click="emit('close')"><Icon name="close" :size="16" /></button>
       </header>
 
       <div v-if="loadErr" class="clear-err">{{ loadErr }}</div>
 
-      <div class="list">
+      <DownloadsList v-if="tab === 'downloads'" :query="query" />
+
+      <div v-else class="list">
         <div v-if="loading && !items.length" class="skeleton-list">
           <div v-for="i in 5" :key="i" class="skeleton-row"></div>
         </div>
@@ -137,8 +210,9 @@ onBeforeUnmount(() => window.clearTimeout(confirmClearTimer));
           :key="i"
           class="item"
           @click="open(it.url)"
+          @contextmenu="tab === 'bookmarks' && onContext(it.url, $event)"
         >
-          <span class="favicon">{{ initial(it.url) }}</span>
+          <span class="favicon"><Favicon :page-url="it.url" :label="initial(it.url)" lazy /></span>
           <span class="text">
             <span class="title">{{ it.title || it.url }}</span>
             <span class="url">{{ it.url }}<span v-if="it.sub" class="sub"> · {{ it.sub }}</span></span>
@@ -146,6 +220,25 @@ onBeforeUnmount(() => window.clearTimeout(confirmClearTimer));
           <span class="go"><Icon name="chevron-right" :size="12" /></span>
         </button>
       </div>
+
+      <!-- The edit dialog of a bookmark row, above this library. Teleported:
+           inside the library card a transform of its own would hold the
+           dialog captive. -->
+      <Teleport to="body">
+        <BookmarkDialog
+          v-if="editing"
+          :bookmark="editing"
+          @close="editing = null"
+          @saved="refresh(); refreshBookmarks()"
+        />
+      </Teleport>
+      <ContextMenu
+        v-if="menu"
+        :x="menu.x"
+        :y="menu.y"
+        :items="menu.items"
+        @close="menu = null"
+      />
 
       <footer v-if="tab === 'history' && history.length">
         <span v-if="clearErr" class="clear-err">{{ clearErr }}</span>

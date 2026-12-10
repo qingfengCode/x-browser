@@ -1,7 +1,7 @@
 //! Session state: cookies, devtools, zoom, viewport, pin, linkage, UA mode.
 
 use super::*;
-
+use crate::error::AppError;
 
 // --- cookies (v9: phase 3) ----------------------------------------------------
 //
@@ -247,9 +247,11 @@ pub fn set_zoom(
     set_zoom_inner(&app, &state, &id, factor)
 }
 
-/// Shared inner for the command, the `zoom_step` ladder and the bridge's
-/// zoom-shortcut reports: clamps, mirrors the factor in the tab ledger
-/// (TabInfo → frontend), applies it to the webview and notifies the chrome.
+/// Shared inner for the command and the `zoom_step` ladder: clamps, mirrors
+/// the factor in the tab ledger (TabInfo → frontend), applies it to the
+/// webview and notifies the chrome. (The engine answers with
+/// `ZoomFactorChanged`, which lands in [`note_engine_zoom`] — the same mirror,
+/// so the two can never disagree.)
 pub(crate) fn set_zoom_inner(
     app: &AppHandle,
     state: &WebviewManager,
@@ -304,8 +306,9 @@ fn step_zoom(current: f64, delta: i32) -> f64 {
 }
 
 /// Step the tab's zoom up (+1) / down (−1) / reset (0) along [`ZOOM_LEVELS`].
-/// One shared ladder keeps the address-bar buttons, the chrome shortcuts and
-/// the in-page bridge gestures stepping identically.
+/// One shared ladder for the address-bar buttons and the chrome's own
+/// Ctrl+=/-/0 shortcuts. The page itself zooms natively (see `create_tab`)
+/// and reports through [`note_engine_zoom`].
 #[tauri::command]
 pub fn zoom_step(
     app: AppHandle,
@@ -323,27 +326,83 @@ pub fn zoom_step(
     set_zoom_inner(&app, &state, &id, step_zoom(current, delta))
 }
 
-/// Apply a zoom gesture reported by the injected bridge ("in" / "out" /
-/// "reset") — see the zoom-shortcut section of agent_bridge.js.
-pub(crate) fn apply_zoom_dir(
-    app: &AppHandle,
+/// Mirror a zoom change the ENGINE made on its own into the tab ledger, so
+/// the percentage and the stepper stay in step with what is on screen: the
+/// native Ctrl+wheel / pinch / Ctrl + `=`/`-` gestures (handled by the browser
+/// side, so they fire for every frame), or a site's remembered factor coming
+/// back on a navigation. Raised through WebView2's `ZoomFactorChanged`, on
+/// the main thread; only the ledger is touched — never the zoom itself.
+pub(crate) fn note_engine_zoom(app: &AppHandle, state: &WebviewManager, id: &str, factor: f64) {
+    let changed = {
+        let mut tabs = state.tabs.lock();
+        match tabs.iter_mut().find(|t| t.id == id) {
+            // The same factor the ladder already wrote (set_zoom_inner's own
+            // echo) is not news.
+            Some(t) if (t.zoom - factor).abs() > 1e-3 => {
+                t.zoom = factor;
+                true
+            }
+            _ => false,
+        }
+    };
+    if changed {
+        state.emit_tabs(app);
+    }
+}
+
+/// A page just went full screen (a video's 全屏 button, `requestFullscreen`)
+/// or left it again. Raised through WebView2's `ContainsFullScreenElementChanged`,
+/// on the main thread. Only the ledger is touched: the chrome hides itself
+/// and reports a bigger content rect, and the page is re-placed to that like
+/// after any other layout change.
+pub(crate) fn note_page_fullscreen(
     state: &WebviewManager,
+    app: &AppHandle,
     id: &str,
-    dir: &str,
-) -> Result<f64, String> {
-    let current = {
-        let tabs = state.tabs.lock();
-        tabs.iter()
-            .find(|t| t.id == id)
-            .map(|t| t.zoom)
-            .ok_or_else(|| format!("tab {} not found", id))?
+    fullscreen: bool,
+) {
+    let changed = {
+        let mut tabs = state.tabs.lock();
+        match tabs.iter_mut().find(|t| t.id == id) {
+            Some(t) if t.fullscreen != fullscreen => {
+                t.fullscreen = fullscreen;
+                true
+            }
+            _ => false,
+        }
     };
-    let delta = match dir {
-        "in" => 1,
-        "out" => -1,
-        _ => 0,
-    };
-    set_zoom_inner(app, state, id, step_zoom(current, delta))
+    if changed {
+        state.emit_tabs(app);
+    }
+}
+
+/// Take the page out of full screen from the chrome's side (the 退出全屏
+/// button, Esc with the chrome focused, F11). The page is asked politely —
+/// `exitFullscreen()` needs no user gesture — and reports back through the
+/// same event as when it leaves full screen on its own.
+#[tauri::command]
+pub fn exit_page_fullscreen(
+    state: State<'_, WebviewManager>,
+    id: String,
+) -> Result<(), AppError> {
+    let wv = state.tab_webview(&id)?;
+    wv.eval(
+        "if (document.fullscreenElement && document.exitFullscreen) { document.exitFullscreen().catch(function(){}); }",
+    )
+    .map_err(|e| AppError::from(format!("无法退出全屏：{e}")))
+}
+
+/// Open a web page in the user's default browser — for the page that will
+/// not behave in this one. Web pages only: no other protocol handler is
+/// launched through this.
+#[tauri::command]
+pub async fn open_in_external_browser(url: String) -> Result<(), AppError> {
+    let parsed = url::Url::parse(&url).map_err(|e| AppError::invalid(format!("无效的网址：{e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(AppError::invalid("只能用外部浏览器打开网页（http / https）"));
+    }
+    tauri_plugin_opener::open_url(&parsed, None::<&str>)
+        .map_err(|e| AppError::from(format!("无法打开外部浏览器：{e}")))
 }
 
 /// Emulate a viewport size for a tab (responsive testing): the webview is
@@ -398,6 +457,16 @@ pub fn set_pinned(
     id: String,
     pinned: bool,
 ) -> Result<(), crate::error::AppError> {
+    set_pinned_inner(&app, &state, &id, pinned)
+}
+
+/// Inner form shared by the command and session restore.
+pub(crate) fn set_pinned_inner(
+    app: &AppHandle,
+    state: &WebviewManager,
+    id: &str,
+    pinned: bool,
+) -> Result<(), crate::error::AppError> {
     {
         let mut tabs = state.tabs.lock();
         let tab = tabs
@@ -406,7 +475,7 @@ pub fn set_pinned(
             .ok_or_else(|| format!("tab {} not found", id))?;
         tab.pinned = pinned;
     }
-    state.emit_tabs(&app);
+    state.emit_tabs(app);
     Ok(())
 }
 
@@ -533,6 +602,17 @@ pub async fn set_tab_ua(
     id: String,
     mobile: bool,
 ) -> Result<(), String> {
+    set_tab_ua_inner(&app, &state, &id, mobile).await
+}
+
+/// Inner form shared by the command and session restore (which puts a tab
+/// back into mobile page mode right after opening it).
+pub(crate) async fn set_tab_ua_inner(
+    app: &AppHandle,
+    state: &WebviewManager,
+    id: &str,
+    mobile: bool,
+) -> Result<(), String> {
     // Snapshot the webview + newtab flag under the lock; everything that
     // dispatches to the main thread happens outside it (codebase invariant,
     // see geometry.rs).
@@ -590,19 +670,19 @@ pub async fn set_tab_ua(
     // close_tab_inner, never hold active_id across a dispatch.
     let is_active = {
         let active = state.active_id.lock();
-        active.as_deref() == Some(id.as_str())
+        active.as_deref() == Some(id)
     };
     if is_active {
-        activate_tab_inner(&state, &id);
+        activate_tab_inner(state, id);
     }
 
     // The UA only affects document loads from here on — reload so the switch
     // is visible immediately. A new-tab page has no document to reload; its
     // first navigation will already use the new UA.
     if !is_newtab {
-        reload_tab_inner(&app, &state, &id)?;
+        reload_tab_inner(app, state, id)?;
     } else {
-        state.emit_tabs(&app);
+        state.emit_tabs(app);
     }
     Ok(())
 }
@@ -720,4 +800,26 @@ pub async fn insert_to_page(
         escaped
     );
     Ok(unwrap_json_string(eval_webview(&tab, &js).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::step_zoom;
+
+    #[test]
+    fn the_ladder_steps_from_wherever_the_engine_left_the_zoom() {
+        // A rung of the ladder itself …
+        assert!((step_zoom(1.25, 1) - 1.5).abs() < 1e-9);
+        assert!((step_zoom(1.25, -1) - 1.1).abs() < 1e-9);
+        assert_eq!(step_zoom(1.25, 0), 1.0);
+        // … and a factor the page's native gestures chose, between two
+        // rungs: the next rung above / below it.
+        assert!((step_zoom(1.2, 1) - 1.25).abs() < 1e-9);
+        assert!((step_zoom(1.2, -1) - 1.1).abs() < 1e-9);
+        // Fuzzy match: a factor a hair above 100% is still the 100% rung.
+        assert!((step_zoom(1.0001, 1) - 1.1).abs() < 1e-9);
+        // The ends of the ladder hold.
+        assert_eq!(step_zoom(5.0, 1), 5.0);
+        assert_eq!(step_zoom(0.25, -1), 0.25);
+    }
 }

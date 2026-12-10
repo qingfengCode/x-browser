@@ -34,7 +34,7 @@ pub(crate) use repeat::*;
 pub(crate) use support::*;
 
 /// Fallback hard cap on agent steps (overridden by the scene's run config).
-const MAX_STEPS: u32 = 200;
+const MAX_STEPS: u32 = 500;
 
 /// Plan-mode policy paragraph appended to the system prompt while the run's
 /// plan mode is active (deepseek-harness plan:policy). The marker line makes

@@ -24,6 +24,11 @@ export const addBookmark = (url: string, title: string) =>
   invoke<void>("add_bookmark", { url, title });
 export const removeBookmark = (url: string) =>
   invoke<void>("remove_bookmark", { url });
+/** Edit a bookmark: give it another name and/or move it to another address.
+ *  It keeps its place in the list and its date. Rejected when the address is
+ *  not a web address, or another bookmark already has it. */
+export const updateBookmark = (url: string, edit: { title?: string; url?: string }) =>
+  invoke<void>("update_bookmark", { url, title: edit.title ?? null, newUrl: edit.url ?? null });
 export const listBookmarks = () => invoke<Bookmark[]>("list_bookmarks");
 export const isBookmarked = (url: string) => invoke<boolean>("is_bookmarked", { url });
 

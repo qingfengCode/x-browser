@@ -6,11 +6,31 @@
 // the browser-settings gear and About buttons just left of the minimize
 // button. Colors match the app's dark chrome palette so the strip reads as
 // one continuous dark surface.
+//
+// In full screen (`fullscreen`) the tab strip and the toolbar are gone and
+// this strip is all that is left of the chrome — on purpose. It keeps the
+// window controllable (the custom title bar IS the window frame: without it
+// a full-screen window could neither be moved nor closed with the mouse)
+// and gives the one action full screen needs: a way out.
 
 import { onBeforeUnmount, onMounted, ref } from "vue";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
-const emit = defineEmits<{ (e: "open-about"): void; (e: "open-settings"): void }>();
+withDefaults(
+  defineProps<{
+    /** Full-screen mode: the page fills the window, the rest of the chrome is hidden. */
+    fullscreen?: boolean;
+    /** The active page's title, shown next to the brand. */
+    pageTitle?: string;
+  }>(),
+  { fullscreen: false, pageTitle: "" },
+);
+
+const emit = defineEmits<{
+  (e: "open-about"): void;
+  (e: "open-settings"): void;
+  (e: "exit-fullscreen"): void;
+}>();
 
 const win = getCurrentWindow();
 const maximized = ref(false);
@@ -74,15 +94,23 @@ onBeforeUnmount(() => {
         </svg>
       </span>
       <span class="brand-name">x-browser</span>
+      <!-- What the window is showing — the same text the taskbar carries. -->
+      <span v-if="pageTitle && !fullscreen" class="page-title" :title="pageTitle">{{ pageTitle }}</span>
+      <template v-if="fullscreen">
+        <button class="fs-exit" title="退出全屏 (F11 / Esc)" @click="emit('exit-fullscreen')">
+          退出全屏
+        </button>
+        <span v-if="pageTitle" class="page-title fs-page" :title="pageTitle">{{ pageTitle }}</span>
+      </template>
     </div>
     <div class="titlebar-controls">
-      <button class="tb-btn" title="设置" @click="emit('open-settings')">
+      <button v-if="!fullscreen" class="tb-btn" title="设置" @click="emit('open-settings')">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
           <circle cx="12" cy="12" r="3" />
         </svg>
       </button>
-      <button class="tb-btn about" title="关于 x-browser" @click="emit('open-about')">
+      <button v-if="!fullscreen" class="tb-btn about" title="关于 x-browser" @click="emit('open-about')">
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.3">
           <circle cx="8" cy="8" r="6.4" />
           <path d="M8 7.2v3.6" stroke-linecap="round" />
@@ -163,6 +191,45 @@ onBeforeUnmount(() => {
   font-weight: 600;
   color: var(--text-dim);
   letter-spacing: 0.2px;
+}
+
+/* The active page's title: quiet, on one line, never wider than the strip. */
+.page-title {
+  min-width: 0;
+  max-width: 42vw;
+  margin-left: 12px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Full screen: the one way out that is always on screen. The page has the
+   keyboard, so Esc may never reach the chrome — a button does not care. */
+.fs-exit {
+  flex: 0 0 auto;
+  margin-left: 12px;
+  padding: 2px 10px;
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-full);
+  background: var(--chrome-bg-3);
+  color: var(--text-dim);
+  font-size: 11.5px;
+  font-family: inherit;
+  cursor: pointer;
+  transition:
+    background var(--dur-fast),
+    color var(--dur-fast);
+}
+.fs-exit:hover {
+  background: var(--hover-strong);
+  color: var(--text);
+}
+.fs-page {
+  margin-left: 10px;
 }
 
 .titlebar-controls {

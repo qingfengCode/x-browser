@@ -25,9 +25,12 @@ static SUMMARY_CACHE: LazyLock<Mutex<std::collections::HashMap<u64, String>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 const SUMMARY_CACHE_MAX: usize = 32;
 /// Built-in context window (tokens) used when the provider doesn't set
-/// `context_length` — a 184k window with the 80% summarize threshold means
-/// history is auto-compressed once it passes ~147k tokens.
-const DEFAULT_CONTEXT_LENGTH: u32 = 184_000;
+/// `context_length` — a 500k window with the 80% summarize threshold means
+/// history is auto-compressed once it passes ~400k tokens. A model with a
+/// smaller window should get its real size in the settings: until then the
+/// provider's context-overflow refusal is what trims (the agent loops'
+/// force-compact retry), not this budget.
+const DEFAULT_CONTEXT_LENGTH: u32 = 500_000;
 
 /// `0` in the config means "use the built-in default window", not "unlimited".
 pub fn effective_context_length(context_length: u32) -> u32 {
@@ -534,7 +537,7 @@ mod tests {
             text(Role::User, "hi"),
             text(Role::Assistant, "hello"),
         ];
-        // 0 → 内置默认窗口 (184k)，小历史远低于预算 → 原样返回
+        // 0 → 内置默认窗口 (500k)，小历史远低于预算 → 原样返回
         assert_eq!(trim_to_context(messages.clone(), 0, 0, 0).unwrap(), messages);
     }
 
@@ -709,7 +712,7 @@ mod tests {
         assert_eq!(input_budget(8_192, u32::MAX), input_budget(8_192, 8_192));
         assert_eq!(input_budget(100, 5_000), (100 - 25) * 85 / 100);
         // Default window + default output cap: the reserve is taken in full.
-        assert_eq!(input_budget(0, 8_192), (184_000 - 8_192) * 85 / 100);
+        assert_eq!(input_budget(0, 32_000), (500_000 - 32_000) * 85 / 100);
     }
 
     #[test]

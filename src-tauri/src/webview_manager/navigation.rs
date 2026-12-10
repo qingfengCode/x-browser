@@ -37,6 +37,14 @@ pub async fn navigate(
             tab.automation_applied,
             tab.linkage_applied,
         );
+        // The ledger as it is right now, for a navigation that turns out to
+        // be a download (see `restore_after_download`): the download leaves
+        // the page on screen, and this is what must be handed back. Taken
+        // only from an idle tab — while a navigation is still loading, the
+        // snapshot already describes the page that chain started from.
+        if !tab.loading {
+            tab.pre_nav = Some(Box::new(tab.snapshot()));
+        }
         // History bookkeeping (approximation — WebView2 exposes no history
         // API): a navigation to a DIFFERENT url appends an entry and clears
         // the forward stack, exactly like a real browser. Re-navigating the
@@ -64,6 +72,7 @@ pub async fn navigate(
         // report_meta_inner).
         tab.automation_applied = false;
         tab.linkage_applied = false;
+        tab.fullscreen = false;
         let wv = tab.webview.clone();
         let info: Vec<TabInfo> = tabs
             .iter()
@@ -78,6 +87,8 @@ pub async fn navigate(
                 pinned: t.pinned,
                 ua_mobile: t.ua_mobile,
                 zoom: t.zoom,
+                fullscreen: t.fullscreen,
+                icon: t.icon.clone(),
             })
             .collect();
         (wv, info, prev)
@@ -182,6 +193,7 @@ pub(crate) fn reload_tab_inner(
         // linkage once the reloaded page reports.
         tab.automation_applied = false;
         tab.linkage_applied = false;
+        tab.fullscreen = false;
         (tab.webview.clone(), prev)
     };
     if let Err(e) = wv.reload() {
@@ -319,6 +331,14 @@ pub fn active_tab(state: State<'_, WebviewManager>) -> Option<String> {
 // Page observation: title & url updates forwarded from injected script.
 // ---------------------------------------------------------------------------
 
+/// The tab id behind a tab webview's label ("tab-<id>").
+fn tab_id_of(webview_label: &str) -> String {
+    webview_label
+        .strip_prefix("tab-")
+        .unwrap_or(webview_label)
+        .to_string()
+}
+
 /// Parse an `xbr-internal://<kind>?l=<label>&d=<json>` report URL produced by
 /// the injected bridge and apply it to the matching tab. Called from the
 /// per-webview `on_navigation` handler.
@@ -352,6 +372,7 @@ pub(super) fn handle_bridge_report(app: &AppHandle, webview_label: &str, url: &u
                             .get("url")
                             .and_then(|v| v.as_str())
                             .map(|s| s.to_string()),
+                        icon: Some(page_icon(payload.get("icon").and_then(|v| v.as_str()))),
                         loading: flag("loading"),
                         // Reports from before the `ready` field existed only
                         // arrived once loaded — fall back to that meaning.
@@ -359,27 +380,38 @@ pub(super) fn handle_bridge_report(app: &AppHandle, webview_label: &str, url: &u
                         leaving: flag("leaving").unwrap_or(false),
                     },
                 );
+                // The bridge asks for a fresh batch of shortcut tickets by
+                // flagging its report (it spent them, or lost them to a page
+                // that re-armed it). A forged request only rotates the
+                // tickets — which can break the page's own shortcuts, never
+                // anyone else's.
+                if flag("needArm") == Some(true) {
+                    shortcuts::arm_shortcuts(&state, &tab_id_of(webview_label));
+                }
             }
         }
-        "zoom" => {
-            // In-page zoom gestures (Ctrl +/-/0, Ctrl+wheel) forwarded by the
-            // injected bridge: while a page webview has focus the chrome never
-            // sees the keys, so the page reports them instead. Runs on the
-            // main thread (on_navigation callback) — same COM apartment the
-            // zoom call needs.
-            let dir = payload
-                .get("dir")
-                .and_then(|v| v.as_str())
-                .unwrap_or("reset")
-                .to_string();
+        "key" => {
+            // A browser shortcut pressed while a PAGE had the focus (the
+            // chrome's own keyboard handler never sees those). Validated
+            // against the ticket the bridge was armed with.
             if let Some(state) = app.try_state::<WebviewManager>() {
-                let tab_id = webview_label
-                    .strip_prefix("tab-")
-                    .unwrap_or(webview_label)
-                    .to_string();
-                if let Err(e) = apply_zoom_dir(app, &state, &tab_id, &dir) {
-                    log::debug!("zoom gesture on tab {} failed: {}", tab_id, e);
-                }
+                shortcuts::page_shortcut(app, &state, &tab_id_of(webview_label), &payload);
+            }
+        }
+        "arm" => {
+            // The bridge is running low on those tickets and asks for the
+            // next batch. Same trust note as `needArm` above: a forged
+            // request only rotates the tickets.
+            if let Some(state) = app.try_state::<WebviewManager>() {
+                shortcuts::arm_shortcuts(&state, &tab_id_of(webview_label));
+            }
+        }
+        "hover" => {
+            // The pointer moved onto or off a link in this page: the chrome
+            // previews where the link goes (in the address bar — see the
+            // bridge's link-hover section).
+            if let Some(state) = app.try_state::<WebviewManager>() {
+                report_hover(app, &state, &tab_id_of(webview_label), &payload);
             }
         }
         "ask-ai" => {
@@ -426,6 +458,9 @@ pub(super) fn handle_bridge_report(app: &AppHandle, webview_label: &str, url: &u
 struct MetaReport {
     title: Option<String>,
     url: Option<String>,
+    /// The website icon the page declares, already reduced to what the chrome
+    /// may load (`page_icon`).
+    icon: Option<Option<String>>,
     /// The page is still loading (`readyState !== "complete"`).
     loading: Option<bool>,
     /// The DOM is parsed (`readyState !== "loading"`): the document is usable
@@ -461,6 +496,87 @@ fn sanitize_title(raw: &str) -> String {
     }
 }
 
+/// The website icon a page declares (`<link rel="icon">`), as the chrome may
+/// load it — the tab, the bookmarks bar and the history show it. The report
+/// is page-controlled, so it is not trusted beyond being an image's address:
+/// an http(s) URL, or a small inline image (`data:image/…`, the way many
+/// sites ship an SVG icon). Anything else — other schemes (a page could point
+/// the chrome at `file:` or at the app's own), a missing value, or a huge
+/// inline blob that would ride along in every tab mirror — is `None`.
+fn page_icon(raw: Option<&str>) -> Option<String> {
+    const MAX_URL: usize = 2048;
+    const MAX_INLINE: usize = 8192;
+    let raw = raw?;
+    if raw.len() > MAX_INLINE {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix("data:") {
+        let is_image = rest.starts_with("image/");
+        let inline = rest.contains(";base64,");
+        return (is_image && inline).then(|| raw.to_string());
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || raw.len() > MAX_URL {
+        return None;
+    }
+    Some(parsed.to_string())
+}
+
+/// A link-hover notice to the chrome: the tab whose page reported, and where
+/// the link under the pointer goes (empty: off the last one).
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HoverLink {
+    tab_id: String,
+    url: String,
+}
+
+/// The link target a page reported, as one line for the address bar. The
+/// report is page-controlled like a title is (`sanitize_title`): control
+/// characters are dropped — a line break has no place in a one-line preview —
+/// and so are the bidi controls, which reorder what follows and would let a
+/// target read as another one. A target past this many characters is cut; the
+/// chrome truncates it for display anyway.
+fn hover_target(raw: &str) -> String {
+    const MAX_CHARS: usize = 2048;
+    raw.chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(MAX_CHARS)
+        .collect()
+}
+
+/// Forward a link-hover report for the tab on screen. Only that tab is told:
+/// the pointer is over no other, and a page parked off-screen that still
+/// reports (switched away from under the pointer) must not put its link in
+/// front of another tab's page. What a forged report can do is show a link
+/// target of the page's choosing, in a bar that says so, on a page the same
+/// script could repaint wholesale.
+fn report_hover(
+    app: &AppHandle,
+    state: &WebviewManager,
+    tab_id: &str,
+    payload: &serde_json::Value,
+) {
+    if state.active_id.lock().as_deref() != Some(tab_id) {
+        return;
+    }
+    let url = hover_target(
+        payload
+            .get("u")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default(),
+    );
+    let _ = app.emit(
+        "xbr://hover-link",
+        HoverLink {
+            tab_id: tab_id.to_string(),
+            url,
+        },
+    );
+}
+
 /// Apply a bridge meta report to the matching tab: title / url / spinner,
 /// the history entry of a finished navigation, and the per-page re-apply of
 /// automation capture and page↔AI linkage (the bridge re-runs on every page,
@@ -471,7 +587,14 @@ fn report_meta_inner(
     webview_label: &str,
     report: MetaReport,
 ) {
-    let MetaReport { title, url, loading, ready, leaving } = report;
+    let MetaReport {
+        title,
+        url,
+        icon,
+        loading,
+        ready,
+        leaving,
+    } = report;
     let mut tabs = state.tabs.lock();
     let target_id = webview_label
         .strip_prefix("tab-")
@@ -496,7 +619,9 @@ fn report_meta_inner(
             // entry: the report is page-controlled and by now the tab's
             // trusted origin is the destination's.
             if let Some(url) = url.as_deref() {
-                if t.page_origin.as_ref().is_some_and(|o| *o == url_origin(url))
+                if t.page_origin
+                    .as_ref()
+                    .is_some_and(|o| *o == url_origin(url))
                     && url.starts_with("http")
                     && t.last_history_url.as_deref() != Some(url)
                 {
@@ -522,6 +647,12 @@ fn report_meta_inner(
             if let Some(title) = &title {
                 t.title = sanitize_title(title);
             }
+            // An empty string means the page declares no icon — `page_icon`
+            // made that `None` — and is a value of its own: it must replace
+            // the one the document before declared.
+            if let Some(icon) = icon {
+                t.icon = icon;
+            }
             if let Some(url) = &url {
                 // Origin check. SPA pushState never fires on_navigation,
                 // so same-origin updates still pass; cross-origin spoofs
@@ -539,11 +670,9 @@ fn report_meta_inner(
                 // a real page URL — `about:blank`, a `file:` page or a
                 // missing value falls back to the origin check.
                 let engine_url = t.webview.url().ok().map(|u| u.to_string());
-                let engine_is_page = engine_url
-                    .as_deref()
-                    .is_some_and(|e| e.starts_with("http"));
-                let url_trusted = origin_ok
-                    && (!engine_is_page || engine_url.as_deref() == Some(url.as_str()));
+                let engine_is_page = engine_url.as_deref().is_some_and(|e| e.starts_with("http"));
+                let url_trusted =
+                    origin_ok && (!engine_is_page || engine_url.as_deref() == Some(url.as_str()));
                 if url_trusted {
                     t.url = url.clone();
                     // Origin of the document that is CURRENTLY loaded. The
@@ -664,5 +793,70 @@ mod tests {
         assert!(!loading_after_report(false, Some(true)));
         assert!(!loading_after_report(false, None));
     }
-}
 
+    /// A page-reported icon is only ever an image address: http(s), or a
+    /// small inline image. Nothing else is loaded by the chrome.
+    #[test]
+    fn a_reported_website_icon_is_reduced_to_an_image_address() {
+        assert_eq!(
+            page_icon(Some("https://a.example/icon.png")).as_deref(),
+            Some("https://a.example/icon.png")
+        );
+        // The way many sites ship an SVG icon.
+        let inline = "data:image/svg+xml;base64,PHN2Zy8+";
+        assert_eq!(page_icon(Some(inline)).as_deref(), Some(inline));
+        // Other schemes — among them the app's own asset protocol — a
+        // non-image, an inline image that is not base64.
+        for (raw, why) in [
+            ("file:///C:/Users/u/secret.png", "file"),
+            ("asset://localhost/C:/x.png", "asset"),
+            ("blob:https://a.example/1234", "blob"),
+            ("javascript:alert(1)", "javascript"),
+            ("data:text/html;base64,PGI+", "html"),
+            ("data:image/svg+xml,<svg/>", "unencoded"),
+        ] {
+            assert!(page_icon(Some(raw)).is_none(), "{why}: {raw}");
+        }
+        // A huge inline blob would ride along in every tab mirror.
+        let huge = format!("data:image/png;base64,{}", "A".repeat(9000));
+        assert!(page_icon(Some(&huge)).is_none());
+        // No value at all.
+        assert!(page_icon(None).is_none());
+        assert!(page_icon(Some("")).is_none());
+    }
+
+    /// The chrome reads the hover payload as `{ tabId, url }` — the field
+    /// name is the contract, and `id` was silently dropped by the frontend.
+    #[test]
+    fn a_hover_link_payload_names_the_tab_the_chrome_reads() {
+        let payload = serde_json::to_value(HoverLink {
+            tab_id: "t1".into(),
+            url: "https://a.example/".into(),
+        })
+        .unwrap();
+        assert_eq!(payload["tabId"], "t1");
+        assert_eq!(payload["url"], "https://a.example/");
+        assert!(payload.get("id").is_none());
+    }
+
+    /// A page-reported link target is page-controlled too: one line, capped.
+    #[test]
+    fn a_reported_link_target_becomes_one_capped_line() {
+        assert_eq!(hover_target("https://a.example/x"), "https://a.example/x");
+        // A line break must not split the address bar's preview; the target
+        // stays what it was apart from that.
+        assert_eq!(
+            hover_target("https://a.example/\nnext"),
+            "https://a.example/next"
+        );
+        // The right-to-left override would make what follows read backwards.
+        assert_eq!(
+            hover_target("https://a.example/\u{202E}exe.txt"),
+            "https://a.example/exe.txt"
+        );
+        // Capped by characters, not bytes: 2048 CJK characters survive whole.
+        assert_eq!(hover_target(&"标".repeat(3000)).chars().count(), 2048);
+        // Off the link: nothing.
+        assert_eq!(hover_target(""), "");
+    }
+}

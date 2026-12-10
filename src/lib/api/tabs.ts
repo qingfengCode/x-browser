@@ -16,6 +16,13 @@ export interface TabInfo {
   uaMobile: boolean;
   /** Page zoom factor (1.0 = 100%), per tab. */
   zoom: number;
+  /** The page is showing an element full screen (a video's 全屏 button): the
+   *  chrome hides itself and the page fills the window. */
+  fullscreen: boolean;
+  /** The website icon the page declares (`<link rel="icon">`), as the chrome
+   *  may load it — a web address or a small inline image; null while the page
+   *  declares none. */
+  icon?: string | null;
 }
 
 /** Logical-pixel rectangle where tab content should render. */
@@ -80,6 +87,86 @@ export function onTabsUpdated(cb: (p: TabsSnapshot) => void): Promise<UnlistenFn
 export function onActiveChanged(cb: (id: string | null) => void): Promise<UnlistenFn> {
   return listen<string | null>("xbr://active-changed", (e) => cb(e.payload));
 }
+
+/** A browser shortcut pressed while a PAGE had the keyboard focus. The
+ *  chrome's own keydown handler cannot see those — the page is a different
+ *  window — so the injected bridge reports them (validated by the backend
+ *  against tickets it issued). `combo` is one of the names `comboOf` in
+ *  App.vue produces; the chrome answers it exactly like its own keystroke. */
+export interface PageShortcut {
+  /** The tab whose page had the focus when the key was pressed. */
+  tabId: string;
+  combo: string;
+}
+
+export function onPageShortcut(cb: (p: PageShortcut) => void): Promise<UnlistenFn> {
+  return listen<PageShortcut>("xbr://page-shortcut", (e) => cb(e.payload));
+}
+
+/** The link under the pointer, and where it goes. The page's bridge raises it
+ *  on every CHANGE of link (onto one, to another, off the last one — `url`
+ *  is then empty); the backend forwards only the tab on screen. The address
+ *  bar previews the target. */
+export interface HoverLink {
+  tabId: string;
+  url: string;
+}
+
+export function onHoverLink(cb: (p: HoverLink) => void): Promise<UnlistenFn> {
+  return listen<HoverLink>("xbr://hover-link", (e) => cb(e.payload));
+}
+
+/** Give the keyboard focus to a tab's page (its webview is a window of its
+ *  own: after a shortcut switched tabs from another page nothing else can
+ *  hand the focus over). */
+export const focusTab = (id: string) => invoke<void>("focus_tab", { id });
+
+/** Give the keyboard focus back to the chrome — its own webview — when a
+ *  page held it. */
+export const focusChrome = () => invoke<void>("focus_chrome");
+
+/** Ask a page to leave full screen (the chrome's 退出全屏 button, Esc, F11).
+ *  The page then reports back through the regular tab mirror. */
+export const exitPageFullscreen = (id: string) => invoke<void>("exit_page_fullscreen", { id });
+
+/** Open a web page in the user's default browser — for the page that will
+ *  not behave in this one. Web pages only (http / https). */
+export const openInExternalBrowser = (url: string) =>
+  invoke<void>("open_in_external_browser", { url });
+
+// --- Session restore ---------------------------------------------------------
+
+/** Whether the app opens the previous session's tabs again at startup
+ *  (设置 → 启动). Defaults to on. */
+export const getSessionRestore = () => invoke<boolean>("get_session_restore");
+
+export const setSessionRestore = (enabled: boolean) =>
+  invoke<void>("set_session_restore", { enabled });
+
+/** How the app started. `pending` until the startup tabs are open — asked
+ *  for, not pushed: the chrome mounts after the startup has run, so an event
+ *  fired then would reach nobody. */
+export interface StartupInfo {
+  kind: "pending" | "restored" | "fresh";
+  /** How many tabs were restored (`kind === "restored"`), else 0. */
+  tabs: number;
+}
+
+export const startupInfo = () => invoke<StartupInfo>("startup_info");
+
+/** The active page as a still image: the file, and the on-screen rect (logical
+ *  px of the window) it was cropped to. */
+export interface PageFrame {
+  path: string;
+  rect: ContentRect;
+}
+
+/** Take that still. `null` when there is nothing to still — no page on
+ *  screen, a dialog covering it, or a capture that came back black. */
+export const capturePageFrame = () => invoke<PageFrame | null>("capture_page_frame");
+
+/** Delete a still again (the menu that needed it closed). */
+export const discardPageFrame = (path: string) => invoke<void>("discard_page_frame", { path });
 
 // --- Agent control (Phase 2) ------------------------------------------------
 

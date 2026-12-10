@@ -8,10 +8,17 @@ import { errorMessage } from "../lib/errors";
 
 export type ToastKind = "error" | "info";
 
+/** Something to do straight from the notice — "打开" a finished download. */
+export interface ToastAction {
+  label: string;
+  run: () => void;
+}
+
 export interface Toast {
   id: number;
   text: string;
   kind: ToastKind;
+  action?: ToastAction;
 }
 
 /** How long a notice stays up — errors are read, not glanced at. */
@@ -27,11 +34,14 @@ export const useToastStore = defineStore("toast", {
   state: (): { current: Toast | null } => ({ current: null }),
 
   actions: {
-    show(text: string, kind: ToastKind = "error") {
+    show(text: string, kind: ToastKind = "error", action?: ToastAction) {
       // The same message again (a retry failing the same way) only restarts
-      // the clock — re-creating the notice would flash it.
+      // the clock — re-creating the notice would flash it. Its action follows
+      // the latest subject (the same file name, downloaded again).
       if (!this.current || this.current.text !== text || this.current.kind !== kind) {
-        this.current = { id: nextId++, text, kind };
+        this.current = { id: nextId++, text, kind, action };
+      } else {
+        this.current.action = action;
       }
       window.clearTimeout(timer);
       const shown = this.current.id;
@@ -45,6 +55,15 @@ export const useToastStore = defineStore("toast", {
      *  errorMessage so backend / structured errors read like everywhere else. */
     error(label: string, e: unknown) {
       this.show(`${label}：${errorMessage(e)}`);
+    },
+
+    /** Run the showing notice's action, if it has one. The notice comes down
+     *  first — the action may raise the next one. */
+    runAction() {
+      const current = this.current;
+      if (!current?.action) return;
+      this.dismiss();
+      current.action.run();
     },
 
     dismiss() {

@@ -12,11 +12,11 @@ export interface ProviderConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
-  /** 智能体工具调用轮数上限（自动/自主模式步数上限同样被覆盖）。0 = 内置默认。 */
+  /** 智能体工具调用轮数上限（自动/自主模式步数上限同样被覆盖）。0 = 内置默认 (500)。 */
   maxRounds?: number;
-  /** 每次请求最大输出 tokens。0 = 内置默认 (8192)。 */
+  /** 每次请求最大输出 tokens。0 = 内置默认 (32000)；模型服务拒绝该值时自动改用 8192 重试。 */
   maxOutputTokens?: number;
-  /** 上下文窗口长度 (tokens)，超限时自动丢弃最旧历史消息。0 = 不裁剪。 */
+  /** 上下文窗口长度 (tokens)，请求历史接近窗口时自动总结并丢弃最旧消息。0 = 内置默认 (500000)。 */
   contextLength?: number;
   /** 模型请求超时时间（秒）。普通请求为总超时，流式请求为读取间隔超时。0 = 内置默认 (300s)。 */
   requestTimeout?: number;

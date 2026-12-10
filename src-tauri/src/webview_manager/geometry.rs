@@ -10,12 +10,14 @@ pub(super) fn place(webview: &Webview, x: f64, y: f64, w: f64, h: f64) {
 
 /// The effective on-screen placement (x, y, w, h in logical px) of a tab's
 /// webview within the content rect. With a viewport override the webview is
-/// letterboxed to that size and centered; without one it fills the rect.
+/// letterboxed to that size and centered; without one it fills the rect. A
+/// page that is full screen always fills it — the phone-width letterbox of
+/// mobile page mode is not something a full-screen video is shown in.
 pub(super) fn effective_rect(t: &Tab, rect: &ContentRect) -> (f64, f64, f64, f64) {
     let w = rect.width.max(1.0);
     let h = rect.height.max(1.0);
     match t.viewports.active() {
-        Some((vw, vh)) => {
+        Some((vw, vh)) if !t.fullscreen => {
             // f64::clamp panics when min > max, so never let the lower bound
             // exceed the actual content size (tiny windows + viewport override
             // used to panic every real-input fallback/screenshot path).
@@ -27,7 +29,8 @@ pub(super) fn effective_rect(t: &Tab, rect: &ContentRect) -> (f64, f64, f64, f64
             let y = rect.y + (h - vh) / 2.0;
             (x, y, vw, vh)
         }
-        None => (rect.x, rect.y, w, h),
+        // Full screen, or no override at all: the whole rect.
+        _ => (rect.x, rect.y, w, h),
     }
 }
 

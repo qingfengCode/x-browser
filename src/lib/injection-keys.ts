@@ -25,6 +25,11 @@ export const RefreshBookmarksKey: InjectionKey<() => void> = Symbol("refreshBook
 /** Bump to signal bookmark changes to AddressBar / NewTabView. */
 export const BookmarkVersionKey: InjectionKey<Ref<number>> = Symbol("bookmarkVersion");
 
+/** Whether a chrome modal overlay (settings / library / about) is open. The
+ *  address bar reads it: its own Esc handling must stay out of the overlay's
+ *  way, and it must not hand the keyboard back to a page behind one. */
+export const OverlayOpenKey: InjectionKey<Ref<boolean>> = Symbol("overlayOpen");
+
 /** The generic scene panel's current task text (GenericPanel writes it; the
  *  sidebar's ⋯ menu greys out 存为模板 while it is empty). */
 export const GenericTaskKey: InjectionKey<Ref<string>> = Symbol("genericTask");

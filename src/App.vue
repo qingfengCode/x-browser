@@ -3,7 +3,8 @@
 // the middle (the active webview renders *behind* this layer over that area),
 // and the AI sidebar on the right. Settings is a modal overlay.
 
-import { onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from "vue";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import TitleBar from "./components/TitleBar.vue";
 import TabBar from "./components/TabBar.vue";
 import AddressBar from "./components/AddressBar.vue";
@@ -19,21 +20,23 @@ import { useTabsStore } from "./stores/tabs";
 import { useSettingsStore } from "./stores/settings";
 import { useAgentStore } from "./stores/agent";
 import { useToastStore } from "./stores/toast";
+import { useDownloadsStore, formatBytes } from "./stores/downloads";
+import { useStatusStore } from "./stores/status";
 import * as api from "./lib/tauri";
-import { RefreshBookmarksKey, BookmarkVersionKey } from "./lib/injection-keys";
+import { comboOf, isCombo, type Combo } from "./lib/combos";
+import { hideContent, showContent } from "./lib/contentHidden";
+import { RefreshBookmarksKey, BookmarkVersionKey, OverlayOpenKey } from "./lib/injection-keys";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
 const tabs = useTabsStore();
 const settings = useSettingsStore();
 const agent = useAgentStore();
 const toast = useToastStore();
+const downloads = useDownloadsStore();
+const status = useStatusStore();
 
-/** Human size for the download notice. */
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / 1024 / 1024).toFixed(1)} MB`;
-}
+/** The tabs of the Library overlay. */
+type LibraryTab = "history" | "bookmarks" | "downloads";
 
 /** Ctrl+key zoom steps by PHYSICAL key code (Equal is "=" — and "+" with
  *  Shift; Digit0 is the reset). Checked first: a physical key is unambiguous. */
@@ -60,6 +63,8 @@ const showSettings = ref(false);
 // last section (kept for the session).
 const settingsTab = ref("model");
 const showLibrary = ref(false);
+// Which tab the Library opens on — history, bookmarks or the downloads.
+const libraryTab = ref<LibraryTab>("history");
 const showFind = ref(false);
 const showAbout = ref(false);
 const findBar = ref<{ close: () => Promise<void> } | null>(null);
@@ -71,13 +76,48 @@ const assistantOn = ref(false);
 // main webview, which sits BELOW the tab webviews — while any of them is open
 // every tab is pushed off-screen, or the overlay renders behind the page and
 // neither shows nor receives clicks.
+//
+// A page is a window of its own: when one had the keyboard, the overlay has
+// to take it (or Esc would never reach it) and hands it back on close.
+let pageHadKeyboard = false;
+const overlayOpen = computed(() => showSettings.value || showLibrary.value || showAbout.value);
+// The address bar reads this too: an overlay owns the keyboard while it is
+// open, and the bar's Esc handling must not eat it (see AddressBar.vue).
+provide(OverlayOpenKey, overlayOpen);
+watch(overlayOpen, (open, was) => {
+  if (open) {
+    // Whatever the pointer was on is out of sight now (the pages are parked).
+    status.clearHover();
+    if (!was) {
+      pageHadKeyboard = !document.hasFocus();
+      void focusChrome();
+      hideContent("overlay");
+      // Nothing behind an overlay keeps the keyboard: a focused address box
+      // would take the typing (and, through its Esc handler, the Esc) for a
+      // control the user cannot see. Blurred after the overlay's hide reason
+      // is in, so the box letting go of the page does not bring it back for
+      // an instant.
+      const active = document.activeElement;
+      if (active instanceof HTMLElement) active.blur();
+    }
+    return;
+  }
+  showContent("overlay");
+  if (pageHadKeyboard) {
+    pageHadKeyboard = false;
+    void followTabFocus();
+  }
+});
+function openLibrary(tab: LibraryTab) {
+  libraryTab.value = tab;
+  showLibrary.value = true;
+}
+// A link the pointer was on belongs to the page it was on. Another tab, or
+// the same tab on another document, shows nothing until its own page reports
+// — the old target must not hang in front of it.
 watch(
-  () => showSettings.value || showLibrary.value || showAbout.value,
-  (overlayOpen) => {
-    api
-      .setContentHidden(overlayOpen)
-      .catch((e) => console.error("[app] set_content_hidden failed:", e));
-  },
+  () => [tabs.activeId, tabs.active?.url] as const,
+  () => status.clearHover(),
 );
 // Bookmarks bar visibility (toggleable from the toolbar; persisted locally —
 // it's a pure UI preference, not backend settings material).
@@ -85,6 +125,64 @@ const bookmarksBarOn = ref(localStorage.getItem("xbr:bookmarks-bar") !== "0");
 function toggleBookmarksBar() {
   bookmarksBarOn.value = !bookmarksBarOn.value;
   localStorage.setItem("xbr:bookmarks-bar", bookmarksBarOn.value ? "1" : "0");
+}
+
+// --- full screen -------------------------------------------------------------
+// Two ways in: the page asks for it (a video's 全屏 button — `TabInfo.fullscreen`,
+// reported by the backend) or the user presses F11. Either way the tab strip
+// and the toolbar go and the page fills the window. Only the title strip
+// stays — the custom title bar IS the window frame, so without it a
+// full-screen window could not be moved, minimized or closed with the mouse —
+// and it carries the one action full screen needs: a visible way out (the
+// page holds the keyboard, so Esc is not guaranteed to reach the chrome).
+const browserFullscreen = ref(false);
+const chromeless = computed(() => browserFullscreen.value || tabs.active?.fullscreen === true);
+// Whether F11 itself maximized the window: leaving full screen then gives
+// the window its size back, and never touches one that was maximized already.
+let maximizedByF11 = false;
+const win = getCurrentWindow();
+
+/** What the window is showing — in the title strip, like in the taskbar. */
+const pageTitle = computed(() => {
+  const t = tabs.active;
+  return t && !t.isNewtab ? t.title : "";
+});
+
+async function toggleFullscreen() {
+  if (chromeless.value) {
+    await exitFullscreen();
+    return;
+  }
+  browserFullscreen.value = true;
+  try {
+    if (!(await win.isMaximized())) {
+      maximizedByF11 = true;
+      await win.toggleMaximize();
+    }
+  } catch (e) {
+    maximizedByF11 = false;
+    console.error("[fullscreen] maximize failed:", e);
+  }
+}
+
+/** Leave full screen whichever way it was entered: the F11 mode, a page's
+ *  own full screen (it is asked to leave and reports back), and the window
+ *  size F11 changed. */
+async function exitFullscreen() {
+  browserFullscreen.value = false;
+  const page = tabs.active;
+  if (page?.fullscreen) {
+    api.exitPageFullscreen(page.id).catch((e) => console.error("[fullscreen] exit failed:", e));
+    // The user was watching a page: hand the keyboard back to it.
+    void followTabFocus();
+  }
+  if (!maximizedByF11) return;
+  maximizedByF11 = false;
+  try {
+    if (await win.isMaximized()) await win.toggleMaximize();
+  } catch (e) {
+    console.error("[fullscreen] restore failed:", e);
+  }
 }
 
 // Let AddressBar refresh the bookmarks bar after adding/removing a bookmark.
@@ -165,8 +263,39 @@ onMounted(async () => {
   } catch (e) {
     console.error("[app] onAgentDownload failed:", e);
   }
+  // Downloads the PAGES start: the store follows every snapshot, and it is
+  // where "download finished" notices come from.
+  try {
+    unlisten.push(await api.onDownloads((p) => downloads.apply(p)));
+  } catch (e) {
+    console.error("[app] onDownloads failed:", e);
+  }
+  // A browser shortcut pressed while a page had the keyboard. The page is a
+  // different window — this webview never sees the keydown — so the injected
+  // bridge reports it (the backend checks it against tickets it issued).
+  try {
+    unlisten.push(
+      await api.onPageShortcut(({ tabId, combo }) => {
+        // The tab that reported had the keyboard when the key went down; by
+        // now it may no longer be the one on screen. And whatever covers the
+        // page (a dialog) owns the keyboard.
+        if (tabId !== tabs.activeId || overlayOpen.value || !isCombo(combo)) return;
+        void runCombo(combo);
+      }),
+    );
+  } catch (e) {
+    console.error("[app] onPageShortcut failed:", e);
+  }
+  // Where the link under the pointer goes. The page is the only one that can
+  // know — the address bar previews it (see the status store).
+  try {
+    unlisten.push(await api.onHoverLink(({ tabId, url }) => status.setHover(tabId, url)));
+  } catch (e) {
+    console.error("[app] onHoverLink failed:", e);
+  }
   // Global "AI running" badge + stop button (v8).
   agent.init();
+  void downloads.sync();
   try {
     await tabs.sync();
     await settings.load();
@@ -174,7 +303,32 @@ onMounted(async () => {
     console.error("[app] initial sync failed:", e);
   }
   window.addEventListener("keydown", onKeyDown);
+  void noticeRestoredSession();
 });
+
+/** Say when the previous session was brought back — the browser then opened
+ *  with tabs nobody opened just now, which wants a word. The backend holds the
+ *  answer until asked (an event fired at startup would reach a chrome that
+ *  has not mounted its listener yet); a startup that stays `pending` for 30s
+ *  is not going to answer and the notice is simply dropped. */
+async function noticeRestoredSession() {
+  for (let tries = 0; tries < 150; tries++) {
+    let info: api.StartupInfo;
+    try {
+      info = await api.startupInfo();
+    } catch (e) {
+      console.error("[app] startupInfo failed:", e);
+      return;
+    }
+    if (info.kind !== "pending") {
+      if (info.kind === "restored") {
+        toast.show(`已恢复上次会话的 ${info.tabs} 个标签页`, "info");
+      }
+      return;
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 200));
+  }
+}
 
 // Toggle the standalone AI sidebar window (docked to this window's right edge).
 async function toggleSidebar() {
@@ -186,6 +340,127 @@ async function toggleSidebar() {
   }
 }
 
+// --- keyboard focus between the chrome and a page ---------------------------
+// Every webview is a window of its own. `focusChrome` brings the keyboard
+// from a page back to the chrome (a no-op when it is already here);
+// `focusTab` hands it to a page — nothing else can, after the keyboard itself
+// moved the user to another tab.
+
+async function focusChrome() {
+  try {
+    await api.focusChrome();
+  } catch (e) {
+    console.error("[app] focusChrome failed:", e);
+  }
+}
+
+/** The address bar, the way Ctrl+L leaves it: focused, with its text selected
+ *  (AddressBar selects on focus). */
+async function focusAddressBar() {
+  // In full screen the bar is not on screen — an address-bar action (Ctrl+L,
+  // Ctrl+T, Alt+D) is by definition an action that needs the chrome, so the
+  // window leaves full screen instead of focusing a display:none input.
+  if (chromeless.value) {
+    await exitFullscreen();
+    // The header is v-show'd: it is in the DOM again only after the render.
+    await nextTick();
+  }
+  await focusChrome();
+  document.querySelector<HTMLInputElement>(".address input")?.focus();
+}
+
+/** After the keyboard moved the user to another tab, put the focus where the
+ *  user is looking: that tab's page — or the address bar of a start page. */
+async function followTabFocus() {
+  const tab = tabs.active;
+  if (!tab) return;
+  if (tab.isNewtab) {
+    await focusAddressBar();
+    return;
+  }
+  try {
+    await api.focusTab(tab.id);
+  } catch (e) {
+    console.error("[app] focusTab failed:", e);
+  }
+}
+
+async function selectByKeyboard(id: string) {
+  await tabs.select(id);
+  await followTabFocus();
+}
+
+/** Answer a browser combo — from the chrome's own keyboard or reported by a
+ *  page that had it. The keyboard follows the action: a new tab starts in its
+ *  address bar, a switched-to tab gets its page back, a dialog must hear Esc.
+ *  (`comboOf` / `Combo` live in lib/combos.ts: the same table decides which
+ *  keys a focused page reports.) */
+async function runCombo(combo: Combo) {
+  const id = tabs.activeId;
+  switch (combo) {
+    case "alt+left":
+      if (id) tabs.back(id);
+      return;
+    case "alt+right":
+      if (id) tabs.forward(id);
+      return;
+    // Ctrl+D: bookmark current page.
+    case "ctrl+d":
+      document.querySelector<HTMLButtonElement>(".star")?.click();
+      return;
+    case "ctrl+h":
+      openLibrary("history");
+      return;
+    // Ctrl+J: the downloads.
+    case "ctrl+j":
+      openLibrary("downloads");
+      return;
+    // Ctrl+, (comma): open settings — the standard browser shortcut.
+    case "ctrl+,":
+      showSettings.value = true;
+      return;
+    // Ctrl+L / Alt+D (without Ctrl): focus the address bar.
+    case "ctrl+l":
+    case "alt+d":
+      await focusAddressBar();
+      return;
+    case "ctrl+t":
+      await tabs.newTab();
+      await focusAddressBar();
+      return;
+    case "ctrl+w":
+      if (!id) return;
+      await tabs.close(id);
+      await followTabFocus();
+      return;
+    // Ctrl+Shift+T: bring back the tab that was closed last.
+    case "ctrl+shift+t":
+      await tabs.reopenClosed();
+      await followTabFocus();
+      return;
+    // F11: full screen on / off (the engine has no F11 of its own).
+    case "f11":
+      await toggleFullscreen();
+      return;
+    case "ctrl+tab":
+    case "ctrl+shift+tab": {
+      if (tabs.count < 2) return;
+      const idx = tabs.tabs.findIndex((t) => t.id === tabs.activeId);
+      // The active tab can be missing from the mirror (just closed, backend
+      // event not yet applied) — findIndex then returns -1 and `next` used to
+      // select a garbage entry. Guard it.
+      if (idx < 0) return;
+      const step = combo === "ctrl+shift+tab" ? -1 : 1;
+      await selectByKeyboard(tabs.tabs[(idx + step + tabs.count) % tabs.count].id);
+      return;
+    }
+    default: {
+      const i = Number(combo.slice("ctrl+".length)) - 1;
+      if (i < tabs.count) await selectByKeyboard(tabs.tabs[i].id);
+    }
+  }
+}
+
 function onKeyDown(e: KeyboardEvent) {
   const ctrl = e.ctrlKey || e.metaKey;
   // A chrome modal overlay (settings / library / about) covers the page and
@@ -193,11 +468,17 @@ function onKeyDown(e: KeyboardEvent) {
   // rest acted on UI the user cannot see — Ctrl+D bookmarked the hidden page,
   // Ctrl+L focused the address bar behind the dialog, Ctrl+F opened the find
   // bar behind it.
-  if ((showSettings.value || showLibrary.value || showAbout.value) && e.key !== "Escape") {
+  if (overlayOpen.value && e.key !== "Escape") {
+    return;
+  }
+  // A chrome dialog of its own (the bookmark editor, a provider form) sits
+  // above everything too: a browser shortcut must not act on what it covers.
+  // Its Escape is its own (those dialogs settle it before it gets here).
+  if (e.key !== "Escape" && document.querySelector(".modal-overlay")) {
     return;
   }
   // Esc: close any open overlay. Closing the find bar goes through its close()
-  // so the page highlights are actually cleared (a bare `showFind=false`
+  // so the page highlights are actually cleared (a bare showFind=false
   // left stale highlights + query in the webview).
   if (e.key === "Escape") {
     if (showFind.value) {
@@ -216,40 +497,30 @@ function onKeyDown(e: KeyboardEvent) {
       showLibrary.value = false;
       return;
     }
-    return;
-  }
-  // Alt+Left / Alt+Right: browser back/forward.
-  if (e.altKey && !ctrl && e.key === "ArrowLeft") {
-    e.preventDefault();
-    if (tabs.activeId) tabs.back(tabs.activeId);
-    return;
-  }
-  if (e.altKey && !ctrl && e.key === "ArrowRight") {
-    e.preventDefault();
-    if (tabs.activeId) tabs.forward(tabs.activeId);
+    // Nothing left to close: Esc leaves full screen — the shortcut every
+    // browser honors. (A page that holds the keyboard may keep its own Esc:
+    // the title strip's 退出全屏 button is the way out that always works.)
+    if (chromeless.value) {
+      void exitFullscreen();
+      return;
+    }
     return;
   }
   // Ctrl+F: toggle find-in-page. Closing must go through FindBar.close()
   // (which clears the page highlights); a bare showFind=false left stale
-  // highlights with no visible UI to clear them.
-  if (ctrl && e.key.toLowerCase() === "f") {
+  // highlights with no visible UI to clear them. The bar lives in the
+  // toolbar, which is not on screen in full screen.
+  if (ctrl && e.key.toLowerCase() === "f" && !chromeless.value) {
     e.preventDefault();
     if (showFind.value) findBar.value?.close();
     else showFind.value = true;
     return;
   }
-  // Ctrl+D: bookmark current page.
-  if (ctrl && e.key.toLowerCase() === "d") {
-    e.preventDefault();
-    const btn = document.querySelector<HTMLButtonElement>(".star");
-    btn?.click();
-    return;
-  }
-  // Ctrl+= / Ctrl+- / Ctrl+0: zoom the active tab in/out/reset. This covers
-  // focus inside the chrome (address bar, overlays); when a PAGE webview has
-  // focus the injected bridge reports the same combos to the backend, so both
-  // sides step the same backend ladder. Shift is allowed (Ctrl+Shift+= is the
-  // physical "+" zoom-in, same as Chrome); Alt is excluded because AltGr =
+  // Ctrl+= / Ctrl+- / Ctrl+0: zoom the active tab — for the focus sitting in
+  // the chrome (address bar, overlays). A PAGE zooms itself natively
+  // (WebView2's own zoom control, in every frame) and the backend mirrors the
+  // factor, so there is nothing to forward. Shift is allowed (Ctrl+Shift+= is
+  // the physical "+" zoom-in, same as Chrome); Alt is excluded because AltGr =
   // Ctrl+Alt on Windows and European layouts type []{} with AltGr+these keys.
   if (ctrl && !e.altKey) {
     // `code` is the PHYSICAL key and matches on US-style layouts; `key` is the
@@ -262,61 +533,28 @@ function onKeyDown(e: KeyboardEvent) {
       return;
     }
   }
-  // F12 / Ctrl+Shift+I: toggle devtools for the active tab.
+  // F12 / Ctrl+Shift+I: toggle devtools for the active tab (a page handles
+  // those itself).
   if (e.key === "F12" || (ctrl && e.shiftKey && e.key.toLowerCase() === "i")) {
     e.preventDefault();
     if (tabs.activeId)
       api.toggleDevtools(tabs.activeId).catch((err) => console.error("[app] devtools:", err));
     return;
   }
-  // Ctrl+L / Alt+D (without Ctrl): focus the address bar.
-  if ((ctrl && e.key.toLowerCase() === "l") || (e.altKey && !ctrl && e.key.toLowerCase() === "d")) {
-    e.preventDefault();
-    const input = document.querySelector<HTMLInputElement>(".address input");
-    input?.focus();
-    return;
-  }
-  // Ctrl+H: open history/library.
-  if (ctrl && e.key.toLowerCase() === "h") {
-    e.preventDefault();
-    showLibrary.value = true;
-    return;
-  }
-  // Ctrl+, (comma): open settings — the standard browser shortcut.
-  if (ctrl && e.key === ",") {
-    e.preventDefault();
-    showSettings.value = true;
-    return;
-  }
-  if (!ctrl) return;
-
-  const key = e.key;
-  if (key === "t") {
-    e.preventDefault();
-    tabs.newTab();
-  } else if (key === "w") {
-    e.preventDefault();
-    if (tabs.activeId) tabs.close(tabs.activeId);
-  } else if (key === "r") {
+  // F5 / Ctrl+R: reload the active tab (a page takes both natively).
+  if (e.key === "F5" || (ctrl && !e.altKey && e.key.toLowerCase() === "r")) {
     e.preventDefault();
     if (tabs.activeId) tabs.reload(tabs.activeId);
-  } else if (key === "Tab") {
-    e.preventDefault();
-    if (tabs.count < 2) return;
-    const idx = tabs.tabs.findIndex((t) => t.id === tabs.activeId);
-    // The active tab can be missing from the mirror (just closed, backend
-    // event not yet applied) — findIndex then returns -1 and `next` used to
-    // select a garbage entry. Guard it.
-    if (idx < 0) return;
-    const next = e.shiftKey ? (idx - 1 + tabs.count) % tabs.count : (idx + 1) % tabs.count;
-    tabs.select(tabs.tabs[next].id);
-  } else if (key >= "1" && key <= "9") {
-    const i = parseInt(key, 10) - 1;
-    if (i < tabs.count) {
-      e.preventDefault();
-      tabs.select(tabs.tabs[i].id);
-    }
+    return;
   }
+  // Everything else the browser owns goes through the combo table — the same
+  // one a page's reports arrive on.
+  const combo = comboOf(e);
+  if (!combo) return;
+  // A held key must not repeat a shortcut (Ctrl+W closing tab after tab).
+  if (e.repeat) return;
+  e.preventDefault();
+  void runCombo(combo);
 }
 
 onBeforeUnmount(() => {
@@ -330,17 +568,31 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app">
-    <TitleBar @open-about="showAbout = true" @open-settings="showSettings = true" />
-    <header class="chrome-top">
+  <div class="app" :class="{ chromeless }">
+    <TitleBar
+      :fullscreen="chromeless"
+      :page-title="pageTitle"
+      @open-about="showAbout = true"
+      @open-settings="showSettings = true"
+      @exit-fullscreen="exitFullscreen"
+    />
+    <!-- The tab strip and the toolbar go in full screen: the content area
+         (and with it the page) then takes the window, minus the title strip. -->
+    <header v-show="!chromeless" class="chrome-top">
       <TabBar />
       <AddressBar
         :assistant-on="assistantOn"
         :bookmarks-bar-on="bookmarksBarOn"
-        @open-library="showLibrary = true"
+        @open-library="openLibrary('history')"
+        @open-downloads="openLibrary('downloads')"
         @toggle-sidebar="toggleSidebar"
         @toggle-bookmarks-bar="toggleBookmarksBar"
-      />
+      >
+        <!-- In-page find, over the toolbar's right end. It is NOT a child of
+             the content area: the tab webviews sit above the chrome there and
+             covered the bar on every real page. -->
+        <FindBar ref="findBar" :visible="showFind" @close="showFind = false" />
+      </AddressBar>
       <BookmarksBar v-if="bookmarksBarOn" ref="bookmarksBar" />
     </header>
 
@@ -349,14 +601,12 @@ onBeforeUnmount(() => {
         <WebViewArea />
         <!-- Start-page overlay shown when the active tab is the new-tab page. -->
         <NewTabView />
-        <!-- Find-in-page bar, toggled with Ctrl+F. -->
-        <FindBar ref="findBar" :visible="showFind" @close="showFind = false" />
       </div>
     </main>
 
     <SettingsView v-if="showSettings" :initial-tab="settingsTab" @close="showSettings = false" />
 
-    <LibraryView v-if="showLibrary" @close="showLibrary = false" />
+    <LibraryView v-if="showLibrary" :initial-tab="libraryTab" @close="showLibrary = false" />
 
     <AboutDialog v-if="showAbout" @close="showAbout = false" />
 

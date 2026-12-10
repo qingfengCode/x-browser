@@ -113,6 +113,17 @@ button {
 button:disabled {
   cursor: default;
 }
+/* A page held as a still while a chrome menu hangs over it (lib/pageStill.ts):
+   under the menu and the dialogs, over the rest of the content area. Clicks
+   fall through — the page is parked, so they reach the chrome beneath. */
+.page-still {
+  position: fixed;
+  z-index: var(--z-find);
+  display: block;
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: none;
+}
 ::placeholder {
   color: var(--text-faint);
 }

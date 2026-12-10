@@ -6,6 +6,7 @@
 
 import { defineStore } from "pinia";
 import * as api from "../lib/tauri";
+import { rememberIcon } from "../lib/favicon";
 import type { TabInfo } from "../lib/tauri";
 
 interface State {
@@ -13,13 +14,21 @@ interface State {
   activeId: string | null;
   /** Highest `rev` applied from `xbr://tab-updated` (see `applyTabs`). */
   lastTabsRev: number;
+  /** URLs of the tabs closed in this session, most recent last — what
+   *  Ctrl+Shift+T brings back. Pages only: a start page has nothing to
+   *  reopen. Not persisted: a new session starts with a clean slate. */
+  closed: string[];
 }
+
+/** How many closed tabs stay reopenable. */
+const MAX_CLOSED = 30;
 
 export const useTabsStore = defineStore("tabs", {
   state: (): State => ({
     tabs: [],
     activeId: null,
     lastTabsRev: 0,
+    closed: [],
   }),
 
   getters: {
@@ -70,14 +79,33 @@ export const useTabsStore = defineStore("tabs", {
     },
 
     async close(id: string) {
+      const tab = this.tabs.find((t) => t.id === id);
       try {
         await api.closeTab(id);
+        // Closed for real: it can be brought back until MAX_CLOSED more
+        // closes push it out.
+        this.rememberClosed(tab);
       } catch (e) {
         console.error("[tabs] close failed:", e);
       }
       // Sync even on failure: closing the last tab is rejected by the
       // backend, and the mirror must still reflect the truth.
       await this.sync();
+    },
+
+    /** Make a closed tab reopenable (Ctrl+Shift+T). Start pages are skipped:
+     *  reopening one is just a new tab, which Ctrl+T already does. */
+    rememberClosed(tab: TabInfo | undefined) {
+      if (!tab || tab.isNewtab || !tab.url.startsWith("http")) return;
+      this.closed = [...this.closed.filter((u) => u !== tab.url), tab.url].slice(-MAX_CLOSED);
+    },
+
+    /** Ctrl+Shift+T: bring back the tab that was closed last, in the order
+     *  the closes happened. */
+    async reopenClosed() {
+      const url = this.closed.pop();
+      if (!url) return;
+      await this.newTab(url);
     },
 
     async navigate(id: string, input: string) {
@@ -129,6 +157,9 @@ export const useTabsStore = defineStore("tabs", {
       if (p.rev < this.lastTabsRev) return;
       this.lastTabsRev = p.rev;
       this.tabs = p.tabs;
+      // What each page declares as its icon is worth keeping for its site:
+      // history and bookmark rows know no address of their own.
+      for (const t of p.tabs) rememberIcon(t.url, t.icon);
     },
     applyActive(id: string | null) {
       this.activeId = id;
@@ -164,14 +195,15 @@ export const useTabsStore = defineStore("tabs", {
     },
 
     async closeOthers(id: string) {
-      const others = this.tabs.filter((t) => t.id !== id && !t.pinned).map((t) => t.id);
-      for (const oid of others) {
+      const others = this.tabs.filter((t) => t.id !== id && !t.pinned);
+      for (const other of others) {
         try {
-          await api.closeTab(oid);
+          await api.closeTab(other.id);
+          this.rememberClosed(other);
         } catch (e) {
           // One failing close (e.g. the tab already vanished) must not abort
           // the rest, and must not skip the final sync.
-          console.error("[tabs] closeOthers failed for", oid, e);
+          console.error("[tabs] closeOthers failed for", other.id, e);
         }
       }
       await this.sync();

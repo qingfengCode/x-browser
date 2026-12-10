@@ -33,7 +33,7 @@ use super::tools::execute_tool;
 /// Fallback cap on internal tool-call rounds per user message when the
 /// provider doesn't set `max_rounds`. Prevents a model that keeps calling
 /// tools from looping forever on a single turn.
-const MAX_ROUNDS: u32 = 200;
+const MAX_ROUNDS: u32 = 500;
 
 /// How many of the most recent history messages are kept per turn. Older turns
 /// are dropped (with a note) so long conversations don't blow the context.

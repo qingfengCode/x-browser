@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // Persistent bookmarks bar under the address bar. Click navigates the active
-// tab; right-click removes. Data layer already exists (storage/bookmarks.rs).
+// tab; right-click opens in a new tab, edits, or removes. Data layer already
+// exists (storage/bookmarks.rs).
 
 import { inject, onMounted, ref } from "vue";
 import { useTabsStore } from "../stores/tabs";
@@ -9,11 +10,15 @@ import type { Bookmark } from "../lib/tauri";
 import { RefreshBookmarksKey } from "../lib/injection-keys";
 import { useToastStore } from "../stores/toast";
 import ContextMenu, { type MenuItem } from "./ContextMenu.vue";
+import Favicon from "./Favicon.vue";
+import BookmarkDialog from "./BookmarkDialog.vue";
 
 const tabs = useTabsStore();
 const toast = useToastStore();
 const bookmarks = ref<Bookmark[]>([]);
 const menu = ref<{ x: number; y: number; items: MenuItem[] } | null>(null);
+/** The bookmark being edited (BookmarkDialog), or none. */
+const editing = ref<Bookmark | null>(null);
 // Deleting here must reach the address-bar star and the start page's quick
 // links too (they only re-check when this signal bumps). The shell's handler
 // reloads this bar as well; without one (isolated use) just reload the bar.
@@ -35,8 +40,8 @@ function open(b: Bookmark) {
   else tabs.newTab(b.url);
 }
 
-/** Leading letter chip: identifies the site without repeating one star icon
- *  on every row. */
+/** Leading letter chip: stands in for the site's icon until it has loaded —
+ *  and for a site that has none. */
 function initial(b: Bookmark): string {
   try {
     const host = new URL(b.url).hostname.replace(/^www\./, "");
@@ -53,6 +58,12 @@ function onContext(b: Bookmark, e: MouseEvent) {
     y: e.clientY,
     items: [
       { label: "在新标签页打开", action: () => tabs.newTab(b.url) },
+      {
+        label: "编辑…",
+        action: () => {
+          editing.value = { ...b };
+        },
+      },
       {
         label: "删除书签",
         action: async () => {
@@ -92,10 +103,30 @@ defineExpose({ refresh });
       @click="open(b)"
       @contextmenu="onContext(b, $event)"
     >
-      <span class="bm-dot">{{ initial(b) }}</span><span class="lbl">{{ b.title || b.url }}</span>
+      <span class="bm-dot"><Favicon :page-url="b.url" :label="initial(b)" lazy /></span
+      ><span class="lbl">{{ b.title || b.url }}</span>
     </button>
     <span v-if="!bookmarks.length" class="bm-empty">暂无书签 — 点击地址栏星标添加</span>
-    <ContextMenu v-if="menu" :x="menu.x" :y="menu.y" :items="menu.items" @close="menu = null" />
+    <!-- Before the menu in the template, on purpose. "编辑…" opens the dialog
+         in the same click that closes the menu: mounted first, the dialog
+         parks the page under its own reason before the menu's still lets go
+         — so the page is never brought back for the instant in between. -->
+    <BookmarkDialog
+      v-if="editing"
+      :bookmark="editing"
+      @close="editing = null"
+      @saved="refreshBookmarks()"
+    />
+    <!-- `over-page`: this menu hangs into the page area, which would cover
+         everything below the toolbar — the page is stilled while it is open. -->
+    <ContextMenu
+      v-if="menu"
+      :x="menu.x"
+      :y="menu.y"
+      :items="menu.items"
+      over-page
+      @close="menu = null"
+    />
   </div>
 </template>
 

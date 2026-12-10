@@ -119,6 +119,73 @@ pub async fn screenshot_tab(
     capture(&webview, &rect, &[]).await
 }
 
+/// The active tab's page as a still: where the file is and the on-screen rect
+/// it was cropped to (logical px of the window's client area).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PageFrame {
+    pub path: String,
+    pub rect: ContentRect,
+}
+
+/// The active page as a STILL IMAGE, for the chrome to hold up where the page
+/// was while one of its menus hangs into the content area.
+///
+/// The tab webviews are native windows ABOVE the chrome, so a menu drawn by
+/// the chrome over the page was simply covered by it — a tab's right-click
+/// menu lost everything below the toolbar. The chrome now takes this still,
+/// parks the webview (which is what makes the menu reachable) and shows the
+/// still in its place: the page looks unchanged, it just does not move until
+/// the menu closes (see `ContextMenu.vue`).
+///
+/// Deliberately unlike [`screenshot_tab`]:
+///
+/// - an UNCOMPRESSED bitmap — a context menu cannot wait for a PNG encode,
+///   and the file is deleted again by [`discard_page_frame`];
+/// - never forces the window to the foreground: when PrintWindow comes back
+///   black (routine in a remote session) the screen is grabbed instead, and a
+///   capture that fails both ways is simply "no still" (`None`) — the menu
+///   then behaves as it did before;
+#[tauri::command]
+pub async fn capture_page_frame(
+    _app: AppHandle,
+    state: State<'_, WebviewManager>,
+) -> Result<Option<PageFrame>, String> {
+    let Some(tab_id) = state.active_id() else {
+        return Ok(None);
+    };
+    // While an overlay hides the content there is no page on screen to still.
+    if state.content_hidden() {
+        return Ok(None);
+    }
+    let webview = state.tab_webview(&tab_id).map_err(|e| e.to_string())?;
+    let rect = state
+        .webview_rect(&tab_id)
+        .map_err(|e| e.to_string())?;
+    let window = webview.window();
+    let dpr = window.scale_factor().unwrap_or(1.0);
+    // PrintWindow + the file write are blocking work — off the async workers
+    // (same pattern as `capture`).
+    tauri::async_runtime::spawn_blocking(move || still_window(&window, &rect, dpr))
+        .await
+        .map_err(|e| format!("截图任务失败: {}", e))?
+}
+
+/// Delete a still taken by [`capture_page_frame`]. The chrome calls it when
+/// the menu that needed the still closes. Only files this module wrote are
+/// touched — anything else named here is left alone.
+#[tauri::command]
+pub async fn discard_page_frame(path: String) -> Result<(), String> {
+    let still = std::path::Path::new(&path);
+    let name = still.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let ours = still.parent() == Some(std::env::temp_dir().as_path())
+        && name.starts_with("xbr-frame-")
+        && name.ends_with(".bmp");
+    if ours {
+        let _ = std::fs::remove_file(still);
+    }
+    Ok(())
+}
+
 pub(crate) async fn capture(
     webview: &tauri::Webview,
     rect: &ContentRect,
@@ -357,9 +424,11 @@ fn capture_window(
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// Delete `xbr-shot-*.png` files in the temp dir older than 24h. Cheap (only
+/// Delete the temp images this module writes (`xbr-shot-*.png` evidence,
+/// `xbr-frame-*.bmp` menu stills) once they are over 24h old. Cheap (only
 /// runs right before a new screenshot is written) and keeps long-running
-/// test/security/agent sessions from accumulating gigabytes of evidence PNGs.
+/// test/security/agent sessions from accumulating gigabytes of evidence PNGs
+/// — and catches the odd still whose menu closed before it could be deleted.
 fn cleanup_stale_shots() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
         return;
@@ -368,7 +437,9 @@ fn cleanup_stale_shots() {
         std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("xbr-shot-") || !name.ends_with(".png") {
+        let ours = (name.starts_with("xbr-shot-") && name.ends_with(".png"))
+            || (name.starts_with("xbr-frame-") && name.ends_with(".bmp"));
+        if !ours {
             continue;
         }
         if let Ok(meta) = e.metadata() {
@@ -417,6 +488,81 @@ fn capture_window_bytes(
     _anno_dpr: f64,
 ) -> Result<Vec<u8>, String> {
     Err("screenshots are only supported on Windows in this build".into())
+}
+
+/// The still behind [`capture_page_frame`]: the client area as PrintWindow
+/// gives it, cropped to the webview's rect, written as a bitmap.
+#[cfg(windows)]
+fn still_window(
+    window: &tauri::Window,
+    rect: &ContentRect,
+    dpr: f64,
+) -> Result<Option<PageFrame>, String> {
+    use windows_sys::Win32::Foundation::HWND;
+    let hwnd = window.hwnd().map_err(|e| e.to_string())?;
+    let printed = printwindow_pixels(hwnd.0 as HWND).ok();
+    let black = |w: u32, h: u32, bits: &[u8]| non_black_ratio(bits, w, h) < 0.005;
+    let usable = printed
+        .as_ref()
+        .is_some_and(|(w, h, bits)| !black(*w, *h, bits));
+    // PrintWindow comes back black whenever the surface is not rendering
+    // into the GDI DC — an inactive window, and routinely in a remote
+    // session. A grab of the screen (the DWM-composited desktop) still works
+    // then; forcing the window to the foreground does not belong in a context
+    // menu, so that last resort of `window_pixels` stays out of this.
+    let captured = if usable {
+        printed
+    } else {
+        screen_pixels(hwnd.0 as HWND, rect, dpr)
+    };
+    // Neither way: a still of a black page is worse than no still.
+    let Some((w, h, bits)) = captured else {
+        return Ok(None);
+    };
+    let (cw, ch, cropped) = crop_bgra(&bits, w, h, rect, dpr);
+    let path = std::env::temp_dir().join(format!("xbr-frame-{}.bmp", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&path, bmp_bytes(cw, ch, &cropped)).map_err(|e| e.to_string())?;
+    Ok(Some(PageFrame {
+        path: path.to_string_lossy().into_owned(),
+        rect: *rect,
+    }))
+}
+
+/// Stills are a Windows feature in this build (PrintWindow).
+#[cfg(not(windows))]
+fn still_window(
+    _window: &tauri::Window,
+    _rect: &ContentRect,
+    _dpr: f64,
+) -> Result<Option<PageFrame>, String> {
+    Ok(None)
+}
+
+/// A 24-bit BMP from a tightly packed bottom-up BGRA buffer. Uncompressed on
+/// purpose — see `capture_page_frame`.
+fn bmp_bytes(w: u32, h: u32, bgra_bottom_up: &[u8]) -> Vec<u8> {
+    const HEAD: usize = 14 + 40;
+    let row = ((w as usize) * 3 + 3) & !3;
+    let bytes = row * h as usize;
+    let mut out = vec![0u8; HEAD + bytes];
+    out[0] = b'B';
+    out[1] = b'M';
+    out[2..6].copy_from_slice(&((HEAD + bytes) as u32).to_le_bytes()); // file size
+    out[10..14].copy_from_slice(&(HEAD as u32).to_le_bytes()); // where the pixels start
+    out[14..18].copy_from_slice(&40u32.to_le_bytes()); // info header size
+    out[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+    out[22..26].copy_from_slice(&(h as i32).to_le_bytes()); // positive: bottom-up
+    out[26..28].copy_from_slice(&1u16.to_le_bytes()); // planes
+    out[28..30].copy_from_slice(&24u16.to_le_bytes()); // bits per pixel
+    out[34..38].copy_from_slice(&(bytes as u32).to_le_bytes()); // image size
+    for y in 0..h as usize {
+        let src = y * w as usize * 4;
+        let dst = HEAD + y * row;
+        for x in 0..w as usize {
+            out[dst + x * 3..dst + x * 3 + 3].copy_from_slice(&bgra_bottom_up[src + x * 4..src + x * 4 + 3]);
+        }
+    }
+    out
 }
 
 /// Client-area pixels for the window, preferring `PrintWindow` (captures
@@ -842,4 +988,37 @@ fn write_png(path: &std::path::Path, w: u32, h: u32, bgra_bottom_up: &[u8]) -> R
 /// pixels the model saw).
 fn write_png_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::write(path, bytes).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bmp_bytes;
+
+    #[test]
+    fn a_still_is_a_24_bit_bottom_up_bitmap_with_padded_rows() {
+        // 2×2 pixels, bottom-up BGRA: the BOTTOM row (1,2,3) (4,5,6) is
+        // stored first, the top row (7,8,9) (10,11,12) after it.
+        let bgra: [u8; 16] = [
+            1, 2, 3, 255, 4, 5, 6, 255, // bottom row
+            7, 8, 9, 255, 10, 11, 12, 255, // top row
+        ];
+        let bmp = bmp_bytes(2, 2, &bgra);
+        // 'BM', the whole file size, and where the pixels start.
+        assert_eq!(&bmp[0..2], b"BM");
+        // 54 bytes of headers + 2 rows of (2 px × 3 bytes, padded to 4) = 8.
+        assert_eq!(&bmp[2..6], &70u32.to_le_bytes());
+        assert_eq!(&bmp[10..14], &54u32.to_le_bytes());
+        assert_eq!(&bmp[18..22], &2i32.to_le_bytes());
+        assert_eq!(&bmp[22..26], &2i32.to_le_bytes());
+        assert_eq!(&bmp[28..30], &24u16.to_le_bytes());
+        // Rows stay bottom-up and keep their BGR order; each is padded to a
+        // multiple of four bytes.
+        assert_eq!(
+            &bmp[54..],
+            &[1, 2, 3, 4, 5, 6, 0, 0, 7, 8, 9, 10, 11, 12, 0, 0]
+        );
+        // A width that needs no padding leaves none.
+        let wide = bmp_bytes(4, 1, &[0; 64]);
+        assert_eq!(wide.len(), 54 + 12);
+    }
 }

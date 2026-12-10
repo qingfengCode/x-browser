@@ -152,6 +152,49 @@
   // come.
   var earlyMetaSent = false;
 
+  // One-time tickets for the browser shortcuts reported from the page (see
+  // the shortcut section at the end of this script). Rust hands them over
+  // through `armShortcuts`, and honours a report only while its ticket is
+  // still unspent: a page can send this pseudo-navigation itself, so without
+  // the ticket any script could claim the user pressed Ctrl+W.
+  var shortcutTickets = [];
+  // The next unspent ticket. An INDEX rather than `shift()` on purpose: the
+  // page can patch `Array.prototype` after this script runs, and a patched
+  // `shift`/`map` would hand it every ticket the browser issued — which is
+  // the one thing this mechanism must not do. Own elements and `.length` are
+  // not reachable through the prototype.
+  var shortcutAt = 0;
+
+  // Refill threshold: ask for the next batch while a few are still left, so
+  // a refill that is dropped (before `load`) is simply asked for again.
+  var SHORTCUT_REFILL_AT = 4;
+
+  function armShortcuts(tickets) {
+    // Only tickets Rust issued are ever honoured — a page calling this with a
+    // list of its own merely locks the page out of its shortcuts. No builtin
+    // is invoked on the array (see `shortcutAt`).
+    shortcutTickets = tickets || [];
+    shortcutAt = 0;
+  }
+
+  // The website icon this page declares, for the tab and the bookmarks bar.
+  // `rel~="icon"` takes "icon" and "shortcut icon", not "apple-touch-icon".
+  // Of several, a small one is preferred: a tab shows 16px, and a 512px
+  // splash icon is a lot of bytes for that. The host reduces it to what it
+  // may load; an empty string means the page declares none.
+  function pageIcon() {
+    var links = document.querySelectorAll('link[rel~="icon"][href]');
+    var first = "";
+    for (var i = 0; i < links.length; i++) {
+      var href = links[i].href;
+      if (!href) continue;
+      if (!first) first = href;
+      var size = /(\d+)x\d+/i.exec(links[i].getAttribute("sizes") || "");
+      if (size && +size[1] <= 48) return href;
+    }
+    return first;
+  }
+
   // One meta report of the CURRENT document. `opts.leaving` marks the
   // pagehide fallback; `opts.allowEarly` bypasses the pre-load guard of
   // `send()`.
@@ -162,14 +205,17 @@
     // and the tab's spinner has to keep spinning for those. `ready` is the
     // separate signal that the DOM is usable — the engine re-applies its
     // per-page automation capture and linkage on it, not on `load`.
+    // `needArm` asks for shortcut tickets when there are none left.
     send(
       "meta",
       {
         title: document.title || "",
         url: location.href,
+        icon: pageIcon(),
         loading: document.readyState !== "complete",
         ready: document.readyState !== "loading",
         leaving: !!opts.leaving,
+        needArm: shortcutAt >= shortcutTickets.length,
       },
       !!opts.allowEarly || earlyMetaSent
     );
@@ -3714,13 +3760,15 @@
 
   var xbrBridge = {
     __installed: true,
-    version: 10,
+    version: 12,
     // Engine-side wait slots and this document's bridge id (see `slots`).
     docId: docId,
     setSlot: setSlot,
     getSlot: getSlot,
     clearSlot: clearSlot,
     reportMeta: reportMeta,
+    // Tickets for the browser-shortcut reports (see `shortcutTickets`).
+    armShortcuts: armShortcuts,
     index: index,
     getState: getState,
     locateElement: locateElement,
@@ -3861,66 +3909,134 @@
   window.addEventListener("popstate", scheduleMetaReport);
   window.addEventListener("hashchange", scheduleMetaReport);
 
-  // --- browser zoom gestures -------------------------------------------------
-  // While a page webview has focus the chrome never sees the keyboard, so the
-  // browser-level zoom combos are intercepted here at capture phase and
-  // forwarded through the bridge; Rust steps the per-tab zoom ladder. This
-  // mirrors a real browser: Ctrl +/-/0 and Ctrl+wheel always zoom the BROWSER,
-  // never the site's own handlers.
-  (function () {
-    var lastZoomReport = 0;
-    function reportZoom(dir) {
-      // Wheel gestures and held-key repeats fire far faster than the ladder
-      // should step — coalesce bursts into one step per 120ms.
-      var now = Date.now();
-      if (now - lastZoomReport < 120) return;
-      lastZoomReport = now;
-      send("zoom", { dir: dir });
+  // --- browser shortcuts ------------------------------------------------------
+  // While a page webview has focus the chrome never sees the keyboard — the
+  // page is a different window. The combos that belong to the BROWSER (a real
+  // browser answers them before any page script runs) are therefore taken
+  // here, at capture phase, and reported through the bridge; Rust turns them
+  // into the very shortcuts the chrome answers from its own keyboard.
+  //
+  // Zoom is deliberately NOT among them: the engine zooms natively, which
+  // reaches every frame and a page that is still loading — the bridge only
+  // ever reached the top document once it had finished loading.
+  //
+  // A report costs a ticket (see `shortcutTickets`). Without one the combo is
+  // still swallowed: it belongs to the browser, not to the page.
+  function comboOf(e) {
+    // `code` is the PHYSICAL key, so every keyboard layout gets the same
+    // shortcuts. The Windows key is not Ctrl (Win+D shows the desktop — it
+    // must not bookmark the page), and AltGr is Ctrl+Alt: typing, never a
+    // shortcut.
+    var c = e.code;
+    if (e.ctrlKey && !e.altKey && !e.metaKey) {
+      if (e.shiftKey) {
+        if (c === "Tab") return "ctrl+shift+tab";
+        // Ctrl+Shift+T: reopen the tab that was closed last.
+        return c === "KeyT" ? "ctrl+shift+t" : null;
+      }
+      if (c === "KeyT") return "ctrl+t";
+      if (c === "KeyW") return "ctrl+w";
+      if (c === "KeyL") return "ctrl+l";
+      if (c === "KeyD") return "ctrl+d";
+      if (c === "KeyH") return "ctrl+h";
+      if (c === "KeyJ") return "ctrl+j";
+      if (c === "Tab") return "ctrl+tab";
+      if (c === "Comma" || e.key === ",") return "ctrl+,";
+      var digit = /^Digit([1-9])$/.exec(c) || /^([1-9])$/.exec(e.key || "");
+      if (digit) return "ctrl+" + digit[1];
+      return null;
     }
-    // Alt must NOT be held: on Windows AltGr = Ctrl+Alt, so European layouts
-    // type []{} etc. via AltGr+Minus/Equal (physical code Minus/Equal) — those
-    // are typing, not zoom (same reason Chrome ignores Ctrl+Alt combos).
-    function zoomMod(e) {
-      return (e.ctrlKey || e.metaKey) && !e.altKey;
+    if (e.altKey && !e.ctrlKey && !e.shiftKey) {
+      if (c === "ArrowLeft") return "alt+left";
+      if (c === "ArrowRight") return "alt+right";
+      if (c === "KeyD") return "alt+d";
+      return null;
     }
-    document.addEventListener(
-      "keydown",
-      function (e) {
-        if (!zoomMod(e)) return;
-        var c = e.code;
-        var dir =
-          c === "Equal" || c === "NumpadAdd"
-            ? "in"
-            : c === "Minus" || c === "NumpadSubtract"
-              ? "out"
-              : c === "Digit0" || c === "Numpad0"
-                ? "reset"
-                : null;
-        if (!dir) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        reportZoom(dir);
-      },
-      true
-    );
-    // Ctrl+wheel (incl. trackpad pinch, which Chromium reports the same way).
-    // Non-passive is required for preventDefault; the handler returns early
-    // for every non-ctrl wheel so page scrolling is untouched.
-    document.addEventListener(
-      "wheel",
-      function (e) {
-        if (!zoomMod(e)) return;
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        reportZoom(e.deltaY < 0 ? "in" : "out");
-      },
-      { capture: true, passive: false }
-    );
-  })();
+    // F11: full screen belongs to the browser, and the engine has no F11 of
+    // its own. Bare only — with a modifier it is the OS's or a driver's.
+    if (c === "F11" && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey) return "f11";
+    return null;
+  }
+
+  document.addEventListener(
+    "keydown",
+    function (e) {
+      // A keydown the page dispatched itself is not the user's keystroke,
+      // and a held key must not repeat a shortcut (Ctrl+W closing tab after
+      // tab).
+      if (!e.isTrusted || e.repeat) return;
+      var combo = comboOf(e);
+      if (!combo) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (shortcutAt >= shortcutTickets.length) return;
+      send("key", { c: combo, t: shortcutTickets[shortcutAt++] });
+      // Running low: ask for the next batch before the user runs out.
+      if (shortcutTickets.length - shortcutAt <= SHORTCUT_REFILL_AT) send("arm", {});
+    },
+    true
+  );
+
+  // --- link hover --------------------------------------------------------------
+  // Where the link under the pointer would take the user, before the click.
+  // Other browsers show it in a status bubble drawn over the page; the chrome
+  // here cannot draw over a page (a tab is a window above the chrome), so it
+  // previews the target in the address bar instead — fed by these reports.
+  //
+  // `mouseover` fires for every element a link contains, so what is reported
+  // is a CHANGE of link: onto one, from one to another, off the last one (an
+  // empty target). Only trusted events: a hover a page dispatched itself is
+  // not the user's pointer.
+  var hoverHref = "";
+
+  function linkUnderPointer(e) {
+    var el = e.target;
+    // A text node or the document itself has no `closest`; so has an element
+    // in an XML document of some kinds — nothing to show then.
+    if (!el || typeof el.closest !== "function") return "";
+    var a = el.closest("a[href]");
+    if (!a) return "";
+    // `.href` is the absolute URL the click would follow. (An SVG link keeps
+    // it as an animated string: the base value is the address.)
+    var href = typeof a.href === "string" ? a.href : a.href ? a.href.baseVal : "";
+    // `javascript:` runs script in this page and goes nowhere — nothing to
+    // show, as in every other browser.
+    return /^\s*javascript:/i.test(href) ? "" : href;
+  }
+
+  function reportHover(href) {
+    if (href === hoverHref) return;
+    hoverHref = href;
+    send("hover", { u: href });
+  }
+
+  document.addEventListener(
+    "mouseover",
+    function (e) {
+      if (!e.isTrusted) return;
+      reportHover(linkUnderPointer(e));
+    },
+    true
+  );
+  document.addEventListener(
+    "mouseout",
+    function (e) {
+      // No relatedTarget: the pointer left this document (the window, or
+      // into a frame). No mouseover follows, so the link is reported gone
+      // here or it would stay in the address bar.
+      if (!e.relatedTarget) reportHover("");
+    },
+    true
+  );
+  // The title and the website icon change without any navigation (a chat
+  // page's unread count, a spinner icon): report when they do.
   var lastTitle = document.title;
+  var lastIcon = pageIcon();
   setInterval(function () {
-    if (document.title !== lastTitle) {
+    var icon = pageIcon();
+    if (document.title !== lastTitle || icon !== lastIcon) {
       lastTitle = document.title;
+      lastIcon = icon;
       reportMeta();
     }
   }, 1500);

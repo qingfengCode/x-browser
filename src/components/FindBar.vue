@@ -125,10 +125,14 @@ watch(
 </template>
 
 <style scoped>
+/* Over the right end of the TOOLBAR row, where the toolbar's own buttons
+   sit under it while the bar is open. It used to be a child of the content
+   area — and was never visible over a real page: the tab webviews are native
+   windows ABOVE the chrome and covered it, leaving only the highlights. */
 .findbar {
   position: absolute;
-  top: var(--space-2);
-  right: var(--space-3);
+  top: 1px;
+  right: 3px;
   z-index: var(--z-find);
   display: flex;
   align-items: center;

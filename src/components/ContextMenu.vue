@@ -1,7 +1,17 @@
 <script setup lang="ts">
 // Minimal context menu: positioned at (x,y), closes on outside click / Esc.
+//
+// A menu that opens over the PAGE area (the tab strip, the bookmarks bar) has
+// a problem the sidebar's menus do not: the tab webviews are native windows
+// ABOVE the chrome, so everything the menu drew below the toolbar was simply
+// covered by the page — a tab's menu lost "关闭其它标签页" and more. With
+// `overPage` the chrome instead takes a still of the page, parks the real
+// webview (which is what makes the menu reachable) and shows the still
+// exactly where the page was: the page looks untouched, it just does not move
+// until the menu closes (lib/pageStill.ts).
 
-import { onBeforeUnmount, onMounted, ref } from "vue";
+import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { usePageStill } from "../lib/pageStill";
 
 export interface MenuItem {
   label: string;
@@ -18,8 +28,11 @@ const props = defineProps<{
   items: MenuItem[];
   /** Tighter padding/typography for compact menus (e.g. the sidebar header's
    *  ⋯ menu) — matches the Dropdown popup sizing. Default keeps the original
-   *  context-menu sizing used by tab/bookmark right-clicks. */
+   *  context-menu sizing used for tab/bookmark right-clicks. */
   compact?: boolean;
+  /** The menu hangs into the page area, which would cover it: hold the page
+   *  as a still while it is open (see the note at the top). */
+  overPage?: boolean;
 }>();
 
 // The requested anchor. `pos` starts there and is pulled back inside the
@@ -39,6 +52,18 @@ const rootEl = ref<HTMLElement | null>(null);
 /** Gutter kept between the menu and the window edge. */
 const EDGE = 6;
 
+// A right-click on ANOTHER tab / bookmark while a menu is open reuses this
+// component (v-if stays true), so the new anchor has to be taken from the
+// props — otherwise the menu kept the first click's position.
+watch(
+  () => [props.x, props.y],
+  () => {
+    pos.value = { left: props.x, top: props.y };
+    placed.value = false;
+    requestAnimationFrame(clampIntoView);
+  },
+);
+
 function clampIntoView() {
   const el = rootEl.value;
   if (!el) return;
@@ -56,6 +81,12 @@ function clampIntoView() {
 }
 
 const emit = defineEmits<{ (e: "close"): void }>();
+
+// --- the page as a still (see the note at the top) ---------------------------
+
+// A still that fails (no capture) leaves the menu behaving as it always did:
+// drawn in the chrome, its part over the page covered by it.
+const pageStill = usePageStill();
 
 function onDocClick() {
   emit("close");
@@ -80,12 +111,14 @@ onMounted(() => {
   // hidden forever).
   requestAnimationFrame(clampIntoView);
   fallbackTimer = window.setTimeout(clampIntoView, 50);
+  if (props.overPage) void pageStill.freeze();
 });
 onBeforeUnmount(() => {
   window.clearTimeout(registerTimer);
   window.clearTimeout(fallbackTimer);
   document.removeEventListener("click", onDocClick);
   document.removeEventListener("keydown", onKey);
+  // The still goes with the menu: usePageStill brings the page back.
 });
 </script>
 
