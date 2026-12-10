@@ -26,7 +26,9 @@ export function displayUrl(url: string): string {
  *    being a search query, and is left alone;
  *  - an address that is already complete (it is in the history as typed) is
  *    left alone too — typing `github.com` means `github.com`, not whichever
- *    longer page was visited most recently;
+ *    longer page was visited most recently. The history keeps a site's front
+ *    page as the page reported it, `github.com/`, slash and all, which nobody
+ *    types: the two spellings are one address;
  *  - an explicit `https://` prefix is completed too, and kept in the result
  *    (the user asked for it).
  *
@@ -39,13 +41,37 @@ export function completeAddress(typed: string, history: readonly string[]): stri
   const probe = explicitHttps ? q.slice("https://".length) : q;
   if (!probe) return null;
   // Already a complete address of its own: leave it.
-  if (history.some((url) => url.toLowerCase() === probe)) return null;
+  if (history.some((url) => url.toLowerCase() === probe || url.toLowerCase() === `${probe}/`)) {
+    return null;
+  }
   for (const url of history) {
     if (url.toLowerCase().startsWith(probe)) {
       return explicitHttps ? `https://${url}` : url;
     }
   }
   return null;
+}
+
+/** The dropdown row Enter takes as soon as the list is up (see `suggest`):
+ *  the first — but only while it is where `completeAddress` would have taken
+ *  the same keystrokes. Anywhere else no row (`-1`), and Enter takes the
+ *  typed text exactly as it does when there is no completion: a query with a
+ *  space is on its way to the search engine even when a page's title contains
+ *  it, and a match by title — or the first of several that merely CONTAIN the
+ *  text — is picked with ↓, not by surprise. (Selecting it unconditionally sent
+ *  Enter to a history page instead of the search.) */
+export function rowForEnter(
+  typed: string,
+  suggestions: readonly Suggestion[],
+  history: readonly string[],
+): number {
+  const first = suggestions[0];
+  if (!first) return -1;
+  const completion = completeAddress(typed, history);
+  return completion !== null &&
+    displayUrl(first.url).toLowerCase() === displayUrl(completion).toLowerCase()
+    ? 0
+    : -1;
 }
 
 /** A web address split for reading. */

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { completeAddress, displayUrl, splitAddress, suggest } from "./omnibox";
+import { completeAddress, displayUrl, rowForEnter, splitAddress, suggest } from "./omnibox";
 
 describe("address bar text", () => {
   it("suggests addresses without the https:// that is the norm", () => {
@@ -38,6 +38,19 @@ describe("address bar text", () => {
     // Nothing in history starts with it.
     expect(completeAddress("zzz", history)).toBeNull();
     expect(completeAddress("git", [])).toBeNull();
+  });
+
+  it("knows an address typed in full even when the history keeps its slash", () => {
+    // What the history really holds: a site's front page as the page reported
+    // it, `github.com/`, slash and all — which nobody types. Typed in full it
+    // used to pass as "not in the history" and grow into whichever longer
+    // page was visited more recently (Enter went there too).
+    const history = ["github.com/tauri-apps/tauri", "github.com/", "news.ycombinator.com/"];
+    expect(completeAddress("github.com", history)).toBeNull();
+    expect(completeAddress("GitHub.com/", history)).toBeNull();
+    // …while a host still being typed is completed as before.
+    expect(completeAddress("github.co", history)).toBe("github.com/tauri-apps/tauri");
+    expect(completeAddress("news.ycombinator", history)).toBe("news.ycombinator.com/");
   });
 
   it("completes an explicitly typed https:// and keeps it in the result", () => {
@@ -111,6 +124,39 @@ describe("address bar dropdown", () => {
       const first = suggest(typed, history, bookmarks)[0];
       expect(first && displayUrl(first.url), typed).toBe(completeAddress(typed, addresses));
     }
+  });
+
+  it("lets Enter take the first row only where that row IS the completion", () => {
+    const addresses = history.map((h) => displayUrl(h.url));
+    // An address on its way to being typed: the first row is the completion.
+    expect(rowForEnter("gi", suggest("gi", history, bookmarks), addresses)).toBe(0);
+    expect(
+      rowForEnter("HTTPS://git", suggest("HTTPS://git", history, bookmarks), addresses),
+    ).toBe(0);
+    // Nothing is completed — a match by title, a single character, a query
+    // with a space — so Enter takes the typed text. (The first row used to be
+    // taken regardless: Enter then opened a history page instead of running
+    // the search the user had typed.)
+    expect(rowForEnter("hacker", suggest("hacker", history, bookmarks), addresses)).toBe(-1);
+    expect(rowForEnter("g", suggest("g", history, bookmarks), addresses)).toBe(-1);
+    expect(rowForEnter("git tauri", suggest("git tauri", history, bookmarks), addresses)).toBe(-1);
+    // Only a bookmark's address starts with it: listed first, still no completion.
+    expect(rowForEnter("devel", suggest("devel", history, bookmarks), addresses)).toBe(-1);
+    // Typed in full — an address the history knows, slash or no slash — means
+    // that address, not whichever longer page is listed with it.
+    expect(
+      rowForEnter(
+        "docs.python.org/3/",
+        suggest("docs.python.org/3/", history, bookmarks),
+        addresses,
+      ),
+    ).toBe(-1);
+    expect(
+      rowForEnter("github.com", suggest("github.com", history, bookmarks), addresses),
+    ).toBe(-1);
+    // Nothing listed at all.
+    expect(rowForEnter("zzz", suggest("zzz", history, bookmarks), addresses)).toBe(-1);
+    expect(rowForEnter("", [], addresses)).toBe(-1);
   });
 
   it("finds a page by its title too — the address need not contain the text", () => {

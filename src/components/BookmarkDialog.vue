@@ -35,10 +35,13 @@ function onEscape(e: KeyboardEvent) {
 }
 
 // The dialog is drawn by the chrome, which sits BELOW the tab webviews: the
-// page is parked while it is open, or it covers the dialog.
+// page is parked while it is open, or it covers the dialog. Called here, in
+// setup, NOT in onMounted: the menu that opened this dialog unmounts in the
+// same patch and its own still reason must not let the page back first —
+// onMounted hooks run after the patch, the setup runs while it is built.
 const REASON = "bookmark-edit";
+hideContent(REASON);
 onMounted(() => {
-  hideContent(REASON);
   document.addEventListener("keydown", onEscape, true);
   nameEl.value?.focus();
   nameEl.value?.select();

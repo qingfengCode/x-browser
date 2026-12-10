@@ -115,8 +115,14 @@ function openLibrary(tab: LibraryTab) {
 // A link the pointer was on belongs to the page it was on. Another tab, or
 // the same tab on another document, shows nothing until its own page reports
 // — the old target must not hang in front of it.
+//
+// A STABLE primitive key, not an array literal: `applyTabs` replaces the tab
+// array on every mirror snapshot (title change, loading flip, zoom step), and
+// a getter returning a fresh array is never `Object.is`-equal, so the callback
+// used to clear the hover on every one of them — the link preview vanished
+// while the page's own metadata updated.
 watch(
-  () => [tabs.activeId, tabs.active?.url] as const,
+  () => `${tabs.activeId ?? ""}\u0000${tabs.active?.url ?? ""}`,
   () => status.clearHover(),
 );
 // Bookmarks bar visibility (toggleable from the toolbar; persisted locally —

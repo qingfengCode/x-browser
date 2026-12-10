@@ -567,10 +567,17 @@ fn display_url(url: &str) -> String {
 
 /// The main window's handle, as the save dialog's owner: the dialog is then
 /// modal to the browser, the way a Save As dialog is in any program.
+///
+/// `get_window`, NOT `get_webview_window`: the main window hosts the child tab
+/// webviews, and `get_webview_window("main")` only answers while the window
+/// holds none but its own (see `create_tab_inner`, and sidebar.rs) — from the
+/// first tab on it returned `None`, and every Save dialog was opened with no
+/// owner at all: not modal (the browser stayed usable behind it, and a second
+/// download opened a second dialog), and free to drop behind the window.
 #[cfg(windows)]
 fn main_window_handle(app: &AppHandle) -> isize {
     use tauri::Manager;
-    app.get_webview_window("main")
+    app.get_window("main")
         .and_then(|w| w.hwnd().ok())
         .map(|h| h.0 as isize)
         .unwrap_or(0)

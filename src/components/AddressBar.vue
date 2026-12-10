@@ -12,6 +12,7 @@ import { useToastStore } from "../stores/toast";
 import {
   completeAddress,
   displayUrl,
+  rowForEnter,
   splitAddress,
   suggest,
   type KnownPage,
@@ -316,9 +317,11 @@ async function loadHistory() {
 // (lib/pageStill.ts) — taken as the box is focused, so the dropdown can
 // appear the moment there is something to list — and comes back on blur.
 //
-// With the dropdown up its first row IS the completion, and Enter goes there
-// (exactly where the inline completion below would have taken the same
-// keystrokes); so the two never show at once.
+// With the dropdown up its first row IS the completion whenever there is one,
+// and Enter goes there (exactly where the inline completion below would have
+// taken the same keystrokes); with none — a query with a space, a single
+// character — Enter takes the typed text (`rowForEnter`). The two never show
+// at once.
 const pageStill = usePageStill();
 /** Whether the content area may be drawn over right now: the page is a still
  *  (or was never there — the start page is the chrome's own). */
@@ -346,8 +349,10 @@ async function stillPage() {
 
 watch([typed, historyPages, bookmarks], () => {
   suggestions.value = focused.value ? suggest(typed.value, historyPages.value, bookmarks.value) : [];
-  // The first row is where the inline completion would have gone.
-  selected.value = suggestions.value.length ? 0 : -1;
+  // Enter takes the first row only where that row is the completion
+  // (`rowForEnter`); otherwise it takes the typed text, as it does when the
+  // list is empty.
+  selected.value = rowForEnter(typed.value, suggestions.value, history.value);
 });
 
 // The dropdown hangs from the bar's own box, measured when it opens — and
@@ -420,7 +425,14 @@ function onAddressInput(e: Event) {
   // inside the box, would be one too many.
   if (dropdown.value) return;
   // In the middle of an IME composition the text is not the user's yet.
-  if (!completionWelcome || (e as InputEvent).isComposing) return;
+  const ie = e as InputEvent;
+  if (!completionWelcome || ie.isComposing) return;
+  // A paste, a drop, a cut or an undo raises an input event without a
+  // keydown of its own (middle-click paste, the native context menu), so
+  // `completionWelcome` still says "a character was typed". The input type
+  // is the reliable word: only typing completes.
+  const kind = ie.inputType || "";
+  if (kind && kind !== "insertText" && kind !== "insertCompositionText") return;
   const text = input.value;
   // Only completes at the end of the text, with a plain caret.
   if (input.selectionStart !== text.length || input.selectionEnd !== text.length) return;
@@ -428,8 +440,12 @@ function onAddressInput(e: Event) {
   if (!completion) return;
   value.value = completion;
   // The typed part stays the user's; the added part is selected so the next
-  // keystroke replaces it. (The DOM value follows `value` on the next tick.)
-  requestAnimationFrame(() => input.setSelectionRange(text.length, completion.length));
+  // keystroke replaces it. The typed prefix is the TRIMMED text (a leading or
+  // trailing space is not part of the address, and `value` no longer carries
+  // it) — selecting from `text.length` used to leave a character of the
+  // added part behind. (The DOM value follows `value` on the next tick.)
+  const typedChars = text.trim().length;
+  requestAnimationFrame(() => input.setSelectionRange(typedChars, completion.length));
 }
 
 /** Esc: first back to the page's address, then out of the box — the way every

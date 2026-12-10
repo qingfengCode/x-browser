@@ -200,6 +200,32 @@ pub async fn restore_at_startup(app: &AppHandle, state: &WebviewManager) {
     *state.startup.lock() = Startup::Restored(opened);
 }
 
+/// Write the session NOW, on the way out. The saves behind
+/// [`WebviewManager::session_changed`] wait for the tabs to settle, and a run
+/// that ends inside that delay takes its pending write with it: the tab
+/// closed (opened, switched to) right before the window went was not what the
+/// next start found — it came back, or the one just opened was gone. Nothing
+/// to do when no write is pending. (Blocking, and on the main thread: the
+/// event loop is already over, and the write is a few kilobytes.)
+pub fn flush_session(app: &AppHandle) {
+    let state = app.state::<WebviewManager>();
+    if !state
+        .session_save_scheduled
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return;
+    }
+    // Still opening the startup tabs: the ledger holds half a session, and
+    // the one on disk is the whole of it.
+    if matches!(*state.startup.lock(), Startup::Pending) {
+        return;
+    }
+    state
+        .session_save_scheduled
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let _ = persist(app, state.session_snapshot());
+}
+
 /// How the startup went. The chrome is told on request, not by event: it
 /// mounts some time after the startup tabs are opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

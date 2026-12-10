@@ -910,6 +910,8 @@ fn restore_after_download(app: &AppHandle, state: &WebviewManager, tab_id: &str)
     let engine = wv.url().ok();
     let mut placement = false;
     let mut reapply = false;
+    // The ledger's generation once the fix-up is applied (see below).
+    let gen_after;
     {
         let mut tabs = state.tabs.lock();
         let Some(t) = tabs.iter_mut().find(|t| t.id == tab_id) else {
@@ -955,6 +957,16 @@ fn restore_after_download(app: &AppHandle, state: &WebviewManager, tab_id: &str)
         }
         // Whatever loading timer the cancelled navigation armed is stale now.
         t.nav_gen += 1;
+        gen_after = t.nav_gen;
+    }
+    // A repaired ledger keeps the `loading` of the navigation that was in
+    // flight when the download began — whether the page on screen is still
+    // loading is not for the ledger to know. The generation moved, which
+    // retired that navigation's 20s safety net: a page whose `load` never
+    // fires (the stuck document the net exists for) would then spin until the
+    // tab was navigated again. The net goes back up for the new generation.
+    if reapply {
+        schedule_loading_safety_net(app, tab_id, gen_after);
     }
     // A tab that just became a start page must leave the content rect, or its
     // blank webview covers the start-page overlay (which paints in the main

@@ -56,9 +56,22 @@ watch(bookmarkVersion, (v) => {
   if (v) loadBookmarks();
 });
 
-function open(url: string) {
+/** Open `input` in the start page's tab, and hand the keyboard to the page
+ *  that loads. The page is a window of its own, and whatever had the keyboard
+ *  — the search box, the quick link that was clicked — goes away with the
+ *  start page: left alone, the keyboard stayed with the chrome until the page
+ *  was clicked (the address bar's `go` hands it over the same way). */
+async function open(url: string) {
   const id = tabs.activeId;
-  if (id) tabs.navigate(id, url);
+  if (!id) return;
+  await tabs.navigate(id, url);
+  // Only a page can take it: a start page is parked off-screen, and focusing
+  // one would leave every keystroke going nowhere. (A rejected navigation
+  // leaves the tab as it was; a download typed into the box turns it back
+  // into a start page.)
+  if (tabs.activeId === id && tabs.active && !tabs.active.isNewtab) {
+    api.focusTab(id).catch((e) => console.error("[newtab] focusTab failed:", e));
+  }
 }
 
 // The start page's own search box. Enter goes through the same resolver as

@@ -262,7 +262,16 @@ pub(crate) async fn capture_bytes_and_save(
 
 /// Crop the BGRA bottom-up pixel buffer to the content rect (logical px,
 /// scaled by `dpr` into physical pixels — the buffer is device pixels).
-/// Returns (cw, ch, cropped) clamped to bounds.
+/// Returns (cw, ch, cropped) clamped to bounds, cropped rows still bottom-up.
+///
+/// `rect.y` is measured from the TOP of the window (the viewport space the
+/// chrome reports), while the buffer's row 0 is the BOTTOM of the window: the
+/// crop's top-down rows `cy .. cy + ch` live in the buffer at
+/// `h - cy - ch .. h - cy`. Slicing `cy .. cy + ch` straight off the buffer
+/// start instead took a band counted from the window's bottom — with a content
+/// area that reaches the window's bottom, that band was the window's TOP:
+/// chrome plus the top of the page, which the page still then showed as a
+/// second browser header above the content.
 fn crop_bgra(
     bits: &[u8],
     w: u32,
@@ -270,16 +279,26 @@ fn crop_bgra(
     rect: &ContentRect,
     dpr: f64,
 ) -> (u32, u32, Vec<u8>) {
-    let cx = (rect.x * dpr).max(0.0) as u32;
-    let cy = (rect.y * dpr).max(0.0) as u32;
+    // Clamp the offsets first: a rect measured before the window shrank (or
+    // before a DPI change) can sit outside the captured client area, and
+    // `h - cy - ch` below would underflow — a panic in debug, a wild index in
+    // release. With cy == h / cx == w the crop is simply empty.
+    let cx = ((rect.x * dpr).max(0.0) as u32).min(w);
+    let cy = ((rect.y * dpr).max(0.0) as u32).min(h);
     let cw = (rect.width.max(1.0) * dpr) as u32;
     let ch = (rect.height.max(1.0) * dpr) as u32;
     let cw = cw.min(w.saturating_sub(cx));
     let ch = ch.min(h.saturating_sub(cy));
     let row_size = (w as usize * 4 + 3) & !3;
     let mut out = vec![0u8; cw as usize * ch as usize * 4];
+    // The cropped buffer stays bottom-up: its rows are one contiguous slice
+    // of the source. The crop's bottom (top-down row cy + ch - 1) sits at
+    // source row `h - cy - ch`; its top (top-down row cy) at `h - cy - 1`.
+    // Taking `cy .. cy + ch` off the start counted from the window's bottom
+    // instead, which put the chrome at the top of the still.
+    let src_start = h as usize - cy as usize - ch as usize;
     for y in 0..ch as usize {
-        let src = (y + cy as usize) * row_size + cx as usize * 4;
+        let src = (src_start + y) * row_size + cx as usize * 4;
         let dst = y * cw as usize * 4;
         out[dst..dst + cw as usize * 4].copy_from_slice(&bits[src..src + cw as usize * 4]);
     }
@@ -520,6 +539,12 @@ fn still_window(
         return Ok(None);
     };
     let (cw, ch, cropped) = crop_bgra(&bits, w, h, rect, dpr);
+    // A rect outside the captured area (stale after a resize/DPI change)
+    // crops to nothing: a zero-size BMP is not a still — let the caller fall
+    // back instead of writing an image that cannot decode.
+    if cw == 0 || ch == 0 {
+        return Ok(None);
+    }
     let path = std::env::temp_dir().join(format!("xbr-frame-{}.bmp", uuid::Uuid::new_v4().simple()));
     std::fs::write(&path, bmp_bytes(cw, ch, &cropped)).map_err(|e| e.to_string())?;
     Ok(Some(PageFrame {
@@ -992,7 +1017,73 @@ fn write_png_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::bmp_bytes;
+    use super::{bmp_bytes, crop_bgra};
+    use crate::webview_manager::ContentRect;
+
+    /// The crop rect is in top-down viewport coordinates; the captured buffer
+    /// is bottom-up. A crop taken off the start of the buffer instead of its
+    /// top-down row took the window's CHROME band — the page still showed a
+    /// second browser header above the page.
+    #[test]
+    fn a_crop_is_taken_from_the_top_of_the_bottom_up_buffer() {
+        // 2×6 window; every pixel of top-down row r carries r*10.
+        let (w, h) = (2u32, 6u32);
+        let row_size = (w as usize * 4 + 3) & !3;
+        let mut bits = vec![0u8; row_size * h as usize];
+        for top_down_y in 0..h as usize {
+            let row = (h as usize - 1 - top_down_y) * row_size;
+            for x in 0..w as usize {
+                bits[row + x * 4] = (top_down_y * 10) as u8;
+            }
+        }
+        let rect = ContentRect {
+            x: 0.0,
+            y: 2.0,
+            width: 2.0,
+            height: 3.0,
+        };
+        let (cw, ch, out) = crop_bgra(&bits, w, h, &rect, 1.0);
+        assert_eq!((cw, ch), (2, 3));
+        // The cropped buffer stays bottom-up: its row 0 is the crop's bottom
+        // (top-down row 4), then row 3 and row 2. The old, bottom-relative
+        // slice gave 30, 20, 10 — a band of the window from the top.
+        for (i, expected) in [40u8, 30, 20].iter().enumerate() {
+            let row = i * cw as usize * 4;
+            assert_eq!(out[row], *expected, "cropped row {i}");
+        }
+        // A horizontal offset is taken from the left of the buffer as usual.
+        let rect = ContentRect {
+            x: 1.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+        };
+        let (cw, _, out) = crop_bgra(&bits, w, h, &rect, 1.0);
+        assert_eq!(cw, 1);
+        // One row at the TOP of the window is top-down row 0 (value 0).
+        assert_eq!(out[0], 0);
+        // A stale rect that starts outside the captured area (a resize/DPI
+        // change between measurement and capture) is an empty crop, not an
+        // underflow in `h - cy - ch` / an out-of-bounds source slice.
+        for rect in [
+            ContentRect {
+                x: 0.0,
+                y: 10.0,
+                width: 2.0,
+                height: 3.0,
+            },
+            ContentRect {
+                x: 10.0,
+                y: 0.0,
+                width: 2.0,
+                height: 3.0,
+            },
+        ] {
+            let (cw, ch, out) = crop_bgra(&bits, w, h, &rect, 1.0);
+            assert!(cw == 0 || ch == 0, "{cw}x{ch}");
+            assert!(out.is_empty());
+        }
+    }
 
     #[test]
     fn a_still_is_a_24_bit_bottom_up_bitmap_with_padded_rows() {

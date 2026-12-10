@@ -229,6 +229,15 @@ pub fn run() {
             if let tauri::RunEvent::WindowEvent { label, event, .. } = &event {
                 sidebar::on_window_event(app_handle, label, event);
             }
+            // The session is saved behind a short delay (see
+            // `restore::session_changed`); a change made inside that delay —
+            // the tab closed just before the window — would be lost with the
+            // task that was still waiting. Written here, while nothing else
+            // runs: on the way out is the one moment the main thread may wait
+            // for a file.
+            if let tauri::RunEvent::Exit = &event {
+                webview_manager::flush_session(app_handle);
+            }
             // Open the tabs once the event loop is actually running. `add_child`
             // dispatches to the main thread and waits for it, so this must NOT
             // run on the main thread itself — `setup` runs inside the event
