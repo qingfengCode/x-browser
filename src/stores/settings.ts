@@ -69,6 +69,7 @@ export const useSettingsStore = defineStore("settings", {
       port: 16699,
       apiKey: "",
       exposedTools: [],
+      exposedSkills: [],
       auditLogPersist: false,
       auditLogMaxEntries: 100,
     },
@@ -90,6 +91,7 @@ export const useSettingsStore = defineStore("settings", {
         port: 16699,
         apiKey: "",
         exposedTools: [],
+        exposedSkills: [],
         auditLogPersist: false,
         auditLogMaxEntries: 100,
       };

@@ -659,6 +659,7 @@ pub(crate) const MCP_ONLY_TOOLS: &[&str] = &[
     "set_automation",
     "set_dialog_response",
     "find_in_page",
+    "load_skill",
 ];
 
 /// Whether the MCP tool with this name mutates page/browser state and so
@@ -672,8 +673,8 @@ pub(crate) fn mcp_is_mutating(name: &str) -> bool {
     }
     // MCP-only tools: `run_agent_task` delegates the whole agent (it can do
     // anything) and `set_dialog_response` answers a page dialog — both
-    // mutate. `find_in_page` is a read; `set_automation` only toggles
-    // observability capture.
+    // mutate. `find_in_page` / `load_skill` are reads; `set_automation` only
+    // toggles observability capture.
     matches!(name, "run_agent_task" | "set_dialog_response")
 }
 
@@ -1298,11 +1299,11 @@ mod tests {
         }
     }
 
-    /// The MCP surface snapshot: 47 counterparts + 4 MCP-only = 51 names.
+    /// The MCP surface snapshot: 47 counterparts + 5 MCP-only = 52 names.
     #[test]
     fn mcp_surface_snapshot() {
         let names = mcp_names();
-        assert_eq!(names.len(), 51);
+        assert_eq!(names.len(), 52);
         assert_eq!(
             set(names),
             set(vec![
@@ -1357,6 +1358,7 @@ mod tests {
                 "download",
                 "list_downloads",
                 "upload_file",
+                "load_skill",
             ])
         );
     }
@@ -1384,6 +1386,7 @@ mod tests {
             "zoom_region", "get_request_detail", "screenshot", "list_tabs", "find_in_page",
             "get_console_messages", "get_network_requests", "get_aria_snapshot",
             "check_accessibility", "get_dialogs", "set_automation", "list_downloads",
+            "load_skill",
         ] {
             assert!(!mcp_is_mutating(name), "`{name}` must be MCP-read-only");
         }

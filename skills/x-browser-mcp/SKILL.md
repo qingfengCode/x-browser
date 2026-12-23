@@ -1,6 +1,6 @@
 ---
 name: x-browser-mcp
-description: Operating recipes for controlling X-Browser through its MCP server (51 tools: navigate, click, fill, extract, screenshot, network debugging, tabs, local file upload/download). Use whenever the user asks to open/browse pages, fill or submit forms, log in, scrape or extract web data, take page screenshots, test/debug a page, check accessibility, or automate anything in a real browser via the x-browser MCP connection. 当用户要求浏览网页、填写表单、登录、抓取/提取网页数据、截图、测试或调试页面、做浏览器自动化时使用本技能。
+description: Operating recipes for controlling X-Browser through its MCP server (52 tools: navigate, click, fill, extract, screenshot, network debugging, tabs, local file upload/download, user skills). Use whenever the user asks to open/browse pages, fill or submit forms, log in, scrape or extract web data, take page screenshots, test/debug a page, check accessibility, or automate anything in a real browser via the x-browser MCP connection. 当用户要求浏览网页、填写表单、登录、抓取/提取网页数据、截图、测试或调试页面、做浏览器自动化时使用本技能。
 ---
 
 # X-Browser MCP Operating Guide
@@ -60,6 +60,15 @@ Paginated scraping: extract current page → act on the "next" control → wait 
 ## Confirmation gate — blocked ≠ failed
 
 Mutating tools may return a message like `MCP 执行模式为「手动」：所有改动操作需在浏览器中确认` or `…「白名单」：该工具未在白名单中`. This is the execution-mode gate, **not an error**: the call is waiting for the human to approve it in the browser window. Tell the user to confirm there, then read the tool's actual result. Do not retry in a loop and do not switch tools.
+
+## User skills
+
+Skills selected in the browser's MCP settings are exposed two ways:
+
+- **MCP prompts** — `prompts/list` shows each exposed skill (`name` is the skill id, `title` is its display name, `description` is its description); `prompts/get` returns its instructions.
+- **`load_skill` tool** — call without arguments to list exposed skills (`id`, `name`, `description`); call with `name` (skill id or name) to retrieve `{id, name, description, content}`. If the user refers to a saved skill by name, load it and follow its steps.
+
+Skills are read-only templates; they do not execute actions themselves.
 
 ## Local file upload / download
 

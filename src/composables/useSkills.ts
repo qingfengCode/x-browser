@@ -18,7 +18,9 @@ export interface SavedSkill {
   ts: number;
 }
 
-function loadSkills(): SavedSkill[] {
+/** Read the saved-skill library from localStorage (shared by the + menu and
+ *  the MCP settings' skill picker). */
+export function loadSavedSkills(): SavedSkill[] {
   try {
     const raw = localStorage.getItem(SKILLS_KEY);
     return raw ? (JSON.parse(raw) as SavedSkill[]) : [];
@@ -58,7 +60,7 @@ export function parseSkill(
 }
 
 export function useSkills() {
-  const skills = ref<SavedSkill[]>(loadSkills());
+  const skills = ref<SavedSkill[]>(loadSavedSkills());
 
   function persist() {
     try {

@@ -408,6 +408,14 @@ pub(super) struct DownloadParams {
     pub(super) tab_id: Option<String>,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+pub(super) struct SkillParams {
+    #[schemars(
+        description = "Skill id or name; omit to list the skills exposed through MCP"
+    )]
+    pub(super) name: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

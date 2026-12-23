@@ -193,6 +193,22 @@ pub struct McpServerConfig {
     pub api_key: String,
 }
 
+/// A saved skill snapshot exposed to external MCP clients. The frontend picks
+/// skills from the local skill library and sends their current content in the
+/// MCP settings, so the MCP server can serve them without reading localStorage.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpExposedSkill {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub content: String,
+}
+
 /// Settings for the local MCP server (this browser acting as an MCP server
 /// for external AI clients). Persisted inside `Settings.mcp_server`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +236,10 @@ pub struct McpServerSettings {
     /// registry); unknown names are ignored.
     #[serde(default)]
     pub exposed_tools: Vec<String>,
+    /// Saved skills exposed to external MCP clients (MCP prompts and the
+    /// `load_skill` tool). Empty = no skills exposed.
+    #[serde(default)]
+    pub exposed_skills: Vec<McpExposedSkill>,
     /// Execution mode for mutating MCP tool calls: auto (default — no gate,
     /// today's behavior), manual (every mutating tool confirms via the
     /// browser dialog), whitelist (tools in `auto_approve_tools` run, the
@@ -289,6 +309,7 @@ impl Default for McpServerSettings {
             exec_mode: Default::default(),
             auto_approve_tools: Vec::new(),
             exposed_tools: Vec::new(),
+            exposed_skills: Vec::new(),
             audit_log_persist: false,
             audit_log_max_entries: default_audit_log_max_entries(),
         }
@@ -628,6 +649,16 @@ pub(crate) fn normalize_mcp_server(cfg: &mut McpServerSettings) -> Result<(), St
             crate::mcp::MAX_AUDIT_MAX_ENTRIES
         ));
     }
+    // Normalize exposed skills: at most 50 (same cap as the library), with
+    // the same field limits the skill editor enforces.
+    cfg.exposed_skills.truncate(50);
+    for skill in &mut cfg.exposed_skills {
+        skill.id = skill.id.trim().to_string();
+        skill.name = skill.name.trim().chars().take(40).collect();
+        skill.description = skill.description.trim().chars().take(200).collect();
+        skill.content = skill.content.trim().chars().take(8000).collect();
+    }
+    cfg.exposed_skills.retain(|s| !s.id.is_empty());
     let host = cfg.host.trim().to_string();
     if host.is_empty() {
         return Err("监听地址不能为空".into());
@@ -1354,6 +1385,36 @@ mod tests {
             normalize_mcp_server(&mut cfg).is_err(),
             "a colon that is not an IPv6 literal is not a host we can bind"
         );
+    }
+
+    #[test]
+    fn exposed_skills_are_capped_and_field_limited() {
+        let mut cfg = mcp_cfg(false, "", "127.0.0.1", 16699);
+        cfg.exposed_skills = (0..60)
+            .map(|i| McpExposedSkill {
+                id: format!(" skill-{i} "),
+                name: "长".repeat(50),
+                description: "描".repeat(300),
+                content: "内".repeat(9000),
+            })
+            .collect();
+        normalize_mcp_server(&mut cfg).expect("normalize");
+        assert_eq!(cfg.exposed_skills.len(), 50);
+        let s = &cfg.exposed_skills[0];
+        assert_eq!(s.id, "skill-0");
+        assert_eq!(s.name.chars().count(), 40);
+        assert_eq!(s.description.chars().count(), 200);
+        assert_eq!(s.content.chars().count(), 8000);
+
+        // Empty ids are dropped (they would collide on the prompt surface).
+        cfg.exposed_skills = vec![McpExposedSkill {
+            id: "   ".into(),
+            name: "x".into(),
+            description: String::new(),
+            content: "c".into(),
+        }];
+        normalize_mcp_server(&mut cfg).expect("normalize");
+        assert!(cfg.exposed_skills.is_empty());
     }
 
     #[test]

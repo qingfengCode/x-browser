@@ -36,7 +36,7 @@ fn settings_family_contract() {
         keys(&McpServerSettings::default()),
         vec![
             "apiKey", "auditLogMaxEntries", "auditLogPersist", "autoApproveTools", "enabled",
-            "execMode", "exposedTools", "host", "port"
+            "execMode", "exposedSkills", "exposedTools", "host", "port"
         ]
     );
     assert_eq!(

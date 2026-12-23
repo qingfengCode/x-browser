@@ -12,6 +12,7 @@
 mod audit;
 mod params;
 mod server;
+mod skills;
 mod tools;
 
 pub use audit::*;

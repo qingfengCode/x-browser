@@ -40,6 +40,14 @@ export interface McpServerConfig {
  *  running. Selectable per agent run and for the MCP server. */
 export type ExecutionMode = "auto" | "manual" | "whitelist";
 
+/** A saved skill snapshot exposed to external MCP clients. */
+export interface McpExposedSkill {
+  id: string;
+  name: string;
+  description: string;
+  content: string;
+}
+
 /** Settings for the local MCP server (this browser acting as an MCP server
  *  for external AI clients). Off by default. */
 export interface McpServerSettings {
@@ -50,6 +58,8 @@ export interface McpServerSettings {
   apiKey: string;
   /** Which tools the server exposes (empty = all, the pre-upgrade default). */
   exposedTools: string[];
+  /** Saved skills exposed over MCP (prompts + load_skill tool). */
+  exposedSkills?: McpExposedSkill[];
   /** Execution mode for mutating MCP tool calls (defaults to "auto"). */
   execMode?: ExecutionMode;
   /** Tools that run without confirmation under whitelist mode. */

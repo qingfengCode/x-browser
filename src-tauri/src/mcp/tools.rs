@@ -6,8 +6,9 @@ use rmcp::{
     handler::server::wrapper::Parameters,
     model::{
         CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
-        ListToolsResult, PaginatedRequestParams, ProtocolVersion, ResultType, ServerCapabilities,
-        ServerInfo,
+        GetPromptRequestParams, GetPromptResponse, GetPromptResult, ListPromptsResult,
+        ListToolsResult, PaginatedRequestParams, PromptMessage, ProtocolVersion, ResultType, Role,
+        ServerCapabilities, ServerInfo,
     },
     service::RequestContext,
     tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler,
@@ -1570,6 +1571,52 @@ impl BrowserMcp {
             Err(e) => Ok(Self::err(e)),
         }
     }
+
+    #[tool(
+        description = "Load one of the user's skills exposed through the MCP settings. Omit `name` to list exposed skills (id, name, description); pass `name` (skill id or name) to retrieve its full instructions/content and follow them for the current task."
+    )]
+    async fn load_skill(
+        &self,
+        Parameters(SkillParams { name }): Parameters<SkillParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let skills = super::skills::current(&self.app);
+        let query = name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        match query {
+            None => {
+                if skills.is_empty() {
+                    return Ok(Self::text(
+                        "No skills are exposed through MCP. Enable skills in the browser settings → 远程控制 → 暴露的技能.",
+                    ));
+                }
+                let list: Vec<serde_json::Value> = skills
+                    .iter()
+                    .enumerate()
+                    .map(|(index, s)| {
+                        serde_json::json!({
+                            "id": super::skills::prompt_name(index, s),
+                            "name": s.name,
+                            "description": s.description,
+                        })
+                    })
+                    .collect();
+                Ok(Self::json(&serde_json::json!({
+                    "count": list.len(),
+                    "skills": list
+                })))
+            }
+            Some(q) => match super::skills::find(&skills, q) {
+                Some(s) => Ok(Self::json(&serde_json::json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "description": s.description,
+                    "content": s.content
+                }))),
+                None => Ok(Self::err(format!(
+                    "skill `{q}` is not exposed through MCP; call load_skill without a name to list the exposed skills"
+                ))),
+            },
+        }
+    }
 }
 
 // --- ServerHandler ----------------------------------------------------------
@@ -1639,6 +1686,46 @@ impl ServerHandler for BrowserMcp {
         result
     }
 
+    /// MCP prompts: every skill selected in the MCP settings is listed so
+    /// clients with prompt-picker UI can insert it. Cache hints follow the
+    /// same SEP-2549 rule as `tools/list` (ttl 0 — the selection is live).
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        let skills = super::skills::current(&self.app);
+        let mut result = ListPromptsResult::with_all_items(super::skills::to_prompts(&skills));
+        if cache_hints_required(context.protocol_version().as_ref()) {
+            result.ttl_ms = Some(0);
+            result.cache_scope = Some(CacheScope::Public);
+        }
+        Ok(result)
+    }
+
+    /// Resolve one exposed skill prompt to its instructions.
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        let skills = super::skills::current(&self.app);
+        let Some(skill) = super::skills::find_for_prompt(&skills, &request.name) else {
+            return Err(ErrorData::invalid_params(
+                format!("unknown prompt: {}", request.name),
+                None,
+            ));
+        };
+        let mut result = GetPromptResult::new(vec![PromptMessage::new_text(
+            Role::User,
+            super::skills::prompt_text(skill),
+        )]);
+        if !skill.description.trim().is_empty() {
+            result.description = Some(skill.description.trim().to_string());
+        }
+        Ok(result.into())
+    }
+
     /// Hand-written to shadow the `#[tool_handler]`-generated one (the macro
     /// skips methods the impl already defines). The generated version leaves
     /// `ttl_ms`/`cache_scope` unset, but the 2026-07-28 spec (SEP-2549)
@@ -1684,7 +1771,9 @@ impl ServerHandler for BrowserMcp {
              confirm/prompt dialogs automatically. resize_viewport + set_zoom support \
              responsive testing; go_back/go_forward navigate history. In local mode \
              (bound to loopback) upload_file / download / list_downloads move files \
-             between the page and the local downloads folder (uploads always confirm)."
+             between the page and the local downloads folder (uploads always confirm). \
+             Skills selected in the browser settings are exposed as MCP prompts \
+             (prompts/list, prompts/get) and via the load_skill tool."
                 .into(),
         );
         // Advertise the tools capability: strict clients (Claude Desktop etc.)
@@ -1699,7 +1788,10 @@ impl ServerHandler for BrowserMcp {
 /// The server's capability set. Extracted so tests can assert on it directly.
 /// Capabilities *must* include tools, or strict clients never call tools/list.
 fn server_capabilities() -> ServerCapabilities {
-    ServerCapabilities::builder().enable_tools().build()
+    ServerCapabilities::builder()
+        .enable_tools()
+        .enable_prompts()
+        .build()
 }
 
 /// Whether the negotiated protocol version carries the SEP-2549 cache-hint
@@ -1745,6 +1837,13 @@ mod tests {
         assert!(
             caps.tools.is_some(),
             "ServerInfo must declare capabilities.tools, got {:?}",
+            caps
+        );
+        // Skills are exposed as MCP prompts too; clients only call
+        // prompts/list when this capability is declared.
+        assert!(
+            caps.prompts.is_some(),
+            "ServerInfo must declare capabilities.prompts, got {:?}",
             caps
         );
     }

@@ -4,11 +4,13 @@
 // stops/restarts the server immediately. Reports live running state to the
 // shell (nav dot) via the "running" event.
 
-import { onBeforeUnmount, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
+import { loadSavedSkills } from "../../composables/useSkills";
+import type { SavedSkill } from "../../composables/useSkills";
 import { errorMessage } from "../../lib/errors";
 import { useSettingsStore } from "../../stores/settings";
 import * as api from "../../lib/tauri";
-import type { McpServerSettings } from "../../lib/tauri";
+import type { McpExposedSkill, McpServerSettings } from "../../lib/tauri";
 import Icon from "../../components/Icon.vue";
 
 const props = defineProps<{
@@ -20,7 +22,7 @@ const emit = defineEmits<{ (e: "running", v: boolean): void }>();
 
 const settings = useSettingsStore();
 
-/** Tool catalog for the exposure checklist: display groups over the 51 tools
+/** Tool catalog for the exposure checklist: display groups over the 52 tools
  *  the backend registers (mcp/server.rs TOOL_NAMES). Keep in sync when a tool
  *  is added — the backend ignores unknown names and leaves missing ones
  *  exposed. `danger` marks tools that can run arbitrary script / inject
@@ -110,6 +112,10 @@ const TOOL_CATALOG: {
     ],
   },
   {
+    title: "技能",
+    tools: [{ name: "load_skill", label: "读取技能" }],
+  },
+  {
     title: "智能体",
     tools: [{ name: "run_agent_task", label: "运行智能体任务", danger: true }],
   },
@@ -192,7 +198,7 @@ const TOOL_PRESETS: { value: string; label: string; hint: string; tools: string[
       hint: "只读信息模式：导航 / 读取 / 截图 / 标签页，不操作页面",
       tools: [
         ...NAV, "wait", "wait_for_load", "get_page_state", "extract_text",
-        "extract_all", "extract_table", "screenshot",
+        "extract_all", "extract_table", "screenshot", "load_skill",
       ],
     },
     {
@@ -229,6 +235,7 @@ const localMcp = reactive<McpServerSettings>({
   port: 16699,
   apiKey: "",
   exposedTools: [],
+  exposedSkills: [],
   execMode: "auto",
   autoApproveTools: [],
 });
@@ -236,6 +243,7 @@ watch(
   () => props.initial,
   (v) => {
     Object.assign(localMcp, v);
+    localMcp.exposedSkills = (v.exposedSkills ?? []).map((s) => ({ ...s }));
     // Old configs (pre-feature) have no list — materialize "all" so the
     // checklist starts fully checked and unchecking actually removes tools
     // (an empty saved list would mean "expose everything" on the backend).
@@ -276,6 +284,97 @@ function selectAllApprove(on: boolean) {
   localMcp.autoApproveTools = on ? [...ALL_TOOL_NAMES] : [];
 }
 
+/** Saved skills from the AI assistant's library, offered as a multi-select
+ *  exposure list. The library lives in localStorage; selected skills carry a
+ *  content snapshot in the MCP settings so the backend can serve them. */
+const availableSkills = ref<SavedSkill[]>([]);
+const skillOptions = computed(() => {
+  const options: { id: string; name: string; description: string; missing: boolean }[] = [];
+  const seen = new Set<string>();
+  for (const s of availableSkills.value) {
+    if (!s.id || seen.has(s.id)) continue;
+    seen.add(s.id);
+    options.push({ id: s.id, name: s.name || s.id, description: s.description || "", missing: false });
+  }
+  // Keep saved snapshots whose library entry disappeared visible so they can
+  // still be unchecked (or intentionally kept).
+  for (const s of localMcp.exposedSkills ?? []) {
+    if (!s.id || seen.has(s.id)) continue;
+    seen.add(s.id);
+    options.push({ id: s.id, name: s.name || s.id, description: s.description || "", missing: true });
+  }
+  return options;
+});
+
+/** Re-read the skill library; refresh selected snapshots with the latest
+ *  name/description/content. */
+function refreshSkillLibrary() {
+  availableSkills.value = loadSavedSkills();
+  const cur = localMcp.exposedSkills ?? [];
+  if (!cur.length) return;
+  localMcp.exposedSkills = cur.map((s) => {
+    const lib = availableSkills.value.find((x) => x.id === s.id);
+    return lib
+      ? { id: lib.id, name: lib.name, description: lib.description, content: lib.content }
+      : s;
+  });
+}
+
+/** Sync selected skill snapshots against the live library and return them. */
+function syncSkillSnapshots(): McpExposedSkill[] {
+  const lib = loadSavedSkills();
+  availableSkills.value = lib;
+  const merged = (localMcp.exposedSkills ?? []).map((s) => {
+    const cur = lib.find((x) => x.id === s.id);
+    return cur
+      ? { id: cur.id, name: cur.name, description: cur.description, content: cur.content }
+      : { ...s };
+  });
+  localMcp.exposedSkills = merged;
+  return merged;
+}
+
+function isSkillOn(id: string): boolean {
+  return (localMcp.exposedSkills ?? []).some((s) => s.id === id);
+}
+
+function toggleSkill(id: string, on: boolean) {
+  const cur = localMcp.exposedSkills ?? [];
+  if (on) {
+    if (cur.some((s) => s.id === id)) return;
+    const lib = availableSkills.value.find((s) => s.id === id);
+    if (lib) {
+      localMcp.exposedSkills = [
+        ...cur,
+        { id: lib.id, name: lib.name, description: lib.description, content: lib.content },
+      ];
+    }
+  } else {
+    localMcp.exposedSkills = cur.filter((s) => s.id !== id);
+  }
+}
+
+function selectAllSkills(on: boolean) {
+  if (!on) {
+    localMcp.exposedSkills = [];
+    return;
+  }
+  const byId = new Map<string, McpExposedSkill>();
+  for (const lib of loadSavedSkills()) {
+    if (!lib.id) continue;
+    byId.set(lib.id, {
+      id: lib.id,
+      name: lib.name,
+      description: lib.description,
+      content: lib.content,
+    });
+  }
+  for (const s of localMcp.exposedSkills ?? []) {
+    if (s.id && !byId.has(s.id)) byId.set(s.id, s);
+  }
+  localMcp.exposedSkills = [...byId.values()];
+}
+
 const mcpServerStatus = ref<api.McpServerStatus | null>(null);
 const mcpApplyBusy = ref(false);
 const mcpApplyError = ref("");
@@ -298,7 +397,10 @@ async function refreshMcpStatus() {
 watch(
   () => props.active,
   (a) => {
-    if (a) refreshMcpStatus();
+    if (a) {
+      refreshMcpStatus();
+      refreshSkillLibrary();
+    }
   },
   { immediate: true },
 );
@@ -320,6 +422,7 @@ async function applyLocalMcp(regenerateToken = false) {
     // applying server settings never overwrites them with a stale draft.
     const auditLogPersist = !!settings.mcpServer.auditLogPersist;
     const auditLogMaxEntries = Number(settings.mcpServer.auditLogMaxEntries) || 100;
+    const exposedSkills = syncSkillSnapshots();
     const st = await api.applyMcpServer(
       {
         enabled: localMcp.enabled,
@@ -327,6 +430,7 @@ async function applyLocalMcp(regenerateToken = false) {
         port: Number(localMcp.port) || 16699,
         apiKey: localMcp.apiKey,
         exposedTools: [...localMcp.exposedTools],
+        exposedSkills,
         execMode: localMcp.execMode ?? "auto",
         autoApproveTools: [...(localMcp.autoApproveTools ?? [])],
         auditLogPersist,
@@ -344,6 +448,7 @@ async function applyLocalMcp(regenerateToken = false) {
       ...localMcp,
       host: st.host,
       port: st.port,
+      exposedSkills,
       auditLogPersist,
       auditLogMaxEntries,
     };
@@ -410,9 +515,11 @@ async function copyMcpConfig() {
  *  one) while the form showed an empty field and the running server was never
  *  restarted — the status and the stored config disagreed. */
 function collect(): McpServerSettings {
+  const exposedSkills = syncSkillSnapshots();
   const out = {
     ...localMcp,
     port: Number(localMcp.port) || 16699,
+    exposedSkills,
     // Audit fields are owned by AuditSection (SettingsView merges its draft on
     // top); keep the stored values here as a safe fallback.
     auditLogPersist: !!settings.mcpServer.auditLogPersist,
@@ -609,6 +716,56 @@ onBeforeUnmount(() => {
         未选择任何工具 — 保存时将保持全部暴露（后端约定：空列表 = 全部），请至少勾选一项。
       </p>
     </div>
+    <!-- Exposed skills: saved library entries served to MCP clients as prompts
+         (prompts/list + prompts/get) and via the load_skill tool. -->
+    <div class="tool-expose">
+      <div class="te-head">
+        <span class="te-title">暴露的技能</span>
+        <span class="help-tip" tabindex="0">
+          <span class="help-icon">?</span>
+          <span class="help-pop">
+            勾选要暴露给外部 MCP 客户端的技能（来自 AI 助手的「技能管理」）。
+            客户端可通过 MCP Prompts（prompts/list + prompts/get）或 load_skill 工具读取技能内容；
+            未勾选的技能不会暴露。修改后点击「应用更改」或底部「保存」生效，无需重启服务。
+          </span>
+        </span>
+        <span class="te-count">{{ (localMcp.exposedSkills ?? []).length }} / {{ skillOptions.length }}</span>
+        <button class="link te-act" @click="refreshSkillLibrary" title="重新读取技能库并同步已选技能的最新内容">
+          刷新技能库
+        </button>
+        <button class="link te-act" @click="selectAllSkills(true)">全选</button>
+        <button class="link te-act" @click="selectAllSkills(false)">清空</button>
+      </div>
+      <p v-if="!skillOptions.length" class="te-empty skill-empty">
+        技能库为空 — 可在 AI 助手的「⋯ → 技能管理」中创建，或把会话总结为技能。
+      </p>
+      <div v-else class="skill-list">
+        <label
+          v-for="s in skillOptions"
+          :key="s.id"
+          class="skill-option"
+          :title="s.description || s.name"
+        >
+          <input
+            type="checkbox"
+            :checked="isSkillOn(s.id)"
+            @change="toggleSkill(s.id, ($event.target as HTMLInputElement).checked)"
+          />
+          <span class="skill-name">{{ s.name }}</span>
+          <span
+            v-if="s.missing"
+            class="skill-missing"
+            title="技能库中已不存在，使用已保存的快照"
+          >
+            已从技能库移除
+          </span>
+          <span v-if="s.description" class="skill-desc">{{ s.description }}</span>
+        </label>
+      </div>
+      <p v-if="skillOptions.length" class="skill-hint">
+        选中的技能会随「应用更改」或底部「保存」同步到 MCP 服务，立即生效。
+      </p>
+    </div>
     <div v-if="mcpApplyError" class="test-result">{{ mcpApplyError }}</div>
     <div v-if="mcpServerStatus" class="test-result" :class="{ ok: mcpServerStatus.running }">
       <template v-if="mcpServerStatus.running">
@@ -784,5 +941,71 @@ onBeforeUnmount(() => {
   margin: var(--space-2) 0 0;
   font-size: 11px;
   color: var(--warn);
+}
+/* Exposed-skills multi-select */
+.skill-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.skill-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 3px 4px;
+  border-radius: var(--radius);
+  font-size: 11px;
+  color: var(--text-dim);
+  cursor: pointer;
+  user-select: none;
+}
+.skill-option:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.skill-option input {
+  width: auto;
+  height: auto;
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.skill-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-weight: 500;
+}
+.skill-missing {
+  flex: 0 0 auto;
+  font-size: 10px;
+  color: var(--warn);
+  white-space: nowrap;
+}
+.skill-desc {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-faint);
+}
+.skill-empty {
+  color: var(--text-faint);
+  margin-top: 0;
+}
+.skill-hint {
+  margin: var(--space-2) 0 0;
+  font-size: 11px;
+  color: var(--text-faint);
 }
 </style>
