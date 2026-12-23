@@ -1,6 +1,6 @@
 [package]
 name = "x-browser"
-version = "0.1.31"
+version = "0.1.32"
 description = "AI Browser built with Tauri"
 authors = ["you"]
 edition = "2021"

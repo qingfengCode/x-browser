@@ -27,6 +27,7 @@ import AgentExecSection from "./settings/AgentExecSection.vue";
 import SearchSection from "./settings/SearchSection.vue";
 import ProxySection from "./settings/ProxySection.vue";
 import RemoteSection from "./settings/RemoteSection.vue";
+import AuditSection from "./settings/AuditSection.vue";
 import LinkageSection from "./settings/LinkageSection.vue";
 import StartupSection from "./settings/StartupSection.vue";
 import DownloadSection from "./settings/DownloadSection.vue";
@@ -54,6 +55,7 @@ const TABS = [
   "startup",
   "linkage",
   "remote",
+  "audit",
 ] as const;
 type TabId = (typeof TABS)[number];
 const tab = ref<TabId>(
@@ -102,6 +104,7 @@ const modelRef = ref<InstanceType<typeof ModelSection> | null>(null);
 const mcpRef = ref<InstanceType<typeof McpSection> | null>(null);
 const proxyRef = ref<InstanceType<typeof ProxySection> | null>(null);
 const remoteRef = ref<InstanceType<typeof RemoteSection> | null>(null);
+const auditRef = ref<InstanceType<typeof AuditSection> | null>(null);
 const execRef = ref<InstanceType<typeof AgentExecSection> | null>(null);
 
 onMounted(async () => {
@@ -147,7 +150,11 @@ async function save() {
     }
     settings.mcpServers = mcpRef.value?.collect() ?? settings.mcpServers;
     settings.searchEngineUrl = searchEngineUrl.value.trim();
-    settings.mcpServer = remoteRef.value?.collect() ?? settings.mcpServer;
+    // The local MCP server tab and the audit-log tab both edit parts of
+    // McpServerSettings; merge the audit fields on top of the server draft.
+    const remoteDraft = remoteRef.value?.collect() ?? settings.mcpServer;
+    const auditDraft = auditRef.value?.collect();
+    settings.mcpServer = auditDraft ? { ...remoteDraft, ...auditDraft } : remoteDraft;
     settings.agentExec = execRef.value?.collect() ?? settings.agentExec;
     settings.proxy = proxyRef.value?.collect() ?? settings.proxy;
     await settings.save();
@@ -196,6 +203,7 @@ onBeforeUnmount(() => {
           <button :class="{ on: tab === 'remote' }" @click="tab = 'remote'">
             远程控制<span v-if="remoteRunning" class="nav-dot" title="服务运行中"></span>
           </button>
+          <button :class="{ on: tab === 'audit' }" @click="tab = 'audit'">审计日志</button>
         </nav>
 
         <div class="body">
@@ -234,6 +242,12 @@ onBeforeUnmount(() => {
               :initial="snapshot.mcpServer"
               :active="tab === 'remote'"
               @running="remoteRunning = $event"
+            />
+            <AuditSection
+              v-show="tab === 'audit'"
+              ref="auditRef"
+              :initial="snapshot.mcpServer"
+              :active="tab === 'audit'"
             />
           </template>
         </div>
