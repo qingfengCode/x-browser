@@ -598,8 +598,10 @@ mod tests {
     /// settings checklist still shows the full catalog so the user can pick).
     #[test]
     fn status_hides_local_file_tools_outside_local_mode() {
-        let mut local = McpServerSettings::default();
-        local.host = "127.0.0.1".into();
+        let local = McpServerSettings {
+            host: "127.0.0.1".into(),
+            ..Default::default()
+        };
         let st = McpServerStatus::from_cfg(&local, true, None);
         assert!(st.local_mode);
         for name in ["upload_file", "download", "list_downloads"] {

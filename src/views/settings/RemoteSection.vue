@@ -4,7 +4,7 @@
 // stops/restarts the server immediately. Reports live running state to the
 // shell (nav dot) via the "running" event.
 
-import { onBeforeUnmount, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
 import { errorMessage } from "../../lib/errors";
 import { useSettingsStore } from "../../stores/settings";
 import * as api from "../../lib/tauri";
@@ -292,6 +292,10 @@ let mcpCopiedTimer = 0;
 const auditEntries = ref<api.McpAuditEntry[]>([]);
 const auditBusy = ref(false);
 const auditError = ref("");
+const auditOnlyFailures = ref(false);
+const visibleAuditEntries = computed(() =>
+  auditOnlyFailures.value ? auditEntries.value.filter((e) => !e.ok) : auditEntries.value,
+);
 async function loadAuditLog() {
   try {
     auditEntries.value = await api.getMcpAuditLog();
@@ -660,7 +664,14 @@ onBeforeUnmount(() => {
             默认只保存在内存中（最近 100 条）；开启持久化后写入本地文件，重启应用仍保留。
           </span>
         </span>
-        <span class="te-count">{{ auditEntries.length }} 条</span>
+        <span class="te-count">
+          {{ auditEntries.length }} 条<span v-if="auditOnlyFailures"
+            >（失败 {{ visibleAuditEntries.length }}）</span
+          >
+        </span>
+        <label class="audit-filter" title="只显示失败或被拒绝的调用">
+          <input v-model="auditOnlyFailures" type="checkbox" /> 仅失败
+        </label>
         <button class="link te-act" :disabled="auditBusy" @click="loadAuditLog">刷新</button>
         <button class="link te-act" :disabled="auditBusy || !auditEntries.length" @click="clearAuditLog">
           清空
@@ -675,15 +686,16 @@ onBeforeUnmount(() => {
           <span>持久化</span>
           <span class="audit-persist-row">
             <input v-model="localMcp.auditLogPersist" type="checkbox" />
-            持久化到磁盘（重启后保留）
+            写入 mcp-audit-log.jsonl（重启后保留）
           </span>
         </label>
       </div>
       <p class="hint audit-hint">审计设置修改后，点击「应用更改」或底部「保存」生效。</p>
       <div v-if="auditError" class="test-result">{{ auditError }}</div>
       <div v-else-if="!auditEntries.length" class="te-empty">暂无审计记录</div>
+      <div v-else-if="!visibleAuditEntries.length" class="te-empty">没有失败的调用</div>
       <div v-else class="audit-list">
-        <div v-for="e in auditEntries" :key="e.id" class="audit-row" :class="{ fail: !e.ok }">
+        <div v-for="e in visibleAuditEntries" :key="e.id" class="audit-row" :class="{ fail: !e.ok }">
           <div class="audit-line">
             <span class="audit-status">{{ e.ok ? "✓" : "✗" }}</span>
             <span class="audit-tool">{{ e.tool }}</span>
@@ -874,6 +886,21 @@ onBeforeUnmount(() => {
   color: var(--warn);
 }
 /* Audit log panel */
+.audit-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+.audit-filter input {
+  width: auto;
+  margin: 0;
+  accent-color: var(--accent);
+}
 .audit-settings {
   margin-bottom: var(--space-1);
 }
