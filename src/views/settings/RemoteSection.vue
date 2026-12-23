@@ -20,11 +20,11 @@ const emit = defineEmits<{ (e: "running", v: boolean): void }>();
 
 const settings = useSettingsStore();
 
-/** Tool catalog for the exposure checklist: display groups over the 48 tools
+/** Tool catalog for the exposure checklist: display groups over the 51 tools
  *  the backend registers (mcp/server.rs TOOL_NAMES). Keep in sync when a tool
  *  is added — the backend ignores unknown names and leaves missing ones
  *  exposed. `danger` marks tools that can run arbitrary script / inject
- *  OS-level input. */
+ *  OS-level input / read local files. */
 const TOOL_CATALOG: {
   title: string;
   tools: { name: string; label: string; danger?: boolean }[];
@@ -102,13 +102,21 @@ const TOOL_CATALOG: {
     ],
   },
   {
+    title: "文件传输（仅本地模式）",
+    tools: [
+      { name: "upload_file", label: "上传文件", danger: true },
+      { name: "download", label: "下载文件" },
+      { name: "list_downloads", label: "下载列表" },
+    ],
+  },
+  {
     title: "智能体",
     tools: [{ name: "run_agent_task", label: "运行智能体任务", danger: true }],
   },
 ];
 const ALL_TOOL_NAMES = TOOL_CATALOG.flatMap((g) => g.tools.map((t) => t.name));
 /** Tooltip shown on danger-flagged tools. */
-const DANGER_HINT = "可执行任意脚本 / 注入系统级输入或运行完整智能体任务，谨慎暴露";
+const DANGER_HINT = "可执行任意脚本 / 注入系统级输入 / 读取本机文件或运行完整智能体任务，谨慎暴露";
 
 /** Quick exposure presets mirroring the agent's 操作方法 picker (自动 /
  *  截图 / 代码 / curl / 仿人 / MCP / 增强 — see agent/modes.rs). Each set is
@@ -121,7 +129,7 @@ const TOOL_PRESETS: { value: string; label: string; hint: string; tools: string[
   const INTERACT = [
     "click_element", "double_click", "fill_element", "hover_element", "focus_element",
     "select_option", "press_key", "scroll", "set_dialog_response", "dismiss_overlay",
-    "set_automation",
+    "set_automation", "upload_file",
   ];
   const READ = [
     "get_page_state", "extract_text", "extract_table", "extract_links", "extract_all",
@@ -133,6 +141,7 @@ const TOOL_PRESETS: { value: string; label: string; hint: string; tools: string[
   ];
   const NET = [
     "get_console_messages", "get_network_requests", "get_request_detail", "get_dialogs",
+    "download", "list_downloads",
   ];
   const presets = [
     {
@@ -222,6 +231,8 @@ const localMcp = reactive<McpServerSettings>({
   exposedTools: [],
   execMode: "auto",
   autoApproveTools: [],
+  auditLogPersist: false,
+  auditLogMaxEntries: 100,
 });
 watch(
   () => props.initial,
@@ -233,6 +244,8 @@ watch(
     if (!localMcp.exposedTools?.length) localMcp.exposedTools = [...ALL_TOOL_NAMES];
     if (!localMcp.execMode) localMcp.execMode = "auto";
     if (!localMcp.autoApproveTools) localMcp.autoApproveTools = [];
+    if (!localMcp.auditLogMaxEntries) localMcp.auditLogMaxEntries = 100;
+    if (localMcp.auditLogPersist == null) localMcp.auditLogPersist = false;
     activePreset.value = matchPreset(localMcp.exposedTools);
   },
   { immediate: true, deep: true },
@@ -274,6 +287,38 @@ const mcpCopied = ref(false);
 /** Handle for the "已复制" reset — cleared on unmount. */
 let mcpCopiedTimer = 0;
 
+/** Audit log (latest calls, newest first). Read on demand — the log lives in
+ *  backend memory (and optionally a local file), never in settings. */
+const auditEntries = ref<api.McpAuditEntry[]>([]);
+const auditBusy = ref(false);
+const auditError = ref("");
+async function loadAuditLog() {
+  try {
+    auditEntries.value = await api.getMcpAuditLog();
+    auditError.value = "";
+  } catch (e) {
+    auditError.value = errorMessage(e);
+  }
+}
+async function clearAuditLog() {
+  auditBusy.value = true;
+  try {
+    await api.clearMcpAuditLog();
+    auditEntries.value = [];
+    auditError.value = "";
+  } catch (e) {
+    auditError.value = errorMessage(e);
+  } finally {
+    auditBusy.value = false;
+  }
+}
+function formatAuditTime(ms: number): string {
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
 /** Refresh the runtime status (running / host / port / url / tools). */
 async function refreshMcpStatus() {
   try {
@@ -289,7 +334,10 @@ async function refreshMcpStatus() {
 watch(
   () => props.active,
   (a) => {
-    if (a) refreshMcpStatus();
+    if (a) {
+      refreshMcpStatus();
+      loadAuditLog();
+    }
   },
   { immediate: true },
 );
@@ -301,6 +349,11 @@ async function applyLocalMcp(regenerateToken = false) {
   // instead of silently widening the exposure.
   if (localMcp.enabled && !localMcp.exposedTools.length) {
     mcpApplyError.value = "至少需要暴露一个工具（全部取消 = 全部暴露，不被允许）";
+    return;
+  }
+  const auditMax = Number(localMcp.auditLogMaxEntries) || 100;
+  if (!Number.isInteger(auditMax) || auditMax < 1 || auditMax > 5000) {
+    mcpApplyError.value = "审计日志保留条数需为 1-5000 的整数";
     return;
   }
   mcpApplyBusy.value = true;
@@ -315,6 +368,8 @@ async function applyLocalMcp(regenerateToken = false) {
         exposedTools: [...localMcp.exposedTools],
         execMode: localMcp.execMode ?? "auto",
         autoApproveTools: [...(localMcp.autoApproveTools ?? [])],
+        auditLogPersist: !!localMcp.auditLogPersist,
+        auditLogMaxEntries: auditMax,
       },
       regenerateToken,
     );
@@ -325,6 +380,8 @@ async function applyLocalMcp(regenerateToken = false) {
     if (st.token) localMcp.apiKey = st.token;
     // Keep the store in sync so the footer "保存" persists the same values.
     settings.mcpServer = { ...localMcp, host: st.host, port: st.port };
+    localMcp.auditLogMaxEntries = auditMax;
+    loadAuditLog();
   } catch (e) {
     mcpApplyError.value = errorMessage(e);
     refreshMcpStatus();
@@ -388,7 +445,18 @@ async function copyMcpConfig() {
  *  one) while the form showed an empty field and the running server was never
  *  restarted — the status and the stored config disagreed. */
 function collect(): McpServerSettings {
-  const out = { ...localMcp, port: Number(localMcp.port) || 16699 };
+  const out = {
+    ...localMcp,
+    port: Number(localMcp.port) || 16699,
+    auditLogPersist: !!localMcp.auditLogPersist,
+    auditLogMaxEntries: Number(localMcp.auditLogMaxEntries) || 100,
+  };
+  // Keep the checklist consistent with a cleared/oversized input — the
+  // backend would normalize 0 to the default anyway.
+  if (out.auditLogMaxEntries < 1 || out.auditLogMaxEntries > 5000) {
+    out.auditLogMaxEntries = 100;
+  }
+  localMcp.auditLogMaxEntries = out.auditLogMaxEntries;
   // An empty saved list means "expose everything" on the backend. The footer
   // save bypasses `applyLocalMcp`'s guard, so "全不选" + 保存 used to persist
   // FULL exposure (evaluate / key_press / run_agent_task …) while the checklist
@@ -427,7 +495,8 @@ onBeforeUnmount(() => {
           协议调用本浏览器的
           页面操作工具控制页面：导航、点击、填表、滚动、提取、截图、页面查找、智能体任务等。
           启动时自动生成访问 Token 与客户端配置；监听地址默认 <code>127.0.0.1</code>（仅本机），
-          改为 <code>0.0.0.0</code> 可允许局域网访问（凭 Token 认证）。
+          改为 <code>0.0.0.0</code> 可允许局域网访问（凭 Token 认证）；文件上传/下载工具仅在
+          本地模式（回环地址）下可用。
         </span>
       </span>
       <span v-if="mcpServerStatus" class="mcp-status" :class="{ on: mcpServerStatus.running }">
@@ -579,11 +648,64 @@ onBeforeUnmount(() => {
         未选择任何工具 — 保存时将保持全部暴露（后端约定：空列表 = 全部），请至少勾选一项。
       </p>
     </div>
+    <!-- Audit log: every external tool call (name, redacted args, outcome,
+         duration, client). In-memory ring by default; optional disk persist. -->
+    <div class="tool-expose audit-log">
+      <div class="te-head">
+        <span class="te-title">审计日志</span>
+        <span class="help-tip" tabindex="0">
+          <span class="help-icon">?</span>
+          <span class="help-pop">
+            记录外部 MCP 客户端每次调用工具：工具名、参数（敏感字段已脱敏）、成功/失败、耗时与客户端。
+            默认只保存在内存中（最近 100 条）；开启持久化后写入本地文件，重启应用仍保留。
+          </span>
+        </span>
+        <span class="te-count">{{ auditEntries.length }} 条</span>
+        <button class="link te-act" :disabled="auditBusy" @click="loadAuditLog">刷新</button>
+        <button class="link te-act" :disabled="auditBusy || !auditEntries.length" @click="clearAuditLog">
+          清空
+        </button>
+      </div>
+      <div class="grid audit-settings">
+        <label>
+          保留条数（默认 100）
+          <input v-model.number="localMcp.auditLogMaxEntries" type="number" min="1" max="5000" />
+        </label>
+        <label class="audit-persist">
+          <span>持久化</span>
+          <span class="audit-persist-row">
+            <input v-model="localMcp.auditLogPersist" type="checkbox" />
+            持久化到磁盘（重启后保留）
+          </span>
+        </label>
+      </div>
+      <p class="hint audit-hint">审计设置修改后，点击「应用更改」或底部「保存」生效。</p>
+      <div v-if="auditError" class="test-result">{{ auditError }}</div>
+      <div v-else-if="!auditEntries.length" class="te-empty">暂无审计记录</div>
+      <div v-else class="audit-list">
+        <div v-for="e in auditEntries" :key="e.id" class="audit-row" :class="{ fail: !e.ok }">
+          <div class="audit-line">
+            <span class="audit-status">{{ e.ok ? "✓" : "✗" }}</span>
+            <span class="audit-tool">{{ e.tool }}</span>
+            <span class="audit-meta">
+              {{ formatAuditTime(e.time) }} · {{ e.durationMs }}ms
+              <template v-if="e.client"> · {{ e.client }}</template>
+            </span>
+          </div>
+          <div class="audit-args">{{ e.arguments }}</div>
+          <div v-if="e.error" class="audit-error">{{ e.error }}</div>
+        </div>
+      </div>
+    </div>
     <div v-if="mcpApplyError" class="test-result">{{ mcpApplyError }}</div>
     <div v-if="mcpServerStatus" class="test-result" :class="{ ok: mcpServerStatus.running }">
       <template v-if="mcpServerStatus.running">
         运行中：<code>{{ mcpServerStatus.url }}</code
-        >（{{ mcpServerStatus.tools.length }} 个工具）
+        >（{{ mcpServerStatus.tools.length }} 个工具 ·
+        {{ mcpServerStatus.localMode ? "本地模式" : "局域网模式" }}）
+        <div v-if="!mcpServerStatus.localMode" class="mcp-hint">
+          局域网模式：本地文件工具（上传 / 下载 / 下载列表）已隐藏并禁用。
+        </div>
         <template v-if="mcpServerStatus.configJson">
           <div class="mcp-hint">
             <div class="mcp-hint-head">
@@ -750,5 +872,90 @@ onBeforeUnmount(() => {
   margin: var(--space-2) 0 0;
   font-size: 11px;
   color: var(--warn);
+}
+/* Audit log panel */
+.audit-settings {
+  margin-bottom: var(--space-1);
+}
+.audit-persist {
+  justify-content: flex-start;
+}
+.audit-persist-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-dim);
+  padding: 5px 0;
+  cursor: pointer;
+}
+.audit-persist-row input {
+  /* shared.css makes every `.grid label input` full-width; a checkbox must
+     stay its natural size. */
+  width: auto;
+  flex: 0 0 auto;
+  accent-color: var(--accent);
+  margin: 0;
+}
+.audit-hint {
+  margin-bottom: var(--space-2);
+}
+.audit-log .te-empty {
+  color: var(--text-faint);
+  margin-top: 0;
+}
+.audit-list {
+  max-height: 180px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--chrome-bg);
+}
+.audit-row {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+}
+.audit-row:last-child {
+  border-bottom: none;
+}
+.audit-line {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+.audit-status {
+  color: var(--success);
+  font-weight: 600;
+}
+.audit-row.fail .audit-status {
+  color: var(--danger);
+}
+.audit-tool {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text);
+}
+.audit-meta {
+  margin-left: auto;
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 60%;
+}
+.audit-args {
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+  word-break: break-all;
+}
+.audit-error {
+  margin-top: 2px;
+  font-size: 10.5px;
+  color: var(--danger);
+  word-break: break-word;
 }
 </style>

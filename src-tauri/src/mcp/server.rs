@@ -95,14 +95,23 @@ pub struct McpServerStatus {
     /// Ready-to-paste client config JSON (URL + Authorization header).
     pub config_json: Option<String>,
     pub error: Option<String>,
-    /// The tools actually exposed under the current `exposed_tools` config.
+    /// The tools actually exposed under the current `exposed_tools` config
+    /// (local file tools are excluded outside local mode).
     pub tools: Vec<String>,
     /// The full tool catalog (for the settings UI's exposure checklist).
     pub all_tools: Vec<String>,
+    /// Whether the server is bound to loopback ("本地模式") — the only mode
+    /// where file transfer tools are offered.
+    pub local_mode: bool,
 }
 
 impl McpServerStatus {
     fn from_cfg(cfg: &McpServerSettings, running: bool, error: Option<String>) -> Self {
+        let local_mode = is_loopback_host(&cfg.host);
+        let mut tools = effective_tool_names(&cfg.exposed_tools);
+        if !local_mode {
+            tools.retain(|t| !super::tools::is_local_file_tool(t));
+        }
         Self {
             enabled: cfg.enabled,
             host: cfg.host.clone(),
@@ -114,8 +123,9 @@ impl McpServerStatus {
             config_json: (cfg.enabled && !cfg.api_key.is_empty())
                 .then(|| client_config_json(&cfg.host, cfg.port, &cfg.api_key)),
             error,
-            tools: effective_tool_names(&cfg.exposed_tools),
+            tools,
             all_tools: tool_names().iter().map(|s| s.to_string()).collect(),
+            local_mode,
         }
     }
 }
@@ -297,6 +307,18 @@ fn constant_time_bearer_eq(header: &str, token: &str) -> bool {
     diff == 0
 }
 
+/// Whether a configured bind host is loopback-only ("本地模式"): localhost,
+/// 127.0.0.0/8 or ::1. File transfer tools (upload/download/list_downloads)
+/// touch the local disk and are only offered in this mode.
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let host_lc = host.trim().to_ascii_lowercase();
+    host_lc == "localhost"
+        || host_lc == "::1"
+        || host_lc == "[::1]"
+        || host_lc == "0:0:0:0:0:0:0:1"
+        || host_lc.starts_with("127.")
+}
+
 /// Bind the listener and serve the MCP endpoint on the given port. Stores the
 /// task handle in `McpServerState` so `apply_mcp_server` can stop it later.
 async fn start_server(app: AppHandle, cfg: McpServerSettings) -> Result<McpServerStatus, String> {
@@ -304,12 +326,7 @@ async fn start_server(app: AppHandle, cfg: McpServerSettings) -> Result<McpServe
     // The endpoint can execute arbitrary JS in tabs and inject OS-level keys —
     // binding beyond loopback exposes it to the LAN. Warn loudly (don't
     // refuse: an explicit 0.0.0.0 with a token is a legitimate LAN setup).
-    let host_lc = cfg.host.trim().to_ascii_lowercase();
-    let is_loopback = host_lc == "localhost"
-        || host_lc == "::1"
-        || host_lc == "[::1]"
-        || host_lc.starts_with("127.");
-    if !is_loopback {
+    if !is_loopback_host(&cfg.host) {
         log::warn!(
             "MCP server bound to non-loopback address {} — the browser-control endpoint is \
              reachable from the network; ensure the token is set and the port is firewalled",
@@ -391,9 +408,9 @@ pub fn get_mcp_server_status(app: AppHandle) -> McpServerStatus {
 }
 
 /// Whether two configs differ in a way that needs the listener restarted.
-/// `exec_mode` and the per-call approve list are read from settings on every
-/// request, so they are not compared; `exposed_tools` is snapshotted per
-/// connection, so it is.
+/// `exec_mode`, the per-call approve list and the audit-log settings are read
+/// from settings on every request, so they are not compared; `exposed_tools`
+/// is snapshotted per connection, so it is.
 fn needs_restart(before: &McpServerSettings, after: &McpServerSettings) -> bool {
     before.enabled != after.enabled
         || before.host != after.host
@@ -422,6 +439,9 @@ pub async fn apply_if_changed(
         .map(|s| s.0.lock().mcp_server.clone())
         .unwrap_or_default();
     if !needs_restart(&before, &after) {
+        // Runtime-read settings (exec mode / whitelist / audit) still take
+        // effect immediately without touching the listener.
+        crate::mcp::audit::sync_settings(&app);
         return Ok(());
     }
     log::info!("MCP server settings changed via the global save — applying");
@@ -442,6 +462,10 @@ pub async fn apply_mcp_server(
     settings: McpServerSettings,
     regenerate_token: bool,
 ) -> Result<McpServerStatus, crate::error::AppError> {
+    let before = app
+        .try_state::<SettingsState>()
+        .map(|s| s.0.lock().mcp_server.clone())
+        .unwrap_or_default();
     let mut settings = settings;
     if settings.enabled && (regenerate_token || settings.api_key.is_empty()) {
         settings.api_key = generate_token();
@@ -459,6 +483,24 @@ pub async fn apply_mcp_server(
         .await
         .map_err(crate::error::AppError::from)??;
     }
+    // Use the normalized, persisted config from here on (sentinel resolution,
+    // host bracketing, audit max clamping).
+    let after = app
+        .try_state::<SettingsState>()
+        .map(|s| s.0.lock().mcp_server.clone())
+        .unwrap_or(settings);
+    crate::mcp::audit::sync_settings(&app);
+    let running = app
+        .try_state::<McpServerState>()
+        .map(|s| s.alive.load(std::sync::atomic::Ordering::SeqCst))
+        .unwrap_or(false);
+    if !needs_restart(&before, &after) && after.enabled == running {
+        // Only runtime-read settings changed (exec mode, whitelist, audit log).
+        // The listener reads them per request, so keep existing client
+        // sessions alive instead of dropping/re-binding the port.
+        *LAST_START_ERROR.lock() = None;
+        return Ok(McpServerStatus::from_cfg(&after, running, None));
+    }
     // Stop any running server first. abort() is async — await the handle so
     // the old listener's socket is actually released before we rebind it
     // (otherwise the same port errors with "address already in use").
@@ -472,12 +514,12 @@ pub async fn apply_mcp_server(
             .alive
             .store(false, std::sync::atomic::Ordering::SeqCst);
     }
-    if !settings.enabled {
+    if !after.enabled {
         log::info!("MCP server stopped (disabled by settings)");
         *LAST_START_ERROR.lock() = None;
-        return Ok(McpServerStatus::from_cfg(&settings, false, None));
+        return Ok(McpServerStatus::from_cfg(&after, false, None));
     }
-    let res = start_server(app, settings).await;
+    let res = start_server(app, after).await;
     if let Err(ref e) = res {
         *LAST_START_ERROR.lock() = Some(e.clone());
     } else {
@@ -549,6 +591,63 @@ mod tests {
             .await
             .expect("tools/list should succeed");
         assert!(tools.len() >= 40, "expected 40+ tools, got {}", tools.len());
+    }
+
+    /// The status mirrors what `tools/list` actually advertises: file transfer
+    /// tools disappear when the server is bound beyond loopback (while the
+    /// settings checklist still shows the full catalog so the user can pick).
+    #[test]
+    fn status_hides_local_file_tools_outside_local_mode() {
+        let mut local = McpServerSettings::default();
+        local.host = "127.0.0.1".into();
+        let st = McpServerStatus::from_cfg(&local, true, None);
+        assert!(st.local_mode);
+        for name in ["upload_file", "download", "list_downloads"] {
+            assert!(st.tools.iter().any(|t| t == name), "missing {name}");
+        }
+        let mut lan = local.clone();
+        lan.host = "0.0.0.0".into();
+        let st = McpServerStatus::from_cfg(&lan, true, None);
+        assert!(!st.local_mode);
+        for name in ["upload_file", "download", "list_downloads"] {
+            assert!(!st.tools.iter().any(|t| t == name), "{name} must be hidden");
+            assert!(st.all_tools.iter().any(|t| t == name), "{name} stays in catalog");
+        }
+    }
+
+    /// Audit settings are read on every call (like exec mode), so changing
+    /// them must never restart the listener / drop connected clients.
+    #[test]
+    fn audit_settings_do_not_need_a_listener_restart() {
+        let base = McpServerSettings::default();
+        let mut changed = base.clone();
+        changed.audit_log_persist = true;
+        changed.audit_log_max_entries = 500;
+        assert!(!needs_restart(&base, &changed));
+        // Listener-relevant changes still restart.
+        changed.exposed_tools = vec!["navigate".into()];
+        assert!(needs_restart(&base, &changed));
+    }
+
+    /// File transfer tools are gated on "local mode": only loopback bind
+    /// hosts qualify. A LAN-bound server exposes the browser to remote clients
+    /// and must not hand them the local disk.
+    #[test]
+    fn local_mode_is_loopback_only() {
+        for host in [
+            "127.0.0.1",
+            "127.0.0.2",
+            "localhost",
+            "LOCALHOST",
+            "::1",
+            "[::1]",
+            "0:0:0:0:0:0:0:1",
+        ] {
+            assert!(is_loopback_host(host), "{host} must count as local mode");
+        }
+        for host in ["0.0.0.0", "192.168.1.20", "10.0.0.5", "example.com", ""] {
+            assert!(!is_loopback_host(host), "{host} must NOT count as local mode");
+        }
     }
 
     /// The throttle is the only thing between a guessable-token attacker and

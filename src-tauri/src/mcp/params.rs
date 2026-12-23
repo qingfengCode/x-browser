@@ -384,6 +384,30 @@ pub(super) struct AutomationParams {
     pub(super) on: bool,
 }
 
+#[derive(Deserialize, schemars::JsonSchema)]
+pub(super) struct UploadFileParams {
+    #[schemars(
+        description = "Element id of the file input from get_page_state (hidden file inputs are listed)"
+    )]
+    pub(super) element_id: ElementId,
+    #[schemars(description = "Absolute local file path to upload (max 20MB)")]
+    pub(super) path: String,
+    #[schemars(description = "Tab id; omit to use the active tab")]
+    pub(super) tab_id: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub(super) struct DownloadParams {
+    #[schemars(description = "Full http(s) URL to download")]
+    pub(super) url: String,
+    #[schemars(description = "Target file name (defaults to the URL's last segment)")]
+    pub(super) filename: Option<String>,
+    #[schemars(
+        description = "Tab id whose cookies are sent with the request; omit to use the active tab"
+    )]
+    pub(super) tab_id: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

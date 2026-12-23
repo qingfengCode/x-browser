@@ -1,6 +1,6 @@
 ---
 name: x-browser-mcp
-description: Operating recipes for controlling X-Browser through its MCP server (47 tools: navigate, click, fill, extract, screenshot, network debugging, tabs). Use whenever the user asks to open/browse pages, fill or submit forms, log in, scrape or extract web data, take page screenshots, test/debug a page, check accessibility, or automate anything in a real browser via the x-browser MCP connection. 当用户要求浏览网页、填写表单、登录、抓取/提取网页数据、截图、测试或调试页面、做浏览器自动化时使用本技能。
+description: Operating recipes for controlling X-Browser through its MCP server (51 tools: navigate, click, fill, extract, screenshot, network debugging, tabs, local file upload/download). Use whenever the user asks to open/browse pages, fill or submit forms, log in, scrape or extract web data, take page screenshots, test/debug a page, check accessibility, or automate anything in a real browser via the x-browser MCP connection. 当用户要求浏览网页、填写表单、登录、抓取/提取网页数据、截图、测试或调试页面、做浏览器自动化时使用本技能。
 ---
 
 # X-Browser MCP Operating Guide
@@ -60,6 +60,14 @@ Paginated scraping: extract current page → act on the "next" control → wait 
 ## Confirmation gate — blocked ≠ failed
 
 Mutating tools may return a message like `MCP 执行模式为「手动」：所有改动操作需在浏览器中确认` or `…「白名单」：该工具未在白名单中`. This is the execution-mode gate, **not an error**: the call is waiting for the human to approve it in the browser window. Tell the user to confirm there, then read the tool's actual result. Do not retry in a loop and do not switch tools.
+
+## Local file upload / download
+
+Only available in **local mode** (server bound to loopback); a LAN-bound server rejects them.
+
+- `upload_file` — upload a local file (absolute `path`, max 20MB) into an `<input type=file>` by `element_id`. **Always asks the user to confirm in the browser** before reading the file; do not retry while the dialog is open.
+- `download` — download an http(s) `url` (optional `filename`) into the local downloads folder; carries the current tab's cookies so authenticated exports work. Returns the saved path and byte count. Mutating-tool exec mode rules apply; dangerous URLs always ask.
+- `list_downloads` — list files already in the downloads folder, newest first.
 
 ## Credentials and real input
 

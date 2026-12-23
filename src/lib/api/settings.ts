@@ -54,6 +54,23 @@ export interface McpServerSettings {
   execMode?: ExecutionMode;
   /** Tools that run without confirmation under whitelist mode. */
   autoApproveTools?: string[];
+  /** Persist the MCP audit log to a local JSONL file across restarts. */
+  auditLogPersist?: boolean;
+  /** Number of audit entries kept in memory (default 100, 1-5000). */
+  auditLogMaxEntries?: number;
+}
+
+/** One audited MCP tool call (newest first from getMcpAuditLog). */
+export interface McpAuditEntry {
+  id: number;
+  /** Unix time in milliseconds. */
+  time: number;
+  tool: string;
+  arguments: string;
+  ok: boolean;
+  error: string | null;
+  durationMs: number;
+  client: string | null;
 }
 
 /** Current runtime status of the local MCP server. */
@@ -74,6 +91,8 @@ export interface McpServerStatus {
   tools: string[];
   /** The full tool catalog (for the exposure checklist). */
   allTools: string[];
+  /** True when bound to loopback (local mode — file transfer tools enabled). */
+  localMode: boolean;
 }
 
 /** Proxy mode for browser tabs (WebView2). */
@@ -154,6 +173,13 @@ export const applyMcpServer = (
     settings,
     regenerateToken,
   });
+
+/** Recent MCP audit entries, newest first. */
+export const getMcpAuditLog = () =>
+  invoke<McpAuditEntry[]>("get_mcp_audit_log");
+
+/** Clear the MCP audit log (memory + persisted file). */
+export const clearMcpAuditLog = () => invoke<void>("clear_mcp_audit_log");
 
 // --- Script workspace (script panel) ----------------------------------------
 

@@ -58,155 +58,22 @@ pub(super) async fn run(
                     }
                 }
             }
-            let dir = app
-                .path()
-                .app_data_dir()
-                .map_err(|e| format!("app data dir: {}", e))?
-                .join("downloads");
-            std::fs::create_dir_all(&dir).map_err(|e| format!("create download dir: {}", e))?;
-            let name = if filename.trim().is_empty() {
-                url.trim_end_matches('/')
-                    .rsplit('/')
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| format!("download-{}", uuid::Uuid::new_v4().simple()))
-            } else {
-                filename.trim().to_string()
-            };
-            // Sanitize: path separators, drive/ADS colons and the other
-            // Windows-reserved characters must not reach the file system
-            // (a `:` in particular would write an NTFS alternate data stream
-            // instead of a visible file).
-            let name: String = name
-                .chars()
-                .map(|c| {
-                    if matches!(
-                        c,
-                        '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'
-                    ) {
-                        '_'
-                    } else {
-                        c
-                    }
-                })
-                .collect();
-            let path = unique_download_path(dir.join(&name));
-            // Attach the CURRENT TAB's cookies so authenticated downloads
-            // (exports, invoices, private files) succeed. Reading the webview
-            // cookie manager from this async context is safe (the WebView2
-            // deadlock only hits sync command handlers).
-            let mut headers = reqwest::header::HeaderMap::new();
-            if let Ok(wv) = state.tab_webview(tab_id) {
-                if let Ok(parsed) = url::Url::parse(&url) {
-                    if let Ok(cookies) = wv.cookies_for_url(parsed) {
-                        let jar: Vec<String> =
-                            cookies.iter().map(|c| format!("{}={}", c.name(), c.value())).collect();
-                        if !jar.is_empty() {
-                            if let Ok(hv) = reqwest::header::HeaderValue::from_str(&jar.join("; ")) {
-                                headers.insert(reqwest::header::COOKIE, hv);
-                            }
-                        }
-                    }
+            match download_url(app, state, tab_id, &url, &filename, Some(controller), task_id)
+                .await?
+            {
+                DownloadOutcome::Saved { path, bytes, status } => Ok(format!(
+                    "downloaded {} bytes to {} (HTTP {})",
+                    bytes,
+                    path.display(),
+                    status
+                )),
+                DownloadOutcome::HttpStatus(status) => {
+                    Ok(format!("download failed: HTTP {}", status))
                 }
+                DownloadOutcome::Cancelled => Ok("用户已停止任务。".into()),
             }
-            let mut resp = crate::net::client_for(&url)
-                .get(&url)
-                .timeout(std::time::Duration::from_secs(120))
-                .headers(headers)
-                .send()
-                .await
-                .map_err(|e| format!("download {}: {}", url, e))?;
-            let status = resp.status().as_u16();
-            if !(200..300).contains(&status) {
-                return Ok(format!("download failed: HTTP {}", status));
-            }
-            let mut file = tokio::io::BufWriter::new(
-                tokio::fs::File::create(&path).await.map_err(|e| format!("create {}: {}", path.display(), e))?,
-            );
-            let mut total: u64 = 0;
-            loop {
-                // "stop" must reach a download in progress. The check rides on
-                // a timer, not on the stream: a stalled server leaves
-                // `chunk()` pending until the request times out, and data
-                // arriving was the only moment a stop could be noticed.
-                let chunk = tokio::select! {
-                    chunk = resp.chunk() => chunk,
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
-                        if controller.is_cancelled(task_id) {
-                            // A truncated file is not a download: close and
-                            // remove it before reporting the stop.
-                            let _ = tokio::io::AsyncWriteExt::shutdown(&mut file).await;
-                            drop(file);
-                            let _ = tokio::fs::remove_file(&path).await;
-                            return Ok("用户已停止任务。".into());
-                        }
-                        continue;
-                    }
-                };
-                let chunk = match chunk {
-                    Ok(Some(c)) => c,
-                    Ok(None) => break,
-                    Err(e) => {
-                        // A truncated file is not a download: close and remove
-                        // it before reporting the failure (the cancel path
-                        // above already did this; the error paths did not, so
-                        // list_downloads later showed a random-sized stub).
-                        drop(file);
-                        let _ = tokio::fs::remove_file(&path).await;
-                        return Err(format!("下载中断: {e}"));
-                    }
-                };
-                total += chunk.len() as u64;
-                if total > 512 * 1024 * 1024 {
-                    drop(file);
-                    let _ = tokio::fs::remove_file(&path).await;
-                    return Err("download too large (max 512MB)".into());
-                }
-                tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
-                    .await
-                    .map_err(|e| format!("write: {}", e))?;
-            }
-            tokio::io::AsyncWriteExt::flush(&mut file)
-                .await
-                .map_err(|e| format!("flush: {}", e))?;
-            let _ = app.emit(
-                "xbr://agent-download",
-                json!({ "taskId": task_id, "url": url, "path": path.display().to_string(), "bytes": total }),
-            );
-            Ok(format!(
-                "downloaded {} bytes to {} (HTTP {})",
-                total,
-                path.display(),
-                status
-            ))
         }
-        "list_downloads" => {
-            let dir = app
-                .path()
-                .app_data_dir()
-                .map_err(|e| format!("app data dir: {}", e))?
-                .join("downloads");
-            let mut items: Vec<DownloadEntry> = Vec::new();
-            if let Ok(entries) = std::fs::read_dir(&dir) {
-                for e in entries.flatten() {
-                    let Ok(meta) = e.metadata() else { continue };
-                    if meta.is_file() {
-                        items.push(DownloadEntry {
-                            name: e.file_name().to_string_lossy().into_owned(),
-                            size: meta.len(),
-                            modified: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-                        });
-                    }
-                }
-            }
-            let lines = newest_downloads(&mut items, 60);
-            Ok(if lines.is_empty() {
-                format!("no downloads yet (dir: {})", dir.display())
-            } else {
-                lines.join("\n")
-            })
-        }
+        "list_downloads" => list_downloads_text(app),
         // --- HTTP (curl mode) -------------------------------------------------
         "curl" => {
             let method = curl_method(&arg("method"))?;
@@ -444,6 +311,184 @@ pub(super) async fn run(
         }
         other => Err(format!("net: unknown tool {}", other)),
     }
+}
+
+/// Result of [`download_url`] — the agent and MCP entry points format it
+/// slightly differently (the agent reports a non-2xx status as text; MCP
+/// turns it into an error result).
+pub(crate) enum DownloadOutcome {
+    Saved {
+        path: std::path::PathBuf,
+        bytes: u64,
+        status: u16,
+    },
+    HttpStatus(u16),
+    Cancelled,
+}
+
+/// Download `url` into the app's downloads folder, attaching the current tab's
+/// cookies (authenticated exports / private files keep working). Shared by the
+/// agent's `download` tool and the local MCP server's `download` tool.
+///
+/// `controller`/`task_id` enable cooperative cancellation for agent runs; MCP
+/// calls pass `None` and `"mcp"` as the event label.
+#[allow(clippy::too_many_arguments)] // internal helper mirroring the tool inputs
+pub(crate) async fn download_url(
+    app: &tauri::AppHandle,
+    state: &crate::webview_manager::WebviewManager,
+    tab_id: &str,
+    url: &str,
+    filename: &str,
+    controller: Option<&crate::agent::AgentController>,
+    task_id: &str,
+) -> Result<DownloadOutcome, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("app data dir: {}", e))?
+        .join("downloads");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create download dir: {}", e))?;
+    let name = if filename.trim().is_empty() {
+        url.trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("download-{}", uuid::Uuid::new_v4().simple()))
+    } else {
+        filename.trim().to_string()
+    };
+    // Sanitize: path separators, drive/ADS colons and the other
+    // Windows-reserved characters must not reach the file system
+    // (a `:` in particular would write an NTFS alternate data stream
+    // instead of a visible file).
+    let name: String = name
+        .chars()
+        .map(|c| {
+            if matches!(
+                c,
+                '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'
+            ) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let path = unique_download_path(dir.join(&name));
+    // Attach the CURRENT TAB's cookies so authenticated downloads
+    // (exports, invoices, private files) succeed. Reading the webview
+    // cookie manager from this async context is safe (the WebView2
+    // deadlock only hits sync command handlers).
+    let mut headers = reqwest::header::HeaderMap::new();
+    if let Ok(wv) = state.tab_webview(tab_id) {
+        if let Ok(parsed) = url::Url::parse(url) {
+            if let Ok(cookies) = wv.cookies_for_url(parsed) {
+                let jar: Vec<String> =
+                    cookies.iter().map(|c| format!("{}={}", c.name(), c.value())).collect();
+                if !jar.is_empty() {
+                    if let Ok(hv) = reqwest::header::HeaderValue::from_str(&jar.join("; ")) {
+                        headers.insert(reqwest::header::COOKIE, hv);
+                    }
+                }
+            }
+        }
+    }
+    let mut resp = crate::net::client_for(url)
+        .get(url)
+        .timeout(std::time::Duration::from_secs(120))
+        .headers(headers)
+        .send()
+        .await
+        .map_err(|e| format!("download {}: {}", url, e))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Ok(DownloadOutcome::HttpStatus(status));
+    }
+    let mut file = tokio::io::BufWriter::new(
+        tokio::fs::File::create(&path)
+            .await
+            .map_err(|e| format!("create {}: {}", path.display(), e))?,
+    );
+    let mut total: u64 = 0;
+    loop {
+        // "stop" must reach a download in progress. The check rides on
+        // a timer, not on the stream: a stalled server leaves
+        // `chunk()` pending until the request times out, and data
+        // arriving was the only moment a stop could be noticed.
+        let chunk = tokio::select! {
+            chunk = resp.chunk() => chunk,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
+                if controller.is_some_and(|c| c.is_cancelled(task_id)) {
+                    // A truncated file is not a download: close and
+                    // remove it before reporting the stop.
+                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut file).await;
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&path).await;
+                    return Ok(DownloadOutcome::Cancelled);
+                }
+                continue;
+            }
+        };
+        let chunk = match chunk {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(e) => {
+                // A truncated file is not a download: close and remove
+                // it before reporting the failure (the cancel path
+                // above already did this; the error paths did not, so
+                // list_downloads later showed a random-sized stub).
+                drop(file);
+                let _ = tokio::fs::remove_file(&path).await;
+                return Err(format!("下载中断: {e}"));
+            }
+        };
+        total += chunk.len() as u64;
+        if total > 512 * 1024 * 1024 {
+            drop(file);
+            let _ = tokio::fs::remove_file(&path).await;
+            return Err("download too large (max 512MB)".into());
+        }
+        tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
+            .await
+            .map_err(|e| format!("write: {}", e))?;
+    }
+    tokio::io::AsyncWriteExt::flush(&mut file)
+        .await
+        .map_err(|e| format!("flush: {}", e))?;
+    let _ = app.emit(
+        "xbr://agent-download",
+        json!({ "taskId": task_id, "url": url, "path": path.display().to_string(), "bytes": total }),
+    );
+    Ok(DownloadOutcome::Saved { path, bytes: total, status })
+}
+
+/// Render the downloads folder listing (shared by agent + MCP).
+pub(crate) fn list_downloads_text(app: &tauri::AppHandle) -> Result<String, String> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("app data dir: {}", e))?
+        .join("downloads");
+    let mut items: Vec<DownloadEntry> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let Ok(meta) = e.metadata() else { continue };
+            if meta.is_file() {
+                items.push(DownloadEntry {
+                    name: e.file_name().to_string_lossy().into_owned(),
+                    size: meta.len(),
+                    modified: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                });
+            }
+        }
+    }
+    let lines = newest_downloads(&mut items, 60);
+    Ok(if lines.is_empty() {
+        format!("no downloads yet (dir: {})", dir.display())
+    } else {
+        lines.join("\n")
+    })
 }
 
 /// One file in the downloads folder, for `list_downloads`.

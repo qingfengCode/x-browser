@@ -5,8 +5,9 @@ use rmcp::{
     handler::server::tool::ToolRouter,
     handler::server::wrapper::Parameters,
     model::{
-        CacheScope, CallToolResult, ContentBlock, ListToolsResult, PaginatedRequestParams,
-        ProtocolVersion, ResultType, ServerCapabilities, ServerInfo,
+        CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+        ListToolsResult, PaginatedRequestParams, ProtocolVersion, ResultType, ServerCapabilities,
+        ServerInfo,
     },
     service::RequestContext,
     tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler,
@@ -29,6 +30,15 @@ use super::params::*;
 /// would close the user's first tab instead of the active one.
 fn named_tab(tab_id: &Option<String>) -> Option<&str> {
     tab_id.as_deref().and_then(explicit_tab_ref)
+}
+
+/// Tools that touch the local file system; only offered in local mode
+/// (loopback bind). Hidden from `tools/list` otherwise, and every handler
+/// still gates calls as defense in depth.
+pub(super) const LOCAL_FILE_TOOLS: &[&str] = &["upload_file", "download", "list_downloads"];
+
+pub(super) fn is_local_file_tool(name: &str) -> bool {
+    LOCAL_FILE_TOOLS.contains(&name)
 }
 
 /// The MCP server handler. Holds an AppHandle to reach WebviewManager state.
@@ -247,6 +257,42 @@ impl BrowserMcp {
 
     fn err(msg: impl Into<String>) -> CallToolResult {
         CallToolResult::error(vec![ContentBlock::text(msg.into())])
+    }
+
+    /// Whether the server is bound to loopback ("本地模式").
+    fn is_local_mode(&self) -> bool {
+        let host = self
+            .app
+            .state::<SettingsState>()
+            .0
+            .lock()
+            .mcp_server
+            .host
+            .clone();
+        super::server::is_loopback_host(&host)
+    }
+
+    /// File transfer tools touch the local file system (read arbitrary local
+    /// files / write into the downloads folder), so they only run in local
+    /// mode — the MCP server bound to loopback. A LAN-bound server refuses
+    /// them rather than exposing the user's disk to remote clients.
+    fn ensure_local_file_mode(&self) -> Result<(), CallToolResult> {
+        let host = self
+            .app
+            .state::<SettingsState>()
+            .0
+            .lock()
+            .mcp_server
+            .host
+            .clone();
+        if super::server::is_loopback_host(&host) {
+            Ok(())
+        } else {
+            Err(Self::err(format!(
+                "本地文件功能仅在 MCP 本地模式（监听 127.0.0.1 / localhost）下可用；当前监听地址为 {}，请改为本地地址并重启服务。",
+                host
+            )))
+        }
     }
 }
 
@@ -1398,6 +1444,132 @@ impl BrowserMcp {
             Err(e) => Ok(Self::err(e)),
         }
     }
+
+    #[tool(
+        description = "Upload a local file into an <input type=file> element (by its element_id from get_page_state). The file is read from the local disk (max 20MB) and delivered to the page as a real File selection. Only available in local mode (server bound to loopback); ALWAYS asks the user to confirm in the browser before reading the file."
+    )]
+    async fn upload_file(
+        &self,
+        Parameters(UploadFileParams {
+            element_id,
+            path,
+            tab_id,
+        }): Parameters<UploadFileParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.ensure_local_file_mode() {
+            return Ok(r);
+        }
+        if path.trim().is_empty() {
+            return Ok(Self::err("upload_file: path is required"));
+        }
+        let id = self.resolve_tab(&tab_id)?;
+        let eid = match &element_id {
+            ElementId::Num(n) => n.to_string(),
+            ElementId::Str(s) => s.clone(),
+        };
+        // Shipping local file bytes to whatever page the tab is on always asks
+        // — the same standing as the agent tool (independent of exec mode).
+        if let Err(r) = self
+            .ask_user(
+                "upload_file",
+                path.clone(),
+                "读取本地文件并上传到当前页面",
+            )
+            .await
+        {
+            return Ok(r);
+        }
+        let state = self.app.state::<WebviewManager>();
+        match crate::agent::tools::interaction::perform_upload_file(
+            &state, &id, &eid, &path,
+        )
+        .await
+        {
+            Ok(out) => Ok(Self::text(out)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "Download an http(s) URL to the local downloads folder (streaming; carries the current tab's cookies so authenticated exports work). Returns the saved path and byte count. Only available in local mode (server bound to loopback)."
+    )]
+    async fn download(
+        &self,
+        Parameters(DownloadParams {
+            url,
+            filename,
+            tab_id,
+        }): Parameters<DownloadParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.ensure_local_file_mode() {
+            return Ok(r);
+        }
+        if url.trim().is_empty() {
+            return Ok(Self::err("download: url is required"));
+        }
+        let parsed = match url::Url::parse(url.trim()) {
+            Ok(u) if matches!(u.scheme(), "http" | "https") => u,
+            _ => {
+                return Ok(Self::err(
+                    "download: url must be a valid http(s) URL",
+                ))
+            }
+        };
+        let url = parsed.to_string();
+        let id = self.resolve_tab(&tab_id)?;
+        // A dangerous URL always asks; otherwise the execution mode decides.
+        if crate::agent::tools::util::is_dangerous_url(&url) {
+            let (reason, _) = confirm_reason(&url, "", false);
+            if let Err(r) = self.ask_user("download", url.clone(), &reason).await {
+                return Ok(r);
+            }
+        } else if let Err(r) = self.exec_gate("download", "下载文件到本地").await {
+            return Ok(r);
+        }
+        let state = self.app.state::<WebviewManager>();
+        match crate::agent::tools::net::download_url(
+            &self.app,
+            &state,
+            &id,
+            &url,
+            filename.as_deref().unwrap_or(""),
+            None,
+            "mcp",
+        )
+        .await
+        {
+            Ok(crate::agent::tools::net::DownloadOutcome::Saved {
+                path,
+                bytes,
+                status,
+            }) => Ok(Self::text(format!(
+                "downloaded {} bytes to {} (HTTP {})",
+                bytes,
+                path.display(),
+                status
+            ))),
+            Ok(crate::agent::tools::net::DownloadOutcome::HttpStatus(status)) => {
+                Ok(Self::err(format!("download failed: HTTP {}", status)))
+            }
+            Ok(crate::agent::tools::net::DownloadOutcome::Cancelled) => {
+                Ok(Self::err("download cancelled"))
+            }
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
+
+    #[tool(
+        description = "List files in the local downloads folder (name, size, modified time), most recent first (up to 60). Only available in local mode (server bound to loopback)."
+    )]
+    async fn list_downloads(&self) -> Result<CallToolResult, ErrorData> {
+        if let Err(r) = self.ensure_local_file_mode() {
+            return Ok(r);
+        }
+        match crate::agent::tools::net::list_downloads_text(&self.app) {
+            Ok(text) => Ok(Self::text(text)),
+            Err(e) => Ok(Self::err(e)),
+        }
+    }
 }
 
 // --- ServerHandler ----------------------------------------------------------
@@ -1406,6 +1578,67 @@ impl BrowserMcp {
 // (default would be the unfiltered `Self::tool_router()`).
 #[tool_handler(router = self.exposed_router())]
 impl ServerHandler for BrowserMcp {
+    /// Hand-written to shadow the `#[tool_handler]`-generated one. Every tool
+    /// call passes through here, so the audit log has one choke point (and
+    /// router errors — unknown / unexposed tools, bad parameters — are
+    /// recorded too).
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let tool = request.name.to_string();
+        let arguments = crate::mcp::summarize_arguments(&tool, request.arguments.as_ref());
+        let client = context.client_info().map(|info| {
+            if info.version.is_empty() {
+                info.name
+            } else {
+                format!("{} {}", info.name, info.version)
+            }
+        });
+        let started = std::time::Instant::now();
+        let router = self.exposed_router();
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        let result = router.call(tcc).await;
+        let (ok, error) = match &result {
+            Ok(CallToolResponse::Complete(r)) => {
+                if r.is_error == Some(true) {
+                    let text = r
+                        .content
+                        .iter()
+                        .filter_map(|block| match block {
+                            ContentBlock::Text(t) => Some(t.text.as_str()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    (false, Some(text))
+                } else {
+                    (true, None)
+                }
+            }
+            Ok(_) => (true, None),
+            Err(e) => (false, Some(e.message.to_string())),
+        };
+        crate::mcp::record(
+            &self.app,
+            crate::mcp::AuditEntry {
+                id: 0,
+                time: crate::mcp::timestamp_ms(),
+                tool,
+                arguments,
+                ok,
+                error: error
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(crate::mcp::truncate_error),
+                duration_ms: crate::mcp::duration_ms(started.elapsed()),
+                client,
+            },
+        );
+        result
+    }
+
     /// Hand-written to shadow the `#[tool_handler]`-generated one (the macro
     /// skips methods the impl already defines). The generated version leaves
     /// `ttl_ms`/`cache_scope` unset, but the 2026-07-28 spec (SEP-2549)
@@ -1421,9 +1654,15 @@ impl ServerHandler for BrowserMcp {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        let mut tools = self.exposed_router().list_all();
+        if !self.is_local_mode() {
+            // Local file tools touch the user's disk — do not advertise them
+            // to LAN clients at all (the handlers refuse them too).
+            tools.retain(|t| !is_local_file_tool(&t.name));
+        }
         let mut result = ListToolsResult {
             result_type: Some(ResultType::COMPLETE),
-            tools: self.exposed_router().list_all(),
+            tools,
             ..Default::default()
         };
         if cache_hints_required(context.protocol_version().as_ref()) {
@@ -1443,7 +1682,9 @@ impl ServerHandler for BrowserMcp {
              session is active, get_console_messages / get_network_requests / get_dialogs \
              expose the page's runtime activity, and set_dialog_response answers \
              confirm/prompt dialogs automatically. resize_viewport + set_zoom support \
-             responsive testing; go_back/go_forward navigate history."
+             responsive testing; go_back/go_forward navigate history. In local mode \
+             (bound to loopback) upload_file / download / list_downloads move files \
+             between the page and the local downloads folder (uploads always confirm)."
                 .into(),
         );
         // Advertise the tools capability: strict clients (Claude Desktop etc.)
@@ -1547,6 +1788,22 @@ mod tests {
             serde_json::Value::Object(o) => o.values().any(has_bool_subschema),
             _ => false,
         }
+    }
+
+    /// Every local-file tool is part of the MCP surface and classified as
+    /// local-only, so the LAN-mode filter cannot misname or drop a real tool.
+    #[test]
+    fn local_file_tools_are_cataloged() {
+        let declared = crate::mcp::server::tool_names();
+        for name in LOCAL_FILE_TOOLS {
+            assert!(
+                declared.contains(name),
+                "local file tool `{name}` is not in the MCP catalog"
+            );
+            assert!(is_local_file_tool(name));
+        }
+        assert!(!is_local_file_tool("navigate"));
+        assert_eq!(LOCAL_FILE_TOOLS.len(), 3);
     }
 
     /// A blank `tab_id` is "the active tab", never a title prefix: every

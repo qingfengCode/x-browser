@@ -15,7 +15,7 @@
 | 🛡 | **AI 安全扫描**：只读检测 CSRF / 敏感信息泄露 / 混合内容等，按高/中/低分级报告 + 证据截图 |
 | 🕷 | **AI 爬虫**：智能模式（AI 推断选择器并翻页）或精确模式（CSS 选择器 + 字段映射，批量并发），导出 CSV / JSON |
 | 📊 | **AI 数据分析**：自动抽取页面表格 → LLM 清洗分析 → 关键统计、趋势、洞察 |
-| 🔌 | **内置 MCP Server**：47 个工具，Claude Desktop / Cursor 等外部 AI 可经标准协议直接控制浏览器 |
+| 🔌 | **内置 MCP Server**：51 个工具，Claude Desktop / Cursor 等外部 AI 可经标准协议直接控制浏览器；带审计日志与本地文件上传/下载 |
 | 📜 | **脚本工作区**：免安装 Node，直接在浏览器内置 JS 引擎中写脚本控制浏览器（`xbr` API） |
 | ✨ | **技能沉淀**：把有价值的会话一键总结为可复用技能，随时加载执行 |
 
@@ -38,9 +38,9 @@
 
 ## 🔌 MCP Server（外部 AI 控制浏览器）
 
-内置 **Streamable HTTP MCP Server**（MCP 2025+ 规范），把浏览器控制能力暴露给外部 AI 工具。默认关闭，在「设置 → MCP 服务」启用后自动生成 Token 与客户端配置，一键复制即可接入 Claude Desktop / Cursor（仅本机监听，支持局域网）。
+内置 **Streamable HTTP MCP Server**（MCP 2025+ 规范），把浏览器控制能力暴露给外部 AI 工具。默认关闭，在「设置 → 远程控制」启用后自动生成 Token 与客户端配置，一键复制即可接入 Claude Desktop / Cursor（仅本机监听，支持局域网）。
 
-工具按能力分组（共 47 个）：
+工具按能力分组（共 51 个）：
 
 | 分组 | 工具 |
 |---|---|
@@ -49,7 +49,10 @@
 | 提取 | `get_page_state` `extract_text` `extract_table` `extract_links` `extract_all` `extract_structured` `find_in_page` `locate_element` `search_page` `get_request_detail` |
 | 等待 | `wait` `wait_for_load` `wait_for_selector` `wait_for_text` `wait_for_network_idle` |
 | 观察 | `screenshot`(base64 多模态) `get_console_messages` `get_network_requests` `get_aria_snapshot` `check_accessibility` `get_dialogs` `set_dialog_response` `set_automation` |
+| 文件（仅本地模式） | `upload_file` `download` `list_downloads` |
 | 高级 | `evaluate`（任意 JS）`run_agent_task`（委托内置 Agent，含危险确认）`find_element` `zoom_region` |
+
+每次工具调用都会写入**审计日志**（工具名、脱敏后的参数、成功/失败、耗时、客户端），默认在内存中保留最近 100 条；在「设置 → 远程控制」可开启持久化到本地文件，并查看或清空。文件上传/下载工具仅在 MCP 本地模式（监听回环地址）下可用，上传始终需要在浏览器中人工确认。
 
 Claude Desktop 配置示例（`claude_desktop_config.json`，Token 由浏览器自动生成）：
 
@@ -64,7 +67,7 @@ Claude Desktop 配置示例（`claude_desktop_config.json`，Token 由浏览器�
 }
 ```
 
-**配套技能（可选，推荐）**：[`skills/x-browser-mcp/`](skills/x-browser-mcp/) 是给外部 AI 客户端加载的操作手册——核心循环（状态 → 元素 id → 操作 → 重新取状态）、验证闭环、提取工具选择、确认门控/凭据/自动化采集的注意事项。47 个工具光靠各自的描述，客户端 agent 容易选错工具或跳过验证；把该目录复制进客户端的技能目录（如 Claude 的 `~/.claude/skills/`）即可提升操控质量。服务端 `initialize` 的 `instructions` 字段已有简短引导，此技能是其完整版。
+**配套技能（可选，推荐）**：[`skills/x-browser-mcp/`](skills/x-browser-mcp/) 是给外部 AI 客户端加载的操作手册——核心循环（状态 → 元素 id → 操作 → 重新取状态）、验证闭环、提取工具选择、确认门控/凭据/自动化采集的注意事项。51 个工具光靠各自的描述，客户端 agent 容易选错工具或跳过验证；把该目录复制进客户端的技能目录（如 Claude 的 `~/.claude/skills/`）即可提升操控质量。服务端 `initialize` 的 `instructions` 字段已有简短引导，此技能是其完整版。
 
 ## 📜 脚本工作区
 
@@ -168,7 +171,7 @@ x-browser 不依赖 Playwright/CDP，定位也不同：**Playwright 让开发者
 | 过程可见性 | 黑盒运行，trace 事后回放 | Agent 面板实时展示每步思考与动作 |
 | 人工干预 | 无内置机制 | 危险动作弹窗确认、默认 15 步上限、随时「⏹ 停止」 |
 | 场景能力 | 通用自动化库，功能自己写 | AI 测试 / 安全扫描 / 爬虫 / 数据分析开箱即用 |
-| 外部 AI 接入 | — | 内置 MCP Server（47 个工具），Claude Desktop / Cursor 可直接控制 |
+| 外部 AI 接入 | — | 内置 MCP Server（51 个工具），Claude Desktop / Cursor 可直接控制 |
 | 多模态 / 多模式 | — | 截图视觉 / 仿人操作 / curl（绕 CORS 带 Cookie）/ 增强分析 |
 
 **Playwright 仍然更强的场景**：大规模确定性回归测试、CI 集成、Chromium/Firefox/WebKit 三浏览器矩阵、网络拦截 mock、并行 worker、headless 性能。x-browser 不试图替代它——目标是**探索式、一次性、用户驱动的自动化**（"帮我查今天的科技新闻并总结"），这类任务用 Playwright 写脚本的成本远高于收益。

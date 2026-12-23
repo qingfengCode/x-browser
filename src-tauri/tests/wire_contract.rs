@@ -34,7 +34,10 @@ fn keys(v: &impl Serialize) -> Vec<String> {
 fn settings_family_contract() {
     assert_eq!(
         keys(&McpServerSettings::default()),
-        vec!["apiKey", "autoApproveTools", "enabled", "execMode", "exposedTools", "host", "port"]
+        vec![
+            "apiKey", "auditLogMaxEntries", "auditLogPersist", "autoApproveTools", "enabled",
+            "execMode", "exposedTools", "host", "port"
+        ]
     );
     assert_eq!(
         keys(&ProxySettings::default()),

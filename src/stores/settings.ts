@@ -63,7 +63,15 @@ export const useSettingsStore = defineStore("settings", {
     providers: {},
     searchEngineUrl: "",
     mcpServers: {},
-    mcpServer: { enabled: false, host: "127.0.0.1", port: 16699, apiKey: "", exposedTools: [] },
+    mcpServer: {
+      enabled: false,
+      host: "127.0.0.1",
+      port: 16699,
+      apiKey: "",
+      exposedTools: [],
+      auditLogPersist: false,
+      auditLogMaxEntries: 100,
+    },
     proxy: { ...DEFAULT_PROXY },
     agentExec: { ...DEFAULT_AGENT_EXEC },
     loaded: false,
@@ -76,7 +84,15 @@ export const useSettingsStore = defineStore("settings", {
       this.providers = s.providers;
       this.searchEngineUrl = s.searchEngineUrl ?? "";
       this.mcpServers = s.mcpServers ?? {};
-      this.mcpServer = s.mcpServer ?? { enabled: false, host: "127.0.0.1", port: 16699, apiKey: "", exposedTools: [] };
+      this.mcpServer = s.mcpServer ?? {
+        enabled: false,
+        host: "127.0.0.1",
+        port: 16699,
+        apiKey: "",
+        exposedTools: [],
+        auditLogPersist: false,
+        auditLogMaxEntries: 100,
+      };
       this.proxy = s.proxy ?? { ...DEFAULT_PROXY };
       this.agentExec = s.agentExec ?? { ...DEFAULT_AGENT_EXEC };
       this.loaded = true;

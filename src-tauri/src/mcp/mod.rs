@@ -9,8 +9,10 @@
 //! existing `webview_manager` logic by fetching `WebviewManager` state from
 //! the `AppHandle`.
 
+mod audit;
 mod params;
 mod server;
 mod tools;
 
+pub use audit::*;
 pub use server::*;

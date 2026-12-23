@@ -230,6 +230,14 @@ pub struct McpServerSettings {
     /// the MCP surface (`click_element`, …).
     #[serde(default)]
     pub auto_approve_tools: Vec<String>,
+    /// Keep the MCP audit log across restarts by writing it to a JSONL file
+    /// under the app data dir. Off = memory only (the default).
+    #[serde(default)]
+    pub audit_log_persist: bool,
+    /// How many audit entries to retain in memory (and in the persisted file
+    /// when enabled). Defaults to 100.
+    #[serde(default = "default_audit_log_max_entries")]
+    pub audit_log_max_entries: u32,
 }
 
 /// Agent execution-mode settings (default mode + the whitelist shared by
@@ -267,6 +275,10 @@ fn default_mcp_port() -> u16 {
     DEFAULT_MCP_PORT
 }
 
+fn default_audit_log_max_entries() -> u32 {
+    crate::mcp::DEFAULT_AUDIT_MAX_ENTRIES
+}
+
 impl Default for McpServerSettings {
     fn default() -> Self {
         Self {
@@ -277,6 +289,8 @@ impl Default for McpServerSettings {
             exec_mode: Default::default(),
             auto_approve_tools: Vec::new(),
             exposed_tools: Vec::new(),
+            audit_log_persist: false,
+            audit_log_max_entries: default_audit_log_max_entries(),
         }
     }
 }
@@ -605,6 +619,14 @@ pub(crate) fn normalize_mcp_server(cfg: &mut McpServerSettings) -> Result<(), St
     }
     if cfg.port == 0 {
         return Err("端口无效 (1-65535)".into());
+    }
+    if cfg.audit_log_max_entries == 0 {
+        cfg.audit_log_max_entries = crate::mcp::DEFAULT_AUDIT_MAX_ENTRIES;
+    } else if cfg.audit_log_max_entries > crate::mcp::MAX_AUDIT_MAX_ENTRIES {
+        return Err(format!(
+            "审计日志保留条数无效（1-{}）",
+            crate::mcp::MAX_AUDIT_MAX_ENTRIES
+        ));
     }
     let host = cfg.host.trim().to_string();
     if host.is_empty() {
@@ -1332,6 +1354,27 @@ mod tests {
             normalize_mcp_server(&mut cfg).is_err(),
             "a colon that is not an IPv6 literal is not a host we can bind"
         );
+    }
+
+    #[test]
+    fn mcp_audit_settings_default_to_100_in_memory_and_validate_max() {
+        let def = McpServerSettings::default();
+        assert_eq!(def.audit_log_max_entries, 100);
+        assert!(!def.audit_log_persist);
+
+        // 0 / missing falls back to the default instead of keeping nothing.
+        let mut cfg = mcp_cfg(false, "", "127.0.0.1", 16699);
+        cfg.audit_log_max_entries = 0;
+        normalize_mcp_server(&mut cfg).unwrap();
+        assert_eq!(cfg.audit_log_max_entries, 100);
+
+        let mut cfg = mcp_cfg(false, "", "127.0.0.1", 16699);
+        cfg.audit_log_max_entries = 5001;
+        assert!(normalize_mcp_server(&mut cfg).is_err());
+        let mut cfg = mcp_cfg(false, "", "127.0.0.1", 16699);
+        cfg.audit_log_max_entries = 5000;
+        assert!(normalize_mcp_server(&mut cfg).is_ok());
+        assert!(cfg.audit_log_max_entries == 5000);
     }
 
     #[test]

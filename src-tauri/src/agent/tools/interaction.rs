@@ -14,6 +14,54 @@ use super::util::{
 use super::ToolCtx;
 use crate::llm::ToolCall;
 
+/// Read a local file and deliver it to an `<input type=file>` element as a
+/// real `File` selection. Shared by the agent's `upload_file` tool and the
+/// local MCP server's `upload_file` tool (the caller owns the confirmation
+/// dialog — uploading ships local file bytes to the page and must always ask).
+pub(crate) async fn perform_upload_file(
+    state: &crate::webview_manager::WebviewManager,
+    tab_id: &str,
+    eid: &str,
+    path: &str,
+) -> Result<String, String> {
+    // Check the size BEFORE reading: metadata is cheap, and reading a
+    // multi-GB file whole would exhaust memory / block the executor.
+    let meta = std::fs::metadata(path).map_err(|e| format!("read {}: {}", path, e))?;
+    if meta.len() > 20 * 1024 * 1024 {
+        return Err("file too large (max 20MB)".into());
+    }
+    // Read the file on the engine side, ship the bytes as base64 so the
+    // page can rebuild a real File selection (no local paths leak).
+    // Up to 20MB — read on the blocking pool so the tokio worker stays
+    // free while the disk read runs.
+    let path2 = path.to_string();
+    let data = tauri::async_runtime::spawn_blocking(move || std::fs::read(&path2))
+        .await
+        .map_err(|e| format!("read task failed: {}", e))?
+        .map_err(|e| format!("read {}: {}", path, e))?;
+    let b64 = crate::agent::react_loop::base64_encode(&data);
+    let name = std::path::Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("upload.bin");
+    let mime = mime_for_name(name);
+    let wv = state.tab_webview(tab_id)?;
+    let expr = format!(
+        "JSON.stringify(window.__xbr.uploadFile({}, {}, {}, {}))",
+        eid_safe(eid),
+        serde_json::to_string(name).unwrap_or_else(|_| "\"upload.bin\"".into()),
+        serde_json::to_string(&b64).unwrap_or_else(|_| "\"\"".into()),
+        serde_json::to_string(mime).unwrap_or_else(|_| "\"\"".into()),
+    );
+    flash_highlight(state, tab_id, &[eid]).await;
+    let eval = crate::webview_manager::eval_webview(&wv, &expr).await;
+    // Clear the highlight even when the bridge call fails, or it would stay
+    // painted on the page after an error.
+    clear_highlight(state, tab_id).await;
+    let r = crate::webview_manager::unwrap_json_string(eval?);
+    Ok(format!("upload {}: {}", path, compact(&r)))
+}
+
 pub(super) async fn run(
     ctx: &ToolCtx<'_>,
     tab_id: &str,
@@ -275,40 +323,8 @@ pub(super) async fn run(
                     return Ok("Confirmation timed out; action skipped.".into());
                 }
             }
-            // Check the size BEFORE reading: metadata is cheap, and reading a
-            // multi-GB file whole would exhaust memory / block the executor.
-            let meta =
-                std::fs::metadata(&path).map_err(|e| format!("read {}: {}", path, e))?;
-            if meta.len() > 20 * 1024 * 1024 {
-                return Err("file too large (max 20MB)".into());
-            }
-            // Read the file on the engine side, ship the bytes as base64 so the
-            // page can rebuild a real File selection (no local paths leak).
-            // Up to 20MB — read on the blocking pool so the tokio worker stays
-            // free while the disk read runs.
-            let path2 = path.clone();
-            let data = tauri::async_runtime::spawn_blocking(move || std::fs::read(&path2))
-                .await
-                .map_err(|e| format!("read task failed: {}", e))?
-                .map_err(|e| format!("read {}: {}", path, e))?;
-            let b64 = crate::agent::react_loop::base64_encode(&data);
-            let name = std::path::Path::new(&path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("upload.bin");
-            let mime = mime_for_name(name);
-            flash_highlight(state, tab_id, &[&eid]).await;
-            let wv = state.tab_webview(tab_id)?;
-            let expr = format!(
-                "JSON.stringify(window.__xbr.uploadFile({}, {}, {}, {}))",
-                eid_safe(&eid),
-                serde_json::to_string(name).unwrap_or_else(|_| "\"upload.bin\"".into()),
-                serde_json::to_string(&b64).unwrap_or_else(|_| "\"\"".into()),
-                serde_json::to_string(mime).unwrap_or_else(|_| "\"\"".into()),
-            );
-            let r = crate::webview_manager::unwrap_json_string(crate::webview_manager::eval_webview(&wv, &expr).await?);
-            clear_highlight(state, tab_id).await;
-            Ok(refresh_on_stale(state, tab_id, format!("upload {}: {}", path, compact(&r))).await)
+            let out = perform_upload_file(state, tab_id, &eid, &path).await?;
+            Ok(refresh_on_stale(state, tab_id, out).await)
         }
         "fill_secret" => {
             // Credential-safe fill: the secret is fetched from the OS vault

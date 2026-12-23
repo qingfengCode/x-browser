@@ -43,6 +43,7 @@ pub fn run() {
         .manage(SettingsState::new())
         .manage(agent::AgentController::new())
         .manage(mcp::McpServerState::new())
+        .manage(mcp::McpAuditLog::new())
         .setup(|app| {
             agent::mcp_client::register(app.handle());
             // Load persisted LLM settings into memory.
@@ -206,6 +207,8 @@ pub fn run() {
             // Local MCP server (this browser as an MCP server for external agents)
             mcp::get_mcp_server_status,
             mcp::apply_mcp_server,
+            mcp::get_mcp_audit_log,
+            mcp::clear_mcp_audit_log,
             // Standalone sidebar window
             sidebar::toggle_sidebar,
             sidebar::open_sidebar_if_closed,

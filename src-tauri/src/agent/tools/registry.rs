@@ -222,14 +222,14 @@ fn build_registry() -> Vec<ToolSpec> {
             "all":{ "type":"boolean","description":"true to clear the whole profile (HTTP cache + all origins + all cookies); false (default) clears only the current site." }
           } })),
         s("download", Group::Net, Confirm::Custom,
-          &[Scene::Generic, Scene::Agent], false, false, None,
+          &[Scene::Generic, Scene::Agent], false, false, Some("download"),
           "Download a URL to the local downloads folder (streaming, carries the current tab's cookies so authenticated downloads work). Returns the saved path and byte count. Use for files, exports, PDFs — then report the path to the user. list_downloads() shows what's been saved.",
           json!({ "type":"object","properties":{
             "url":{ "type":"string","description":"Full URL to download." },
             "filename":{ "type":"string","description":"Target file name (defaults to the URL's last segment)." }
           },"required":["url"] })),
         s("list_downloads", Group::Net, Confirm::ReadOnly,
-          &[Scene::Generic, Scene::Agent], true, true, None,
+          &[Scene::Generic, Scene::Agent], true, true, Some("list_downloads"),
           "List files in the local downloads folder (name, size, modified time), most recent first (up to 60).",
           json!({ "type":"object","properties":{} })),
         s("remember_site", Group::Files, Confirm::ReadOnly,
@@ -298,7 +298,7 @@ fn build_registry() -> Vec<ToolSpec> {
           "Hover over an element to open dropdown menus, reveal tooltips, or trigger JS hover handlers. The engine verifies the hover had an effect (new elements revealed / aria-expanded flipped); if the synthetic hover shows no effect it automatically retries with a REAL OS-level pointer move, which also triggers CSS :hover styling.",
           json!({ "type":"object","properties":{ "element_id":{ "type":["string","number"] } },"required":["element_id"] })),
         s("upload_file", Group::Interaction, Confirm::Custom,
-          &[Scene::Generic, Scene::Agent], false, false, None,
+          &[Scene::Generic, Scene::Agent], false, false, Some("upload_file"),
           "Upload a file from the local disk into an <input type=file> element by its id. The file is read by the browser and sent to the page as a real File selection.",
           json!({ "type":"object","properties":{ "element_id":{ "type":["string","number"],"description":"Id of the file input (hidden file inputs are listed in the page state)." }, "path":{ "type":"string","description":"Absolute local file path to upload (max 20MB)." } },"required":["element_id","path"] })),
         s("drag", Group::Interaction, Confirm::Scene,
@@ -1298,12 +1298,11 @@ mod tests {
         }
     }
 
-    /// The MCP surface snapshot (pre-registry `TOOL_NAMES`): 44 counterparts
-    /// + 4 MCP-only = 48 names.
+    /// The MCP surface snapshot: 47 counterparts + 4 MCP-only = 51 names.
     #[test]
     fn mcp_surface_snapshot() {
         let names = mcp_names();
-        assert_eq!(names.len(), 48);
+        assert_eq!(names.len(), 51);
         assert_eq!(
             set(names),
             set(vec![
@@ -1355,6 +1354,9 @@ mod tests {
                 "get_request_detail",
                 "search_page",
                 "clear_site_data",
+                "download",
+                "list_downloads",
+                "upload_file",
             ])
         );
     }
@@ -1371,6 +1373,7 @@ mod tests {
             "evaluate", "dismiss_overlay", "search_page", "go_back", "go_forward",
             "set_zoom", "resize_viewport", "double_click", "focus_element", "type_text",
             "key_press", "clear_site_data", "run_agent_task", "set_dialog_response",
+            "download", "upload_file",
         ] {
             assert!(mcp_is_mutating(name), "`{name}` must be MCP-mutating");
         }
@@ -1380,7 +1383,7 @@ mod tests {
             "wait_for_text", "wait_for_network_idle", "locate_element", "find_element",
             "zoom_region", "get_request_detail", "screenshot", "list_tabs", "find_in_page",
             "get_console_messages", "get_network_requests", "get_aria_snapshot",
-            "check_accessibility", "get_dialogs", "set_automation",
+            "check_accessibility", "get_dialogs", "set_automation", "list_downloads",
         ] {
             assert!(!mcp_is_mutating(name), "`{name}` must be MCP-read-only");
         }
