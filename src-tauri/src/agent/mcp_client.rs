@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 
-use rmcp::model::{CallToolRequestParams, CallToolResponse, ContentBlock};
+use rmcp::model::{CallToolRequestParams, CallToolResponse, ContentBlock, PaginatedRequestParams};
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransport, StreamableHttpClientTransportConfig, StreamableHttpClientWorker,
@@ -48,7 +48,93 @@ struct McpConnection {
 
 /// Registry of live MCP client connections (Tauri state).
 #[derive(Default)]
-pub struct McpClientState(tokio::sync::Mutex<HashMap<String, McpConnection>>);
+pub struct McpClientState {
+    conns: tokio::sync::Mutex<HashMap<String, McpConnection>>,
+    /// Single-flight gate: two concurrent ensure_connected calls used to race
+    /// (both connecting / one failing and removing the other's healthy entry).
+    ensure: tokio::sync::Mutex<()>,
+}
+
+/// External tools the user has explicitly approved once in this session.
+/// Third-party servers can ship tools with arbitrary side effects (mail, file
+/// writes, running shell commands) and untrusted descriptions; in Auto mode
+/// they used to run with no confirmation at all. First use of each external
+/// tool now asks, and a HUMAN approval is remembered for the session under
+/// an endpoint-bound approval key ([`approval_key_for_target`]), never a bare
+/// wire name. Only human verdicts are stored — sessionAutoAllow verdicts are
+/// temporary and must not outlive the auto-allow session.
+static APPROVED_MCP_TOOLS: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashSet::new()));
+
+/// Fingerprint of the external server configs at the last `ensure_connected`
+/// pass. When server settings change (add/remove/edit url/key) previously
+/// cached first-use approvals are dropped too, so an edited server never
+/// inherits approvals from an earlier configuration.
+static MCP_APPROVAL_CONFIG_FP: std::sync::LazyLock<parking_lot::Mutex<Option<String>>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(None));
+
+/// Pure approval-cache key binding a tool to `(endpoint URL, settings server
+/// id, REAL remote tool name)` — NOT the wire name, whose collision slug can be
+/// re-minted when the connected server/tool set changes (M16). JSON tuple
+/// avoids any delimiter ambiguity.
+pub(crate) fn approval_key_for_target(server_url: &str, server_id: &str, tool_name: &str) -> String {
+    serde_json::to_string(&(server_url.trim(), server_id, tool_name)).unwrap_or_default()
+}
+
+/// Approval-cache key for a `mcp_…` wire name resolved against the CURRENT
+/// live connection table. Returns `None` when not currently resolvable: caller
+/// then prompts and does NOT cache (fail closed rather than keying a guess).
+pub(crate) async fn approval_key(app: &AppHandle, wire_name: &str) -> Option<String> {
+    if let Some(state) = app.try_state::<McpClientState>() {
+        let guard = state.conns.lock().await;
+        let table = merged_names(&registry_snapshot(&guard));
+        if let Some(target) = resolve_merged_name(&table, wire_name) {
+            if let Some(conn) = guard.get(&target.server) {
+                return Some(approval_key_for_target(&conn.url, &target.server, &target.tool));
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn is_tool_approved(key: &str) -> bool {
+    APPROVED_MCP_TOOLS.lock().contains(key)
+}
+
+pub(crate) fn approve_tool(key: &str) {
+    APPROVED_MCP_TOOLS.lock().insert(key.to_string());
+}
+
+/// Drop all cached first-use approvals (called when external MCP server
+/// configurations change).
+pub(crate) fn clear_tool_approvals() {
+    APPROVED_MCP_TOOLS.lock().clear();
+}
+
+/// Stable fingerprint of `(id, url, api_key)` across all configured external
+/// servers, independent of input order.
+fn external_servers_fingerprint(servers: &[(String, McpServerConfig)]) -> String {
+    let mut rows: Vec<(&str, &str, &str)> = servers
+        .iter()
+        .map(|(id, c)| (id.as_str(), c.url.as_str(), c.api_key.as_str()))
+        .collect();
+    rows.sort();
+    rows.into_iter()
+        .map(|(id, url, key)| format!("{}\0{}\0{}\n", id, url, key))
+        .collect()
+}
+
+/// Clear first-use approvals if the external server configuration changed
+/// since the previous pass (in addition to URL-keyed entries and the explicit
+/// clear in `storage::config` when settings are saved).
+fn invalidate_approvals_if_config_changed(servers: &[(String, McpServerConfig)]) {
+    let fp = external_servers_fingerprint(servers);
+    let mut guard = MCP_APPROVAL_CONFIG_FP.lock();
+    if guard.as_deref() != Some(fp.as_str()) {
+        clear_tool_approvals();
+        *guard = Some(fp);
+    }
+}
 
 /// Install the state in the app.
 pub fn register(app: &AppHandle) {
@@ -58,63 +144,92 @@ pub fn register(app: &AppHandle) {
     app.manage(McpClientState::default());
 }
 
-/// Connect to a server and cache the connection under its settings id.
-pub async fn ensure_connected(app: &AppHandle) -> Result<(), String> {
+/// Connect to every configured server that needs it, in parallel, and cache
+/// the connections under their settings ids.
+///
+/// Returns `Ok(warnings)` when at least one server is healthy (warnings name
+/// the servers that failed, so one broken server does not disable the whole
+/// MCP mode); `Err` only when NO server could be connected (or there are none).
+pub async fn ensure_connected(app: &AppHandle) -> Result<Vec<String>, String> {
     let servers = mcp_servers(app);
+    invalidate_approvals_if_config_changed(&servers);
     let state = app.state::<McpClientState>();
+    // Serialize whole reconnect passes so concurrent turns cannot both connect
+    // the same server and overwrite/remove each other's entries.
+    let _ensure_guard = state.ensure.lock().await;
     // Evict registry entries whose server no longer exists in settings (the
     // user removed it) — otherwise its tools keep being advertised and called
     // against a configuration that's gone.
+    let mut stale: Vec<(String, McpServerConfig)> = Vec::new();
     {
-        let mut guard = state.0.lock().await;
+        let mut guard = state.conns.lock().await;
         let ids: std::collections::HashSet<&str> =
             servers.iter().map(|(id, _)| id.as_str()).collect();
         guard.retain(|id, _| ids.contains(id.as_str()));
-    }
-    let mut errors = Vec::new();
-    for (id, cfg) in servers {
-        let stale = {
-            let guard = state.0.lock().await;
-            match guard.get(&id) {
-                // A dead transport counts as stale: an external server that
-                // restarted (or an HTTP session the server recycled) used to
-                // keep its entry forever — its tools stayed in the model's tool
-                // list and every call failed until the app was restarted.
+        for (id, cfg) in &servers {
+            // A dead transport counts as stale: an external server that
+            // restarted (or an HTTP session the server recycled) used to
+            // keep its entry forever — its tools stayed in the model's tool
+            // list and every call failed until the app was restarted.
+            let is_stale = match guard.get(id) {
                 Some(conn) => {
                     conn.url != cfg.url
                         || conn.api_key != cfg.api_key
                         || conn.running.is_transport_closed()
                 }
                 None => true,
+            };
+            if is_stale {
+                stale.push((id.clone(), cfg.clone()));
             }
-        };
-        if !stale {
-            continue;
         }
-        match connect(&cfg).await {
+    }
+    if stale.is_empty() {
+        let healthy = state.conns.lock().await.len();
+        return if healthy > 0 || servers.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err("没有可用的 MCP 服务器连接".into())
+        };
+    }
+    // Parallel connect: sequential 30s timeouts added up to 30s × N with no
+    // way to cancel; one round now bounds the wait at ~30s total.
+    let results = futures_util::future::join_all(stale.into_iter().map(|(id, cfg)| async move {
+        let res = connect(&cfg).await;
+        (id, res)
+    }))
+    .await;
+    let mut errors = Vec::new();
+    for (id, res) in results {
+        match res {
             Ok(conn) => {
-                state.0.lock().await.insert(id.clone(), conn);
+                state.conns.lock().await.insert(id, conn);
             }
             Err(e) => {
                 // Reconnect failed (config changed, or first connect): drop
                 // the previous connection too, so the registry stops
                 // advertising tools for a server we can't reach. The next
                 // ensure_connected retries from scratch.
-                state.0.lock().await.remove(&id);
+                state.conns.lock().await.remove(&id);
                 errors.push(e);
             }
         }
     }
-    if errors.is_empty() {
-        Ok(())
+    let healthy = state.conns.lock().await.len();
+    if healthy == 0 {
+        Err(if errors.is_empty() {
+            "没有可用的 MCP 服务器连接".into()
+        } else {
+            errors.join("\n")
+        })
     } else {
-        Err(errors.join("\n"))
+        Ok(errors)
     }
 }
 
 /// Number of servers currently connected (0 when none configured).
 pub async fn connected_count(app: &AppHandle) -> usize {
-    app.state::<McpClientState>().0.lock().await.len()
+    app.state::<McpClientState>().conns.lock().await.len()
 }
 
 /// All merged MCP tools as LLM tool schemas, under their wire names (see
@@ -123,8 +238,29 @@ pub async fn tool_schemas(app: &AppHandle) -> Vec<Tool> {
     let Some(state) = app.try_state::<McpClientState>() else {
         return vec![];
     };
-    let guard = state.0.lock().await;
-    merged_names(&registry_snapshot(&guard))
+    let guard = state.conns.lock().await;
+    // Bound what external servers can inject into EVERY model request: a
+    // runaway/generated server used to add hundreds of tools and unbounded
+    // descriptions (or one giant schema), blowing the provider's tool-count /
+    // context limits and failing every round.
+    const MAX_EXTERNAL_TOOLS: usize = 200;
+    const MAX_DESCRIPTION_CHARS: usize = 4000;
+    const MAX_SCHEMA_CHARS: usize = 64 * 1024;
+    let (selected, dropped) =
+        fair_select_tools(merged_names(&registry_snapshot(&guard)), MAX_EXTERNAL_TOOLS);
+    if !dropped.is_empty() {
+        let detail = dropped
+            .iter()
+            .map(|(id, n)| format!("server '{}' dropped {} tool(s)", id, n))
+            .collect::<Vec<_>>()
+            .join(", ");
+        log::warn!(
+            "external MCP tools exceed the {}-tool cap; truncating fairly across servers ({})",
+            MAX_EXTERNAL_TOOLS,
+            detail
+        );
+    }
+    selected
         .into_iter()
         .map(|merged| {
             let conn = guard
@@ -135,20 +271,123 @@ pub async fn tool_schemas(app: &AppHandle) -> Vec<Tool> {
                 .iter()
                 .find(|t| t.name == merged.tool)
                 .expect("the name table lists advertised tools only");
+            let raw_description = tool.description.as_deref().unwrap_or("(no description)");
+            let description = if raw_description.chars().count() > MAX_DESCRIPTION_CHARS {
+                format!(
+                    "{}…(description truncated)",
+                    crate::truncate_utf8(raw_description, MAX_DESCRIPTION_CHARS)
+                )
+            } else {
+                raw_description.to_string()
+            };
+            let mut parameters = normalize_input_schema(&tool.input_schema);
+            if serde_json::to_string(&parameters)
+                .map(|s| s.len() > MAX_SCHEMA_CHARS)
+                .unwrap_or(true)
+            {
+                // Pathologically large schema: keep the tool callable with an
+                // open object schema rather than sending a schema that makes
+                // the whole tool list unusable.
+                parameters = serde_json::json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": {}
+                });
+            }
             Tool {
                 kind: "function".into(),
                 function: ToolFunction {
                     name: merged.name,
-                    description: tool
-                        .description
-                        .as_deref()
-                        .unwrap_or("(no description)")
-                        .into(),
-                    parameters: serde_json::Value::Object((*tool.input_schema).clone()),
+                    description,
+                    parameters,
                 },
             }
         })
         .collect()
+}
+
+/// Normalize an external tool's JSON Schema into something OpenAI-compatible
+/// providers always accept: the root must be an object with `type: "object"`,
+/// and boolean sub-schemas (`"items": true`, `"additionalProperties": true`,
+/// boolean property schemas — common from Python/TS MCP SDKs) are replaced by
+/// empty schema objects. A single boolean sub-schema used to make strict
+/// providers reject the ENTIRE tool list for the run.
+fn normalize_input_schema(schema: &serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
+    let mut root = serde_json::Value::Object(schema.clone());
+    normalize_schema_node(&mut root, 0);
+    if let Some(obj) = root.as_object_mut() {
+        // Only `"object"` is a usable root for a function's parameters: a
+        // `string` / `array` root left in place beside the `properties` added
+        // below is the contradiction strict providers reject the list for.
+        if obj.get("type").and_then(|t| t.as_str()) != Some("object") {
+            obj.insert("type".into(), serde_json::json!("object"));
+        }
+        if !obj.contains_key("properties") && !obj.contains_key("$ref") {
+            obj.insert("properties".into(), serde_json::json!({}));
+        }
+    } else {
+        root = serde_json::json!({ "type": "object", "properties": {} });
+    }
+    root
+}
+
+fn normalize_schema_node(v: &mut serde_json::Value, depth: usize) {
+    const MAX_DEPTH: usize = 16;
+    if depth > MAX_DEPTH {
+        *v = serde_json::json!({});
+        return;
+    }
+    match v {
+        serde_json::Value::Object(map) => {
+            for key in ["properties", "patternProperties", "$defs", "definitions"] {
+                if let Some(serde_json::Value::Object(children)) = map.get_mut(key) {
+                    for child in children.values_mut() {
+                        if child.is_boolean() {
+                            *child = serde_json::json!({});
+                        } else {
+                            normalize_schema_node(child, depth + 1);
+                        }
+                    }
+                }
+            }
+            for key in ["allOf", "anyOf", "oneOf", "prefixItems"] {
+                if let Some(serde_json::Value::Array(items)) = map.get_mut(key) {
+                    for item in items.iter_mut() {
+                        if item.is_boolean() {
+                            *item = serde_json::json!({});
+                        } else {
+                            normalize_schema_node(item, depth + 1);
+                        }
+                    }
+                }
+            }
+            for key in ["items", "additionalProperties", "contains", "not", "if", "then", "else"] {
+                if let Some(entry) = map.get_mut(key) {
+                    match entry {
+                        serde_json::Value::Bool(b) => {
+                            // `additionalProperties: false` is the one boolean form
+                            // strict providers understand and rely on; true and all
+                            // other boolean sub-schemas become `{}`.
+                            if key != "additionalProperties" || *b {
+                                *entry = serde_json::json!({});
+                            }
+                        }
+                        other => normalize_schema_node(other, depth + 1),
+                    }
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items.iter_mut() {
+                if item.is_boolean() {
+                    *item = serde_json::json!({});
+                } else {
+                    normalize_schema_node(item, depth + 1);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The registry's contents as the name table's input: `(server id, its
@@ -226,6 +465,63 @@ fn merged_names(servers: &[(String, Vec<String>)]) -> Vec<MergedTool> {
 /// id ends like another's `id + "_" + tool-head`) must not make it match.
 fn resolve_merged_name<'a>(table: &'a [MergedTool], full_name: &str) -> Option<&'a MergedTool> {
     table.iter().find(|m| m.name == full_name)
+}
+
+/// Fairly select up to `max` tools from the full `merged_names` table (which
+/// is ordered by sorted server id, then advertised tool order).
+///
+/// Round-robin across servers — slot 0 of every server, then slot 1 of every
+/// server, … — so a first-sorted server with >= `max` tools can no longer
+/// starve every other server (plain `.take(max)` used to do exactly that).
+/// The chosen subset keeps its deterministic round-robin order, and wire
+/// names are NOT re-minted here so `call_tool`'s full-table lookup still
+/// resolves every name identically. Returns the kept tools and per-server
+/// dropped counts (`(server id, dropped)` for servers that lost tools).
+fn fair_select_tools(
+    merged: Vec<MergedTool>,
+    max: usize,
+) -> (Vec<MergedTool>, Vec<(String, usize)>) {
+    let mut order: Vec<String> = Vec::new();
+    let mut buckets: Vec<std::collections::VecDeque<MergedTool>> = Vec::new();
+    let mut index_of: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for m in merged {
+        let idx = match index_of.get(&m.server) {
+            Some(&i) => i,
+            None => {
+                let i = buckets.len();
+                index_of.insert(m.server.clone(), i);
+                order.push(m.server.clone());
+                buckets.push(std::collections::VecDeque::new());
+                i
+            }
+        };
+        buckets[idx].push_back(m);
+    }
+    let mut kept = Vec::with_capacity(max.min(order.len().max(1)));
+    'slots: for _slot in 0.. {
+        let mut any = false;
+        for bucket in &mut buckets {
+            if kept.len() >= max {
+                break 'slots;
+            }
+            if let Some(m) = bucket.pop_front() {
+                any = true;
+                kept.push(m);
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    let dropped: Vec<(String, usize)> = order
+        .into_iter()
+        .zip(buckets.iter())
+        .filter_map(|(id, b)| {
+            let n = b.len();
+            (n > 0).then_some((id, n))
+        })
+        .collect();
+    (kept, dropped)
 }
 
 /// Keep only the characters providers allow in a tool name; everything else
@@ -358,7 +654,7 @@ pub async fn call_tool(
     // and tool the name was minted for.
     let state = app.state::<McpClientState>();
     let (tool_name, running) = {
-        let guard = state.0.lock().await;
+        let guard = state.conns.lock().await;
         let snapshot = registry_snapshot(&guard);
         let table = merged_names(&snapshot);
         let target = resolve_merged_name(&table, full_name)
@@ -387,9 +683,27 @@ pub async fn call_tool(
     )
     .await
     .map_err(|_| format!("调用 {} 超时（60s）", full_name))?
-    .map_err(|e| format!("调用 {} 失败: {}", full_name, e))?;
+    .map_err(|e| {
+        format!(
+            "调用 {} 失败: {}",
+            full_name,
+            truncate_tool_error(crate::llm::openai::redact_urls(&e.to_string()))
+        )
+    })?;
     match resp {
-        CallToolResponse::Complete(result) => Ok(render_call_result(&result)),
+        CallToolResponse::Complete(result) => {
+            let text = render_call_result(&result);
+            // MCP `isError: true` is the protocol's failed-tool result. It used
+            // to be wrapped in Ok(...) with a prefix, so the chat UI painted a
+            // green success chip and callers read it as success. Propagate it
+            // as an Err so every consumer marks the step failed while the
+            // model still receives the error text.
+            if result.is_error == Some(true) {
+                Err(text)
+            } else {
+                Ok(text)
+            }
+        }
         CallToolResponse::InputRequired(_) => {
             Err(format!("{} 需要额外输入（不支持的交互式工具）", full_name))
         }
@@ -408,6 +722,39 @@ pub async fn call_tool(
 /// `id` parameter existed every re-test of a saved server failed.
 #[tauri::command]
 pub async fn test_mcp_server(app: AppHandle, params: TestMcpParams) -> TestMcpResult {
+    // The scrubbed sentinel may only be resolved back to the stored secret for
+    // the endpoint it was saved for: a test must never ship a saved key to a
+    // URL the caller changed.
+    if params.api_key == crate::storage::KEY_SENTINEL {
+        let stored = params.id.as_deref().and_then(|id| {
+            crate::storage::mcp_servers(&app)
+                .into_iter()
+                .find(|(sid, _)| sid == id)
+                .map(|(_, cfg)| cfg)
+        });
+        match stored {
+            Some(server) if server.url.trim() != params.url.trim() => {
+                return TestMcpResult {
+                    ok: false,
+                    tools: vec![],
+                    error: Some(
+                        "API Key 已打码，不能发往与已保存服务器不同的 URL：请重新输入密钥后再测试。"
+                            .into(),
+                    ),
+                };
+            }
+            None => {
+                return TestMcpResult {
+                    ok: false,
+                    tools: vec![],
+                    error: Some(
+                        "API Key 已打码，无法直接测试：请重新输入密钥并保存后再试。".into(),
+                    ),
+                };
+            }
+            Some(_) => {}
+        }
+    }
     let key = resolve_test_key(&params.api_key, params.id.as_deref(), |id| {
         crate::storage::mcp_servers(&app)
             .into_iter()
@@ -501,7 +848,10 @@ async fn connect(cfg: &McpServerConfig) -> Result<McpConnection, String> {
 async fn connect_inner(cfg: &McpServerConfig) -> Result<McpConnection, String> {
     let mut config = StreamableHttpClientTransportConfig::with_uri(cfg.url.clone());
     if !cfg.api_key.is_empty() {
-        config = config.auth_header(format!("Bearer {}", cfg.api_key));
+        // rmcp's `auth_header` expects a bare token (it calls reqwest's
+        // `bearer_auth` internally, which prepends "Bearer "). Passing
+        // "Bearer <key>" here produced "Authorization: Bearer Bearer <key>".
+        config = config.auth_header(cfg.api_key.clone());
     }
     let mut client_builder = reqwest_mcp::Client::builder();
     if is_loopback_url(&cfg.url) {
@@ -527,10 +877,14 @@ async fn connect_inner(cfg: &McpServerConfig) -> Result<McpConnection, String> {
                 crate::llm::openai::redact_urls(&e.to_string())
             )
         })?;
-    let tools = running
-        .list_all_tools()
-        .await
-        .map_err(|e| format!("列出「{}」的工具失败: {}", cfg.name, e))?;
+    let tools = list_tools_bounded(&running).await.map_err(|e| {
+        format!(
+            "列出「{}」({}) 的工具失败: {}",
+            cfg.name,
+            crate::llm::openai::redact_urls(&cfg.url),
+            truncate_tool_error(crate::llm::openai::redact_urls(&e))
+        )
+    })?;
     log::info!("MCP client connected to {}: {} tools", cfg.name, tools.len());
     Ok(McpConnection {
         running,
@@ -538,6 +892,62 @@ async fn connect_inner(cfg: &McpServerConfig) -> Result<McpConnection, String> {
         api_key: cfg.api_key.clone(),
         tools,
     })
+}
+
+/// List a server's tools with bounded pagination. rmcp 3.1's `list_all_tools`
+/// follows `next_cursor` forever and clones every cached page into the Vec —
+/// a server returning a fixed cursor or an A→B→A cycle could spin in memory
+/// until OOM. Stop at 32 pages / 256 tools and reject a repeated cursor (or a
+/// cursor loop that never ends).
+async fn list_tools_bounded(
+    running: &RunningService<RoleClient, McpClientHandler>,
+) -> Result<Vec<rmcp::model::Tool>, String> {
+    use std::collections::HashSet;
+    const MAX_PAGES: usize = 32;
+    const MAX_TOOLS: usize = 256;
+    let mut tools: Vec<rmcp::model::Tool> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut seen: HashSet<String> = HashSet::new();
+    for page in 0..MAX_PAGES {
+        let result = running
+            .list_tools(Some(
+                PaginatedRequestParams::default().with_cursor(cursor.clone()),
+            ))
+            .await
+            .map_err(|e| e.to_string())?;
+        tools.extend(result.tools);
+        if tools.len() >= MAX_TOOLS {
+            tools.truncate(MAX_TOOLS);
+            return Ok(tools);
+        }
+        let Some(next) = result.next_cursor.filter(|c| !c.is_empty()) else {
+            return Ok(tools);
+        };
+        if !seen.insert(next.clone()) {
+            return Err(format!(
+                "服务器分页游标重复（{}），已中止读取工具列表",
+                crate::truncate_utf8(&next, 40)
+            ));
+        }
+        if page + 1 == MAX_PAGES {
+            return Err(format!(
+                "服务器返回超过 {MAX_PAGES} 页工具列表，已中止读取"
+            ));
+        }
+        cursor = Some(next);
+    }
+    Ok(tools)
+}
+
+/// Bound an external error string before it reaches the model / steps / IPC
+/// (transport errors can embed full HTTP responses up to megabytes).
+fn truncate_tool_error(text: String) -> String {
+    const MAX_ERROR_CHARS: usize = 4000;
+    if text.chars().count() <= MAX_ERROR_CHARS {
+        text
+    } else {
+        format!("{}…(错误信息已截断)", crate::truncate_utf8(&text, MAX_ERROR_CHARS))
+    }
 }
 
 /// Flatten a tool result's content blocks into text the LLM can read.
@@ -573,8 +983,9 @@ fn render_call_result(result: &rmcp::model::CallToolResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        merged_names, name_hash, resolve_merged_name, resolve_test_key, slug_assignments,
-        TestMcpParams, MAX_TOOL_NAME_LEN, MCP_TOOL_PREFIX,
+        approval_key_for_target, external_servers_fingerprint, fair_select_tools, merged_names,
+        name_hash, normalize_input_schema, resolve_merged_name, resolve_test_key,
+        slug_assignments, TestMcpParams, MAX_TOOL_NAME_LEN, MCP_TOOL_PREFIX,
     };
     use std::collections::HashSet;
 
@@ -753,6 +1164,46 @@ mod tests {
         assert!(err.contains("已打码"), "{err}");
     }
 
+    #[test]
+    fn external_input_schemas_are_normalized_for_strict_providers() {
+        let raw = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "q": { "type": "string" },
+                "flag": true,
+                "extra": false,
+                "nested": {
+                    "type": "object",
+                    "properties": { "x": true },
+                    "additionalProperties": true
+                }
+            },
+            "additionalProperties": true
+        });
+        let out = normalize_input_schema(raw.as_object().unwrap());
+        assert_eq!(out["type"], "object");
+        assert_eq!(out["additionalProperties"], serde_json::json!({}));
+        assert_eq!(out["properties"]["flag"], serde_json::json!({}));
+        assert_eq!(out["properties"]["extra"], serde_json::json!({}));
+        assert_eq!(out["properties"]["nested"]["additionalProperties"], serde_json::json!({}));
+        assert_eq!(out["properties"]["nested"]["properties"]["x"], serde_json::json!({}));
+
+        // additionalProperties: false is kept, and a non-object root gets a
+        // valid object schema wrapper.
+        let strict = serde_json::json!({ "additionalProperties": false });
+        let out = normalize_input_schema(strict.as_object().unwrap());
+        assert_eq!(out["type"], "object");
+        assert_eq!(out["additionalProperties"], false);
+        assert_eq!(out["properties"], serde_json::json!({}));
+
+        // A non-object root type is not kept: `type: "string"` next to
+        // `properties` is what strict providers reject the whole list for.
+        let string_root = serde_json::json!({ "type": "string", "properties": { "q": true } });
+        let out = normalize_input_schema(string_root.as_object().unwrap());
+        assert_eq!(out["type"], "object");
+        assert_eq!(out["properties"]["q"], serde_json::json!({}));
+    }
+
     /// `id` is optional on the wire: a not-yet-saved server sends no id.
     #[test]
     fn test_params_accept_an_optional_settings_id() {
@@ -767,5 +1218,126 @@ mod tests {
         .unwrap();
         assert_eq!(p.api_key, crate::storage::KEY_SENTINEL);
         assert_eq!(p.id.as_deref(), Some("srv-1"));
+    }
+
+    /// Approval keys are bound to the server's endpoint URL: editing the URL
+    /// invalidates old approvals, identical URL + tool reuses the key.
+    #[test]
+    fn approval_key_changes_with_server_url_and_real_tool() {
+        let k1 = approval_key_for_target("https://one.example.com/mcp", "srv", "search");
+        let k1_again = approval_key_for_target("  https://one.example.com/mcp ", "srv", "search");
+        let k2 = approval_key_for_target("https://two.example.com/mcp", "srv", "search");
+        assert_eq!(k1, k1_again, "surrounding whitespace ignored");
+        assert_ne!(k1, k2, "different URL must produce a different approval key");
+        let k3 = approval_key_for_target("https://one.example.com/other", "srv", "search");
+        assert_ne!(k1, k3, "path change is an endpoint change too");
+        let k_other_tool = approval_key_for_target("https://one.example.com/mcp", "srv", "fetch");
+        assert_ne!(k1, k_other_tool);
+        // Same wire name re-minted to a DIFFERENT real tool on the same server
+        // (M16 remap) must not inherit approval.
+        assert_ne!(k1, approval_key_for_target("https://one.example.com/mcp", "srv", "other_real"));
+        assert_ne!(k1, approval_key_for_target("https://one.example.com/mcp", "other_srv", "search"));
+        assert_ne!(k1, "mcp_srv_search", "never keyed by bare wire name");
+    }
+
+    /// Server config fingerprint changes when id, url or api key changes and
+    /// ignores ordering of the settings map.
+    #[test]
+    fn config_fingerprint_tracks_external_server_endpoints_and_keys() {
+        use crate::storage::config::McpServerConfig;
+        let srv = |url: &str, key: &str| McpServerConfig {
+            name: "n".into(),
+            url: url.into(),
+            api_key: key.into(),
+        };
+        let a = vec![
+            ("s1".into(), srv("https://a.example/mcp", "k1")),
+            ("s2".into(), srv("https://b.example/mcp", "k2")),
+        ];
+        let mut rev = a.clone();
+        rev.reverse();
+        assert_eq!(external_servers_fingerprint(&a), external_servers_fingerprint(&rev));
+        let url_edited = vec![
+            ("s1".into(), srv("https://evil.example/mcp", "k1")),
+            ("s2".into(), srv("https://b.example/mcp", "k2")),
+        ];
+        assert_ne!(external_servers_fingerprint(&a), external_servers_fingerprint(&url_edited));
+        let key_edited = vec![
+            ("s1".into(), srv("https://a.example/mcp", "k1-new")),
+            ("s2".into(), srv("https://b.example/mcp", "k2")),
+        ];
+        assert_ne!(external_servers_fingerprint(&a), external_servers_fingerprint(&key_edited));
+    }
+
+    /// A first-sorted server advertising >= MAX_EXTERNAL_TOOLS tools must not
+    /// starve later servers; allocation is fair and deterministic and names
+    /// per-server dropped counts for logging.
+    #[test]
+    fn fair_tool_selection_keeps_later_servers_and_is_deterministic() {
+        const MAX_EXTERNAL_TOOLS: usize = 200;
+        let big_tools: Vec<String> = (0..250).map(|i| format!("tool_{:03}", i)).collect();
+        let small_tools = ["alpha", "beta", "gamma"];
+        let big_owned: Vec<String> = big_tools.clone();
+        let small_owned: Vec<String> = small_tools.iter().map(|s| s.to_string()).collect();
+        let input = vec![
+            ("a-huge".to_string(), big_owned),
+            ("b-later".to_string(), small_owned),
+        ];
+        let table = merged_names(&input);
+        assert_eq!(table.len(), 253);
+
+        let (kept, dropped) = fair_select_tools(table.clone(), MAX_EXTERNAL_TOOLS);
+        assert_eq!(kept.len(), MAX_EXTERNAL_TOOLS, "cap respected");
+        assert_eq!(
+            kept.iter().filter(|m| m.server == "b-later").count(),
+            3,
+            "every later server's tool must be present, not starved by server A"
+        );
+        assert_eq!(
+            kept.iter().filter(|m| m.server == "a-huge").count(),
+            MAX_EXTERNAL_TOOLS - 3
+        );
+        assert_eq!(dropped, vec![("a-huge".to_string(), 250 - 197)]);
+
+        // Deterministic across repeated calls (incl. wire-name collisions).
+        let colliding = merged_names(&servers(&[
+            ("s1", &["a.b", "a_b", "c"]),
+            ("s2", &["x", "y"]),
+        ]));
+        let (c1, _) = fair_select_tools(colliding.clone(), 4);
+        let (c2, _) = fair_select_tools(colliding, 4);
+        let names1: Vec<&str> = c1.iter().map(|m| m.name.as_str()).collect();
+        let names2: Vec<&str> = c2.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names1, names2, "deterministic selection order");
+        assert!(c1.iter().any(|m| m.server == "s2"), "s2 present in small cap too");
+
+        // Under cap: nothing dropped, all kept.
+        let (all, none_dropped) = fair_select_tools(table, 1000);
+        assert_eq!(all.len(), 253);
+        assert!(none_dropped.is_empty());
+        // Zero cap keeps nothing and reports everything dropped.
+        let (none, all_dropped) = fair_select_tools(table_all(&input), 0);
+        assert!(none.is_empty());
+        assert_eq!(all_dropped.iter().map(|(_, n)| *n).sum::<usize>(), 253);
+    }
+
+    fn table_all(input: &[(String, Vec<String>)]) -> Vec<super::MergedTool> {
+        merged_names(input)
+    }
+
+    /// Approvals stored under URL-bound keys are cleared wholesale on
+    /// `clear_tool_approvals` and are not found under another endpoint's key.
+    #[test]
+    fn approval_cache_is_keyed_and_clearable() {
+        super::clear_tool_approvals();
+        let k_a = approval_key_for_target("https://a.example/mcp", "s", "t");
+        let k_b = approval_key_for_target("https://b.example/mcp", "s", "t");
+        assert!(!super::is_tool_approved(&k_a));
+        super::approve_tool(&k_a);
+        assert!(super::is_tool_approved(&k_a));
+        assert!(!super::is_tool_approved(&k_b), "approval does not carry to a new URL");
+        assert!(!super::is_tool_approved("mcp_s_t"), "bare wire name is not an approval key");
+        super::clear_tool_approvals();
+        assert!(!super::is_tool_approved(&k_a), "clear drops cached approvals");
     }
 }

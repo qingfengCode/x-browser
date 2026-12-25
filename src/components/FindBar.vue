@@ -57,13 +57,28 @@ async function run(forward: boolean) {
   }
 }
 
+function onEnter(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  void next(!e.shiftKey);
+}
+
+function onEsc(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  void close();
+}
+
 async function next(forward: boolean) {
   const id = tabs.activeId;
   if (!id) return;
+  const my = seq;
   try {
     const res = await api.findNext(id, forward);
+    if (seq !== my) return; // a newer query/close took over
     status.value = res.count ? `${res.index}/${res.count}` : "无结果";
   } catch (e) {
+    if (seq !== my) return;
     status.value = errorMessage(e);
   }
 }
@@ -116,8 +131,8 @@ watch(
       type="text"
       placeholder="页内搜索…"
       spellcheck="false"
-      @keydown.enter.prevent="next(!$event.shiftKey)"
-      @keydown.esc.prevent="close"
+      @keydown.enter="onEnter"
+      @keydown.esc="onEsc"
     />
     <span class="status">{{ status }}</span>
     <button class="btn close" title="关闭 (Esc)" aria-label="关闭" @click="close"><Icon name="close" :size="14" /></button>

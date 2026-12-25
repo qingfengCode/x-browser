@@ -267,6 +267,27 @@ pub fn abandon_active(task_id: &str, how_ended: &str) -> Option<String> {
     ))
 }
 
+/// Why a goal is still unfinished at the end of a run: ONLY when its phase
+/// is `Blocked` (explicit block, consecutive failures, or round budget
+/// exhausted). `Paused` is an intentional stop — `update_goal(pause)` and
+/// the truncation-disarm nudge both promise the model that `done()` will now
+/// finish the run, so a paused goal does NOT turn `done(success=true)` into
+/// an error. `Active` goals that end on a plain-text reply are already caught
+/// by `abandon_active` (which transitions them to `Blocked` with a reason).
+pub fn unfinished_reason(task_id: &str) -> Option<String> {
+    let guard = STATE.lock();
+    let state = guard.get(task_id)?;
+    match state.phase {
+        Phase::Blocked => Some(
+            state
+                .blocked_reason
+                .clone()
+                .unwrap_or_else(|| "目标已被标记为受阻".into()),
+        ),
+        Phase::Active | Phase::Paused | Phase::Completed => None,
+    }
+}
+
 /// Release the task's goal when its run ends.
 pub fn clear(task_id: &str) {
     STATE.lock().remove(task_id);
@@ -399,6 +420,52 @@ mod tests {
         update("g6", "complete", None, None).unwrap();
         assert_eq!(round_driver("g6", true), GoalDecision::Finish);
         clear("g6");
+    }
+
+    /// `unfinished_reason` marks ONLY `Blocked` goals unfinished. A paused
+    /// goal (`update_goal(pause)` or truncation disarm) deliberately finishes
+    /// on the next `done()`, matching update_goal's result text, the
+    /// truncation-disarm nudge and `round_driver` returning `Finish`.
+    #[test]
+    fn unfinished_reason_only_blocks_blocked_phase_not_paused() {
+        // Absent -> None.
+        assert!(unfinished_reason("g-unf-none").is_none());
+
+        // Active -> None here; plain-text abandonment is handled by
+        // abandon_active (which flips it to Blocked and then returns Some).
+        create("g-unf", "objective", 5).unwrap();
+        assert!(unfinished_reason("g-unf").is_none());
+        assert!(matches!(round_driver("g-unf", true), GoalDecision::Continue { .. }));
+
+        // Pause via update_goal -> round_driver Finish AND unfinished_reason None.
+        create("g-unf-pause", "objective", 5).unwrap();
+        update("g-unf-pause", "pause", None, None).unwrap();
+        assert_eq!(round_driver("g-unf-pause", true), GoalDecision::Finish);
+        assert_eq!(unfinished_reason("g-unf-pause"), None, "paused goal finishes on done()");
+
+        // Truncation disarm also pauses -> None.
+        create("g-unf-disarm", "objective", 5).unwrap();
+        assert!(disarm("g-unf-disarm"));
+        assert_eq!(unfinished_reason("g-unf-disarm"), None, "disarmed goal not unfinished");
+
+        // Blocked -> Some(reason).
+        update("g-unf-pause", "resume", None, None).unwrap();
+        update("g-unf-pause", "block", None, Some("need login")).unwrap();
+        assert_eq!(unfinished_reason("g-unf-pause"), Some("need login".into()));
+        assert_eq!(round_driver("g-unf-pause", true), GoalDecision::Finish);
+
+        // Completed -> None.
+        update("g-unf", "complete", None, None).unwrap();
+        assert_eq!(unfinished_reason("g-unf"), None);
+
+        // Plain-text exit while active -> abandon_active blocks it -> Some.
+        create("g-unf-abandon", "objective", 5).unwrap();
+        assert!(abandon_active("g-unf-abandon", "ended in plain text").is_some());
+        assert!(unfinished_reason("g-unf-abandon").is_some());
+
+        for id in ["g-unf", "g-unf-pause", "g-unf-disarm", "g-unf-abandon"] {
+            clear(id);
+        }
     }
 
     #[test]

@@ -107,10 +107,14 @@ export function useSessionHistory() {
    *  drop the rest from memory too, so the history popup shows what is really
    *  saved and the next save does not retry the same doomed prefix. */
   function onTrimmed(all: SavedSession[], keep: number) {
-    const dropped = new Set(all.slice(keep).map((s) => s.id));
-    sessions.value = sessions.value.filter((s) => !dropped.has(s.id));
-    console.warn(`[sessions] storage quota: dropped the ${dropped.size} oldest archived session(s)`);
-    useToastStore().show(`本地存储空间不足，已移除最旧的 ${dropped.size} 个会话归档`, "info");
+    // `all` is the exact list that was written (already capped to
+    // MAX_SESSIONS); keeping its first `keep` entries keeps memory identical
+    // to storage. The old id-filter kept unpersisted entries beyond
+    // MAX_SESSIONS as ghosts and dropped some that WERE written.
+    const droppedCount = Math.max(0, sessions.value.length - keep);
+    sessions.value = all.slice(0, keep);
+    console.warn(`[sessions] storage quota: dropped the ${droppedCount} oldest archived session(s)`);
+    useToastStore().show(`本地存储空间不足，已移除最旧的 ${droppedCount} 个会话归档`, "info");
   }
 
   /** Insert-or-replace a session snapshot by id (newest first). */

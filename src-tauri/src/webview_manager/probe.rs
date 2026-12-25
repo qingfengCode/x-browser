@@ -460,6 +460,18 @@ pub(crate) fn real_input_blocker(state: &WebviewManager, tab_id: &str) -> Option
 /// untrusted synthetic events but respond to real input. The retry only runs
 /// on the ACTIVE tab: real input lands in the foreground window, and a
 /// background tab would make us click whatever the user is looking at.
+fn click_probe_tracked(p: &serde_json::Value) -> bool {
+    p.get("tracked").and_then(|v| v.as_bool()).unwrap_or(true)
+}
+
+fn click_probe_effect(p: &serde_json::Value) -> bool {
+    p.get("urlChanged").and_then(|v| v.as_bool()).unwrap_or(false)
+        || p.get("targetGone").and_then(|v| v.as_bool()).unwrap_or(false)
+        || (click_probe_tracked(p)
+            && p.get("domChanged").and_then(|v| v.as_bool()).unwrap_or(false))
+        || p.get("stateChanged").and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
 pub(crate) async fn click_with_probe(
     state: &WebviewManager,
     webview: &Webview,
@@ -503,12 +515,8 @@ pub(crate) async fn click_with_probe(
     // focusable element and used to silence the real-input fallback on the
     // exact buttons/links it exists for. Real effects = url/nav change, target
     // gone, DOM mutation, or native-state change (checked/value/selected…).
-    let probe = |p: &serde_json::Value| {
-        p.get("urlChanged").and_then(|v| v.as_bool()).unwrap_or(false)
-            || p.get("targetGone").and_then(|v| v.as_bool()).unwrap_or(false)
-            || p.get("domChanged").and_then(|v| v.as_bool()).unwrap_or(false)
-            || p.get("stateChanged").and_then(|v| v.as_bool()).unwrap_or(false)
-    };
+    let tracked = |p: &serde_json::Value| click_probe_tracked(p);
+    let probe = |p: &serde_json::Value| click_probe_effect(p);
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let mut p = unwrap(&eval_webview(
         webview,
@@ -516,7 +524,7 @@ pub(crate) async fn click_with_probe(
     )
     .await?);
     let mut probed = 300u64;
-    while !probe(&p) && probed < 1500 {
+    while !probe(&p) && tracked(&p) && probed < 1500 {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         probed += 250;
         p = unwrap(&eval_webview(
@@ -525,7 +533,10 @@ pub(crate) async fn click_with_probe(
         )
         .await?);
     }
-    if !probe(&p) && real_input_blocker(state, tab_id).is_none() {
+    // Only escalate to a REAL OS click when the DOM tracker actually ran: an
+    // untracked probe cannot prove "no effect", and escalating on it double-
+    // clicked buttons that had already opened a dialog/menu.
+    if !probe(&p) && tracked(&p) && real_input_blocker(state, tab_id).is_none() {
         // Real-input fallback (see doc comment). real_input_blocker requires
         // the ACTIVE tab and refuses while a chrome modal overlay hides the
         // content (every webview is parked off-screen then, so the computed
@@ -777,19 +788,15 @@ pub(crate) async fn double_click_with_probe(
             &format!("JSON.stringify(window.__xbr.doubleClick({}))", eid),
         ).await?);
     }
-    let probe = |p: &serde_json::Value| {
-        p.get("urlChanged").and_then(|v| v.as_bool()).unwrap_or(false)
-            || p.get("targetGone").and_then(|v| v.as_bool()).unwrap_or(false)
-            || p.get("domChanged").and_then(|v| v.as_bool()).unwrap_or(false)
-            || p.get("stateChanged").and_then(|v| v.as_bool()).unwrap_or(false)
-    };
+    let tracked = |p: &serde_json::Value| click_probe_tracked(p);
+    let probe = |p: &serde_json::Value| click_probe_effect(p);
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let mut p = unwrap(&eval_webview(
         webview,
         &format!("JSON.stringify(window.__xbr.clickProbe({}))", eid),
     ).await?);
     let mut probed = 300u64;
-    while !probe(&p) && probed < 1500 {
+    while !probe(&p) && tracked(&p) && probed < 1500 {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         probed += 250;
         p = unwrap(&eval_webview(
@@ -797,7 +804,7 @@ pub(crate) async fn double_click_with_probe(
             &format!("JSON.stringify(window.__xbr.clickProbe({}))", eid),
         ).await?);
     }
-    if !probe(&p) && real_input_blocker(state, tab_id).is_none() {
+    if !probe(&p) && tracked(&p) && real_input_blocker(state, tab_id).is_none() {
         let c = unwrap(
             &eval_webview(
                 webview,
@@ -874,6 +881,22 @@ mod tests {
     use serde_json::json;
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
+
+    #[test]
+    fn click_probe_effect_does_not_trust_untracked_dom_flag_but_keeps_direct_signals() {
+        let untracked = json!({ "tracked": false, "domChanged": true });
+        assert!(!click_probe_effect(&untracked));
+        assert!(!click_probe_tracked(&untracked));
+        let tracked = json!({ "tracked": true, "domChanged": true });
+        assert!(click_probe_effect(&tracked));
+        let nav = json!({ "tracked": false, "urlChanged": true });
+        assert!(click_probe_effect(&nav));
+        let state = json!({ "tracked": false, "stateChanged": true });
+        assert!(click_probe_effect(&state));
+        // Missing field defaults to tracked for backward compatibility.
+        let legacy = json!({ "domChanged": true });
+        assert!(click_probe_effect(&legacy));
+    }
 
     // --- eval envelope --------------------------------------------------------
 

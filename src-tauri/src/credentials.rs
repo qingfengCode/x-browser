@@ -23,6 +23,12 @@ fn entry(name: &str) -> Result<Entry, String> {
     if name.is_empty() {
         return Err("credential name is empty".into());
     }
+    // A NUL in the name truncates the target at the first \0 inside the
+    // Windows credential APIs (the ".x-browser" namespace suffix vanishes and
+    // different names collide with each other / other apps' credentials).
+    if name.chars().any(|c| c.is_control()) {
+        return Err("credential name contains control characters".into());
+    }
     Entry::new(SERVICE, name).map_err(|e| format!("open credential store: {}", e))
 }
 
@@ -74,20 +80,26 @@ fn save_credential_sync(app: &AppHandle, name: String, secret: String) -> Result
         return Err(crate::error::AppError::invalid("secret is empty"));
     }
     let name = name.trim().to_string();
-    entry(&name)?
-        .set_password(&secret)
-        .map_err(|e| format!("save credential: {}", e))?;
+    let en = entry(&name)?;
     let _guard = STORE_WRITE_LOCK.lock();
-    let mut names = match load_index(app) {
-        Ok(names) => names,
-        Err(e) => {
-            // Same as a failed index write below: the secret is in the OS
-            // vault already, but an index that cannot be read cannot list it.
-            let _ = entry(&name).map(|en| en.delete_credential());
-            return Err(crate::error::AppError::io(e));
-        }
-    };
-    if !names.contains(&name) {
+    // Read the index BEFORE touching the vault: an unreadable index must not
+    // be preceded by a vault write that would then need rolling back.
+    let mut names = load_index(app).map_err(crate::error::AppError::io)?;
+    // Windows CredWrite is case-sensitive but CredRead/CredDelete are not:
+    // two names differing only in case became two vault entries where reads
+    // returned the wrong one and deletes removed the wrong one.
+    if let Some(existing) = names
+        .iter()
+        .find(|n| n.as_str() != name && n.eq_ignore_ascii_case(&name))
+    {
+        return Err(crate::error::AppError::invalid(format!(
+            "凭据名与已保存的 '{}' 仅大小写不同，请使用相同的名称",
+            existing
+        )));
+    }
+    en.set_password(&secret)
+        .map_err(|e| format!("save credential: {}", e))?;
+    if !names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
         names.push(name.clone());
         if let Err(e) = save_index(app, &names) {
             // The secret lives in the OS vault but nothing will ever list it —
@@ -111,13 +123,25 @@ pub async fn delete_credential(app: AppHandle, name: String) -> Result<(), crate
 
 fn delete_credential_sync(app: &AppHandle, name: String) -> Result<(), crate::error::AppError> {
     let name = name.trim().to_string();
-    match entry(&name)?.delete_credential() {
+    let en = entry(&name)?;
+    // Vault deletion + index update run inside the SAME STORE_WRITE_LOCK
+    // critical section that save_credential_sync uses for vault write + index
+    // update. Deleting from the vault BEFORE taking the lock let a concurrent
+    // save of the same name land in between, leaving either a vault secret no
+    // index lists (orphan) or an index entry whose vault secret is gone.
+    // STORE_WRITE_LOCK is acquired once here; load_index / save_index only
+    // take store locks underneath it, matching the project lock order.
+    let _guard = STORE_WRITE_LOCK.lock();
+    match en.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => {}
         Err(e) => return Err(crate::error::AppError::from(format!("delete credential: {}", e))),
     }
-    let _guard = STORE_WRITE_LOCK.lock();
     let names = load_index(app).map_err(crate::error::AppError::io)?;
-    let filtered: Vec<String> = names.into_iter().filter(|n| *n != name).collect();
+    // Case-insensitive to match Windows CredDelete's lookup semantics.
+    let filtered: Vec<String> = names
+        .into_iter()
+        .filter(|n| !n.eq_ignore_ascii_case(&name))
+        .collect();
     save_index(app, &filtered).map_err(crate::error::AppError::from)
 }
 
@@ -150,7 +174,7 @@ pub(crate) fn is_listed(app: &AppHandle, name: &str) -> Option<bool> {
     let name = name.trim();
     load_index(app)
         .ok()
-        .map(|names| names.iter().any(|n| n == name))
+        .map(|names| names.iter().any(|n| n.eq_ignore_ascii_case(name)))
 }
 
 /// Read a credential's secret — used ONLY by the engine-side fill_secret

@@ -228,6 +228,7 @@ impl BrowserMcp {
         }
         crate::webview_manager::activate_tab_inner(&state, &id);
         state.set_active_id(id.clone());
+        state.session_changed(&self.app);
         let _ = self.app.emit("xbr://active-changed", &id);
         Ok(())
     }
@@ -247,8 +248,30 @@ impl BrowserMcp {
     /// succeeded — and clients branch on `isError`, not on the body.
     fn json_checked(v: &serde_json::Value) -> CallToolResult {
         let text = serde_json::to_string_pretty(v).unwrap_or_default();
-        let failed = v.get("error").is_some()
-            || v.get("cancelled").and_then(|c| c.as_bool()) == Some(true);
+        let failed = v
+            .get("error")
+            .is_some_and(|e| !e.is_null() && !e.as_str().is_some_and(|s| s.is_empty()))
+            || v.get("cancelled").and_then(|c| c.as_bool()) == Some(true)
+            || v.get("valueMatched").and_then(|c| c.as_bool()) == Some(false)
+            || v.get("selectedMatched").and_then(|c| c.as_bool()) == Some(false);
+        if failed {
+            CallToolResult::error(vec![ContentBlock::text(text)])
+        } else {
+            CallToolResult::success(vec![ContentBlock::text(text)])
+        }
+    }
+
+    /// Like [`Self::json_checked`], but for wait/find helpers whose bridge
+    /// promise resolves `{ <done_field>: false }` on its own timeout: that
+    /// payload has no `error`/`cancelled` key, so it used to be reported as
+    /// `isError=false` success to external clients.
+    fn json_wait_checked(v: &serde_json::Value, done_field: &str) -> CallToolResult {
+        let text = serde_json::to_string_pretty(v).unwrap_or_default();
+        let failed = v
+            .get("error")
+            .is_some_and(|e| !e.is_null() && !e.as_str().is_some_and(|s| s.is_empty()))
+            || v.get("cancelled").and_then(|c| c.as_bool()) == Some(true)
+            || v.get(done_field).and_then(|x| x.as_bool()) == Some(false);
         if failed {
             CallToolResult::error(vec![ContentBlock::text(text)])
         } else {
@@ -570,7 +593,7 @@ impl BrowserMcp {
         match crate::webview_manager::wait_for_selector(state, id, selector, timeout, wait_state)
             .await
         {
-            Ok(v) => Ok(Self::json_checked(&v)),
+            Ok(v) => Ok(Self::json_wait_checked(&v, "found")),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -589,7 +612,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::wait_for_text(state, id, text, timeout).await {
-            Ok(v) => Ok(Self::json_checked(&v)),
+            Ok(v) => Ok(Self::json_wait_checked(&v, "found")),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -608,7 +631,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::wait_for_network_idle(state, id, timeout, quiet_ms).await {
-            Ok(v) => Ok(Self::json_checked(&v)),
+            Ok(v) => Ok(Self::json_wait_checked(&v, "idle")),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -788,12 +811,28 @@ impl BrowserMcp {
             Some("analytics") => crate::agent::scenes::Scene::Analytics,
             _ => crate::agent::scenes::Scene::Generic,
         };
+        // Carry the MCP execution mode into the delegated run. `None` makes the
+        // inner loop fall back to the AGENT default in settings (see
+        // `apply_exec_mode`) — a Manual / Whitelist MCP server must not let its
+        // delegated run act on whatever that default is. MCP Whitelist maps to
+        // Manual (fail closed): the inner whitelist uses Agent tool names, not
+        // the MCP names configured in the MCP whitelist. An Auto MCP server
+        // adds no restriction of its own, so it keeps inheriting the agent
+        // default instead of overriding it with Auto.
+        let exec_mode = {
+            let s = self.app.state::<SettingsState>();
+            let g = s.0.lock();
+            match g.mcp_server.exec_mode {
+                crate::agent::exec_mode::ExecutionMode::Auto => None,
+                _ => Some(crate::agent::exec_mode::ExecutionMode::Manual),
+            }
+        };
         let agent_params = crate::agent::react_loop::AgentParams {
             tab_id,
             task: params.task,
             scene,
             job_id: Some(format!("mcp-{}", uuid::Uuid::new_v4())),
-            exec_mode: None,
+            exec_mode,
         };
         // The autonomous vision loop is dispatched when scene == Agent; the
         // generic ReAct loop handles every other scene.
@@ -889,6 +928,7 @@ impl BrowserMcp {
             Ok(real) => {
                 crate::webview_manager::activate_tab_inner(&state, &real);
                 state.set_active_id(real.clone());
+                state.session_changed(&self.app);
                 let _ = self.app.emit("xbr://active-changed", &real);
                 Ok(Self::text(format!("Switched to tab {}", real)))
             }
@@ -940,7 +980,14 @@ impl BrowserMcp {
             serde_json::to_string(&expression).unwrap_or_else(|_| "\"\"".into())
         );
         match crate::webview_manager::eval_webview(&wv, &js).await {
-            Ok(v) => Ok(Self::json_checked(&v)),
+            Ok(v) => {
+                // eval_webview returns the JSON.stringify'd JS string as a
+                // Value::String — unwrap one layer so the client gets the
+                // actual JSON value and a caught JS error ({error: ...}) is
+                // reported as isError=true by json_checked.
+                let v = crate::webview_manager::unwrap_json_string(v);
+                Ok(Self::json_checked(&v))
+            }
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1015,7 +1062,7 @@ impl BrowserMcp {
         // navigation instead of giving up on the document that armed it.
         let promise = format!("window.__xbr.waitForLoad({})", to);
         match crate::webview_manager::eval_promise_poll_wait(&wv, &promise, to, || false).await {
-            Ok(v) => Ok(Self::json_checked(&v)),
+            Ok(v) => Ok(Self::json_wait_checked(&v, "ready")),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1139,7 +1186,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::find_element(state, id, query, by, timeout_ms).await {
-            Ok(v) => Ok(Self::json_checked(&v)),
+            Ok(v) => Ok(Self::json_wait_checked(&v, "found")),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1310,10 +1357,14 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::set_viewport(state, id, width, height) {
-            Ok(()) => Ok(Self::text(format!(
+            Ok(()) if width > 0.0 && height > 0.0 => Ok(Self::text(format!(
                 "Viewport set to {}×{}",
-                if width > 0.0 { width as i64 } else { -1 },
-                if height > 0.0 { height as i64 } else { -1 }
+                width.round() as i64,
+                height.round() as i64
+            ))),
+            Ok(()) => Ok(Self::text(format!(
+                "Viewport reset to the window default (both width and height must be > 0; got {}×{})",
+                width, height
             ))),
             Err(e) => Ok(Self::err(e)),
         }
@@ -1518,16 +1569,29 @@ impl BrowserMcp {
         };
         let url = parsed.to_string();
         let id = self.resolve_tab(&tab_id)?;
-        // A dangerous URL always asks; otherwise the execution mode decides.
+        let state = self.app.state::<WebviewManager>();
+        // A dangerous URL always asks; carrying the tab's session cookies asks
+        // too (the MCP download used to ship cookies with no dialog in Auto
+        // mode); otherwise the execution mode decides.
         if crate::agent::tools::util::is_dangerous_url(&url) {
             let (reason, _) = confirm_reason(&url, "", false);
             if let Err(r) = self.ask_user("download", url.clone(), &reason).await {
                 return Ok(r);
             }
+        } else if crate::agent::tools::net::download_would_send_cookies(&state, &id, &url) {
+            if let Err(r) = self
+                .ask_user(
+                    "download",
+                    url.clone(),
+                    "下载请求将携带当前标签页的 Cookie（登录会话将发送到该地址）",
+                )
+                .await
+            {
+                return Ok(r);
+            }
         } else if let Err(r) = self.exec_gate("download", "下载文件到本地").await {
             return Ok(r);
         }
-        let state = self.app.state::<WebviewManager>();
         match crate::agent::tools::net::download_url(
             &self.app,
             &state,

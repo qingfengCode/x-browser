@@ -195,6 +195,7 @@ pub fn run() {
             llm::commands::chat_stream,
             llm::commands::analyze,
             llm::commands::test_provider,
+            llm::commands::set_active_provider,
             // Agent (Phase 5)
             agent::run_agent_task,
             agent::autonomous::run_autonomous_agent,
@@ -212,17 +213,21 @@ pub fn run() {
             // Standalone sidebar window
             sidebar::toggle_sidebar,
             sidebar::open_sidebar_if_closed,
+            sidebar::take_pending_page_ask,
             sidebar::notify_rerun,
             sidebar::notify_open_settings,
             sidebar::start_divider_drag,
             sidebar::start_sidebar_resize,
             // Script workspace (script panel)
             script::script_action,
+            script::cancel_script_run,
+            script::finish_script_run,
             workspace::get_workspace_dir,
             workspace::set_workspace_dir,
             workspace::workspace_list,
             workspace::workspace_read,
             workspace::workspace_write,
+            workspace::workspace_create_file,
             workspace::workspace_delete,
         ])
         .build(tauri::generate_context!())

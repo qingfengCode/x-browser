@@ -1,7 +1,7 @@
 //! Loop support helpers: goal-round prompt supersession, plan-mode system
 //! sync, base64 for image attachments, and the raw-eval passthrough.
 
-use crate::llm::{Content, Message};
+use crate::llm::{Content, Message, Role};
 
 use super::{PLAN_MODE_MARKER, PLAN_POLICY};
 
@@ -27,7 +27,13 @@ pub(crate) fn push_goal_round_prompt(messages: &mut Vec<Message>, prompt: &str) 
 /// A per-round driver message: the `<goal_round>` continuation prompt or the
 /// `<goal_blocked>` wrap-up (both open with their own tag).
 pub(crate) fn is_goal_prompt(m: &Message) -> bool {
-    matches!(&m.content, Some(Content::Text(t)) if t.starts_with("<goal_round>") || t.starts_with("<goal_blocked>"))
+    // Only the loop's own user-role prompt may match: without these guards,
+    // a page-controlled tool result (extract) or an assistant reply starting
+    // with the same tag was removed by `push_goal_round_prompt`, orphaning
+    // its tool_calls/tool_result pair and causing a hard 400 next round.
+    m.role == Role::User
+        && m.tool_calls.is_empty()
+        && matches!(&m.content, Some(Content::Text(t)) if t.starts_with("<goal_round>") || t.starts_with("<goal_blocked>"))
 }
 
 /// The nudge that follows a reply cut off mid-tool-call (its broken calls

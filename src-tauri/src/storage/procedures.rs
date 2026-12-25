@@ -153,8 +153,23 @@ fn looks_like_secret(v: &str) -> bool {
 }
 
 /// Keys that name a secret even when the value itself doesn't look like one.
+/// Separators (`-`, `_`, spaces) are stripped first so `api-key`, `api_key`
+/// and `apiKey` all normalize to `apikey`, and credential header names
+/// (`Authorization`, `Cookie`, `Set-Cookie`, `Proxy-Authorization`) are
+/// covered too — curl's `headers` map used to persist Bearer tokens and
+/// session cookies verbatim.
 pub(super) fn key_is_secret(k: &str) -> bool {
-    let kl = k.to_ascii_lowercase();
+    let compact: String = k
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .collect();
+    if matches!(compact.as_str(), "auth" | "xauth" | "authheader") {
+        return true;
+    }
+    if compact == "otp" || compact.starts_with("otp") || compact.ends_with("otp") {
+        return true;
+    }
     [
         "password",
         "passwd",
@@ -162,12 +177,14 @@ pub(super) fn key_is_secret(k: &str) -> bool {
         "secret",
         "token",
         "apikey",
-        "api_key",
+        "authorization",
+        "cookie",
+        "setcookie",
         "验证码",
         "密码",
     ]
     .iter()
-    .any(|s| kl.contains(s))
+    .any(|s| compact.contains(s))
 }
 
 /// Selector text that suggests the target is a credential field — a `fill`
@@ -205,6 +222,39 @@ fn mask_value(v: &serde_json::Value, force: bool) -> Option<serde_json::Value> {
     }
 }
 
+/// Minimum length (in characters) for a value to be used as a global
+/// substring-replacement needle in [`scrub_result`]. Shorter strings — `"u"`,
+/// `"ab"`, `"pwd"` — occur inside ordinary words and turn result lines into
+/// `"***"` mojibake instead of hiding anything.
+const MIN_HIDDEN_CHARS: usize = 4;
+
+/// A string safe to replace globally in step results, or `None` when it is
+/// too short, `***` itself, or pure whitespace (never a needle that matches
+/// everywhere or only indentation).
+fn secret_needle(s: &str) -> Option<String> {
+    if s.chars().count() < MIN_HIDDEN_CHARS
+        || s == "***"
+        || !s.chars().any(|c| !c.is_whitespace())
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Whether a `fill`/`type` argument map points at a credential field. Check
+/// BOTH `element_id` and `selector`: `element_id` is frequently an opaque
+/// string like `"12"`, and chaining `.or_else(selector)` after it meant a
+/// `Some("12")` short-circuited `selector: "input#password"` entirely.
+fn fill_targets_credential_field(obj: &serde_json::Map<String, serde_json::Value>) -> bool {
+    ["element_id", "selector"].iter().any(|key| {
+        obj.get(*key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(selector_suggests_credential)
+    })
+}
+
 /// Mask secret-bearing argument maps in place, RECURSIVELY:
 /// - `fill`/`type` values are masked when the action targets a credential
 ///   field (element id/selector names one) or the value looks like a secret;
@@ -213,32 +263,25 @@ fn mask_value(v: &serde_json::Value, force: bool) -> Option<serde_json::Value> {
 /// - `url`/`href` values lose query params that name secrets (magic-login
 ///   links like `.../reset?token=abc123` persisted verbatim leak the token).
 ///
-/// Returns the string values it replaced wholesale with `***`, so a caller
-/// can keep them out of other text derived from the same args — the step
-/// result echoes what was typed (see `from_run_steps`).
+/// Returns the secret string values it replaced wholesale with `***` that are
+/// safe to scrub from other text derived from the same args (see
+/// [`secret_needle`]) — the step result echoes what was typed (see
+/// `from_run_steps`). Never contains short generic labels from nested objects.
 fn mask_args(action: &str, args: &mut serde_json::Value) -> Vec<String> {
     let mut hidden = Vec::new();
     let Some(obj) = args.as_object_mut() else {
         return hidden;
     };
     if matches!(action, "fill" | "type") {
-        let target = obj
-            .get("element_id")
-            .or_else(|| obj.get("selector"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let credential_field = selector_suggests_credential(target);
+        let credential_field = fill_targets_credential_field(obj);
         if let Some(masked) = obj
             .get("value")
             .and_then(|v| mask_value(v, credential_field))
         {
-            // Never an empty string: there is nothing to hide, and text
-            // replacement with an empty needle matches everywhere.
             hidden.extend(
                 obj.get("value")
                     .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
+                    .and_then(secret_needle),
             );
             obj.insert("value".into(), masked);
         }
@@ -250,39 +293,97 @@ fn mask_args(action: &str, args: &mut serde_json::Value) -> Vec<String> {
 }
 
 /// Walk a JSON value: keys that name a secret are replaced WHOLE with ***
-/// (their string value appended to `hidden`), and `url`/`href` strings have
-/// secret-named query params scrubbed.
+/// and their string values (when [`secret_needle`] deems them safe) appended
+/// to `hidden`; `url`/`href` strings have secret-named query params scrubbed.
+/// When a secret-named key holds an object/array (e.g. a nested `auth` map),
+/// its leaves are masked for storage without feeding non-secret labels into
+/// `hidden` — `{"auth":{"type":"basic","user":"u"}}` must never turn every
+/// `"u"` or `"basic"` in the step result into `"***"`.
 fn mask_secret_keys(v: &mut serde_json::Value, hidden: &mut Vec<String>) {
+    mask_secret_keys_inner(v, hidden, false);
+}
+
+fn mask_secret_keys_inner(v: &mut serde_json::Value, hidden: &mut Vec<String>, in_sensitive: bool) {
     match v {
         serde_json::Value::Object(obj) => {
             for (k, val) in obj.iter_mut() {
-                if key_is_secret(k) {
-                    hidden.extend(val.as_str().filter(|s| !s.is_empty()).map(str::to_string));
+                let key_secret = key_is_secret(k);
+                let sensitive = in_sensitive || key_secret;
+                if sensitive && !val.is_object() && !val.is_array() {
+                    if let Some(s) = val.as_str() {
+                        let needle = if key_secret {
+                            // This field's own key names a secret: its string
+                            // value IS a secret value (subject to min length).
+                            secret_needle(s)
+                        } else if in_sensitive {
+                            // Only a non-secret-named leaf inside a sensitive
+                            // container (e.g. `auth.type`, `auth.user`): mask
+                            // it in args above, but only scrub it out of the
+                            // result text when the value itself looks like a
+                            // real token/password, never for labels like
+                            // "basic", "bearer", or short user names.
+                            looks_like_secret(s).then(|| s.to_string())
+                        } else {
+                            None
+                        };
+                        hidden.extend(needle);
+                    }
                     *val = serde_json::json!("***");
-                } else if k == "url" || k == "href" {
+                } else if !sensitive && (k == "url" || k == "href") {
                     if let Some(s) = val.as_str().map(|s| s.to_string()) {
                         *val = serde_json::Value::String(scrub_url_secrets(&s));
                     }
                 } else {
-                    mask_secret_keys(val, hidden);
+                    mask_secret_keys_inner(val, hidden, sensitive);
                 }
             }
         }
         serde_json::Value::Array(items) => {
             for it in items.iter_mut() {
-                mask_secret_keys(it, hidden);
+                // A scalar under a secret-named key (`{"tokens": ["sk-…"]}`) is
+                // a secret too: recursing into it only reached the no-op
+                // scalar arm and left it in clear text, where the whole value
+                // used to be replaced.
+                if in_sensitive && !it.is_object() && !it.is_array() {
+                    hidden.extend(it.as_str().and_then(secret_needle));
+                    *it = serde_json::json!("***");
+                } else {
+                    mask_secret_keys_inner(it, hidden, in_sensitive);
+                }
             }
         }
         _ => {}
     }
 }
 
+/// Strip `user:pass@` userinfo from a URL so credentials embedded in a URL
+/// (Basic auth, proxy URLs) never reach persisted procedures, prompts or
+/// audit logs. Only the authority's `@` is rewritten; the rest of the URL
+/// keeps its exact original layout.
+pub(super) fn scrub_userinfo(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let rest_start = scheme_end + 3;
+    let rest = &url[rest_start..];
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if let Some(at) = authority.rfind('@') {
+        let mut out = String::with_capacity(url.len());
+        out.push_str(&url[..rest_start]);
+        out.push_str("***@");
+        out.push_str(&rest[at + 1..]);
+        return out;
+    }
+    url.to_string()
+}
+
 /// Replace the value of secret-named query parameters in a URL with ***.
 pub(super) fn scrub_url_secrets(url: &str) -> String {
-    if !url.contains('?') && !url.contains('#') {
-        return url.to_string();
+    let mut out = scrub_userinfo(url);
+    if !out.contains('?') && !out.contains('#') {
+        return out;
     }
-    let mut out = url.to_string();
     for name in [
         "token",
         "password",
@@ -290,8 +391,20 @@ pub(super) fn scrub_url_secrets(url: &str) -> String {
         "secret",
         "apikey",
         "api_key",
+        "api-key",
         "access_token",
+        "refresh_token",
+        "id_token",
         "auth",
+        "authorization",
+        "key",
+        "signature",
+        "sig",
+        "session",
+        "sessionid",
+        "x-amz-signature",
+        "x-amz-credential",
+        "x-amz-security-token",
     ] {
         // Cheap, layout-preserving scrub: find `name=` in the query part and
         // blank everything up to the next & / # / end. `lower` is recomputed
@@ -438,6 +551,136 @@ mod tests {
         assert_eq!(
             args["url"],
             json!("https://x.test/reset?token=***&next=/home#frag")
+        );
+    }
+
+    #[test]
+    fn credential_header_names_and_separators_are_masked() {
+        let mut args = json!({
+            "headers": {
+                "Authorization": "Bearer sk-abc123",
+                "Cookie": "sid=deadbeef",
+                "Set-Cookie": "sid=deadbeef",
+                "api-key": "key123",
+                "X-Api-Key": "key456",
+                "OTP": "123456",
+            },
+            "normal": "hello"
+        });
+        mask_args("curl", &mut args);
+        for k in ["Authorization", "Cookie", "Set-Cookie", "api-key", "X-Api-Key", "OTP"] {
+            assert_eq!(args["headers"][k], json!("***"), "{k} must be masked");
+        }
+        assert_eq!(args["normal"], json!("hello"));
+        // Keys that merely start with "auth" as a word (author) stay intact.
+        assert!(!key_is_secret("author"));
+        assert!(!key_is_secret("authority"));
+    }
+
+    /// The recursive sweep replaced a secret-named ARRAY wholesale before it
+    /// learned to descend into objects — a list of tokens must not come back
+    /// in clear text, and the masked values must still reach `hidden`.
+    #[test]
+    fn scalar_arrays_under_secret_keys_are_masked() {
+        let mut args = json!({
+            "tokens": ["sk-live-1", 42],
+            "cookie": ["sid=deadbeef"],
+            "auth": { "Authorization": ["Bearer abc"] },
+            "tags": ["sk-live-1"],
+        });
+        let hidden = mask_args("curl", &mut args);
+        assert_eq!(args["tokens"], json!(["***", "***"]));
+        assert_eq!(args["cookie"], json!(["***"]));
+        assert_eq!(args["auth"]["Authorization"], json!(["***"]));
+        // Not under a secret-named key: untouched.
+        assert_eq!(args["tags"], json!(["sk-live-1"]));
+        assert!(hidden.contains(&"sk-live-1".to_string()));
+        assert!(hidden.contains(&"sid=deadbeef".to_string()));
+        assert!(hidden.contains(&"Bearer abc".to_string()));
+    }
+
+    #[test]
+    fn numeric_element_id_does_not_short_circuit_selector_for_fill_masking() {
+        let mut args = json!({"element_id": 7, "selector": "input#password", "value": "summer2024"});
+        mask_args("fill", &mut args);
+        assert_eq!(args["value"], json!("***"));
+    }
+
+    #[test]
+    fn string_element_id_does_not_short_circuit_selector_for_fill_masking() {
+        // Opaque string id `"12"` is Some, so `element_id.or_else(selector)`
+        // used to skip `selector` and leak a credential fill's value.
+        let mut args = json!({"element_id": "12", "selector": "input#password", "value": "summer2024"});
+        let hidden = mask_args("fill", &mut args);
+        assert_eq!(args["value"], json!("***"));
+        assert!(hidden.contains(&"summer2024".to_string()));
+
+        // Either side naming a credential field is enough; neither naming one
+        // leaves an ordinary value alone.
+        let mut by_id = json!({"element_id": "#login-passwd", "selector": "#search", "value": "summer2024"});
+        mask_args("fill", &mut by_id);
+        assert_eq!(by_id["value"], json!("***"));
+        let mut plain = json!({"element_id": "12", "selector": "#search", "value": "summer2024"});
+        mask_args("fill", &mut plain);
+        assert_eq!(plain["value"], json!("summer2024"));
+    }
+
+    #[test]
+    fn auth_container_labels_never_mangle_ordinary_result_words() {
+        let mut args = json!({"auth": {"type": "basic", "user": "u", "password": "letmein2024"}});
+        let hidden = mask_args("curl", &mut args);
+        assert_eq!(args["auth"]["type"], json!("***"));
+        assert_eq!(args["auth"]["user"], json!("***"));
+        assert_eq!(args["auth"]["password"], json!("***"));
+        assert!(!hidden.iter().any(|h| h == "basic" || h == "u"), "{hidden:?}");
+        assert!(hidden.contains(&"letmein2024".to_string()));
+
+        let out = from_run_steps(&[json!({
+            "action": "curl",
+            "args": {"auth": {"type": "basic", "user": "u", "password": "letmein2024"}},
+            "result": "user u authenticated with basic auth using letmein2024; usage ok"
+        })]);
+        assert_eq!(
+            out[0].result,
+            "user u authenticated with basic auth using ***; usage ok"
+        );
+        assert!(out[0].result.contains("basic") && out[0].result.contains("user u"));
+    }
+
+    #[test]
+    fn short_secret_key_values_mask_in_args_without_global_scrub_mojibake() {
+        // A 1-char password is masked in the persisted args, but replacing
+        // `"u"` globally in the result line would wreck every word with a u.
+        let out = from_run_steps(&[json!({
+            "action": "evaluate",
+            "args": {"password": "u", "token": "   ", "user": "u"},
+            "result": "output failed for user u: must return a value"
+        })]);
+        assert_eq!(out[0].args["password"], json!("***"));
+        assert_eq!(out[0].result, "output failed for user u: must return a value");
+
+        // Non-secret-named leaves inside a sensitive container still reach
+        // `hidden` when the value itself has real token shape.
+        let out = from_run_steps(&[json!({
+            "action": "curl",
+            "args": {"auth": {"scheme": "bearer", "credential": "Abcd1234Efgh"}},
+            "result": "sent credential Abcd1234Efgh"
+        })]);
+        assert_eq!(out[0].args["auth"]["credential"], json!("***"));
+        assert_eq!(out[0].result, "sent credential ***");
+    }
+
+    #[test]
+    fn url_userinfo_and_extra_secret_params_are_scrubbed() {
+        let mut args = json!({"url": "https://alice:hunter2@x.test/path?api-key=abc&signature=xyz&page=2"});
+        mask_args("navigate", &mut args);
+        assert_eq!(
+            args["url"],
+            json!("https://***@x.test/path?api-key=***&signature=***&page=2")
+        );
+        assert_eq!(
+            scrub_url_secrets("https://user:pass@x.test/a"),
+            "https://***@x.test/a"
         );
     }
 

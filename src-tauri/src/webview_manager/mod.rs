@@ -83,7 +83,7 @@ struct Tab {
     /// `on_navigation`. This field tells `record_real_navigation` to apply the
     /// already-counted move instead of counting it as a NEW entry (which used
     /// to re-add the step and systematically break both flags).
-    pending_history_move: Option<(i8, std::time::Instant)>,
+    pending_history_move: Option<(i8, std::time::Instant, u64)>,
     /// Monotonic per-tab navigation generation: bumped on every navigate/
     /// real navigation/reload. The loading safety-net timer only clears
     /// `loading` when the generation still matches, so a stale timer from an
@@ -118,6 +118,13 @@ struct Tab {
     /// on this tab's *current* page. Same lifecycle as `automation_applied`:
     /// cleared on every navigation, re-applied on the new page's meta report.
     linkage_applied: bool,
+    /// Latest document activation sequence issued by Rust (see `shortcuts.rs`).
+    /// Incremented when a new document reaches `ContentLoading` or a BFCache
+    /// document is restored; handed to the bridge in `armShortcuts` and never
+    /// learned from page reports. Reports with a smaller `docSeq` belong to a
+    /// document that is no longer current. `0` covers an initial document
+    /// whose `ContentLoading` ran before it had a ledger entry.
+    doc_seq: u64,
     /// The last URL this tab wrote to history. The bridge re-reports meta on
     /// every load event and SPA title change; only a *changed* URL gets a new
     /// history entry (see report_meta_inner).
@@ -153,7 +160,7 @@ struct NavSnapshot {
     title: String,
     history_pos: i64,
     history_len: i64,
-    pending_history_move: Option<(i8, std::time::Instant)>,
+    pending_history_move: Option<(i8, std::time::Instant, u64)>,
     loading: bool,
     is_newtab: bool,
     trusted_origin: Option<String>,
@@ -233,8 +240,8 @@ pub struct WebviewManager {
     script_lease: Mutex<ScriptLease>,
     /// Page-triggered downloads, newest first (see `downloads.rs`).
     downloads: Mutex<Vec<DownloadInfo>>,
-    /// Monotonic revision of every emitted download mirror — same out-of-order
-    /// guard for the frontend as [`Self::tabs_rev`].
+    /// Monotonic revision stamped on every emitted or pulled download mirror
+    /// — same out-of-order guard for the frontend as [`Self::tabs_rev`].
     downloads_rev: std::sync::atomic::AtomicU64,
     /// Whether the progress ticker of the download mirror is running. Flipped
     /// on the main thread only, so a download starting and the ticker noticing
@@ -679,6 +686,37 @@ enum HistoryEffect {
 /// URI when this one arrived — the signal that separates a redirect hop from
 /// a fresh navigation (WebView2 raises NavigationStarting once per URI of a
 /// redirect chain, and Tauri's handler only sees the URL, not `IsRedirect`).
+/// Whether `target` is a pure fragment change of the currently loaded
+/// document (same path/query/origin, different `#fragment`). Pure hash
+/// navigation keeps the existing document and its injected bridge, so its
+/// activation sequence must NOT be retired. `ledger_old` is the fallback when
+/// the engine URL is unavailable; pass engine_url when ledger t.url may already
+/// have been pre-set to `target` by `navigate`.
+fn is_fragment_only_navigation(
+    engine_url: Option<&url::Url>,
+    target: &url::Url,
+    ledger_old: &str,
+) -> bool {
+    fn bare(u: &url::Url) -> url::Url {
+        let mut c = u.clone();
+        c.set_fragment(None);
+        c
+    }
+    if let Some(cur) = engine_url {
+        return cur != target && bare(cur) == bare(target);
+    }
+    url::Url::parse(ledger_old)
+        .ok()
+        .is_some_and(|old| old != *target && bare(&old) == bare(target))
+}
+
+pub(crate) fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn history_effect(pending_move: bool, previous_still_loading: bool) -> HistoryEffect {
     if pending_move {
         HistoryEffect::AppliedMove
@@ -703,9 +741,27 @@ fn history_effect(pending_move: bool, previous_still_loading: bool) -> HistoryEf
 fn record_real_navigation(app: &AppHandle, state: &WebviewManager, webview_label: &str, url: &url::Url) {
     let id = webview_label.strip_prefix("tab-").unwrap_or(webview_label);
     let s = url.to_string();
+    // Read the engine's pre-commit document URL BEFORE taking tabs lock (the
+    // getter can dispatch to the main thread, which may want tabs).
+    let wv = state
+        .tabs
+        .lock()
+        .iter()
+        .find(|t| t.id == id)
+        .map(|t| t.webview.clone());
+    let engine_url = wv.and_then(|wv| wv.url().ok());
     let mut tabs = state.tabs.lock();
     for t in tabs.iter_mut() {
         if t.id == id {
+            // Retire the old document's bridge activation sequence NOW (at
+            // NavigationStarting), not only at ContentLoading: between the
+            // two events old page A still has its pre-commit URL in the
+            // engine, so its timers/SPA/meta reports could otherwise pass
+            // url_trusted, roll back t.url/title and clear B's spinner.
+            // ContentLoading later bumps once more and hands B that seq.
+            if !is_fragment_only_navigation(engine_url.as_ref(), url, &t.url) {
+                t.doc_seq = shortcuts::next_doc_seq(t.doc_seq, true);
+            }
             // A download is a navigation that never commits: the page stays
             // and the ledger below must be handed back when it starts (see
             // `restore_after_download`). Keep the ledger as it is NOW — but
@@ -724,7 +780,7 @@ fn record_real_navigation(app: &AppHandle, state: &WebviewManager, webview_label
                 // as that move: the forward stack was no longer truncated and
                 // can_go_back / can_go_forward stayed wrong until a reload.
                 // Expire it — a real back()/forward() lands within a moment.
-                let pending = t.pending_history_move.take().is_some_and(|(_, at)| {
+                let pending = t.pending_history_move.take().is_some_and(|(_, at, _)| {
                     at.elapsed() < std::time::Duration::from_secs(3)
                 });
                 match history_effect(pending, t.loading) {
@@ -912,14 +968,16 @@ fn restore_after_download(app: &AppHandle, state: &WebviewManager, tab_id: &str)
     let mut reapply = false;
     // The ledger's generation once the fix-up is applied (see below).
     let gen_after;
+    let untouched;
     {
         let mut tabs = state.tabs.lock();
         let Some(t) = tabs.iter_mut().find(|t| t.id == tab_id) else {
             return;
         };
         let decision = after_download(&t.url, engine.as_ref(), t.pre_nav.as_deref());
+        untouched = decision == AfterDownload::Untouched;
         match decision {
-            AfterDownload::Untouched => return,
+            AfterDownload::Untouched => {}
             AfterDownload::Restore => {
                 let was_newtab = t.is_newtab;
                 if let Some(snapshot) = t.pre_nav.clone() {
@@ -955,9 +1013,19 @@ fn restore_after_download(app: &AppHandle, state: &WebviewManager, tab_id: &str)
                 placement = true;
             }
         }
-        // Whatever loading timer the cancelled navigation armed is stale now.
-        t.nav_gen += 1;
+        if !untouched {
+            // Whatever loading timer the cancelled navigation armed is stale now.
+            t.nav_gen += 1;
+        }
         gen_after = t.nav_gen;
+    }
+    // The download navigation bumped `doc_seq` without creating a document.
+    // Non-fresh armDocument re-states the CURRENT Rust seq to the page still
+    // on screen (and refreshes tickets); bridge adopts the seq and reports if
+    // it lagged. If ledger is untouched nothing else changes.
+    shortcuts::arm_current_document(state, tab_id);
+    if untouched {
+        return;
     }
     // A repaired ledger keeps the `loading` of the navigation that was in
     // flight when the download began — whether the page on screen is still
@@ -1029,6 +1097,10 @@ fn schedule_loading_safety_net(app: &AppHandle, id: &str, gen: u64) {
 /// strictly 0-based), or a unique title/url prefix. Errors with the available
 /// tab list so the caller can pick a valid one next time.
 pub(crate) fn resolve_tab_ref(state: &WebviewManager, ref_: &str) -> Result<String, String> {
+    let ref_ = ref_.trim();
+    if ref_.is_empty() {
+        return Err("标签页引用不能为空（id、0 起始序号或标题/URL 前缀）".into());
+    }
     let tabs = state.list_info();
     if tabs.is_empty() {
         return Err("当前没有标签页".into());
@@ -1154,6 +1226,20 @@ pub(crate) use session::{clear_site_data_inner, set_pinned_inner, set_tab_ua_inn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fragment_only_navigation_never_retires_document_seq() {
+        let a1: url::Url = "https://a.example/p#one".parse().unwrap();
+        let a2: url::Url = "https://a.example/p#two".parse().unwrap();
+        let b: url::Url = "https://a.example/q".parse().unwrap();
+        let same: url::Url = "https://a.example/p#one".parse().unwrap();
+        assert!(is_fragment_only_navigation(Some(&a1), &a2, "https://a.example/p#one"));
+        // Command navigate pre-updated ledger t.url to the target hash, while
+        // engine URL still points at the old fragment: still fragment-only.
+        assert!(is_fragment_only_navigation(Some(&a1), &a2, a2.as_str()));
+        assert!(!is_fragment_only_navigation(Some(&a1), &b, "https://a.example/p#one"));
+        assert!(!is_fragment_only_navigation(Some(&a1), &same, "https://a.example/p#one"));
+    }
 
     // --- history ledger -------------------------------------------------------
 

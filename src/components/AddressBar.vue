@@ -399,6 +399,9 @@ function onAddressKeyDown(e: KeyboardEvent) {
   // An overlay on top owns the keyboard even if this box somehow still has
   // the focus: Esc must reach the overlay, not be reverted here.
   if (overlayOpen.value) return;
+  // The keys of an IME composition are the IME's — Esc cancels its candidate
+  // window (must not revert the typed pinyin), Enter picks a candidate.
+  if (e.isComposing || e.keyCode === 229) return;
   completionWelcome = e.key.length === 1 && !e.ctrlKey && !e.altKey && !e.metaKey;
   if (e.key === "Escape") revert(e);
   // The keys of an IME composition are the IME's (it uses the arrows and

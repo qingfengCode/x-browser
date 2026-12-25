@@ -153,6 +153,13 @@ pub(crate) fn workspace_list_sync(
     Ok(out)
 }
 
+/// Hard cap on entries returned by a recursive workspace listing. Generated /
+/// vendored directories are not descended into, but a huge normal tree
+/// (or a workspace pointed at the home directory) could still produce tens of
+/// thousands of entries — this keeps both the JSON IPC payload and the
+/// agent's `list_files` bounded.
+pub(crate) const MAX_LIST_ENTRIES: usize = 5000;
+
 fn collect(
     root: &Path,
     dir: &Path,
@@ -172,14 +179,18 @@ fn collect(
         Err(_) => return Ok(()),
     };
     for entry in entries {
+        if out.len() >= MAX_LIST_ENTRIES {
+            return Ok(());
+        }
         let Ok(entry) = entry else { continue };
         let p = entry.path();
         let Ok(rel_raw) = p.strip_prefix(root) else { continue };
         let rel = rel_raw.to_string_lossy().replace('\\', "/");
         let Ok(ft) = entry.file_type() else { continue };
         let is_dir = ft.is_dir();
+        let name = entry.file_name().to_string_lossy().into_owned();
         out.push(WorkspaceEntry {
-            name: entry.file_name().to_string_lossy().into_owned(),
+            name: name.clone(),
             path: rel,
             is_dir,
             size: if is_dir {
@@ -188,7 +199,7 @@ fn collect(
                 entry.metadata().map(|m| m.len()).unwrap_or(0)
             },
         });
-        if is_dir {
+        if is_dir && !is_generated_dir(&name) {
             // Windows junctions report as directories but may point anywhere:
             // canonicalize and only descend when the target stays inside the
             // root (outside → skip silently; self-referential loops are caught
@@ -249,9 +260,6 @@ pub(crate) fn workspace_read_lines(
     start: usize,
     end: usize,
 ) -> Result<String, String> {
-    use std::io::{BufRead, BufReader};
-    const MAX_RANGE_CHARS: usize = 40_000;
-
     let root = workspace_root(app)?;
     let target = resolve_rel(&root, rel_path)?;
     let canonical = std::fs::canonicalize(&target)
@@ -260,19 +268,115 @@ pub(crate) fn workspace_read_lines(
         return Err("路径超出工作区".into());
     }
     let file = std::fs::File::open(&canonical).map_err(|e| format!("读取失败: {}", e))?;
+    read_line_range(file, start, end)
+}
+
+/// Stream a 1-based inclusive line range `start..=end` from `reader`.
+///
+/// There is deliberately NO global byte-scan cap: skipped prefix bytes never
+/// count against the returned-output budget. Ranged reads exist precisely for
+/// files larger than [`MAX_WORKSPACE_READ_BYTES`] (10 MiB), so capping the skip
+/// scan at 32 MiB made every line past byte 32 MiB unreachable. Skipped lines
+/// (and the tails of over-long requested lines) are streamed through a fixed
+/// `BufReader` buffer without buffering line contents, bounding memory to the
+/// per-line cap plus 40 KiB of output.
+fn read_line_range<R: std::io::Read>(reader: R, start: usize, end: usize) -> Result<String, String> {
+    use std::io::{BufRead, BufReader};
+    const MAX_RANGE_CHARS: usize = 40_000;
+    // Only the first 64 KiB of a requested line is kept and the rest is
+    // streamed past, so a minified bundle / source map line is never allocated
+    // in full.
+    const MAX_LINE_BYTES: usize = 64 * 1024;
+
+    let start = start.max(1);
+    if end < start {
+        return Ok(String::new());
+    }
+    let mut reader = BufReader::new(reader);
     let mut out = String::new();
-    let take = end.saturating_sub(start) + 1;
-    for line in BufReader::new(file)
-        .lines()
-        .skip(start.saturating_sub(1))
-        .take(take)
-    {
-        let line = line.map_err(|e| format!("读取失败: {}", e))?;
-        if out.len() + line.len() + 1 > MAX_RANGE_CHARS {
-            out.push_str("…(range truncated)\n");
+    let mut line_no = 0usize;
+    let mut first_returned: Option<usize> = None;
+    let mut last_returned = 0usize;
+    let mut raw: Vec<u8> = Vec::new();
+
+    while line_no < end {
+        raw.clear();
+        let mut saw_any = false;
+        let mut exceeded = false;
+        let skip_line = line_no + 1 < start;
+        let cap = if skip_line { 0 } else { MAX_LINE_BYTES };
+        loop {
+            let buf = reader.fill_buf().map_err(|e| format!("读取失败: {}", e))?;
+            if buf.is_empty() {
+                break;
+            }
+            saw_any = true;
+            let (consume, hit_newline) = match buf.iter().position(|&b| b == b'\n') {
+                Some(pos) => (pos + 1, true),
+                None => (buf.len(), false),
+            };
+            if !skip_line {
+                // The newline itself is not content: a line of exactly `cap`
+                // bytes is complete and must not read as cut.
+                let content = consume - usize::from(hit_newline);
+                let room = cap.saturating_sub(raw.len());
+                raw.extend_from_slice(&buf[..content.min(room)]);
+                if content > room {
+                    exceeded = true;
+                }
+            }
+            reader.consume(consume);
+            if hit_newline {
+                break;
+            }
+        }
+        if !saw_any {
+            // EOF before `start` (or right after the last newline): return
+            // whatever lines of the range actually existed — never fake that
+            // the requested range was read in full.
             break;
         }
-        out.push_str(&line);
+        line_no += 1;
+        if line_no < start {
+            continue;
+        }
+
+        let line = String::from_utf8_lossy(&raw);
+        let line = line.trim_end_matches(['\r', '\n']);
+        let suffix = if exceeded { "…(line truncated)" } else { "" };
+        let needed = line.len() + suffix.len() + 1;
+        if out.is_empty() && needed > MAX_RANGE_CHARS {
+            // A single requested line is bigger than the whole output budget:
+            // keep a char-boundary-safe prefix of it rather than returning
+            // only a marker with none of the requested line's content.
+            let cut_suffix = "…(line truncated)";
+            let room = MAX_RANGE_CHARS.saturating_sub(cut_suffix.len() + 1);
+            let mut n = room.min(line.len());
+            while n > 0 && !line.is_char_boundary(n) {
+                n -= 1;
+            }
+            out.push_str(&line[..n]);
+            out.push_str(cut_suffix);
+            out.push('\n');
+            break;
+        }
+        if out.len() + needed > MAX_RANGE_CHARS {
+            // Stop cleanly between lines and state the ACTUAL lines returned:
+            // the caller's header repeats the requested `start..=end`, so a
+            // bare "(range truncated)" leaves the real coverage ambiguous.
+            let first = first_returned.unwrap_or(line_no);
+            out.push_str(&format!(
+                "…(range truncated: returned lines {first}..={last_returned}, stopped before line {} of requested {start}..={end}; continue from {})\n",
+                line_no, line_no,
+            ));
+            break;
+        }
+        if first_returned.is_none() {
+            first_returned = Some(line_no);
+        }
+        last_returned = line_no;
+        out.push_str(line);
+        out.push_str(suffix);
         out.push('\n');
     }
     Ok(out)
@@ -317,6 +421,65 @@ pub(crate) fn workspace_write_sync(
     // Re-check after mkdir — the new dirs could hide a swapped symlink.
     ensure_inside(&root, &target)?;
     std::fs::write(&target, content).map_err(|e| format!("写入失败: {}", e))
+}
+
+/// Atomically create a NEW file in the workspace (`create_new(true)`), never
+/// truncating an existing one. On Windows NTFS `CREATE_NEW` is case-insensitive,
+/// and Path resolution collapses `.`/`./` segments, so aliases like `TASK.js`
+/// or `./task.js` cannot bypass the frontend duplicate check or race it (TOCTOU).
+#[tauri::command]
+pub async fn workspace_create_file(
+    app: AppHandle,
+    rel_path: String,
+    content: String,
+) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || workspace_create_sync(&app, rel_path, content))
+        .await
+        .map_err(crate::error::AppError::from)?
+        .map_err(crate::error::AppError::from)
+}
+
+pub(crate) fn workspace_create_sync(
+    app: &AppHandle,
+    rel_path: String,
+    content: String,
+) -> Result<(), String> {
+    let root = workspace_root(app)?;
+    write_new_file_in(&root, &rel_path, &content)
+}
+
+fn write_new_file_in(root: &Path, rel_path: &str, content: &str) -> Result<(), String> {
+    use std::io::Write as _;
+
+    let target = resolve_rel(root, rel_path)?;
+    ensure_inside(root, &target)?;
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err("路径是符号链接，已拒绝创建".into());
+        }
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
+    }
+    ensure_inside(root, &target)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&target)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                format!("文件已存在，未覆盖：{}", rel_path)
+            } else {
+                format!("创建文件失败: {}", e)
+            }
+        })?;
+    if let Err(e) = file.write_all(content.as_bytes()) {
+        // Do NOT unlink by path here: between open and remove another writer
+        // could replace the path, and we must never delete someone else's
+        // file. File handle closes on drop; partial NEW file is not an overwrite.
+        return Err(format!("写入新文件失败: {}", e));
+    }
+    Ok(())
 }
 
 /// Delete a file or directory from the workspace (never the root itself).
@@ -542,6 +705,29 @@ mod tests {
     }
 
     #[test]
+    fn atomic_create_new_never_overwrites_aliases_and_preserves_original() {
+        let root = std::fs::canonicalize(tmp_workspace()).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        write_new_file_in(&root, "sub/task.js", "original script").unwrap();
+        for alias in ["sub/task.js", "./sub/task.js", "sub/./task.js"] {
+            assert!(write_new_file_in(&root, alias, "OVERWRITE").is_err(), "{alias}");
+        }
+        #[cfg(windows)]
+        assert!(write_new_file_in(&root, "SUB/TASK.js", "OVERWRITE").is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join("sub/task.js")).unwrap(),
+            "original script"
+        );
+        assert!(write_new_file_in(&root, "../escape.js", "bad").is_err());
+        assert!(write_new_file_in(&root, "sub/fresh.js", "new").is_ok());
+        assert_eq!(
+            std::fs::read_to_string(root.join("sub/fresh.js")).unwrap(),
+            "new"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn resolve_rel_rejects_escapes_and_drive_relative_paths() {
         let root = std::env::temp_dir();
         for bad in ["..", "../outside", "a/../../b", "/etc/passwd", "C:/Windows", "C:foo"] {
@@ -590,5 +776,131 @@ mod tests {
         let root = tmp_workspace();
         assert!(search_root(&root, "   ", 10).is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn tmp_test_file(tag: &str) -> PathBuf {
+        static NEXT_FILE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        std::env::temp_dir().join(format!(
+            "xbr-ws-lines-{}-{}-{}-{}.log",
+            tag,
+            std::process::id(),
+            NEXT_FILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
+
+    #[test]
+    fn read_line_range_reads_requested_window_and_handles_edges() {
+        let path = tmp_test_file("window");
+        let mut body = String::new();
+        for i in 1..=20 {
+            body.push_str(&format!("line {i}\r\n"));
+        }
+        body.push_str("last without newline");
+        std::fs::write(&path, body).unwrap();
+
+        let f = std::fs::File::open(&path).unwrap();
+        assert_eq!(
+            read_line_range(f, 5, 8).unwrap(),
+            "line 5\nline 6\nline 7\nline 8\n"
+        );
+        let f = std::fs::File::open(&path).unwrap();
+        assert_eq!(read_line_range(f, 21, 21).unwrap(), "last without newline\n");
+        let f = std::fs::File::open(&path).unwrap();
+        assert_eq!(read_line_range(f, 500, 600).unwrap(), "");
+        let f = std::fs::File::open(&path).unwrap();
+        assert_eq!(read_line_range(f, 10, 3).unwrap(), "");
+        // Trailing newline does not invent an extra line after EOF.
+        let f = std::fs::File::open(&path).unwrap();
+        assert_eq!(
+            read_line_range(f, 19, 30).unwrap(),
+            "line 19\nline 20\nlast without newline\n"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_line_range_reaches_lines_beyond_32mib_of_skipped_prefix() {
+        use std::io::Write;
+        let path = tmp_test_file("big");
+        {
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&path).unwrap());
+            // 34 skipped lines of ~1 MiB each: >34 MiB skipped before the
+            // target line (well past the old 32 MiB scan cap), written from a
+            // single reused 1 MiB buffer without holding 34 MiB in memory.
+            let chunk = vec![b'a'; 1024 * 1024];
+            for _ in 0..34 {
+                w.write_all(&chunk).unwrap();
+                w.write_all(b"\n").unwrap();
+            }
+            for i in 35..=40 {
+                w.write_all(format!("target line {i}\n").as_bytes()).unwrap();
+            }
+            w.flush().unwrap();
+        }
+        let meta_len = std::fs::metadata(&path).unwrap().len();
+        assert!(meta_len > 32 * 1024 * 1024, "prefix must exceed 32 MiB");
+
+        let f = std::fs::File::open(&path).unwrap();
+        let out = read_line_range(f, 36, 38).unwrap();
+        assert_eq!(out, "target line 36\ntarget line 37\ntarget line 38\n");
+
+        // First line after the skipped prefix works, and ranges starting past
+        // EOF return empty rather than a fake truncation marker.
+        let f = std::fs::File::open(&path).unwrap();
+        assert_eq!(read_line_range(f, 35, 35).unwrap(), "target line 35\n");
+        let f = std::fs::File::open(&path).unwrap();
+        assert_eq!(read_line_range(f, 41, 50).unwrap(), "");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_line_range_truncation_states_actual_returned_lines() {
+        // Lines of ~2 KB each: many fit, but 1..=100 cannot fit 40k bytes.
+        let mut body = String::new();
+        for i in 1..=100 {
+            let head = format!("line-{i:03}:");
+            body.push_str(&head);
+            body.push_str(&"x".repeat(2000 - head.len()));
+            body.push('\n');
+        }
+        let out = read_line_range(body.as_bytes(), 1, 100).unwrap();
+        assert!(out.len() > 30_000);
+        assert!(out.starts_with("line-001:"));
+        assert!(out.contains("…(range truncated: returned lines 1..="), "{out}");
+        // Parse the marker's last returned line and verify the body really
+        // stops right after that exact line.
+        let marker_pos = out.rfind("…(range truncated:").unwrap();
+        let marker = &out[marker_pos..];
+        let range_part = marker.split("returned lines ").nth(1).unwrap();
+        let last_str = range_part.split("..=").nth(1).unwrap().split(',').next().unwrap();
+        let last_line: usize = last_str.parse().unwrap();
+        assert!(last_line < 100);
+        let body_lines: Vec<&str> = out[..marker_pos].lines().collect();
+        assert_eq!(body_lines.len(), last_line);
+        assert!(body_lines.last().unwrap().starts_with(&format!("line-{last_line:03}:")));
+        assert!(marker.contains(&format!("stopped before line {}", last_line + 1)));
+        assert!(!out.contains("scan limit"));
+
+        // A single 64 KiB line requested alone returns real content (capped),
+        // never only a marker with zero content from the requested line.
+        let mut one_big = String::new();
+        for _ in 0..100 * 1024 {
+            one_big.push('z');
+        }
+        one_big.push('\n');
+        let one_out = read_line_range(one_big.as_bytes(), 1, 1).unwrap();
+        assert!(one_out.len() <= 40_000);
+        assert!(one_out.starts_with("zzzz"));
+        assert!(one_out.contains("…(line truncated)"));
+
+        // Multi-byte UTF-8 cut at the budget boundary never splits a char.
+        let utf8_line = "中".repeat(30_000) + "\n";
+        let utf8_out = read_line_range(utf8_line.as_bytes(), 1, 1).unwrap();
+        assert!(utf8_out.starts_with('中'));
+        assert!(utf8_out.contains("…(line truncated)"));
     }
 }

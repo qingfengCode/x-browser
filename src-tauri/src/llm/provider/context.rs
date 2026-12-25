@@ -24,6 +24,92 @@ const INPUT_BUDGET_PCT: usize = 85;
 static SUMMARY_CACHE: LazyLock<Mutex<std::collections::HashMap<u64, String>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 const SUMMARY_CACHE_MAX: usize = 32;
+/// Prefix-hash → last failure (`failed_at` + `cooldown`). Failures are NOT
+/// cached as a permanent `""` summary marker: that suppressed retries forever,
+/// and dropping caching entirely re-ran a doomed summary HTTP call (up to the
+/// 300 s timeout, or a persistent 400/refusal) on EVERY agent round because
+/// `trim_request` summarizes a clone and the loop history stays over threshold.
+/// A bounded cooldown skips repeats for a while and then allows a retry.
+static SUMMARY_FAILURE_CACHE: LazyLock<
+    Mutex<std::collections::HashMap<u64, SummaryFailureEntry>>,
+> = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+const SUMMARY_FAILURE_CACHE_MAX: usize = 64;
+/// Non-retryable summary failures (4xx non-429 refusals, parse/refusal,
+/// Interrupted, local precheck, empty output) cool down for 5 minutes.
+const SUMMARY_FAILURE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// Transient summary failures (connect errors, 408/429/5xx) cool down for 60 s.
+const SUMMARY_TRANSIENT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug)]
+struct SummaryFailureEntry {
+    failed_at: std::time::Instant,
+    cooldown: std::time::Duration,
+}
+
+#[derive(Debug)]
+enum SummaryFailure {
+    /// Local window precheck rejected the summary prompt before any HTTP call.
+    PrecheckSkipped,
+    /// Provider answered 200 with no usable summary text.
+    EmptyContent,
+    /// Transport / provider / response error from the summarizer call.
+    Llm(LlmError),
+}
+
+fn summary_failure_cooldown(failure: &SummaryFailure) -> std::time::Duration {
+    match failure {
+        SummaryFailure::Llm(LlmError::Network(_)) => SUMMARY_TRANSIENT_COOLDOWN,
+        SummaryFailure::Llm(LlmError::Api { status, body }) => {
+            let lower = body.to_ascii_lowercase();
+            if matches!(*status, 408 | 429) || (500..600).contains(status) || lower.contains("rate limit")
+                || lower.contains("overloaded")
+            {
+                SUMMARY_TRANSIENT_COOLDOWN
+            } else {
+                SUMMARY_FAILURE_COOLDOWN
+            }
+        }
+        _ => SUMMARY_FAILURE_COOLDOWN,
+    }
+}
+
+/// Pure cooldown check at `now` (monotonic `Instant`, so tests never sleep).
+fn summary_attempt_blocked(
+    failures: &std::collections::HashMap<u64, SummaryFailureEntry>,
+    key: u64,
+    now: std::time::Instant,
+) -> bool {
+    failures.get(&key).is_some_and(|entry| {
+        now.saturating_duration_since(entry.failed_at) < entry.cooldown
+    })
+}
+
+fn record_summary_failure(
+    failures: &mut std::collections::HashMap<u64, SummaryFailureEntry>,
+    key: u64,
+    now: std::time::Instant,
+    cooldown: std::time::Duration,
+) {
+    if failures.len() >= SUMMARY_FAILURE_CACHE_MAX && !failures.contains_key(&key) {
+        failures.clear();
+    }
+    failures.insert(key, SummaryFailureEntry { failed_at: now, cooldown });
+}
+
+fn summary_cache_key(
+    provider: &crate::storage::ProviderConfig,
+    context_length: u32,
+    text: &str,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    provider.base_url.hash(&mut h);
+    provider.model.hash(&mut h);
+    context_length.hash(&mut h);
+    text.hash(&mut h);
+    h.finish()
+}
+
 /// Built-in context window (tokens) used when the provider doesn't set
 /// `context_length` — a 500k window with the 80% summarize threshold means
 /// history is auto-compressed once it passes ~400k tokens. A model with a
@@ -257,9 +343,12 @@ fn summary_candidates(
 /// Ask the provider to compress `text` into a concise summary. Calls the
 /// adapter directly (not `chat_with_provider`) to avoid recursion — the
 /// summarization request must never re-trigger trimming/summarizing. Returns
-/// None when the call fails or the model produced no text, letting the caller
-/// fall back to plain trimming.
-async fn summarize_text(provider: &crate::storage::ProviderConfig, text: String) -> Option<String> {
+/// `Err(SummaryFailure)` when the call fails or the model produced no text,
+/// letting the caller fall back to plain trimming and cool down retries.
+async fn summarize_text(
+    provider: &crate::storage::ProviderConfig,
+    text: String,
+) -> Result<String, SummaryFailure> {
     let prompt = format!(
         "以下是一段 AI 助手与用户的对话记录，其中可能包含对网页的操作过程。\
          请用简洁的中文总结其中的要点：用户的请求、执行了哪些操作、获取到的重要信息与最终结论。\
@@ -271,26 +360,34 @@ async fn summarize_text(provider: &crate::storage::ProviderConfig, text: String)
     // 400, and the caller then silently fell back to plain trimming — every
     // round, after a doomed HTTP round-trip (up to the 300s request timeout).
     let window = effective_context_length(provider.context_length) as usize;
-    let output = crate::llm::openai::max_output_tokens(provider) as usize;
+    let output = summary_output_cap(crate::llm::openai::max_output_tokens(provider), window);
     let prompt_tokens = super::types::est_text_tokens(&prompt);
-    if prompt_tokens + output > window {
+    if !summary_precheck_fits(prompt_tokens, output, window) {
         eprintln!(
-            "[summarize_text] skipped: {} prompt tokens + {} output tokens exceed the {}-token window",
+            "[summarize_text] skipped: {} prompt tokens + {} summary output reserve exceed input budget of {}-token window",
             prompt_tokens, output, window
         );
-        return None;
+        return Err(SummaryFailure::PrecheckSkipped);
     }
     let req = ChatRequest {
         messages: vec![Message::system(&prompt)],
         tools: vec![],
         temperature: 0.2,
     };
-    let resp = openai::chat(provider, &req).await;
-    match &resp {
-        Ok(r) if !r.content.trim().is_empty() => Some(r.content.clone()),
-        other => {
-            eprintln!("[summarize_text] failed: {:?}", other);
-            None
+    // Send the SAME realistic summary output cap we reserved in the precheck:
+    // provider's default 32k reserve on a 32k-window model would otherwise 400.
+    let mut summary_provider = provider.clone();
+    summary_provider.max_output_tokens = output as u32;
+    let resp = openai::chat(&summary_provider, &req).await;
+    match resp {
+        Ok(r) if !r.content.trim().is_empty() => Ok(r.content),
+        Ok(r) => {
+            eprintln!("[summarize_text] failed: empty summary from {:?}", r.content);
+            Err(SummaryFailure::EmptyContent)
+        }
+        Err(e) => {
+            eprintln!("[summarize_text] failed: {:?}", e);
+            Err(SummaryFailure::Llm(e))
         }
     }
 }
@@ -333,39 +430,51 @@ pub async fn summarize_to_context(
     // was being replayed into ANOTHER provider's request after a model switch
     // (the summary is conversation content, and the two models' output is not
     // interchangeable).
-    let cache_key = {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        provider.base_url.hash(&mut h);
-        provider.model.hash(&mut h);
-        text.hash(&mut h);
-        h.finish()
-    };
+    let cache_key = summary_cache_key(provider, context_length, &text);
     // Bind the cache lookup to its own statement: a guard held in a match
     // scrutinee would live across the `.await` below and make the future
     // non-Send.
     let cached = SUMMARY_CACHE.lock().get(&cache_key).cloned();
     let summary = match cached {
-        // An empty entry is a remembered FAILURE (a prompt that cannot fit the
-        // window, or one the provider refused): without it the same doomed
-        // request was re-sent on every round.
-        Some(s) if s.is_empty() => return messages,
         Some(s) => s,
         None => {
-            let Some(summary) = summarize_text(provider, text).await else {
-                let mut cache = SUMMARY_CACHE.lock();
-                if cache.len() >= SUMMARY_CACHE_MAX {
-                    cache.clear();
-                }
-                cache.insert(cache_key, String::new());
+            // Failure cooldown (not a permanent ban and not a per-round storm):
+            // HEAD stored `""` and returned the original `messages` unchanged
+            // (it did NOT drop the prefix itself — `trim_request` then ran
+            // `trim_to_context` on them), which suppressed retries forever.
+            // Storing nothing at all instead let every agent round re-send the
+            // same doomed summary HTTP call, since `trim_request` summarizes a
+            // clone and the loop's history stays over threshold. Instead, skip
+            // HTTP only during a bounded cooldown (5 min non-retryable, 60 s
+            // transient), after which the next round may retry.
+            if summary_attempt_blocked(
+                &SUMMARY_FAILURE_CACHE.lock(),
+                cache_key,
+                std::time::Instant::now(),
+            ) {
                 return messages;
-            };
-            let mut cache = SUMMARY_CACHE.lock();
-            if cache.len() >= SUMMARY_CACHE_MAX {
-                cache.clear();
             }
-            cache.insert(cache_key, summary.clone());
-            summary
+            match summarize_text(provider, text).await {
+                Ok(summary) => {
+                    SUMMARY_FAILURE_CACHE.lock().remove(&cache_key);
+                    let mut cache = SUMMARY_CACHE.lock();
+                    if cache.len() >= SUMMARY_CACHE_MAX {
+                        cache.clear();
+                    }
+                    cache.insert(cache_key, summary.clone());
+                    summary
+                }
+                Err(failure) => {
+                    let cooldown = summary_failure_cooldown(&failure);
+                    record_summary_failure(
+                        &mut SUMMARY_FAILURE_CACHE.lock(),
+                        cache_key,
+                        std::time::Instant::now(),
+                        cooldown,
+                    );
+                    return messages;
+                }
+            }
         }
     };
 
@@ -385,6 +494,17 @@ pub async fn summarize_to_context(
 /// output cap, but it never takes more than a quarter of the window — a cap
 /// as large as (or larger than) a small context window would otherwise leave
 /// a budget too small to hold even the system prompt.
+/// A concise summary never needs the provider's full default output cap
+/// (32k by default): cap summary output at 4k and at most a quarter of the
+/// window, matching `input_budget`'s reserve ceiling.
+fn summary_output_cap(resolved_max_output: u32, window: usize) -> usize {
+    (resolved_max_output as usize).min(4096).min(window / 4)
+}
+
+fn summary_precheck_fits(prompt_tokens: usize, output: usize, window: usize) -> bool {
+    prompt_tokens.saturating_add(output) <= window.saturating_mul(INPUT_BUDGET_PCT) / 100
+}
+
 fn input_budget(context_length: u32, reserve_output: u32) -> usize {
     let window = effective_context_length(context_length) as usize;
     let reserve = (reserve_output as usize).min(window / 4);
@@ -926,5 +1046,246 @@ mod overflow_variant_tests {
         assert!(!llm_error_is_context_overflow(&LlmError::Parse(
             "bad json mentioning prompt is too long".into(),
         )));
+    }
+}
+
+#[cfg(test)]
+mod summary_cooldown_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn summary_output_reserve_fits_small_default_32k_window_models() {
+        assert_eq!(summary_output_cap(32_000, 32_768), 4096);
+        assert_eq!(summary_output_cap(2_048, 32_768), 2_048);
+        assert_eq!(summary_output_cap(32_000, 8_000), 2_000);
+        assert!(summary_precheck_fits(20_000, summary_output_cap(32_000, 32_768), 32_768));
+        assert!(!summary_precheck_fits(30_000, summary_output_cap(32_000, 32_768), 32_768));
+    }
+
+    #[test]
+    fn cooldown_policy_separates_transient_from_non_retryable() {
+        assert_eq!(
+            summary_failure_cooldown(&SummaryFailure::Llm(LlmError::Network("conn".into()))),
+            SUMMARY_TRANSIENT_COOLDOWN
+        );
+        for status in [408, 429, 500, 502, 503, 529] {
+            let c = summary_failure_cooldown(&SummaryFailure::Llm(LlmError::Api {
+                status,
+                body: "err".into(),
+            }));
+            assert_eq!(c, SUMMARY_TRANSIENT_COOLDOWN, "{status}");
+            assert!(c >= Duration::from_secs(60));
+        }
+        assert_eq!(
+            summary_failure_cooldown(&SummaryFailure::Llm(LlmError::Api {
+                status: 400,
+                body: "rate limit reached".into(),
+            })),
+            SUMMARY_TRANSIENT_COOLDOWN
+        );
+
+        // Non-retryable: 4xx non-429, Interrupted/refusal, Parse, local precheck, empty content.
+        for failure in [
+            SummaryFailure::Llm(LlmError::Api { status: 400, body: "bad prompt".into() }),
+            SummaryFailure::Llm(LlmError::Api { status: 401, body: "unauthorized".into() }),
+            SummaryFailure::Llm(LlmError::Interrupted("refusal or stalled summary".into())),
+            SummaryFailure::Llm(LlmError::Parse("not json".into())),
+            SummaryFailure::Llm(LlmError::ContextOverflow("too big".into())),
+            SummaryFailure::PrecheckSkipped,
+            SummaryFailure::EmptyContent,
+        ] {
+            assert_eq!(summary_failure_cooldown(&failure), SUMMARY_FAILURE_COOLDOWN);
+        }
+    }
+
+    #[test]
+    fn cooldown_helper_blocks_repeats_and_allows_retry_after_expiry() {
+        let t0 = Instant::now();
+        let key = 42u64;
+        let mut failures = std::collections::HashMap::new();
+
+        // Nothing recorded yet -> HTTP attempt allowed.
+        assert!(!summary_attempt_blocked(&failures, key, t0));
+
+        record_summary_failure(&mut failures, key, t0, SUMMARY_FAILURE_COOLDOWN);
+        // Repeated attempts inside cooldown are blocked without sleeping.
+        assert!(summary_attempt_blocked(&failures, key, t0));
+        assert!(summary_attempt_blocked(&failures, key, t0 + Duration::from_secs(1)));
+        assert!(summary_attempt_blocked(
+            &failures,
+            key,
+            t0 + Duration::from_secs(4 * 60 + 59)
+        ));
+        // A different prefix key is unaffected.
+        assert!(!summary_attempt_blocked(&failures, key + 1, t0 + Duration::from_secs(1)));
+        // Cooldown expiry allows the next retry.
+        assert!(!summary_attempt_blocked(
+            &failures,
+            key,
+            t0 + SUMMARY_FAILURE_COOLDOWN
+        ));
+
+        // A repeated failure on retry starts a fresh cooldown from that instant.
+        let t1 = t0 + SUMMARY_FAILURE_COOLDOWN;
+        record_summary_failure(&mut failures, key, t1, SUMMARY_TRANSIENT_COOLDOWN);
+        assert!(summary_attempt_blocked(&failures, key, t1 + Duration::from_secs(59)));
+        assert!(!summary_attempt_blocked(
+            &failures,
+            key,
+            t1 + SUMMARY_TRANSIENT_COOLDOWN
+        ));
+    }
+
+    /// Loopback summarizer endpoint counting HTTP calls: returns 400 until
+    /// `succeed` is set, then a valid non-streaming summary completion.
+    async fn counting_summary_server(
+        hits: Arc<AtomicUsize>,
+        succeed: Arc<AtomicBool>,
+    ) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let hits = hits.clone();
+                let succeed = succeed.clone();
+                tokio::spawn(async move {
+                    let mut scratch = [0u8; 4096];
+                    let _ = socket.read(&mut scratch).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let (status, body) = if succeed.load(Ordering::SeqCst) {
+                        (
+                            "HTTP/1.1 200 OK",
+                            r#"{"choices":[{"message":{"role":"assistant","content":"摘要成功"},"finish_reason":"stop"}]}"#,
+                        )
+                    } else {
+                        (
+                            "HTTP/1.1 400 Bad Request",
+                            r#"{"error":{"message":"summarizer permanently rejects this prefix","type":"invalid_request_error"}}"#,
+                        )
+                    };
+                    let head = format!(
+                        "{status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(body.as_bytes()).await;
+                    let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+                });
+            }
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn repeated_trim_requests_skip_http_during_cooldown_and_retry_after_expiry() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let succeed = Arc::new(AtomicBool::new(false));
+        let base = counting_summary_server(hits.clone(), succeed.clone()).await;
+        let provider = crate::storage::ProviderConfig {
+            name: "sum-cooldown".into(),
+            format: crate::storage::ApiFormat::Openai,
+            base_url: format!("{base}/v1"),
+            api_key: String::new(),
+            model: "sum-cooldown-model".into(),
+            max_rounds: 0,
+            max_output_tokens: 100,
+            context_length: 1000,
+            request_timeout: 5,
+            multimodal: false,
+            thinking: crate::storage::ThinkingMode::Auto,
+        };
+        // 10 CJK-heavy plain turns cross the 80% summary threshold, fit inside
+        // window minus output reserve (so summarize_text's local precheck lets
+        // the HTTP call out), and have expendable non-newest messages.
+        let messages: Vec<Message> = (0..10)
+            .map(|i| {
+                if i % 2 == 0 {
+                    Message::user("字".repeat(100))
+                } else {
+                    Message::assistant(Some("字".repeat(100)), vec![])
+                }
+            })
+            .collect();
+        let total: usize = messages.iter().map(Message::est_tokens).sum();
+        let picked = summary_candidates(&messages, total, 1000);
+        assert!(!picked.is_empty(), "test setup must trigger summarization");
+        let prefix_text = picked
+            .iter()
+            .map(|&i| message_text(&messages[i]))
+            .collect::<Vec<_>>()
+            .join("\n\n---\n\n");
+        let cache_key = summary_cache_key(&provider, provider.context_length, &prefix_text);
+
+        let req = ChatRequest {
+            messages: messages.clone(),
+            tools: vec![],
+            temperature: 0.7,
+        };
+
+        // Round 1: summary HTTP fails with 400, caller falls back (trim_request
+        // still runs trim_to_context on the original messages and succeeds).
+        let first = trim_request(&provider, &req).await;
+        assert!(first.is_ok(), "{first:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "first attempt reaches HTTP");
+
+        // Rounds 2..N within cooldown: no further summarizer HTTP calls.
+        for _ in 0..3 {
+            let again = trim_request(&provider, &req).await;
+            assert!(again.is_ok(), "{again:?}");
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "cooldown must prevent re-entering summarizer HTTP"
+            );
+        }
+        // And the original messages are returned unchanged (prefix kept, no
+        // permanent `""` summary marker stored in the positive cache).
+        let direct = summarize_to_context(&provider, messages.clone(), 1000, 0).await;
+        assert_eq!(direct, messages);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(!SUMMARY_CACHE.lock().contains_key(&cache_key));
+
+        // Cooldown expiry (simulated by zeroing the entry's cooldown rather
+        // than sleeping 5 minutes) allows a retry; that retry fails (400) and
+        // starts a fresh cooldown so subsequent rounds are blocked again.
+        SUMMARY_FAILURE_CACHE
+            .lock()
+            .get_mut(&cache_key)
+            .expect("failure cooldown recorded")
+            .cooldown = Duration::ZERO;
+        trim_request(&provider, &req).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "expired cooldown retried HTTP");
+        trim_request(&provider, &req).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "fresh failure re-cooled down");
+
+        // After the provider recovers, expiry lets a retry succeed, clears the
+        // failure entry, and caches the real summary (no more HTTP on reuse).
+        succeed.store(true, Ordering::SeqCst);
+        SUMMARY_FAILURE_CACHE
+            .lock()
+            .get_mut(&cache_key)
+            .expect("failure cooldown recorded")
+            .cooldown = Duration::ZERO;
+        let recovered = trim_request(&provider, &req).await;
+        assert!(recovered.is_ok(), "{recovered:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "recovery retry hit HTTP");
+        assert!(!SUMMARY_FAILURE_CACHE.lock().contains_key(&cache_key));
+
+        let summarized = summarize_to_context(&provider, messages.clone(), 1000, 0).await;
+        assert!(
+            summarized.iter().any(
+                |m| matches!(&m.content, Some(Content::Text(t)) if t.contains("摘要成功"))
+            ),
+            "recovered summary should be folded in: {summarized:?}"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "positive summary cached");
+
+        SUMMARY_FAILURE_CACHE.lock().remove(&cache_key);
+        SUMMARY_CACHE.lock().remove(&cache_key);
     }
 }

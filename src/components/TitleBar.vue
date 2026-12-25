@@ -94,6 +94,7 @@ onBeforeUnmount(() => {
         </svg>
       </span>
       <span class="brand-name">x-browser</span>
+      <slot name="actions" />
       <!-- What the window is showing — the same text the taskbar carries. -->
       <span v-if="pageTitle && !fullscreen" class="page-title" :title="pageTitle">{{ pageTitle }}</span>
       <template v-if="fullscreen">

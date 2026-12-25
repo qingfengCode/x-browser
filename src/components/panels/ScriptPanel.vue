@@ -1,3 +1,60 @@
+<script lang="ts">
+/**
+ * Normalize a user-entered script filename to a clean workspace-relative path.
+ * Returns null for anything unsafe or not ending in `.js`:
+ * - absolute paths (`/x.js`), backslashes (`a\b.js`), drive/NTFS tricks (`:` via regex)
+ * - any `..` segment (`a/../task.js`), empty segments (`a//task.js`)
+ * Leading/repeated `.` segments (`./task.js`, `././task.js`, `a/./task.js`) are
+ * normalized away so they cannot disguise `task.js` from the overwrite guard.
+ */
+export function normalizeNewScriptPath(raw: string): string | null {
+  const name = raw.trim();
+  if (!name || name.startsWith("/") || name.includes("\\")) return null;
+  if (!/^[\w./-]+\.js$/.test(name)) return null;
+  const out: string[] = [];
+  for (const seg of name.split("/")) {
+    if (seg === "..") return null;
+    if (seg === ".") continue;
+    if (!seg) return null;
+    out.push(seg);
+  }
+  if (!out.length) return null;
+  const normalized = out.join("/");
+  return /^[\w./-]+\.js$/.test(normalized) ? normalized : null;
+}
+
+/** Case-insensitive canonical key for comparing workspace-relative paths
+ *  (Windows NTFS is case-insensitive; workspaceList uses forward slashes). */
+function workspacePathKey(p: string): string {
+  const out: string[] = [];
+  for (const seg of p.replace(/\\/g, "/").split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      out.pop();
+      continue;
+    }
+    out.push(seg);
+  }
+  return out.join("/").toLowerCase();
+}
+
+/**
+ * True iff `raw` is a valid new script path that collides with NO existing
+ * workspace entry (files OR directories) under normalized, case-insensitive
+ * comparison. Prevents `TASK.js` vs `task.js` and `./task.js` vs `task.js`
+ * from truncating an existing script to "// 新脚本\n".
+ */
+export function canCreateScript(
+  raw: string,
+  existing: ReadonlyArray<{ path: string }>
+): boolean {
+  const normalized = normalizeNewScriptPath(raw);
+  if (!normalized) return false;
+  const key = normalized.toLowerCase();
+  return !existing.some((f) => workspacePathKey(f.path) === key);
+}
+</script>
+
 <script setup lang="ts">
 // Script panel: write JS scripts in a workspace folder and run them against
 // the browser. Scripts execute in this webview's own JS engine (no Node
@@ -45,6 +102,9 @@ let confirmTimer = 0;
 const output = ref<{ kind: "log" | "info" | "warn" | "error" | "done"; text: string }[]>([]);
 const running = ref(false);
 const abortFlag = ref(false);
+// Backend run handle for Stop: lets the backend abort in-flight waits and
+// agentTask jobs instead of only flipping this frontend flag.
+let activeRunId: string | null = null;
 const outEl = ref<HTMLElement | null>(null);
 
 const shortPath = computed(() => {
@@ -52,6 +112,21 @@ const shortPath = computed(() => {
   if (!p) return "";
   return p.length > 34 ? "…" + p.slice(-33) : p;
 });
+
+// Only real files belong in the editor dropdown: selecting a directory made
+// the delete button (labelled "删除文件") recursively delete the whole folder
+// tree on the backend.
+const selectableFiles = computed(() => files.value.filter((f) => !f.isDir));
+
+function onWorkspaceEnter(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229) return;
+  void saveWorkspace();
+}
+
+function onNewFileEnter(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229) return;
+  void createFile();
+}
 
 function pushOut(kind: "log" | "info" | "warn" | "error" | "done", args: unknown[]) {
   const text = args.map(fmtArg).join(" ");
@@ -165,17 +240,30 @@ async function saveFile(flash = true) {
 }
 
 async function createFile() {
-  const name = newFileName.value.trim();
-  if (!name) return;
-  if (!/^[\w./-]+\.js$/.test(name)) {
-    workspaceError.value = "文件名需以 .js 结尾，如 task.js";
+  const normalized = normalizeNewScriptPath(newFileName.value);
+  if (!normalized) {
+    if (!newFileName.value.trim()) return;
+    workspaceError.value = "文件名需以 .js 结尾（如 task.js），不能包含 ..、空路径段、反斜杠或绝对路径";
     return;
   }
   try {
-    await api.workspaceWrite(name, "// 新脚本\n");
+    // Re-list right before writing so a script/external write that landed
+    // after our last refresh cannot be overwritten either.
+    const latest = await api.workspaceList();
+    files.value = latest;
+    // Creating a file used to overwrite an existing script with "// 新脚本"
+    // without asking — refuse instead of destroying the old content. Compare
+    // normalized paths case-insensitively (NTFS) to catch `TASK.js` / `./task.js`.
+    if (!canCreateScript(normalized, latest)) {
+      workspaceError.value = `文件 ${normalized} 已存在，请换一个文件名（不会覆盖已有脚本）`;
+      return;
+    }
+    // Atomic backend create_new: immune to NTFS case aliases, `./` spellings
+    // and TOCTOU between the list check above and this write.
+    await api.workspaceCreateFile(normalized, "// 新脚本\n");
     showNewFile.value = false;
     newFileName.value = "";
-    await refreshFilesAndSelect(name);
+    await refreshFilesAndSelect(normalized);
   } catch (e) {
     workspaceError.value = errorMessage(e);
   }
@@ -183,6 +271,10 @@ async function createFile() {
 
 async function deleteFile() {
   if (!currentFile.value) return;
+  if (files.value.find((f) => f.path === currentFile.value)?.isDir) {
+    workspaceError.value = "所选目标是文件夹，不能用「删除文件」删除";
+    return;
+  }
   // The confirmation arms for a SPECIFIC file: a boolean used to carry the
   // armed state across file switches, so arming 🗑 on file A and then
   // clicking 🗑 on file B within the 2.5s window deleted B on the first
@@ -223,13 +315,23 @@ async function refreshFilesAndSelect(select: string | null) {
 
 /** The xbr API injected into scripts. Each browser method calls the backend
  *  `script_action` command (async) and rejects once the script is stopped. */
-function buildXbr(): Record<string, unknown> {
+function buildXbr(
+  runId: string,
+  isStopped: () => boolean,
+  inFlight: Set<Promise<unknown>>
+): Record<string, unknown> {
   const act = async (action: string, params: Record<string, unknown> = {}) => {
-    if (abortFlag.value) throw new Error("脚本已停止");
+    if (isStopped()) throw new Error("脚本已停止");
+    const req = api.scriptAction(action, { ...params, runId });
+    inFlight.add(req);
     try {
-      return await api.scriptAction(action, params);
+      const result = await req;
+      if (isStopped()) throw new Error("脚本已停止");
+      return result;
     } catch (e) {
       throw new Error(errorMessage(e));
+    } finally {
+      inFlight.delete(req);
     }
   };
   return {
@@ -265,7 +367,7 @@ function buildXbr(): Record<string, unknown> {
       new Promise<void>((resolve, reject) => {
         const end = Date.now() + Math.max(0, Number(ms) || 0);
         const tick = () => {
-          if (abortFlag.value) {
+          if (isStopped()) {
             reject(new Error("脚本已停止"));
             return;
           }
@@ -317,8 +419,17 @@ async function run() {
   // output (and loadSnapshot would then restore the wrong file's content).
   const runFile = currentFile.value;
   const runCode = script.value;
+  const runId = "run-" + (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2));
+  activeRunId = runId;
+  const inFlight = new Set<Promise<unknown>>();
+  // Per-run stop scope: `abortFlag` alone is reset by the NEXT run, which used
+  // to let a detached timer from a finished run pass the frontend check and
+  // issue browser actions (the backend run tombstone refuses them as well).
+  let runClosed = false;
+  const isStopped = () => abortFlag.value || runClosed || activeRunId !== runId;
   try {
     if (currentFile.value) await saveFile(false);
+    if (isStopped()) throw new Error("脚本已停止");
     output.value = [];
     // `AsyncFunction` = the constructor of async functions; scripts get `xbr`
     // + a sandbox console as parameters. NOTE: the Function constructor is an
@@ -340,12 +451,33 @@ async function run() {
       warn: (...a: unknown[]) => pushOut("warn", a),
       error: (...a: unknown[]) => pushOut("error", a),
     };
-    await fn(buildXbr(), sandboxConsole);
-    pushOut("done", ["✓ 脚本执行完成"]);
+    await fn(buildXbr(runId, isStopped, inFlight), sandboxConsole);
+    if (isStopped()) pushOut("warn", ["⏹ 脚本已停止"]);
+    else pushOut("done", ["✓ 脚本执行完成"]);
   } catch (e) {
     const msg = e instanceof Error ? e.message : errorMessage(e);
-    pushOut("error", ["✗ " + msg]);
+    if (isStopped()) pushOut("warn", ["⏹ 脚本已停止"]);
+    else pushOut("error", ["✗ " + msg]);
   } finally {
+    // Close this run's closures FIRST so detached promises/timers cannot
+    // start fresh actions while we drain calls already dispatched.
+    runClosed = true;
+    if (inFlight.size > 0) {
+      // Bounded grace period for in-flight IPC to settle before marking the
+      // run finished on the backend; never wedges Run/Stop on a hung call.
+      await Promise.race([
+        Promise.allSettled([...inFlight]),
+        new Promise((resolve) => setTimeout(resolve, 1500)),
+      ]);
+    }
+    if (activeRunId === runId) activeRunId = null;
+    // Always finish with THIS run's id (even on Stop / early error), turning
+    // it into a backend tombstone so late detached script_action calls fail.
+    try {
+      await api.finishScriptRun(runId);
+    } catch (e) {
+      console.error("[script] finish run failed:", e);
+    }
     running.value = false;
     // Archive this run into the sidebar's session history (last 200 lines of
     // output to keep the localStorage payload bounded).
@@ -359,8 +491,15 @@ async function run() {
 }
 
 function stop() {
+  if (!running.value) return;
   abortFlag.value = true;
-  pushOut("warn", ["⏹ 正在停止（等待当前步骤结束）…"]);
+  const runId = activeRunId;
+  if (runId) {
+    // Backend records the cancelled runId even if its first script_action
+    // has not arrived on a tokio worker yet.
+    void api.cancelScriptRun(runId).catch((e) => console.error("[script] cancel failed:", e));
+  }
+  pushOut("warn", ["⏹ 正在停止…"]);
 }
 
 /** Load a past run from the session history: code into the editor, output
@@ -380,7 +519,7 @@ async function loadSnapshot(snap: ScriptRunSnapshot) {
   script.value = snap.code ?? "";
   output.value = snap.output ? [...snap.output] : [];
   currentFile.value =
-    snap.file && files.value.some((f) => f.path === snap.file) ? snap.file : null;
+    snap.file && files.value.some((f) => f.path === snap.file && !f.isDir) ? snap.file : null;
 }
 
 defineExpose({
@@ -399,6 +538,12 @@ onMounted(refreshWorkspace);
 onBeforeUnmount(() => {
   clearTimeout(savedTimer);
   clearTimeout(confirmTimer);
+  // A run outliving its panel would otherwise keep driving the browser with
+  // nobody able to press Stop.
+  if (running.value && activeRunId) {
+    abortFlag.value = true;
+    void api.cancelScriptRun(activeRunId).catch(() => {});
+  }
 });
 
 // --- demo script -------------------------------------------------------------
@@ -486,7 +631,7 @@ console.log("截图已保存到工作区 screenshot.txt");
           v-model="workspaceInput"
           class="ws-input"
           placeholder="输入文件夹路径，如 D:\scripts"
-          @keydown.enter="saveWorkspace"
+          @keydown.enter="onWorkspaceEnter"
         />
         <button class="mini primary" @click="saveWorkspace">保存</button>
         <button v-if="workspaceDir" class="mini" @click="editingWorkspace = false">取消</button>
@@ -497,8 +642,8 @@ console.log("截图已保存到工作区 screenshot.txt");
     <div v-if="workspaceDir" class="file-row">
       <select v-model="currentFile" class="file-select" @change="loadFile">
         <option value="" disabled>选择文件…</option>
-        <option v-for="f in files" :key="f.path" :value="f.path">
-          {{ f.path }}{{ f.isDir ? "/" : "" }}
+        <option v-for="f in selectableFiles" :key="f.path" :value="f.path">
+          {{ f.path }}
         </option>
       </select>
       <input
@@ -506,7 +651,7 @@ console.log("截图已保存到工作区 screenshot.txt");
         v-model="newFileName"
         class="ws-input new-file"
         placeholder="task.js"
-        @keydown.enter="createFile"
+        @keydown.enter="onNewFileEnter"
       />
         <button class="mini" :title="showNewFile ? '取消' : '新建脚本'" @click="showNewFile = !showNewFile">
           <svg v-if="showNewFile" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">

@@ -67,7 +67,10 @@ onBeforeUnmount(() => {
         >
           <span class="ic"><Icon name="sparkles" :size="12" /></span>
           <span class="lbl">{{ s.name }}</span>
-          <button class="del" title="删除技能" aria-label="删除技能" @click.stop="emit('delete', s.id)">
+          <!-- Only intercept Enter: the row handles Enter to load the skill,
+               while Space on a native <button> fires click on keyup (already
+               .stop'd). Escape must bubble to document's menu-close handler. -->
+          <button class="del" title="删除技能" aria-label="删除技能" @click.stop="emit('delete', s.id)" @keydown.enter.stop>
             <Icon name="trash" :size="11" />
           </button>
         </div>

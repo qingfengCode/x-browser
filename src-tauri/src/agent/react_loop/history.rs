@@ -175,10 +175,16 @@ pub(crate) fn upsert_observation(
     slot: &mut Option<usize>,
     observation: Message,
 ) {
-    // Fast path: the tracked slot still holds the live observation.
+    // Fast path: the tracked slot still holds the live observation. Move the
+    // replacement to the END rather than overwriting in place: the observation
+    // is the freshest state and must come AFTER the assistant action and tool
+    // result it follows (in-place left the newest state ahead of the old turn,
+    // reversing the conversation's causal order).
     if let Some(i) = *slot {
         if messages.get(i).map(is_page_observation).unwrap_or(false) {
-            messages[i] = observation;
+            messages.remove(i);
+            messages.push(observation);
+            *slot = Some(messages.len() - 1);
             return;
         }
     }
@@ -188,8 +194,9 @@ pub(crate) fn upsert_observation(
     // duplicate snapshot (one leaked snapshot per compaction would silently
     // rebuild the pile supersession is supposed to prevent).
     if let Some(i) = messages.iter().rposition(is_page_observation) {
-        messages[i] = observation;
-        *slot = Some(i);
+        messages.remove(i);
+        messages.push(observation);
+        *slot = Some(messages.len() - 1);
         return;
     }
     messages.push(observation);
@@ -236,13 +243,16 @@ pub(crate) fn upsert_image_attachment(
     );
     if let Some(i) = *slot {
         if messages.get(i).map(is_image_attachment).unwrap_or(false) {
-            messages[i] = msg;
+            messages.remove(i);
+            messages.push(msg);
+            *slot = Some(messages.len() - 1);
             return;
         }
     }
     if let Some(i) = messages.iter().rposition(is_image_attachment) {
-        messages[i] = msg;
-        *slot = Some(i);
+        messages.remove(i);
+        messages.push(msg);
+        *slot = Some(messages.len() - 1);
         return;
     }
     messages.push(msg);

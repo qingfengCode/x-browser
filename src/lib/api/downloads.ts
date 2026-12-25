@@ -31,7 +31,7 @@ export interface DownloadInfo {
   error: string | null;
 }
 
-export const listDownloads = () => invoke<DownloadInfo[]>("list_downloads");
+export const listDownloads = () => invoke<DownloadsSnapshot>("list_downloads");
 export const cancelDownload = (id: string) => invoke<void>("cancel_download", { id });
 export const pauseDownload = (id: string, paused: boolean) =>
   invoke<void>("pause_download", { id, paused });

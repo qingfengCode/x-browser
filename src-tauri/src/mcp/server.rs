@@ -33,9 +33,13 @@ pub fn spawn_mcp_server(app: AppHandle) {
         log::info!("MCP server disabled by settings");
         return;
     }
-    // Enabled without a token (e.g. upgraded from a pre-token version):
-    // auto-generate and persist one, same as apply_mcp_server.
-    if cfg.api_key.is_empty() {
+    // Enabled without a usable token (empty, too short, or non-ASCII from a
+    // hand-edited/legacy config): auto-generate and persist a strong one, same
+    // as apply_mcp_server. Previously only `is_empty()` was handled, so a short
+    // legacy token went live below MIN_MCP_TOKEN_LEN.
+    if cfg.api_key.len() < crate::storage::MIN_MCP_TOKEN_LEN
+        || !cfg.api_key.chars().all(|c| c.is_ascii_graphic())
+    {
         cfg.api_key = generate_token();
         if let Err(e) = crate::storage::set_mcp_server_settings(&app, cfg.clone()) {
             log::warn!("MCP server: failed to persist auto-generated token: {}", e);
@@ -221,21 +225,19 @@ async fn auth_middleware(
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0.ip().to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    // Throttle BEFORE the compare: a locked-out client is rejected without the
-    // comparison ever running.
-    {
+    // Compute lockout state but STILL compare the token: a client presenting
+    // the CORRECT token must never be locked out by unrelated failed attempts
+    // (on loopback every local client shares the 127.0.0.1 key, so one bad
+    // local process could otherwise keep every legitimate client at 429).
+    let locked = {
         let map = AUTH_FAILURES.lock();
-        if let Some((failures, last)) = map.get(&client) {
-            let wait = auth_backoff(*failures);
-            if !wait.is_zero() && last.elapsed() < wait {
-                return (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "too many failed authentication attempts — retry later",
-                )
-                    .into_response();
-            }
-        }
-    }
+        map.get(&client)
+            .map(|(failures, last)| {
+                let wait = auth_backoff(*failures);
+                !wait.is_zero() && last.elapsed() < wait
+            })
+            .unwrap_or(false)
+    };
     let token = app
         .try_state::<SettingsState>()
         .map(|s| s.0.lock().mcp_server.api_key.clone())
@@ -261,6 +263,13 @@ async fn auth_middleware(
         AUTH_FAILURES.lock().remove(&client);
         next.run(req).await
     } else {
+        if locked {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many failed authentication attempts — retry later",
+            )
+                .into_response();
+        }
         {
             let mut map = AUTH_FAILURES.lock();
             if map.len() > AUTH_FAILURE_TRACK_MAX {
@@ -296,6 +305,9 @@ fn constant_time_bearer_eq(header: &str, token: &str) -> bool {
     if !scheme.eq_ignore_ascii_case("bearer") {
         return false;
     }
+    // RFC 7235 allows one or more spaces between the scheme and credentials;
+    // HTTP parsers already strip trailing OWS, so only leading spaces remain.
+    let rest = rest.trim_start_matches(' ');
     let (a, b) = (rest.as_bytes(), token.as_bytes());
     if a.len() != b.len() {
         return false;
@@ -311,12 +323,21 @@ fn constant_time_bearer_eq(header: &str, token: &str) -> bool {
 /// 127.0.0.0/8 or ::1. File transfer tools (upload/download/list_downloads)
 /// touch the local disk and are only offered in this mode.
 pub(crate) fn is_loopback_host(host: &str) -> bool {
-    let host_lc = host.trim().to_ascii_lowercase();
-    host_lc == "localhost"
-        || host_lc == "::1"
-        || host_lc == "[::1]"
-        || host_lc == "0:0:0:0:0:0:0:1"
-        || host_lc.starts_with("127.")
+    let h = host.trim();
+    if h.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    // Strip the brackets `normalize_mcp_server` adds around IPv6 literals so
+    // both raw ("::1", "0:0:0:0:0:0:0:1") and stored ("[::1]", "[0:0:0:0:0:0:0:1]")
+    // spellings are judged by their parsed address, not string equality.
+    let bare = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(h);
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|m| m.is_loopback())
+        }
+        Err(_) => false,
+    }
 }
 
 /// Bind the listener and serve the MCP endpoint on the given port. Stores the
@@ -353,11 +374,11 @@ async fn start_server(app: AppHandle, cfg: McpServerSettings) -> Result<McpServe
         // rmcp 默认 5 分钟无 JSON-RPC 消息即关闭会话（挂着的长连接不算活动），
         // 客户端若不按规范在 404 后重新 initialize，之后每次调用都会持续报
         // "Session not found"。本地桌面场景下两次工具调用间空闲超过 5 分钟
-        // 很常见，关闭空闲超时：会话只在客户端显式关闭或服务重启时终结。
-        // 代价是异常退出（未发 DELETE）的客户端会留下少量会话——本地单用户
-        // 场景可忽略。
+        // 很常见，因此放宽到 24 小时（而不是永久）：客户端崩溃/不发 DELETE
+        // 就重连时，僵尸会话最终会被回收，而不是无上限累积 task 与 map 项。
         let mut session_manager = LocalSessionManager::default();
-        session_manager.session_config.keep_alive = None;
+        session_manager.session_config.keep_alive =
+            Some(std::time::Duration::from_secs(24 * 60 * 60));
         let service = StreamableHttpService::new(
             move || Ok(BrowserMcp::new(app3.clone())),
             session_manager.into(),
@@ -445,7 +466,14 @@ pub async fn apply_if_changed(
         return Ok(());
     }
     log::info!("MCP server settings changed via the global save — applying");
-    apply_mcp_server(app, after, false).await.map(|_| ())
+    // Pass the pre-save snapshot explicitly: `apply_mcp_server` reads the
+    // current SettingsState as its "before", which save_settings_inner has
+    // ALREADY updated to `after` — making needs_restart() always false and
+    // silently skipping the restart (port changes never rebound; revoked
+    // exposed_tools stayed usable by already-connected sessions).
+    apply_mcp_server_with_before(app, after, false, Some(before))
+        .await
+        .map(|_| ())
 }
 
 /// Persist the local MCP server settings and apply them immediately:
@@ -462,10 +490,23 @@ pub async fn apply_mcp_server(
     settings: McpServerSettings,
     regenerate_token: bool,
 ) -> Result<McpServerStatus, crate::error::AppError> {
-    let before = app
-        .try_state::<SettingsState>()
-        .map(|s| s.0.lock().mcp_server.clone())
-        .unwrap_or_default();
+    apply_mcp_server_with_before(app, settings, regenerate_token, None).await
+}
+
+/// Shared implementation of [`apply_mcp_server`]. `before_override` is supplied
+/// by [`apply_if_changed`], where the settings store has already been updated
+/// by the bulk save and re-reading it would lose the pre-save snapshot.
+async fn apply_mcp_server_with_before(
+    app: AppHandle,
+    settings: McpServerSettings,
+    regenerate_token: bool,
+    before_override: Option<McpServerSettings>,
+) -> Result<McpServerStatus, crate::error::AppError> {
+    let before = before_override.unwrap_or_else(|| {
+        app.try_state::<SettingsState>()
+            .map(|s| s.0.lock().mcp_server.clone())
+            .unwrap_or_default()
+    });
     let mut settings = settings;
     if settings.enabled && (regenerate_token || settings.api_key.is_empty()) {
         settings.api_key = generate_token();
@@ -575,7 +616,7 @@ mod tests {
 
         let mut config =
             StreamableHttpClientTransportConfig::with_uri(format!("http://127.0.0.1:{}/mcp", port));
-        config = config.auth_header(format!("Bearer {}", cfg.api_key));
+        config = config.auth_header(cfg.api_key.clone());
         let http = reqwest_mcp::Client::builder()
             .no_proxy()
             .build()

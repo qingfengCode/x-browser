@@ -78,8 +78,12 @@ export const useDownloadsStore = defineStore("downloads", {
       let received = 0;
       let total = 0;
       for (const d of this.running) {
-        received += Math.min(d.received, d.total || Infinity);
-        total += d.total;
+        // Unknown-size downloads contribute to neither numerator nor
+        // denominator (adding received with total 0 made the bar hit 100%).
+        if (d.total > 0) {
+          received += Math.min(d.received, d.total);
+          total += d.total;
+        }
       }
       return total > 0 ? Math.min(1, received / total) : null;
     },
@@ -90,10 +94,12 @@ export const useDownloadsStore = defineStore("downloads", {
   },
 
   actions: {
-    /** Pull the list once at startup (the events cover everything after). */
+    /** Pull the list once at startup (the events cover everything after).
+     *  Applied through `apply` so a stale reply cannot overwrite a newer
+     *  event snapshot received while the IPC was in flight. */
     async sync() {
       try {
-        this.downloads = await api.listDownloads();
+        this.apply(await api.listDownloads());
       } catch (e) {
         console.error("[downloads] sync failed:", e);
       }

@@ -147,8 +147,12 @@ export interface AgentConfirm {
   dangerous?: boolean;
 }
 
-export const resolveAgentAction = (requestId: string, allow: boolean) =>
-  invoke<void>("resolve_agent_action", { requestId, allow });
+export const resolveAgentAction = (requestId: string, allow: boolean, auto?: boolean) =>
+  invoke<void>("resolve_agent_action", {
+    requestId,
+    allow,
+    ...(auto ? { auto: true } : {}),
+  });
 
 export function onAgentConfirm(cb: (c: AgentConfirm) => void): Promise<UnlistenFn> {
   return listen<AgentConfirm>("xbr://agent-confirm", (e) => cb(e.payload));

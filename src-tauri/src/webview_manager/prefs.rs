@@ -29,13 +29,21 @@ fn parse(bytes: &[u8]) -> Prefs {
     serde_json::from_slice(bytes).unwrap_or_default()
 }
 
-/// Write through a temp file and a rename: at any instant the file on disk is
-/// either the old preferences or the new ones.
+/// Serializes preference writes so concurrent toggles cannot share/interleave
+/// the same temp file.
+static WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Write through a unique temp file and a rename: at any instant the file on
+/// disk is either the old preferences or the new ones.
 fn write(path: &Path, prefs: &Prefs) -> std::io::Result<()> {
+    let _guard = WRITE_LOCK.lock();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!(
+        "json.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
     let bytes = serde_json::to_vec(prefs).map_err(std::io::Error::other)?;
     if let Err(e) = std::fs::write(&tmp, bytes) {
         let _ = std::fs::remove_file(&tmp);

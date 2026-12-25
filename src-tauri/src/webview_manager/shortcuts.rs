@@ -60,28 +60,91 @@ fn is_browser_combo(combo: &str) -> bool {
     BROWSER_COMBOS.contains(&combo)
 }
 
-/// Hand the bridge of `tab_id`'s CURRENT document a fresh batch of tickets.
-/// Called when a document starts loading (the bridge re-runs per document and
-/// starts empty) and whenever the bridge reports that it ran out. Tickets
-/// issued before stop being valid: they belong to a document that is gone, or
-/// to a list the page kept re-arming.
-///
-/// Runs on the main thread (inside WebView2's `ContentLoading`, or on a bridge
-/// report) — the eval is an inline main-thread call, made outside the lock.
+/// Sequence number stamped on the next freshly armed document activation.
+/// Refilling tickets in the SAME document keeps its sequence unchanged.
+pub(crate) fn next_doc_seq(current: u64, fresh: bool) -> u64 {
+    if fresh {
+        current.saturating_add(1)
+    } else {
+        current
+    }
+}
+
+/// Whether a non-leaving meta report's activation sequence differs from the
+/// one Rust currently expects. Bridge `docSeq` is set through `armDocument`
+/// to `Tab::doc_seq` (initially both 0); ordinary ticket refills NEVER touch
+/// it. Exact match rejects both older doc sequences and forged oversized
+/// sequences. The watermark itself is NEVER raised from report payloads.
+pub(crate) fn is_stale_doc_report(report_seq: u64, current_seq: u64) -> bool {
+    report_seq != current_seq
+}
+
+pub(crate) fn doc_seq_of(state: &WebviewManager, tab_id: &str) -> Option<u64> {
+    state.tabs.lock().iter().find(|t| t.id == tab_id).map(|t| t.doc_seq)
+}
+
+fn build_arm_script(tickets: &[String], seq: Option<u64>) -> String {
+    let tj = serde_json::to_string(tickets).unwrap_or_else(|_| "[]".into());
+    match seq {
+        // `armShortcuts` is the TICKETS-ONLY channel: no sequence argument at
+        // all, so a ticket refill from an OLD document during a navigation can
+        // never adopt the new navigation's watermark.
+        None => format!("window.__xbr && window.__xbr.armShortcuts({})", tj),
+        Some(s) => format!("window.__xbr && window.__xbr.armDocument({}, {})", s, tj),
+    }
+}
+
+fn fresh_tickets() -> Vec<String> {
+    (0..TICKETS_PER_BATCH)
+        .map(|_| uuid::Uuid::new_v4().simple().to_string())
+        .collect()
+}
+
+/// Hand the bridge a fresh batch of tickets WITHOUT changing its document
+/// activation sequence. Used for ordinary ticket refills (`needArm` when seq
+/// already matches, or `"arm"` shortcut refill requests).
 pub(crate) fn arm_shortcuts(state: &WebviewManager, tab_id: &str) {
     let script = {
         let mut tabs = state.tabs.lock();
         let Some(t) = tabs.iter_mut().find(|t| t.id == tab_id) else {
             return;
         };
-        t.shortcut_tickets = (0..TICKETS_PER_BATCH)
-            .map(|_| uuid::Uuid::new_v4().simple().to_string())
-            .collect();
-        format!(
-            "window.__xbr && window.__xbr.armShortcuts({})",
-            serde_json::to_string(&t.shortcut_tickets).unwrap_or_else(|_| "[]".into())
-        )
+        t.shortcut_tickets = fresh_tickets();
+        build_arm_script(&t.shortcut_tickets, None)
     };
+    // Runs on the main thread — inline eval, made outside the tabs lock.
+    if let Ok(wv) = state.tab_webview(tab_id) {
+        let _ = wv.eval(&script);
+    }
+}
+
+/// Arm a NEW document activation (`ContentLoading`, or BFCache `pageshow`
+/// restore) with a fresh monotonic `doc_seq`, delivering seq + tickets through
+/// the dedicated `armDocument` channel.
+pub(crate) fn arm_new_document(state: &WebviewManager, tab_id: &str) {
+    arm_document_inner(state, tab_id, true);
+}
+
+/// Re-state the CURRENT `t.doc_seq` plus tickets through `armDocument`. Used
+/// ONLY where the target document is known/expected to become (or remain) the
+/// current document: missed initial arm recovery (needArm && seq mismatch),
+/// or re-syncing the page still on screen after a navigation turned out to be
+/// a download. Never use this for ordinary ticket refills.
+pub(crate) fn arm_current_document(state: &WebviewManager, tab_id: &str) {
+    arm_document_inner(state, tab_id, false);
+}
+
+fn arm_document_inner(state: &WebviewManager, tab_id: &str, fresh_seq: bool) {
+    let script = {
+        let mut tabs = state.tabs.lock();
+        let Some(t) = tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        t.doc_seq = next_doc_seq(t.doc_seq, fresh_seq);
+        t.shortcut_tickets = fresh_tickets();
+        build_arm_script(&t.shortcut_tickets, Some(t.doc_seq))
+    };
+    // Runs on the main thread — inline eval, made outside the tabs lock.
     if let Ok(wv) = state.tab_webview(tab_id) {
         let _ = wv.eval(&script);
     }
@@ -151,6 +214,47 @@ pub fn focus_chrome(app: AppHandle) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ticket_refill_script_never_carries_or_touches_sequence() {
+        let tickets = vec!["secret-ticket-123".to_string()];
+        let refill = build_arm_script(&tickets, None);
+        assert!(refill.contains("armShortcuts("));
+        assert!(!refill.contains("armDocument"));
+        assert!(!refill.contains("999"), "refill script has only tickets");
+
+        let arm_doc = build_arm_script(&tickets, Some(42));
+        assert!(arm_doc.contains("armDocument(42,"));
+        assert!(arm_doc.contains("secret-ticket-123"));
+    }
+
+    #[test]
+    fn document_sequences_advance_only_for_fresh_activations() {
+        // Initial document before its ContentLoading arm: sequence 0.
+        let mut seq = 0;
+        assert_eq!(next_doc_seq(seq, false), 0, "ticket refill keeps seq");
+
+        // New document ContentLoading: sequence 1. Refills stay at 1.
+        seq = next_doc_seq(seq, true);
+        assert_eq!(seq, 1);
+        assert_eq!(next_doc_seq(seq, false), 1);
+
+        // Another document starts before the first ever reported: sequence 2.
+        seq = next_doc_seq(seq, true);
+        assert_eq!(seq, 2);
+        assert!(is_stale_doc_report(0, seq), "unseen older doc seq 0 rejected");
+        assert!(is_stale_doc_report(1, seq), "older doc seq 1 rejected");
+        assert!(!is_stale_doc_report(seq, seq), "current document accepted");
+        assert!(is_stale_doc_report(999, seq), "forged oversized doc seq rejected");
+        assert!(!is_stale_doc_report(0, 0), "unarmed initial document accepted");
+
+        // BFCache restores allocate a new sequence rather than reviving the
+        // frozen document's pre-cache one.
+        let restored = next_doc_seq(seq, true);
+        assert!(restored > seq);
+        assert!(is_stale_doc_report(seq, restored));
+        assert!(!is_stale_doc_report(restored, restored));
+    }
 
     #[test]
     fn only_the_browsers_own_combos_are_answered() {

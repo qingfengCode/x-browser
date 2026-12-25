@@ -15,6 +15,10 @@ pub async fn navigate(
     // `webview.navigate()` dispatches to the main thread and waits, and the
     // main thread (bridge reports / sync commands) may itself be waiting on
     // the tabs lock — holding it across the dispatch is a deadlock.
+    let engine_url_before = state
+        .tab_webview(&id)
+        .ok()
+        .and_then(|wv| wv.url().ok());
     let (wv, _info, prev) = {
         let mut tabs = state.tabs.lock();
         let tab = tabs
@@ -36,6 +40,7 @@ pub async fn navigate(
             tab.trusted_origin.clone(),
             tab.automation_applied,
             tab.linkage_applied,
+            tab.doc_seq,
         );
         // The ledger as it is right now, for a navigation that turns out to
         // be a download (see `restore_after_download`): the download leaves
@@ -58,6 +63,9 @@ pub async fn navigate(
         tab.pending_history_move = None;
         tab.nav_gen += 1;
         tab.trusted_origin = Some(url_origin(&target));
+        if !is_fragment_only_navigation(engine_url_before.as_ref(), &url, &tab.url) {
+            tab.doc_seq = shortcuts::next_doc_seq(tab.doc_seq, true);
+        }
         tab.url = target.clone();
         // Use the hostname as a temporary title (cleaner than full URL) until
         // the bridge reports the real document.title.
@@ -107,6 +115,7 @@ pub async fn navigate(
             tab.trusted_origin = prev.8;
             tab.automation_applied = prev.9;
             tab.linkage_applied = prev.10;
+            tab.doc_seq = prev.11;
         }
         return Err(e.to_string());
     }
@@ -186,9 +195,11 @@ pub(crate) fn reload_tab_inner(
             tab.loading,
             tab.automation_applied,
             tab.linkage_applied,
+            tab.doc_seq,
         );
         tab.loading = true;
         tab.nav_gen += 1;
+        tab.doc_seq = shortcuts::next_doc_seq(tab.doc_seq, true);
         // Page will reload → the bridge re-runs; re-apply automation and
         // linkage once the reloaded page reports.
         tab.automation_applied = false;
@@ -205,6 +216,7 @@ pub(crate) fn reload_tab_inner(
             tab.loading = prev.1;
             tab.automation_applied = prev.2;
             tab.linkage_applied = prev.3;
+            tab.doc_seq = prev.4;
         }
         state.emit_tabs(app);
         return Err(e.to_string());
@@ -251,7 +263,7 @@ pub async fn go_back(
             // pending_history_move) instead of counting a new entry — the old
             // double-count left can_go_forward permanently false after a
             // back() and can_go_back stuck on at the first page.
-            tab.pending_history_move = Some((-1, std::time::Instant::now()));
+            tab.pending_history_move = Some((-1, std::time::Instant::now(), epoch_ms()));
             (tab.webview.clone(), true)
         } else {
             // Already at the first entry: driving the engine anyway used to
@@ -295,7 +307,7 @@ pub async fn go_forward(
             tab.history_pos += 1;
             // Mirror of go_back: apply (not double-count) when the real
             // forward() navigation arrives via on_navigation.
-            tab.pending_history_move = Some((1, std::time::Instant::now()));
+            tab.pending_history_move = Some((1, std::time::Instant::now(), epoch_ms()));
             (tab.webview.clone(), true)
         } else {
             // At the newest entry — same guard as go_back.
@@ -378,6 +390,33 @@ pub(super) fn handle_bridge_report(app: &AppHandle, webview_label: &str, url: &u
                         // arrived once loaded — fall back to that meaning.
                         ready: flag("ready").unwrap_or_else(|| flag("loading") == Some(false)),
                         leaving: flag("leaving").unwrap_or(false),
+                        history: payload
+                            .get("history")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
+                        history_pushes: payload
+                            .get("historyPushes")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        history_ops: payload
+                            .get("historyOps")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                        history_event_at: payload
+                            .get("historyEventAt")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        doc_seq: payload
+                            .get("docSeq")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                        automation_on: flag("automationOn"),
+                        linkage_on: flag("linkageOn"),
                     },
                 );
                 // The bridge asks for a fresh batch of shortcut tickets by
@@ -385,8 +424,27 @@ pub(super) fn handle_bridge_report(app: &AppHandle, webview_label: &str, url: &u
                 // that re-armed it). A forged request only rotates the
                 // tickets — which can break the page's own shortcuts, never
                 // anyone else's.
-                if flag("needArm") == Some(true) {
-                    shortcuts::arm_shortcuts(&state, &tab_id_of(webview_label));
+                // Sequence mismatch recovery is independent of `needArm`:
+                // same-document cross-path back/forward or an Esc-aborted
+                // navigation leaves the live bridge on the old seq while it
+                // still HAS tickets (needArm=false). Re-stating CURRENT
+                // t.doc_seq via non-fresh armDocument is self-stabilizing:
+                // - if bridge seq already equals current (forged seq field in
+                //   a fake URL, or eval lands in newer committed doc), bridge
+                //   emits NO extra report -> loop terminates at once;
+                // - if bridge lags, it adopts current seq and reports once;
+                // - any genuinely NEW document later reaching ContentLoading
+                //   gets an EVEN LARGER seq via arm_new_document and arms it,
+                //   so old page reports never keep matching afterwards.
+                let tab_id = tab_id_of(webview_label);
+                let report_seq = payload.get("docSeq").and_then(|v| v.as_u64()).unwrap_or(0);
+                let mismatched = flag("leaving") != Some(true)
+                    && shortcuts::doc_seq_of(&state, &tab_id)
+                        .is_some_and(|cur| cur != report_seq);
+                if mismatched {
+                    shortcuts::arm_current_document(&state, &tab_id);
+                } else if flag("needArm") == Some(true) {
+                    shortcuts::arm_shortcuts(&state, &tab_id);
                 }
             }
         }
@@ -399,11 +457,21 @@ pub(super) fn handle_bridge_report(app: &AppHandle, webview_label: &str, url: &u
             }
         }
         "arm" => {
-            // The bridge is running low on those tickets and asks for the
-            // next batch. Same trust note as `needArm` above: a forged
-            // request only rotates the tickets.
+            // Normal request: refill tickets ONLY (never touches seq).
+            // `fresh` comes from a BFCache `pageshow`
+            // restore, whose frozen bridge still holds its pre-cache seq:
+            // issue a fresh activation sequence so it never collides with
+            // (or falls behind) the document that replaced it. A forged arm
+            // request still only touches its own tab's tickets/sequence,
+            // and both are re-stated to the bridge in the same eval.
             if let Some(state) = app.try_state::<WebviewManager>() {
-                shortcuts::arm_shortcuts(&state, &tab_id_of(webview_label));
+                let tab_id = tab_id_of(webview_label);
+                let fresh = payload.get("fresh").and_then(|v| v.as_bool()).unwrap_or(false);
+                if fresh {
+                    shortcuts::arm_new_document(&state, &tab_id);
+                } else {
+                    shortcuts::arm_shortcuts(&state, &tab_id);
+                }
             }
         }
         "hover" => {
@@ -440,6 +508,14 @@ pub(super) fn handle_bridge_report(app: &AppHandle, webview_label: &str, url: &u
             // dropped the request silently (the page's bubble click appeared
             // dead). Open the sidebar first, then emit — the window registers
             // its listener during startup, before this spawn completes.
+            // Keep a copy for cold-start delivery: if the sidebar window was
+            // just created, its listener may not exist yet when the event is
+            // emitted. SidebarApp takes this on mount (a duplicate delivery is
+            // harmless — the same quote is applied).
+            let need_cold_slot = app
+                .get_webview_window(crate::sidebar::SIDEBAR_LABEL)
+                .is_none();
+            let event_payload = crate::sidebar::remember_page_ask(event_payload, need_cold_slot);
             let app2 = app.clone();
             tauri::async_runtime::spawn(async move {
                 let _ = crate::sidebar::open_sidebar_if_closed(app2.clone()).await;
@@ -472,6 +548,28 @@ struct MetaReport {
     /// The document is on its way out (the bridge's `pagehide` fallback,
     /// sent only when no report got through while it lived).
     leaving: bool,
+    /// SPA history operation that triggered this report: "push" / "replace"
+    /// (empty/None for regular meta reports, or "pop" for popstate).
+    history: Option<String>,
+    /// Count of SPA pushState operations accumulated since the last sent report.
+    history_pushes: u64,
+    /// Ordered SPA history tokens ("push", "replace", signed traversal int).
+    history_ops: Vec<String>,
+    /// Wall-clock ms of the newest history event in this report; compared
+    /// against `pending_history_move` creation time so an OLD delayed pop
+    /// report never clears a NEWER go_back/go_forward marker.
+    history_event_at: u64,
+    /// Document activation sequence issued by Rust to the bridge. Reports
+    /// different from `Tab::doc_seq` come from a replaced / background BFCache
+    /// document or a forged sequence and are ignored.
+    doc_seq: u64,
+    /// Whether capture / linkage were actually installed in this document
+    /// when it reported. Used to self-heal when a page called the public
+    /// bridge methods (`setAutomation(false)` / `disableLinkage()`) behind
+    /// the engine's back — the cached `*_applied` flag alone would never
+    /// re-apply them.
+    automation_on: Option<bool>,
+    linkage_on: Option<bool>,
 }
 
 /// A page-reported title is PAGE-CONTROLLED — any page can navigate itself to
@@ -594,6 +692,13 @@ fn report_meta_inner(
         loading,
         ready,
         leaving,
+        history,
+        history_pushes,
+        history_ops,
+        history_event_at,
+        doc_seq,
+        automation_on,
+        linkage_on,
     } = report;
     let mut tabs = state.tabs.lock();
     let target_id = webview_label
@@ -640,6 +745,17 @@ fn report_meta_inner(
             }
             break;
         }
+        // Document activation check: a non-leaving report only belongs to
+        // the current document if its bridge activation seq equals the seq
+        // Rust last issued (`t.doc_seq`). Older docs carry an older seq and
+        // forged oversized seqs differ too. The watermark is only ever
+        // advanced by Rust, never learned from a report, so a forged payload
+        // cannot lock out the real bridge. An initial unarmed doc is seq 0
+        // and matches `t.doc_seq == 0` until its first arm.
+        if shortcuts::is_stale_doc_report(doc_seq, t.doc_seq) {
+            break;
+        }
+
         // A new-tab page loads about:blank whose document.title/location
         // must NOT overwrite our "新标签页" state. Only real navigations
         // (which clear is_newtab first) update url/title here.
@@ -686,9 +802,41 @@ fn report_meta_inner(
                     // title change, which used to add a near-duplicate entry
                     // (or bump the visit time) for the same page every time.
                     let finished = !loading.unwrap_or(t.loading);
+                    let url_is_new = t.last_history_url.as_deref() != Some(url.as_str());
+                    // Apply ordered SPA history ops whenever URL is trusted
+                    // (NOT gated on `finished`: an early report with loading=true
+                    // already reflects a real pushState that must be counted).
+                    let marker_before_event = t.pending_history_move.as_ref().is_none_or(|(_, _, ms)| {
+                        marker_predates_event(*ms, history_event_at)
+                    });
+                    if !history_ops.is_empty() && url.starts_with("http") {
+                        let (pos, len) =
+                            apply_spa_history_ops(t.history_pos, t.history_len, &history_ops);
+                        t.history_pos = pos;
+                        t.history_len = len;
+                        if marker_before_event {
+                            t.pending_history_move = None;
+                        }
+                    } else {
+                        let pushes = history_pushes.max(if history.as_deref() == Some("push") {
+                            1
+                        } else {
+                            0
+                        });
+                        if pushes > 0 && url.starts_with("http") {
+                            let (pos, len) = spa_history_position(t.history_pos, t.history_len, pushes);
+                            t.history_pos = pos;
+                            t.history_len = len;
+                        }
+                        if marker_before_event
+                            && (history.as_deref() == Some("pop") || pushes > 0)
+                        {
+                            t.pending_history_move = None;
+                        }
+                    }
                     if finished
                         && url.starts_with("http")
-                        && t.last_history_url.as_deref() != Some(url.as_str())
+                        && url_is_new
                     {
                         t.last_history_url = Some(url.clone());
                         record = Some((url.clone(), t.title.clone()));
@@ -706,11 +854,18 @@ fn report_meta_inner(
         // blocking dialogs), and the "问 AI" bubble vanished after the
         // first link click.
         if ready {
-            if state.automation_active() && !t.automation_applied {
+            // Re-apply not only on the first report for a new page, but also
+            // whenever the page reports capture/linkage is off: the bridge's
+            // public methods can be called by page script behind the engine's
+            // back, and the cached flag alone would then stay "applied"
+            // forever while native dialogs/capture are actually gone.
+            let automation_missing = automation_on == Some(false);
+            if state.automation_active() && (!t.automation_applied || automation_missing) {
                 t.automation_applied = true;
                 automation_wv = Some(t.webview.clone());
             }
-            if state.linkage_enabled() && !t.linkage_applied {
+            let linkage_missing = linkage_on == Some(false);
+            if state.linkage_enabled() && (!t.linkage_applied || linkage_missing) {
                 t.linkage_applied = true;
                 linkage_wv = Some(t.webview.clone());
             }
@@ -753,6 +908,49 @@ fn report_meta_inner(
 /// stuck-document report arrives with `loading: true` right around the moment
 /// the loading safety net has given up on that very navigation — re-arming the
 /// flag from it left the spinner on with no timer left to clear it.
+/// Apply `pushes` accumulated SPA pushState entries. Position advances by
+/// the push count (capped per report against forged huge payloads) and the
+/// forward stack after the new position is truncated, just like real pushes.
+fn marker_predates_event(marker_ms: u64, event_ms: u64) -> bool {
+    // event_ms == 0: legacy sender without timestamps -> backward-compatible clear.
+    event_ms == 0 || marker_ms <= event_ms
+}
+
+/// Apply ordered same-document history ops. `"push"` advances position by 1
+/// and truncates the forward stack (len = pos + 1) even to the same URL;
+/// `"replace"` keeps position/length; numeric token moves position by signed
+/// delta clamped to `[0, len - 1]` WITHOUT truncating forward entries (so a
+/// popstate preserves browser Back/Forward availability). At most 200 ops.
+fn apply_spa_history_ops(pos: i64, len: i64, ops: &[String]) -> (i64, i64) {
+    let mut p = pos.max(0);
+    let mut l = len.max(1);
+    for op in ops.iter().take(200) {
+        match op.as_str() {
+            "push" => {
+                p = p.saturating_add(1);
+                l = p.saturating_add(1);
+            }
+            "replace" => {}
+            other => {
+                if let Ok(delta) = other.parse::<i64>() {
+                    let d = delta.clamp(-1000, 1000);
+                    let max_pos = (l - 1).max(0);
+                    p = p.saturating_add(d).clamp(0, max_pos);
+                }
+            }
+        }
+    }
+    (p, l.max(p.saturating_add(1)))
+}
+
+fn spa_history_position(pos: i64, len: i64, pushes: u64) -> (i64, i64) {
+    if pushes == 0 {
+        return (pos, len);
+    }
+    let p = pos.saturating_add(pushes.min(100) as i64);
+    (p, p.saturating_add(1))
+}
+
 fn loading_after_report(current: bool, reported: Option<bool>) -> bool {
     match reported {
         Some(false) => false,
@@ -763,6 +961,36 @@ fn loading_after_report(current: bool, reported: Option<bool>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spa_ordered_ops_keep_forward_stack_and_ignore_stale_event_markers() {
+        // Two pushes then one back: pos +1 net, len keeps both new entries' forward item.
+        let ops = vec!["push".into(), "push".into(), "-1".into()];
+        assert_eq!(apply_spa_history_ops(10, 20, &ops), (11, 13));
+        // Pure traversal back does NOT truncate forward stack; replace leaves pos/len.
+        let back_ops = vec!["-2".into(), "replace".into()];
+        assert_eq!(apply_spa_history_ops(5, 10, &back_ops), (3, 10));
+        // Same-URL push still advances and truncates forward stack.
+        assert_eq!(apply_spa_history_ops(2, 8, &["push".into()]), (3, 4));
+        // Malformed / absurd tokens bounded safely; at most 200 ops applied.
+        let many = vec!["push".to_string(); 250];
+        assert_eq!(apply_spa_history_ops(0, 1, &many), (200, 201));
+        assert_eq!(apply_spa_history_ops(3, 9, &["bogus".into()]), (3, 9));
+
+        // A delayed pop event at t=100 must NOT clear a go_back marker created at t=150;
+        // an event at t=200 legitimately covers markers created at or before 200.
+        assert!(!marker_predates_event(150, 100));
+        assert!(marker_predates_event(150, 200));
+        assert!(marker_predates_event(150, 0));
+    }
+
+    #[test]
+    fn spa_push_count_advances_even_on_same_url_and_caps_forged_counts() {
+        assert_eq!(spa_history_position(3, 7, 0), (3, 7));
+        // Two pushes to the same URL still add two entries and truncate forward.
+        assert_eq!(spa_history_position(3, 7, 2), (5, 6));
+        assert_eq!(spa_history_position(i64::MAX - 5, 10, u64::MAX).0, i64::MAX);
+    }
 
     /// A page-reported title is page-controlled: control characters (a newline
     /// breaks the tab strip) become spaces and the length is capped.

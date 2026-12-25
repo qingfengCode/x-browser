@@ -128,39 +128,72 @@ fn session_file(app: &AppHandle) -> Option<PathBuf> {
     app.path().app_data_dir().ok().map(|dir| dir.join(FILE))
 }
 
-/// Write the session through a temp file and a rename: at any instant the
-/// file on disk is either the old session or the new one.
-fn write_session(path: &Path, session: &SavedSession) -> std::io::Result<()> {
+/// Serializes session read-modify-write and write transactions: the debounced
+/// writer, the startup-restore switch and the exit flush all build their
+/// snapshot (or read the existing file) AND rename it into place while holding
+/// this one lock. That makes write order match snapshot order (an older
+/// snapshot can never be renamed over a newer one), keeps `restore_enabled` and
+/// the on-disk `restore` key in step, and makes `flush_session` wait for any
+/// in-flight background write instead of walking past it.
+static WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Write the session through a unique temp file and a rename: at any instant
+/// the file on disk is either the old session or the new one, and concurrent
+/// writers can never interleave into the same temp file. Caller must hold
+/// [`WRITE_LOCK`] (use [`write_session`] when not already holding it).
+fn write_session_file(path: &Path, session: &SavedSession) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!(
+        "json.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
     let bytes = serde_json::to_vec(session).map_err(std::io::Error::other)?;
     if let Err(e) = std::fs::write(&tmp, bytes) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::rename(&tmp, path)
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// [`write_session_file`] behind [`WRITE_LOCK`] (used by tests; production
+/// callers hold `WRITE_LOCK` across their whole snapshot + write transaction).
+#[cfg(test)]
+fn write_session(path: &Path, session: &SavedSession) -> std::io::Result<()> {
+    let _guard = WRITE_LOCK.lock();
+    write_session_file(path, session)
 }
 
 /// Called once at startup, in place of opening the first tab: bring back the
 /// previous session, or open a start page when there is none to bring back.
 pub async fn restore_at_startup(app: &AppHandle, state: &WebviewManager) {
-    let saved = match session_file(app).map(std::fs::read) {
-        Some(Ok(bytes)) => parse_session(&bytes),
-        _ => None,
+    // Disk read + in-memory `restore_enabled` store under WRITE_LOCK (no await
+    // inside, guard dropped before tab creation): a `set_session_restore`
+    // arriving around startup cannot have its choice overwritten by a stale
+    // pre-toggle disk read, nor be overwritten on disk by our stale read.
+    let opening = {
+        let _guard = WRITE_LOCK.lock();
+        let saved = match session_file(app).map(std::fs::read) {
+            Some(Ok(bytes)) => parse_session(&bytes),
+            _ => None,
+        };
+        state.restore_enabled.store(
+            saved.as_ref().is_none_or(|s| s.restore),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        saved
+            .filter(|_| {
+                state
+                    .restore_enabled
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .and_then(|s| to_restore(&s))
     };
-    state.restore_enabled.store(
-        saved.as_ref().is_none_or(|s| s.restore),
-        std::sync::atomic::Ordering::SeqCst,
-    );
-    let opening = saved
-        .filter(|_| {
-            state
-                .restore_enabled
-                .load(std::sync::atomic::Ordering::SeqCst)
-        })
-        .and_then(|s| to_restore(&s));
     let Some((tabs, active)) = opening else {
         // First run, a start page last time, or the setting is off: a start
         // page, exactly as it always was.
@@ -171,6 +204,7 @@ pub async fn restore_at_startup(app: &AppHandle, state: &WebviewManager) {
         return;
     };
     let mut opened = 0usize;
+    let mut first_opened: Option<String> = None;
     for (i, tab) in tabs.iter().enumerate() {
         // In saved order; the tab that was on screen is the one made active,
         // so it is the one that ends up on top.
@@ -179,6 +213,9 @@ pub async fn restore_at_startup(app: &AppHandle, state: &WebviewManager) {
             continue;
         };
         opened += 1;
+        if first_opened.is_none() {
+            first_opened = Some(created.id.clone());
+        }
         if tab.pinned {
             let _ = set_pinned_inner(app, state, &created.id, true);
         }
@@ -195,6 +232,19 @@ pub async fn restore_at_startup(app: &AppHandle, state: &WebviewManager) {
         *state.startup.lock() = Startup::Fresh;
         return;
     }
+    // If the saved active tab failed to create, no surviving tab was pressed
+    // into `active_id` — every webview stayed parked OFFSCREEN and the window
+    // showed nothing. Fall back to the first tab that DID open.
+    let active_ok = state.active_id().is_some_and(|id| {
+        state.tabs.lock().iter().any(|t| t.id == id)
+    });
+    if !active_ok {
+        if let Some(first) = first_opened {
+            activate_tab_inner(state, &first);
+            *state.active_id.lock() = Some(first.clone());
+            let _ = app.emit("xbr://active-changed", &first);
+        }
+    }
     // Not an event: the chrome asks (see `startup_info`), because it mounts
     // some time after this runs and an event fired now would reach nobody.
     *state.startup.lock() = Startup::Restored(opened);
@@ -204,26 +254,33 @@ pub async fn restore_at_startup(app: &AppHandle, state: &WebviewManager) {
 /// [`WebviewManager::session_changed`] wait for the tabs to settle, and a run
 /// that ends inside that delay takes its pending write with it: the tab
 /// closed (opened, switched to) right before the window went was not what the
-/// next start found — it came back, or the one just opened was gone. Nothing
-/// to do when no write is pending. (Blocking, and on the main thread: the
-/// event loop is already over, and the write is a few kilobytes.)
+/// next start found — it came back, or the one just opened was gone. Also
+/// covers a debounce write already handed to `spawn_blocking`: background
+/// writers hold `WRITE_LOCK` from snapshot through rename and clear
+/// `session_save_scheduled` only after the rename lands, so acquiring
+/// `WRITE_LOCK` here waits for any in-flight write instead of missing it.
+/// Nothing to do when no write is pending. (Blocking, and on the main thread:
+/// the event loop is already over, and the write is a few kilobytes.)
 pub fn flush_session(app: &AppHandle) {
     let state = app.state::<WebviewManager>();
+    let _guard = WRITE_LOCK.lock();
+    // Still opening the startup tabs: the ledger holds half a session, and
+    // the one on disk is the whole of it. (`set_session_restore` already
+    // persisted a changed `restore` flag into that complete file.)
+    if !can_write_live_snapshot(*state.startup.lock()) {
+        return;
+    }
     if !state
         .session_save_scheduled
         .load(std::sync::atomic::Ordering::SeqCst)
     {
         return;
     }
-    // Still opening the startup tabs: the ledger holds half a session, and
-    // the one on disk is the whole of it.
-    if matches!(*state.startup.lock(), Startup::Pending) {
-        return;
+    if persist_live_locked(app, state.inner()).is_ok_and(|wrote| wrote) {
+        state
+            .session_save_scheduled
+            .store(false, std::sync::atomic::Ordering::SeqCst);
     }
-    state
-        .session_save_scheduled
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    let _ = persist(app, state.session_snapshot());
 }
 
 /// How the startup went. The chrome is told on request, not by event: it
@@ -289,17 +346,55 @@ impl WebviewManager {
         }
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(SAVE_DELAY).await;
-            let Some(state) = app.try_state::<WebviewManager>() else {
-                return;
-            };
-            // Cleared BEFORE the snapshot: a change racing the snapshot
-            // schedules one more write rather than being lost.
-            state
-                .session_save_scheduled
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-            let session = state.session_snapshot();
-            let _ = tauri::async_runtime::spawn_blocking(move || persist(&app, session)).await;
+            loop {
+                tokio::time::sleep(SAVE_DELAY).await;
+                if app.try_state::<WebviewManager>().is_none() {
+                    return;
+                }
+                let app2 = app.clone();
+                // Snapshot + write + flag clear all happen under WRITE_LOCK in
+                // one blocking task: `flush_session` either runs before this
+                // (clears the flag, we skip) or waits for our rename to land.
+                // A change racing the write sets the flag again AFTER our
+                // critical section (via `session_changed`'s `swap(true)`), so
+                // it schedules one more write rather than being lost.
+                let retry = tauri::async_runtime::spawn_blocking(move || {
+                    let Some(state) = app2.try_state::<WebviewManager>() else {
+                        return false;
+                    };
+                    let _guard = WRITE_LOCK.lock();
+                    if !state
+                        .session_save_scheduled
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return false;
+                    }
+                    match persist_live_locked(&app2, state.inner()) {
+                        Ok(true) => {
+                            state.session_save_scheduled.store(
+                                false,
+                                std::sync::atomic::Ordering::SeqCst,
+                            );
+                            false
+                        }
+                        // Startup restore still opening tabs: keep the save
+                        // pending (flag stays true) and retry after restore.
+                        Ok(false) => true,
+                        Err(_) => {
+                            state.session_save_scheduled.store(
+                                false,
+                                std::sync::atomic::Ordering::SeqCst,
+                            );
+                            false
+                        }
+                    }
+                })
+                .await
+                .unwrap_or(false);
+                if !retry {
+                    return;
+                }
+            }
         });
     }
 
@@ -328,15 +423,48 @@ impl WebviewManager {
     }
 }
 
-/// Write a session snapshot for the way it is started. Failures are returned
-/// to the one caller that can tell the user (the 设置 switch); the debounced
-/// saves ignore them — a lost save costs the previous session, not the run.
-fn persist(app: &AppHandle, session: SavedSession) -> Result<(), AppError> {
+/// Whether the live tab ledger may be snapshotted over `session.json` in this
+/// startup state: never while `Startup::Pending` (only half the restored tabs
+/// exist so far; the complete previous session is still on disk).
+fn can_write_live_snapshot(startup: Startup) -> bool {
+    !matches!(startup, Startup::Pending)
+}
+
+/// Merge the startup-restore preference into a session loaded from disk
+/// WITHOUT touching its `tabs` / `active` — the write used while startup
+/// restore is still `Pending`, when the live tab ledger is incomplete.
+fn with_restore_preference(existing: Option<SavedSession>, enabled: bool) -> SavedSession {
+    match existing {
+        Some(saved) => SavedSession {
+            restore: enabled,
+            ..saved
+        },
+        None => SavedSession {
+            restore: enabled,
+            tabs: Vec::new(),
+            active: 0,
+        },
+    }
+}
+
+/// Persist `session` to `session.json` (`WRITE_LOCK` already held by caller;
+/// `session` must also have been built while holding it).
+fn persist_locked(app: &AppHandle, session: SavedSession) -> Result<(), AppError> {
     let path = session_file(app).ok_or_else(|| AppError::io("无法确定会话文件的位置"))?;
-    write_session(&path, &session).map_err(|e| {
+    write_session_file(&path, &session).map_err(|e| {
         log::warn!("session: failed to save {}: {e}", path.display());
         AppError::from(format!("保存会话失败：{e}"))
     })
+}
+
+/// Snapshot the live tab ledger and persist it (`WRITE_LOCK` already held).
+/// Returns `Ok(false)` (no write) while startup restore is still `Pending`.
+fn persist_live_locked(app: &AppHandle, state: &WebviewManager) -> Result<bool, AppError> {
+    if !can_write_live_snapshot(*state.startup.lock()) {
+        return Ok(false);
+    }
+    persist_locked(app, state.session_snapshot())?;
+    Ok(true)
 }
 
 /// Whether the app opens the previous session's tabs at startup. Defaults to
@@ -351,32 +479,55 @@ pub fn get_session_restore(state: State<'_, WebviewManager>) -> bool {
 /// Turn restoring the previous session at startup on or off. Written at
 /// once — the user may well close the app right after flipping it, and a
 /// setting that only survives a later tab change would flip back.
+///
+/// While startup restore is still running, ONLY the `restore` key of the
+/// existing on-disk `session.json` is updated (its complete `tabs` / `active`
+/// are preserved): never snapshot the half-restored live tab ledger over it.
 #[tauri::command]
 pub async fn set_session_restore(
     app: AppHandle,
-    state: State<'_, WebviewManager>,
+    _state: State<'_, WebviewManager>,
     enabled: bool,
 ) -> Result<(), AppError> {
-    let previous = state
-        .restore_enabled
-        .load(std::sync::atomic::Ordering::SeqCst);
-    state
-        .restore_enabled
-        .store(enabled, std::sync::atomic::Ordering::SeqCst);
-    let session = state.session_snapshot();
-    let saved = tauri::async_runtime::spawn_blocking(move || persist(&app, session))
-        .await
-        .map_err(|e| AppError::from(format!("保存启动设置失败：{e}")))?;
-    if let Err(e) = saved {
-        // The switch in the dialog flips back on the error; so does the
-        // setting the browser acts on, or the next launch would disagree
-        // with what was saved.
+    let app2 = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app2
+            .try_state::<WebviewManager>()
+            .ok_or_else(|| AppError::not_ready("浏览器状态尚未就绪"))?;
+        // Read previous + store new + write disk + (on error) roll back all in
+        // one WRITE_LOCK critical section: two rapid toggles cannot roll back
+        // each other's state, and no concurrent writer can slip between the
+        // snapshot and its rename.
+        let _guard = WRITE_LOCK.lock();
+        let previous = state
+            .restore_enabled
+            .load(std::sync::atomic::Ordering::SeqCst);
         state
             .restore_enabled
-            .store(previous, std::sync::atomic::Ordering::SeqCst);
-        return Err(e);
-    }
-    Ok(())
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+        let saved = if can_write_live_snapshot(*state.startup.lock()) {
+            persist_locked(&app2, state.session_snapshot())
+        } else {
+            let existing = session_file(&app2)
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|b| parse_session(&b));
+            persist_locked(&app2, with_restore_preference(existing, enabled))
+        };
+        match saved {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                // The switch in the dialog flips back on the error; so does
+                // the setting the browser acts on, or the next launch would
+                // disagree with what was saved.
+                state
+                    .restore_enabled
+                    .store(previous, std::sync::atomic::Ordering::SeqCst);
+                Err(e)
+            }
+        }
+    })
+    .await
+    .map_err(|e| AppError::from(format!("保存启动设置失败：{e}")))?
 }
 
 #[cfg(test)]
@@ -569,6 +720,86 @@ mod tests {
             std::fs::read(&path).ok().and_then(|b| parse_session(&b)),
             Some(next)
         );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_pending_blocks_live_snapshots_but_not_preference_updates() {
+        assert!(!can_write_live_snapshot(Startup::Pending));
+        assert!(can_write_live_snapshot(Startup::Restored(4)));
+        assert!(can_write_live_snapshot(Startup::Fresh));
+
+        // Complete session from the previous run: several tabs, active = 3.
+        let complete = SavedSession {
+            restore: true,
+            tabs: (0..5)
+                .map(|i| SavedTab {
+                    url: format!("https://t{i}.example/"),
+                    pinned: i == 1,
+                    mobile: false,
+                })
+                .collect(),
+            active: 3,
+        };
+        // While startup is Pending, live ledger only has 1 tab open so far —
+        // set_session_restore must merge ONLY the preference into disk data.
+        let updated = with_restore_preference(Some(complete.clone()), false);
+        assert!(!updated.restore);
+        assert_eq!(updated.tabs, complete.tabs, "complete tabs preserved");
+        assert_eq!(updated.active, 3, "active tab index preserved");
+
+        // Exercised against the real file round-trip used by the command.
+        let dir = std::env::temp_dir().join(format!(
+            "xbr-session-pending-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join(FILE);
+        write_session(&path, &complete).unwrap();
+        let on_disk = std::fs::read(&path).ok().and_then(|b| parse_session(&b));
+        let toggle = with_restore_preference(on_disk, false);
+        write_session(&path, &toggle).unwrap();
+        let after = parse_session(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(after, updated, "complete tabs survive mid-restore toggle");
+
+        // With no prior session file (fresh first run), still persists flag.
+        let fresh = with_restore_preference(None, false);
+        assert!(!fresh.restore && fresh.tabs.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_session_writers_serialize_without_corruption_or_leftover_tmps() {
+        let dir = std::env::temp_dir().join(format!(
+            "xbr-session-conc-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join(FILE);
+        let mut handles = Vec::new();
+        for t in 0..8u32 {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25u32 {
+                    let s = SavedSession {
+                        restore: i % 2 == 0,
+                        tabs: vec![SavedTab {
+                            url: format!("https://t{t}.example/{i}"),
+                            pinned: false,
+                            mobile: false,
+                        }],
+                        active: 0,
+                    };
+                    write_session(&path, &s).expect("serialized write succeeds");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_bytes = std::fs::read(&path).unwrap();
+        let parsed = parse_session(&final_bytes).expect("final file parses as one whole session");
+        assert_eq!(parsed.tabs.len(), 1);
+        // Every temp file was renamed or cleaned up; only session.json remains.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

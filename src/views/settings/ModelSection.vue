@@ -3,7 +3,7 @@
 // nested add-edit modal. Owns a local editable copy of the store's providers;
 // the dialog shell collects it via collect() on 保存.
 
-import { reactive, ref, watch } from "vue";
+import { onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { errorMessage } from "../../lib/errors";
 import { defaultProvider } from "../../stores/settings";
 import * as api from "../../lib/tauri";
@@ -32,6 +32,7 @@ watch(
 
 // Add/edit provider modal (providers are edited in a nested popup, not inline).
 const providerModal = ref(false);
+const providerModalEl = ref<HTMLElement | null>(null);
 // The four numeric tuning fields are rarely touched — collapsed behind a
 // "高级参数" toggle. Auto-expands when editing a provider that has any of
 // them set, so existing custom values aren't hidden away.
@@ -64,6 +65,38 @@ function openEditModal(id: string) {
 function closeProviderModal() {
   providerModal.value = false;
 }
+
+// The nested provider dialog owns Escape while open — otherwise the event
+// bubbled to App.vue and closed the whole Settings dialog (dropping every
+// unsaved draft in all sections).
+function isTopmostProviderModal(): boolean {
+  const el = providerModalEl.value;
+  if (!el) return false;
+  // Computed display/visibility instead of offsetParent: `.modal-overlay` is
+  // position:fixed, which has offsetParent === null even while visible.
+  const overlays = Array.from(document.querySelectorAll<HTMLElement>(".modal-overlay")).filter((o) => {
+    if (o.style.display === "none" || o.style.visibility === "hidden" || o.hidden) return false;
+    const cs = window.getComputedStyle(o);
+    return cs.display !== "none" && cs.visibility !== "hidden";
+  });
+  const last = overlays[overlays.length - 1];
+  return !!last && (last === el || el.contains(last));
+}
+
+function onModalKey(e: KeyboardEvent) {
+  if (e.key !== "Escape" || !providerModal.value) return;
+  if (e.isComposing || e.keyCode === 229) return;
+  // Sibling capture listeners on `document` are not stopped by
+  // stopPropagation(); only the topmost modal claims Escape and stops the
+  // remaining listeners outright (never double-close Settings/MCP behind it).
+  if (!isTopmostProviderModal()) return;
+  e.preventDefault();
+  e.stopPropagation();
+  e.stopImmediatePropagation();
+  closeProviderModal();
+}
+onMounted(() => document.addEventListener("keydown", onModalKey, true));
+onBeforeUnmount(() => document.removeEventListener("keydown", onModalKey, true));
 
 function confirmProvider() {
   // New providers get an auto-generated id; editing keeps the existing one.
@@ -181,7 +214,7 @@ defineExpose({ collect });
     </div>
 
     <!-- Add / edit model modal -->
-    <div v-if="providerModal" class="modal-overlay" @click.self="closeProviderModal">
+    <div v-if="providerModal" ref="providerModalEl" class="modal-overlay" @click.self="closeProviderModal">
       <div class="modal-card">
         <h3>{{ editingId ? "编辑模型" : "添加模型" }}</h3>
         <div class="grid">

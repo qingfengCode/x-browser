@@ -59,7 +59,118 @@ pub(crate) async fn perform_upload_file(
     // painted on the page after an error.
     clear_highlight(state, tab_id).await;
     let r = crate::webview_manager::unwrap_json_string(eval?);
-    Ok(format!("upload {}: {}", path, compact(&r)))
+    format_upload_result(path, &r, name, data.len())
+}
+
+/// Render `window.__xbr.uploadFile` outcome: bridge refusals (`ok != true`)
+/// become `Err` (so both the agent loop and the local MCP `upload_file`
+/// handler report failure / `isError: true`), and success keeps the accepted
+/// file's `name` / `size` / `count` instead of collapsing to `"ok"`.
+fn format_upload_result(
+    path: &str,
+    r: &serde_json::Value,
+    fallback_name: &str,
+    fallback_size: usize,
+) -> Result<String, String> {
+    if r.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        let detail = r
+            .get("error")
+            .and_then(|e| e.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| r.to_string());
+        return Err(format!("upload {} failed: {}", path, detail));
+    }
+    let name = r.get("name").and_then(|v| v.as_str()).unwrap_or(fallback_name);
+    let size = r
+        .get("size")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(fallback_size as u64);
+    let count = r.get("count").and_then(|v| v.as_u64()).unwrap_or(1);
+    Ok(format!(
+        "upload {}: ok（name={}，size={} bytes，count={}）",
+        path, name, size, count
+    ))
+}
+
+/// Pure chord normalizer matching `agent::input::press_key`'s modifier-prefix
+/// parsing: aliases folded (`control`→`ctrl`, `cmd`/`win`/`meta`→`meta` since
+/// all map to VK_LWIN there), modifier order canonicalized (sorted, deduped),
+/// spaces ignored. Returns `(sorted_modifiers, main_key_lowercase)`.
+fn normalize_key_chord(key: &str) -> (Vec<&'static str>, String) {
+    let mut rest = key.trim().to_ascii_lowercase().replace(' ', "");
+    let mut mods: Vec<&'static str> = Vec::new();
+    loop {
+        let (m, plen) = if rest.starts_with("control+") {
+            ("ctrl", 8)
+        } else if rest.starts_with("ctrl+") {
+            ("ctrl", 5)
+        } else if rest.starts_with("shift+") {
+            ("shift", 6)
+        } else if rest.starts_with("alt+") {
+            ("alt", 4)
+        } else if rest.starts_with("meta+") {
+            ("meta", 5)
+        } else if rest.starts_with("win+") || rest.starts_with("cmd+") {
+            ("meta", 4)
+        } else {
+            break;
+        };
+        mods.push(m);
+        rest = rest[plen..].to_string();
+    }
+    mods.sort_unstable();
+    mods.dedup();
+    (mods, rest)
+}
+
+/// Whether a `key_press` chord is window/OS-level and must be refused:
+/// bare Win/Meta/Cmd (opens Start menu), any Win/Cmd/Meta combo (`win+r`,
+/// `win+l`…), `alt+f4`, `ctrl+w`, `ctrl+shift+w` (closes window), `ctrl+esc` /
+/// `ctrl+shift+esc` (Start menu / Task Manager). Benign combos like `ctrl+s`
+/// are NOT blocked. Pure so alias/order variants are unit-tested.
+fn key_press_is_blocked(key: &str) -> bool {
+    let (mods, main) = normalize_key_chord(key);
+    if mods.contains(&"meta") {
+        return true;
+    }
+    if mods.is_empty() && matches!(main.as_str(), "win" | "meta" | "cmd") {
+        return true;
+    }
+    matches!(
+        (mods.as_slice(), main.as_str()),
+        (["alt"], "f4")
+            | (["ctrl"], "w")
+            | (["ctrl", "shift"], "w")
+            | (["ctrl"], "esc")
+            | (["ctrl"], "escape")
+            | (["ctrl", "shift"], "esc")
+            | (["ctrl", "shift"], "escape")
+    )
+}
+
+/// Format the `press_key` (synthetic key + probe) success-branch result.
+/// `reacted = urlChanged || (tracked && domChanged)`: `tracked` defaults to
+/// `true` when absent. When `tracked == false` we say DOM tracking is
+/// unavailable instead of falsely claiming "URL 与 DOM 均未变".
+fn press_key_reaction_text(key: &str, r: &serde_json::Value) -> String {
+    let url_changed = r.get("urlChanged").and_then(|v| v.as_bool()).unwrap_or(false);
+    let tracked = r.get("tracked").and_then(|v| v.as_bool()).unwrap_or(true);
+    let dom_changed = r.get("domChanged").and_then(|v| v.as_bool()).unwrap_or(false);
+    let reacted = url_changed || (tracked && dom_changed);
+    if reacted {
+        format!("pressed {}（页面已响应）", key)
+    } else if !tracked {
+        format!(
+            "pressed {}，URL 未变化，DOM 变化追踪不可用（无法确认页面是否响应，不要据此断定按键无效）。若该按键本应触发操作，请改用 key_press 发送真实键盘事件。",
+            key
+        )
+    } else {
+        format!(
+            "pressed {}，但页面没有可见变化（URL 与 DOM 均未变）。若该按键本应触发操作，请改用 key_press 发送真实键盘事件。",
+            key
+        )
+    }
 }
 
 pub(super) async fn run(
@@ -159,14 +270,32 @@ pub(super) async fn run(
         }
         "select_option" => {
             let eid = arg("element_id");
-            let value = arg("value");
-            let label = arg("label");
+            // A missing value stays `null` (the bridge then matches by label),
+            // but a number / bool the model sent instead of a string is used
+            // as its text: `<option value="3">` must keep matching `{"value": 3}`.
+            let as_text = |key: &str| -> Option<String> {
+                match args.get(key) {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(s)) => Some(s.clone()),
+                    Some(v) if v.is_number() || v.is_boolean() => Some(v.to_string()),
+                    Some(_) => None,
+                }
+            };
+            let value = as_text("value");
+            let label = as_text("label");
             let wv = state.tab_webview(tab_id)?;
-            let v = serde_json::to_string(&value).unwrap_or_else(|_| "''".into());
-            let l = serde_json::to_string(&label).unwrap_or_else(|_| "''".into());
+            let v = match &value {
+                Some(s) => serde_json::to_string(s).unwrap_or_else(|_| "null".into()),
+                None => "null".into(),
+            };
+            let l = match &label {
+                Some(s) => serde_json::to_string(s).unwrap_or_else(|_| "null".into()),
+                None => "null".into(),
+            };
             flash_highlight(state, tab_id, &[&eid]).await;
             let r = crate::webview_manager::unwrap_json_string(crate::webview_manager::eval_webview(&wv, &format!("JSON.stringify(window.__xbr.selectOption({}, {}, {}))", eid_safe(&eid), v, l)).await?);
-            let r = with_probe(&wv, "select", &eid, &value, r).await;
+            let value_for_probe = value.clone().unwrap_or_default();
+            let r = with_probe(&wv, "select", &eid, &value_for_probe, r).await;
             clear_highlight(state, tab_id).await;
             Ok(refresh_on_stale(state, tab_id, format!("select {}: {}", eid, fmt_action(&r))).await)
         }
@@ -178,16 +307,7 @@ pub(super) async fn run(
             // "pressed X" alone never proved anything happened.
             let r = crate::webview_manager::press_key_with_probe(&wv, &k).await?;
             if r.get("ok").and_then(|v| v.as_bool()) == Some(true) {
-                let reacted = r.get("urlChanged").and_then(|v| v.as_bool()).unwrap_or(false)
-                    || r.get("domChanged").and_then(|v| v.as_bool()).unwrap_or(false);
-                if reacted {
-                    Ok(format!("pressed {}（页面已响应）", key))
-                } else {
-                    Ok(format!(
-                        "pressed {}，但页面没有可见变化（URL 与 DOM 均未变）。若该按键本应触发操作，请改用 key_press 发送真实键盘事件。",
-                        key
-                    ))
-                }
+                Ok(press_key_reaction_text(&key, &r))
             } else {
                 let msg = r
                     .get("error")
@@ -300,7 +420,7 @@ pub(super) async fn run(
             // confirmation as dangerous clicks/navigation, regardless of the
             // scene's confirmation policy.
             let req_id = format!("{}-{}-{}-up-{}", task_id, tab_id, step, tc_index);
-            let rx = controller.register(&req_id);
+            let rx = controller.register(&req_id, task_id);
             AgentConfirmEvent {
                 request_id: req_id.clone(),
                 task_id: task_id.to_string(),
@@ -362,6 +482,39 @@ pub(super) async fn run(
                 Ok(other) => other.to_string().trim_matches('"').to_string(),
                 Err(e) => return Err(format!("fill_secret: cannot read the page host: {}", e)),
             };
+            // Record the full origin (scheme + host + port) at check time: the
+            // confirmation dialog can stay open for up to 120s, during which
+            // the tab can navigate away. Filling after "Allow" must verify the
+            // page is still the SAME origin, not just the same hostname.
+            let page_origin = crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(
+                    &wv,
+                    "JSON.stringify({origin: location.origin, protocol: location.protocol})",
+                )
+                .await
+                .unwrap_or(serde_json::Value::Null),
+            );
+            let page_origin = page_origin
+                .get("origin")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let page_protocol = page_origin
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let host_is_loopback = page_host.eq_ignore_ascii_case("localhost")
+                || page_host.starts_with("127.")
+                || page_host == "::1"
+                || page_host.eq_ignore_ascii_case("[::1]");
+            if page_protocol != "https" && !(page_protocol == "http" && host_is_loopback) {
+                return Ok(format!(
+                    "fill_secret refused: the current page is not served over HTTPS (origin: {}). \
+                     Refusing to write a vault secret into a non-encrypted page.",
+                    if page_origin.is_empty() { page_host.as_str() } else { page_origin.as_str() }
+                ));
+            }
             // A credential named `<host>:<name>` (github.com:login) is bound to
             // that site: the vault is keyed by NAME alone, so without this a
             // prompt-injected page could name the credential and have the
@@ -388,7 +541,7 @@ pub(super) async fn run(
             // decides.
             highlight_on(state, tab_id, &[&eid]).await;
             let req_id = format!("{}-{}-{}-secret-{}", task_id, tab_id, step, tc_index);
-            let rx = controller.register(&req_id);
+            let rx = controller.register(&req_id, task_id);
             AgentConfirmEvent {
                 request_id: req_id.clone(),
                 task_id: task_id.to_string(),
@@ -420,18 +573,29 @@ pub(super) async fn run(
                 return Err(format!("credential '{}' is empty", cred));
             }
             // Escaped as a JSON string literal; the result only reports
-            // ok/valueMatched — never the value itself.
+            // ok/valueMatched — never the value itself. Re-check the origin
+            // INSIDE the same eval before touching the page: if the tab
+            // navigated during the 120s confirmation window, the secret must
+            // never reach the new document.
             let s = serde_json::to_string(&secret).unwrap_or_else(|_| "\"\"".into());
+            let origin_lit =
+                serde_json::to_string(&page_origin).unwrap_or_else(|_| "\"\"".into());
+            let host_lit = serde_json::to_string(&page_host).unwrap_or_else(|_| "\"\"".into());
             let r = crate::webview_manager::unwrap_json_string(
                 crate::webview_manager::eval_webview(
                     &wv,
                     &format!(
-                        "JSON.stringify(window.__xbr.fill({}, {}))",
+                        "JSON.stringify((function(){{if(location.origin !== {origin_lit} || location.hostname !== {host_lit}){{return {{ok:false, error:'page_changed_after_confirm'}}}}; return window.__xbr.fill({}, {})}})())",
                         eid_safe(&eid), s
                     ),
                 )
                 .await?,
             );
+            if r.get("error").and_then(|v| v.as_str())
+                == Some("page_changed_after_confirm")
+            {
+                return Ok("fill_secret refused: the page changed after you confirmed (origin no longer matches). Action skipped.".into());
+            }
             // Capture the fill's own valueMatched BEFORE the probe merges in
             // (the probe can't re-verify a secret — its value param is empty).
             let matched = r.get("valueMatched").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -513,13 +677,18 @@ pub(super) async fn run(
             // eval() (not a parenthesized expression) so multi-statement scripts
             // and expression sequences work.
             let js = format!("JSON.stringify((function(){{try{{return eval({})}}catch(e){{return {{error:e.message}}}}}})())", serde_json::to_string(&expr).unwrap_or_else(|_| "\"\"".into()));
-            let r = crate::webview_manager::eval_webview(&wv, &js).await?;
+            let r = crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(&wv, &js).await?,
+            );
             Ok(super::util::truncate_json(&serde_json::to_string(&r).unwrap_or_default(), 6000))
         }
         // --- human-like operation (real mouse/keyboard at page coords) ---------
         "mouse_move" | "mouse_click" | "mouse_wheel" | "mouse_drag" => {
             let wv = state.tab_webview(tab_id)?;
             require_active_tab(state, tab_id, &tc.function.name)?;
+            if controller.is_cancelled(task_id) {
+                return Ok("用户已停止任务。".into());
+            }
             // The Win32 calls below sleep between events (and
             // `ensure_foreground` probes twice) — each runs on the blocking
             // pool, never on a tokio worker.
@@ -642,6 +811,17 @@ pub(super) async fn run(
             let wv = state.tab_webview(tab_id)?;
             require_active_tab(state, tab_id, "key_press")?;
             let key = arg("key");
+            // The schema advertises a single key, but the input layer also
+            // parses combinations (alt+f4 / ctrl+w / win+…): those are window
+            // and OS-level actions (closing the whole browser, opening Start)
+            // that bypass every confirmation gate — refuse them. Aliases and
+            // modifier order (`control+`, `shift+ctrl+w`) are normalized.
+            if key_press_is_blocked(&key) {
+                return Ok(format!(
+                    "key_press refused: '{}' 是窗口/系统级快捷键，不允许由工具发送",
+                    key
+                ));
+            }
             // Enter on a focused "删除账户" button is a destructive click with
             // no element id to gate — judge the focused element.
             if let TargetGate::Refuse(msg) = gate_dangerous_point(
@@ -659,6 +839,9 @@ pub(super) async fn run(
             .await
             {
                 return Ok(msg);
+            }
+            if controller.is_cancelled(task_id) {
+                return Ok("用户已停止任务。".into());
             }
             let wv2 = wv.clone();
             // Foreground check and the keystroke run in ONE blocking step: two
@@ -694,6 +877,9 @@ pub(super) async fn run(
             .await
             {
                 return Ok(msg);
+            }
+            if controller.is_cancelled(task_id) {
+                return Ok("用户已停止任务。".into());
             }
             let wv2 = wv.clone();
             // Own abort token for THIS sequence (see the drag arm above).
@@ -784,7 +970,122 @@ fn require_active_tab(
 
 #[cfg(test)]
 mod tests {
-    use super::{host_matches, site_scope};
+    use super::{
+        format_upload_result, host_matches, key_press_is_blocked, normalize_key_chord,
+        press_key_reaction_text, site_scope,
+    };
+
+    #[test]
+    fn upload_result_errors_on_not_ok_and_keeps_fields_on_success() {
+        // ok:false with bridge error text -> Err carrying error + path.
+        let failed = serde_json::json!({ "ok": false, "error": "element 12 is not a file input" });
+        let err = format_upload_result("D:\\a.txt", &failed, "a.txt", 10).unwrap_err();
+        assert!(err.contains("element 12 is not a file input"), "{err}");
+        assert!(err.contains("a.txt"), "names path: {err}");
+        assert!(err.contains("failed"), "{err}");
+
+        // Non-JSON / missing ok treated as failure too.
+        assert!(format_upload_result("p", &serde_json::json!("boom"), "n", 0).is_err());
+        assert!(format_upload_result("p", &serde_json::json!({}), "n", 0).is_err());
+
+        // Success preserves bridge count/name/size (NOT collapsed to "ok").
+        let ok = serde_json::json!({ "ok": true, "name": "a.txt", "size": 123, "count": 2 });
+        let out = format_upload_result("D:\\a.txt", &ok, "fallback.bin", 1).unwrap();
+        assert!(out.contains("a.txt"), "name preserved: {out}");
+        assert!(out.contains("123"), "size preserved: {out}");
+        assert!(out.contains('2'), "count preserved: {out}");
+        assert_ne!(out.trim(), "ok");
+
+        // Missing optional fields fall back sensibly.
+        let sparse = serde_json::json!({ "ok": true });
+        let s = format_upload_result("p.bin", &sparse, "p.bin", 42).unwrap();
+        assert!(s.contains("p.bin") && s.contains("42"), "{s}");
+    }
+
+    #[test]
+    fn key_press_blocklist_normalizes_aliases_and_modifier_order() {
+        // Full blocked set + alias / case / whitespace / order variants.
+        for blocked in [
+            "ctrl+w",
+            "Ctrl+W",
+            "control+w",
+            "CONTROL + W",
+            "ctrl+shift+w",
+            "control+shift+w",
+            "shift+ctrl+w",
+            "Control + Shift + W",
+            "ctrl+esc",
+            "control+esc",
+            "CTRL+ESCAPE",
+            "alt+f4",
+            "ALT + F4",
+            "win+r",
+            "cmd+r",
+            "meta+r",
+            "win",
+            "meta",
+            "cmd",
+        ] {
+            assert!(key_press_is_blocked(blocked), "{blocked} must be blocked");
+        }
+        // Explicit order permutations of the 2-modifier combos:
+        assert!(key_press_is_blocked("shift+control+w"));
+        assert!(key_press_is_blocked("shift+ctrl+escape"));
+
+        // Benign combos / keys must NOT be blocked.
+        for allowed in [
+            "ctrl+s",
+            "control+s",
+            "ctrl+c",
+            "ctrl+shift+s",
+            "ctrl+a",
+            "shift+w",
+            "escape",
+            "esc",
+            "w",
+            "a",
+            "enter",
+            "f4",
+            "alt+tab",
+            "shift+esc",
+        ] {
+            assert!(!key_press_is_blocked(allowed), "{allowed} must NOT be blocked");
+        }
+
+        // Normalizer sanity.
+        assert_eq!(
+            normalize_key_chord(" Shift + Control + W "),
+            (vec!["ctrl", "shift"], "w".to_string())
+        );
+        assert_eq!(normalize_key_chord("cmd+r"), (vec!["meta"], "r".to_string()));
+    }
+
+    #[test]
+    fn press_key_reaction_respects_tracked_flag() {
+        // tracked=true + domChanged -> reacted.
+        let ok_dom = serde_json::json!({ "urlChanged": false, "domChanged": true, "tracked": true });
+        assert!(press_key_reaction_text("a", &ok_dom).contains("已响应"));
+
+        // tracked=false + domChanged -> NOT reacted via DOM, and says tracking unavailable.
+        let untracked = serde_json::json!({ "urlChanged": false, "domChanged": true, "tracked": false });
+        let t = press_key_reaction_text("a", &untracked);
+        assert!(t.contains("DOM 变化追踪不可用"), "{t}");
+        assert!(!t.contains("URL 与 DOM 均未变"), "must not claim DOM unchanged: {t}");
+
+        // tracked=false even without domChanged still avoids claiming DOM unchanged.
+        let untracked2 = serde_json::json!({ "urlChanged": false, "tracked": false });
+        assert!(press_key_reaction_text("a", &untracked2).contains("DOM 变化追踪不可用"));
+
+        // tracked field absent defaults to true (older bridge behavior preserved).
+        let absent = serde_json::json!({ "urlChanged": false, "domChanged": false });
+        assert!(press_key_reaction_text("a", &absent).contains("URL 与 DOM 均未变"));
+        let absent_dom = serde_json::json!({ "urlChanged": false, "domChanged": true });
+        assert!(press_key_reaction_text("a", &absent_dom).contains("已响应"));
+
+        // URL changed always counts as reacted even when DOM untracked.
+        let url_only = serde_json::json!({ "urlChanged": true, "domChanged": false, "tracked": false });
+        assert!(press_key_reaction_text("a", &url_only).contains("已响应"));
+    }
 
     /// Only a DNS-name prefix binds a credential to a site. Anything else is a
     /// free-form name: refusing it outright made every credential saved before

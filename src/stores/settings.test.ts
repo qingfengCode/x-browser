@@ -2,14 +2,15 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 
 // Mock the IPC layer so the store's wire mapping can be asserted both ways.
-const { getSettings, saveSettings } = vi.hoisted(() => ({
+const { getSettings, saveSettings, setActiveProvider } = vi.hoisted(() => ({
   getSettings: vi.fn(),
   saveSettings: vi.fn(),
+  setActiveProvider: vi.fn(),
 }));
 
 vi.mock("../lib/tauri", async (importOriginal) => {
   const orig = await importOriginal<typeof import("../lib/tauri")>();
-  return { ...orig, getSettings, saveSettings };
+  return { ...orig, getSettings, saveSettings, setActiveProvider };
 });
 
 import { useSettingsStore } from "./settings";
@@ -22,6 +23,8 @@ describe("settings store", () => {
     getSettings.mockReset();
     saveSettings.mockReset();
     saveSettings.mockResolvedValue(undefined);
+    setActiveProvider.mockReset();
+    setActiveProvider.mockResolvedValue(undefined);
   });
 
   it("load maps the wire settings into the store", async () => {
@@ -80,8 +83,11 @@ describe("settings store", () => {
 
     await store.setActive("b");
     expect(store.active).toBe("b");
+    expect(setActiveProvider).toHaveBeenCalledWith("b");
+    // Must NOT full-save: that is what rolled back other windows' MCP config.
+    expect(saveSettings).not.toHaveBeenCalled();
 
-    saveSettings.mockRejectedValueOnce("disk full");
+    setActiveProvider.mockRejectedValueOnce("disk full");
     await expect(store.setActive("a")).rejects.toBe("disk full");
     expect(store.active).toBe("b");
   });

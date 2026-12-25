@@ -32,13 +32,14 @@ const pendingPageAsk = ref<api.PageAskPayload | null>(null);
 // The unified settings dialog lives in the MAIN window (this window can't
 // render it), so opening settings relays a request through the backend,
 // which focuses the main window and opens the dialog on the agent family.
-provide(OpenSettingsKey, () => {
+function openSettingsRelay() {
   // A rejected relay (main window gone, IPC down) used to be an unhandled
   // rejection: the button simply did nothing.
   void api
     .notifyOpenSettings("model")
     .catch((e) => console.error("[sidebar] notifyOpenSettings failed:", e));
-});
+}
+provide(OpenSettingsKey, openSettingsRelay);
 provide(RerunJobKey, (scene: string, task: string) => {
   pendingRerun.value = { scene, task };
   showJobs.value = false;
@@ -47,57 +48,111 @@ provide(PendingRerunKey, pendingRerun);
 provide(PendingPageAskKey, pendingPageAsk);
 
 let unlisten: UnlistenFn[] = [];
+let disposed = false;
+let lastSeq = 0;
+
+function applyPageAsk(p: api.PageAskPayload | null | undefined) {
+  if (disposed || !p || typeof p.text !== "string") return;
+  const seq = typeof p.seq === "number" ? p.seq : 0;
+  if (seq > 0 && seq <= lastSeq) return;
+  // Legacy no-seq payloads only apply when no sequenced live event has been
+  // handled yet (otherwise a stale unsequenced take could clobber live).
+  if (seq === 0 && lastSeq > 0) return;
+  if (seq > lastSeq) lastSeq = seq;
+  pendingPageAsk.value = p;
+}
+
+// Track a resolved listener, or detach it immediately if this component was
+// unmounted while its listen() IPC was still in flight. Returns false once
+// disposed so the caller's serial await chain stops right there.
+function addListener(u: UnlistenFn): boolean {
+  if (disposed) {
+    u();
+    return false;
+  }
+  unlisten.push(u);
+  return true;
+}
 
 onMounted(async () => {
   // One failed listener registration must not reject the whole onMounted
   // chain and leave every LATER listener unregistered (same policy as the
   // main window's App.vue) — register each independently.
+
+  // Page↔AI linkage: register FIRST so any selection emitted while the
+  // remaining listeners or cold-start IPC are in flight is caught live.
+  // Live payload already carries everything; never re-take the slot here.
   try {
-    unlisten.push(await api.onTabsUpdated((t) => tabs.applyTabs(t)));
-  } catch (e) {
-    console.error("[sidebar] onTabsUpdated failed:", e);
-  }
-  try {
-    unlisten.push(await api.onActiveChanged((id) => tabs.applyActive(id)));
-  } catch (e) {
-    console.error("[sidebar] onActiveChanged failed:", e);
-  }
-  // Page↔AI linkage: selections sent from any tab land here.
-  try {
-    unlisten.push(
-      await api.onPageAskAi((p) => {
-        pendingPageAsk.value = p;
-      }),
-    );
+    const u = await api.onPageAskAi((p) => applyPageAsk(p));
+    if (!addListener(u)) return;
   } catch (e) {
     console.error("[sidebar] onPageAskAi failed:", e);
   }
+  if (disposed) return;
+
+  // Cold-start selection: only bridges selections emitted before the live
+  // listener was ready. take(afterSeq) leaves a newer slot untouched, and
+  // applyPageAsk drops a late stale response after a newer live event.
+  try {
+    const pending = await api.takePendingPageAsk(lastSeq);
+    if (disposed) return;
+    if (pending) applyPageAsk(pending);
+  } catch (e) {
+    console.error("[sidebar] takePendingPageAsk failed:", e);
+  }
+  if (disposed) return;
+
+  try {
+    const u = await api.onTabsUpdated((t) => {
+      if (!disposed) tabs.applyTabs(t);
+    });
+    if (!addListener(u)) return;
+  } catch (e) {
+    console.error("[sidebar] onTabsUpdated failed:", e);
+  }
+  if (disposed) return;
+
+  try {
+    const u = await api.onActiveChanged((id) => {
+      if (!disposed) tabs.applyActive(id);
+    });
+    if (!addListener(u)) return;
+  } catch (e) {
+    console.error("[sidebar] onActiveChanged failed:", e);
+  }
+  if (disposed) return;
+
   // Cross-window rerun requests (relayed via the backend).
   try {
-    unlisten.push(
-      await api.onRerunRequest((r) => {
-        pendingRerun.value = { scene: r.scene, task: r.task };
-      }),
-    );
+    const u = await api.onRerunRequest((r) => {
+      if (disposed) return;
+      pendingRerun.value = { scene: r.scene, task: r.task };
+    });
+    if (!addListener(u)) return;
   } catch (e) {
     console.error("[sidebar] onRerunRequest failed:", e);
   }
+  if (disposed) return;
+
   // Settings saved in the MAIN window must reload this window's own store
   // snapshot too (each window has its own Pinia store instance).
   try {
-    unlisten.push(
-      await api.onSettingsChanged(() => {
-        settings.load().catch((e) => console.error("[sidebar] settings reload failed:", e));
-      }),
-    );
+    const u = await api.onSettingsChanged(() => {
+      if (disposed) return;
+      settings.load().catch((e) => console.error("[sidebar] settings reload failed:", e));
+    });
+    if (!addListener(u)) return;
   } catch (e) {
     console.error("[sidebar] onSettingsChanged failed:", e);
   }
+  if (disposed) return;
+
   // Same agent-status listeners as the main window — this window's store
   // instance is separate, so its stop button/badge need their own init.
-  agent.init();
+  void agent.init();
   try {
     await tabs.sync();
+    if (disposed) return;
     await settings.load();
   } catch (e) {
     console.error("[sidebar] initial sync failed:", e);
@@ -105,8 +160,12 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
   unlisten.forEach((fn) => fn());
   unlisten = [];
+  // Clear only local state — never take/consume the backend slot here; an
+  // unconsumed newer selection must survive for the next mount.
+  pendingPageAsk.value = null;
 });
 
 // Hide (not destroy) so the current conversation keeps running in the hidden
@@ -139,7 +198,7 @@ function onResizeDown(e: MouseEvent) {
          drag region and carries the window-level actions (jobs / close),
          emitted up from AiSidebar. -->
     <AiSidebar
-      @open-settings="api.notifyOpenSettings('model')"
+      @open-settings="openSettingsRelay"
       @open-jobs="showJobs = true"
       @close-sidebar="closeWindow()"
     />

@@ -144,6 +144,11 @@ export interface Settings {
 export const getSettings = () => invoke<Settings>("get_settings");
 export const saveSettings = (settings: Settings) =>
   invoke<void>("save_settings", { settings });
+/** Switch the active provider without sending any other settings section —
+ *  a full save here used to roll back stale MCP/remote settings from another
+ *  window. */
+export const setActiveProvider = (id: string) =>
+  invoke<void>("set_active_provider", { id });
 /** `id` is the provider's settings-map key — the backend uses it to resolve a
  *  scrubbed "••••••" api key back to the stored one before testing. */
 export const testProvider = (provider: ProviderConfig, id?: string) =>

@@ -288,7 +288,24 @@ pub async fn test_provider(
             .as_deref()
             .and_then(|id| storage::provider_by_id(&app, id))
         {
-            Some(stored) => provider.api_key = stored.api_key,
+            Some(stored) => {
+                // A stored key may only be sent to the endpoint it was saved
+                // for — never to a Base URL edited in the test form.
+                let same_endpoint = match (
+                    storage::normalize_base_url(&stored.base_url),
+                    storage::normalize_base_url(&provider.base_url),
+                ) {
+                    (Ok(saved), Ok(typed)) => saved == typed,
+                    _ => false,
+                };
+                if !same_endpoint {
+                    return Err(
+                        "API Key 已打码，不能发往与已保存配置不同的 Base URL：请重新输入密钥后再测试。"
+                            .into(),
+                    );
+                }
+                provider.api_key = stored.api_key;
+            }
             None => {
                 return Err("API Key 已打码，无法直接测试：请重新输入密钥并保存后再试。".into());
             }
@@ -319,6 +336,19 @@ pub async fn test_provider(
             Err(err)
         }
     }
+}
+
+/// Switch the active model provider without rewriting the whole settings
+/// snapshot (see [`crate::storage::set_active_provider`]).
+#[tauri::command]
+pub async fn set_active_provider(
+    app: AppHandle,
+    id: String,
+) -> Result<(), crate::error::AppError> {
+    tauri::async_runtime::spawn_blocking(move || crate::storage::set_active_provider(&app, id))
+        .await
+        .map_err(crate::error::AppError::from)??;
+    Ok(())
 }
 
 #[cfg(test)]

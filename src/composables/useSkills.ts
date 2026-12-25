@@ -5,6 +5,7 @@
 // AiSidebar.
 
 import { ref } from "vue";
+import { useToastStore } from "../stores/toast";
 
 const SKILLS_KEY = "xbr-skills";
 const MAX_SKILLS = 50;
@@ -65,8 +66,15 @@ export function useSkills() {
   function persist() {
     try {
       localStorage.setItem(SKILLS_KEY, JSON.stringify(skills.value.slice(0, MAX_SKILLS)));
-    } catch {
-      /* quota exceeded — keep what we have in memory */
+    } catch (e) {
+      // Unlike the old silent catch, surface the failure: the UI was showing
+      // edits as saved that would vanish on restart.
+      console.warn("[skills] failed to persist skills:", e);
+      try {
+        useToastStore().error("技能保存失败（本地存储空间可能不足）", e);
+      } catch {
+        /* no active Pinia (unit tests) — console warning is enough */
+      }
     }
   }
 
@@ -77,12 +85,16 @@ export function useSkills() {
   ) {
     skills.value.unshift({
       id: "skill-" + Date.now(),
-      name: parsed.name,
-      description: parsed.description,
-      content: parsed.content,
+      name: parsed.name.slice(0, 40),
+      description: parsed.description.slice(0, 200),
+      content: parsed.content.slice(0, 8000),
       source,
       ts: Date.now(),
     });
+    // Keep memory and storage in lockstep: the old code persisted only the
+    // first MAX_SKILLS entries while leaving extras in the UI, so they
+    // disappeared on restart and MCP's picker (reading storage) never saw them.
+    if (skills.value.length > MAX_SKILLS) skills.value = skills.value.slice(0, MAX_SKILLS);
     persist();
   }
 

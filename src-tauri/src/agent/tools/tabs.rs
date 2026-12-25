@@ -68,7 +68,7 @@ pub(super) async fn run(
                 // Include tc_index like the click branch: parallel tool calls
                 // in one turn must never collide on the same dialog id.
                 let req_id = format!("{}-{}-{}-nav-{}", task_id, tab_id, step, tc_index);
-                let rx = controller.register(&req_id);
+                let rx = controller.register(&req_id, task_id);
                 AgentConfirmEvent {
                     request_id: req_id.clone(),
                     task_id: task_id.to_string(),
@@ -177,6 +177,7 @@ pub(super) async fn run(
                     }
                     crate::webview_manager::activate_tab_inner(&wvm, &real);
                     wvm.set_active_id(real.clone());
+                    wvm.session_changed(app);
                     let _ = app.emit("xbr://active-changed", &real);
                     // Rebind the loop's working tab so subsequent get_state/
                     // click/etc. target the tab we just switched to. Record it

@@ -78,6 +78,37 @@ pub fn is_vision_mode(mode: AgentMode) -> bool {
     matches!(mode, AgentMode::Screenshot | AgentMode::Human)
 }
 
+/// Tools that only make sense with a vision model: screenshots themselves and
+/// the REAL OS-coordinate mouse/keyboard tools. A text-only model cannot see
+/// where a coordinate lands, so they are dropped from its tool list.
+pub fn is_vision_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "screenshot" | "mouse_move" | "mouse_click" | "mouse_wheel" | "mouse_drag" | "type_text"
+    )
+}
+
+/// Text-only replacement for the vision modes' prompt/tools when the model
+/// cannot see screenshots: drive the page by element id from the live text
+/// state instead.
+pub fn text_mode_spec(task: &str) -> (String, Vec<&'static str>) {
+    (format!("{}{}", text_prompt(task), crate::agent::scenes::INJECTION_DEFENSE), full_interactive())
+}
+
+fn text_prompt(task: &str) -> String {
+    format!(
+        "You are a conversational AI agent embedded in a web browser, operating in TEXT mode \
+         (the configured model cannot see images, so no screenshots are available). Each turn \
+         you receive the page's live text state as JSON: url, title, visible text, and the list \
+         of interactive elements with numeric ids. Drive the page by element id: use get_state() \
+         to refresh ids after any change, then click/fill/select_option/press_key and verify the \
+         result with the next get_state()/extract() output. Do not rely on coordinates or \
+         screenshots. When the user's request is satisfied, reply in plain text (no tool call) \
+         summarizing what you did.\n\n\
+         User request: {task}"
+    )
+}
+
 /// Resolve (prompt, built-in tool whitelist) for a concrete mode. MCP-mode
 /// tools (`mcp_*`) are appended separately by the caller from the client.
 /// Every mode's prompt gets the scene layer's injection-defense paragraph
@@ -488,6 +519,7 @@ mod tests {
             ("human", human_prompt("t"), HUMAN_TOOLS.to_vec()),
             ("mcp", mcp_prompt("t"), MCP_TOOLS.to_vec()),
             ("enhanced", enhanced_prompt("t"), enhanced_tools()),
+            ("text", text_prompt("t"), full_interactive()),
         ];
         for (mode, prompt, list) in cases {
             let allowed: std::collections::HashSet<&str> = list.iter().copied().collect();

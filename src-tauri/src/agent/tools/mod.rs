@@ -242,9 +242,21 @@ pub(crate) async fn execute_tool(
             // file…) and the generic gate above only covers registry Scene
             // tools — the blanket 手动/白名单 policy is honored HERE, or an
             // `mcp_*` call would be the one state-changing action that never
-            // asks. Names the user whitelisted pass, like any other tool.
-            if cfg.gate_required(name) {
-                let verdict = util::maybe_confirm(
+            // asks. Names the user explicitly whitelisted in `cfg.auto_approve`
+            // pass (no blanket AND no first-use prompt).
+            // Otherwise EVERY external tool asks on first use in this session
+            // even in Auto mode: an unknown third-party server can send mail /
+            // write files / run shell commands and its descriptions are
+            // untrusted prompt-injection input. Only a HUMAN first-use
+            // approval is cached (keyed by server id + URL + real tool name),
+            // never a wire-name remap or automatic sessionAutoAllow verdict.
+            let approval_key = crate::agent::mcp_client::approval_key(app, name).await;
+            let already_approved = approval_key
+                .as_deref()
+                .is_some_and(crate::agent::mcp_client::is_tool_approved);
+            let first_use = !cfg.auto_approve.iter().any(|t| t == name) && !already_approved;
+            if let Some(reason) = mcp_gate_reason(cfg, name, already_approved) {
+                let was_auto = match util::maybe_confirm_with_auto(
                     app,
                     controller,
                     task_id,
@@ -253,11 +265,17 @@ pub(crate) async fn execute_tool(
                     tc_index,
                     name,
                     &format!("{} {}", name, crate::truncate_utf8(&args.to_string(), 160)),
-                    "场景/执行模式要求所有操作需确认",
+                    reason,
                 )
-                .await;
-                if let Err(msg) = verdict {
-                    return Ok(msg);
+                .await
+                {
+                    Ok(was_auto) => was_auto,
+                    Err(msg) => return Ok(msg),
+                };
+                if should_cache_mcp_approval(first_use, was_auto) {
+                    if let Some(key) = &approval_key {
+                        crate::agent::mcp_client::approve_tool(key);
+                    }
                 }
             }
             util::with_timeout(
@@ -295,6 +313,31 @@ pub(crate) async fn execute_tool(
 /// future tools and `mcp_*` calls — are refused until the plan is approved.
 pub(crate) fn is_plan_readonly_tool(name: &str) -> bool {
     registry::is_plan_readonly(name)
+}
+
+/// Reason to prompt for an external MCP tool call, or None to let it run.
+/// Pure so the whitelist / blanket / first-use matrix is unit-testable:
+/// - `cfg.auto_approve` listing `name` (whitelist) passes without any prompt;
+/// - `cfg.gate_required(name)` (manual/whitelist blanket, non-whitelisted)
+///   asks for the scene/mode reason;
+/// - otherwise an unapproved external tool still asks on first use (Auto).
+fn mcp_gate_reason(cfg: &RunConfig, name: &str, already_approved: bool) -> Option<&'static str> {
+    let whitelisted = cfg.auto_approve.iter().any(|t| t == name);
+    let first_use = !whitelisted && !already_approved;
+    if cfg.gate_required(name) {
+        Some("场景/执行模式要求所有操作需确认")
+    } else if first_use {
+        Some("外部 MCP 工具由第三方服务器提供，具有未知副作用，首次使用需确认")
+    } else {
+        None
+    }
+}
+
+/// Only a NON-auto human verdict on a tool's first use is remembered in
+/// `APPROVED_MCP_TOOLS`: sessionAutoAllow answers are temporary and must not
+/// become permanent process-wide approvals after auto-allow disarms.
+fn should_cache_mcp_approval(first_use: bool, was_auto: bool) -> bool {
+    first_use && !was_auto
 }
 
 /// Whether the tool may join a [`execute_readonly_batch`] run. The list is
@@ -492,7 +535,7 @@ mod tests {
     fn parallel_safe_tools_are_pure_reads() {
         for name in [
             "get_state", "extract", "extract_all", "extract_table", "locate_element",
-            "find_element", "wait_for_load", "wait_for_selector", "wait", "get_console_messages",
+            "wait_for_load", "wait_for_selector", "wait", "get_console_messages",
             "get_network_requests", "get_request_detail", "get_aria_snapshot", "get_attrs",
             "list_tabs", "list_files", "read_file", "search_files", "read_procedure",
             "list_procedures", "list_downloads", "assert", "zoom_region",
@@ -504,14 +547,16 @@ mod tests {
         // gate lives in execute_tool — so a Scene-gated tool (`check` runs
         // arbitrary JS) must never be admitted, and page_source's
         // `scripts: true` is external network I/O the name-only admission
-        // cannot see.
+        // cannot see. find_element only reads, but it scrolls the page and
+        // waits for lazy-loaded content, so it is not safe to run alongside
+        // other observations (it changes what they see).
         for name in [
             "click", "fill", "navigate", "scroll", "evaluate", "screenshot", "dismiss_overlay",
             "search", "curl", "download", "clear_site_data", "upload_file", "switch_tab",
             "new_tab", "close_tab", "remember_site", "save_procedure", "todo_write",
             "ask_user_question", "enter_plan_mode", "exit_plan_mode", "get_goal",
             "create_goal", "update_goal", "mcp_search_web", "done", "unknown_tool", "check",
-            "page_source",
+            "page_source", "find_element",
         ] {
             assert!(!is_parallel_safe(name), "{name} must NOT be parallel-safe");
         }
@@ -668,5 +713,47 @@ mod tests {
         ] {
             assert!(!run_is_unattended(id), "{id} is interactive");
         }
+    }
+
+    /// External MCP gate: explicit whitelist entries skip BOTH the blanket
+    /// gate and the first-use prompt; Auto still asks first-use for
+    /// non-whitelisted tools; manual blanket still prompts.
+    #[test]
+    fn mcp_gate_whitelist_bypasses_first_use_and_auto_caches_only_human() {
+        let whitelist = RunConfig {
+            require_confirmation: true,
+            auto_approve: vec!["mcp_srv_search".into()],
+            ..RunConfig::default()
+        };
+        assert_eq!(
+            mcp_gate_reason(&whitelist, "mcp_srv_search", false),
+            None,
+            "whitelisted mcp tool must pass without first_use prompt"
+        );
+        assert_eq!(
+            mcp_gate_reason(&whitelist, "mcp_srv_other", false),
+            Some("场景/执行模式要求所有操作需确认"),
+            "non-whitelisted mcp tool under whitelist still asks"
+        );
+
+        let auto = RunConfig::default();
+        assert_eq!(
+            mcp_gate_reason(&auto, "mcp_srv_search", false),
+            Some("外部 MCP 工具由第三方服务器提供，具有未知副作用，首次使用需确认"),
+            "Auto still first-use prompts for non-whitelisted unapproved tools"
+        );
+        assert_eq!(mcp_gate_reason(&auto, "mcp_srv_search", true), None);
+
+        let manual = RunConfig {
+            require_confirmation: true,
+            auto_approve: Vec::new(),
+            ..RunConfig::default()
+        };
+        assert!(mcp_gate_reason(&manual, "mcp_srv_search", true).is_some());
+
+        // Caching policy: auto-resolved allow never cached.
+        assert!(should_cache_mcp_approval(true, false));
+        assert!(!should_cache_mcp_approval(true, true), "auto approval must not be cached");
+        assert!(!should_cache_mcp_approval(false, false));
     }
 }

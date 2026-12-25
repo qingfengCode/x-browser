@@ -1,0 +1,357 @@
+<script setup lang="ts">
+// Persistent host for confirmation / ask dialogs raised by the local MCP
+// server's direct tool calls. Those use synthetic task ids ("mcp" for direct
+// tools, "mcp-<uuid>" for run_agent_task's inner loop), which AgentPanel and
+// SceneRunner deliberately filter out (they only own their own chat/job ids).
+// Without this global host every MCP confirmation was dropped on the floor
+// and the backend sat out its full 120s timeout.
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { useAgentDialogs } from "../composables/useAgentDialogs";
+import { contentApplied, isContentHidden } from "../lib/contentHidden";
+import {
+  isMcpTask,
+  mcpDialogOpen,
+  mcpOpenNextSignal,
+  mcpPendingQueueCount,
+} from "../lib/mcpDialog";
+import { useToastStore } from "../stores/toast";
+
+// Unlike AgentPanel / SceneRunner this host never unmounts and has no
+// "new conversation" to reset it on, and its dialog is the only place the
+// checkbox is visible: an armed "本会话默认允许" must not approve external
+// requests silently for the rest of an app session that may run for days.
+const AUTO_ALLOW_IDLE_MS = 10 * 60 * 1000;
+let disarmTimer = 0;
+function keepAutoAllowAlive() {
+  window.clearTimeout(disarmTimer);
+  disarmTimer = window.setTimeout(() => resetAutoAllow(), AUTO_ALLOW_IDLE_MS);
+}
+
+const {
+  pendingConfirm,
+  pendingAsk,
+  askState,
+  rememberAllow,
+  queueSize,
+  sessionAutoAllow,
+  resetAutoAllow,
+  toggleAsk,
+  pickAsk,
+  answerConfirmById,
+  submitAskById,
+  skipAskById,
+  removeLocalById,
+  snapshotAskAnswers,
+} = useAgentDialogs({
+  isCurrent: (taskId) => isMcpTask(taskId),
+  onAutoAllow: keepAutoAllowAlive,
+  // Concurrent MCP clients ("mcp", "mcp-<uuid>") are independent callers:
+  // queue their requests FIFO instead of one client displacing another's
+  // still-unanswered confirm/ask.
+  queue: true,
+});
+
+// App.vue folds this into `overlayOpen`: the chrome webview sits BELOW the tab
+// webviews, so the page is parked and the keyboard handed to the chrome while
+// a dialog is up — otherwise it rendered behind the page and never got focus.
+// Only the queue head is exposed, so at most one card is shown and one is
+// never hidden behind another while its request sits unanswered.
+// While unparking for an approved action, or while the user is watching that
+// approved action run, queued cards are HELD (not shown, not parking the page).
+const suppressCard = ref(false);
+const holdNext = ref(false);
+const dialogOpen = computed(
+  () =>
+    !suppressCard.value &&
+    !holdNext.value &&
+    !!(pendingConfirm.value || pendingAsk.value),
+);
+watch(
+  [queueSize, holdNext],
+  ([n, held]) => {
+    mcpPendingQueueCount.value = held ? n : 0;
+    if (n === 0 && held) holdNext.value = false;
+  },
+  { immediate: true },
+);
+watch(mcpOpenNextSignal, () => {
+  holdNext.value = false;
+});
+// mcpDialogOpen has ONE source of truth: dialogOpen. Never set it false by hand
+// inside releaseThen — while another item is still queued dialogOpen stays true
+// and the page stays parked continuously between the two cards.
+watch(
+  dialogOpen,
+  (open) => {
+    mcpDialogOpen.value = open;
+  },
+  { immediate: true },
+);
+watch(sessionAutoAllow, (armed) => {
+  if (armed) {
+    keepAutoAllowAlive();
+    useToastStore().show(
+      "已开启「本会话默认允许」：外部 MCP 的后续确认将自动通过，10 分钟无确认后自动关闭",
+      "info",
+    );
+  } else {
+    window.clearTimeout(disarmTimer);
+  }
+});
+
+const modalRoot = ref<HTMLElement | null>(null);
+const releasing = ref(false);
+
+function visibleModals(): HTMLElement[] {
+  return Array.from(document.querySelectorAll<HTMLElement>(".modal-overlay")).filter((el) => {
+    if (el.style.display === "none" || el.style.visibility === "hidden" || el.hidden) return false;
+    // Do not filter on offsetParent: `.modal-overlay` is position:fixed (whose
+    // offsetParent is null even while shown). Computed display/visibility catch
+    // hidden overlays reliably.
+    const cs = window.getComputedStyle(el);
+    return cs.display !== "none" && cs.visibility !== "hidden";
+  });
+}
+
+function isTopmostModal(el: HTMLElement | null): boolean {
+  if (!el) return false;
+  const list = visibleModals();
+  const last = list[list.length - 1];
+  return !!last && (last === el || el.contains(last));
+}
+
+// Esc is the dialog's own — "拒绝" / skip — and must not reach the shell's or
+// another modal's Esc handling. Capture listeners on the SAME EventTarget
+// (document) are siblings, so stopPropagation() alone does not stop them:
+// stopImmediatePropagation() does. Only the topmost modal claims it.
+function onEscape(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key !== "Escape" || !dialogOpen.value) return;
+  if (!isTopmostModal(modalRoot.value)) return;
+  e.preventDefault();
+  e.stopPropagation();
+  e.stopImmediatePropagation();
+  if (pendingConfirm.value) void releaseThen("deny");
+  else if (pendingAsk.value) void releaseThen("skip");
+}
+
+/** Resolve ONLY the captured requestId. For `allow`, first hide the card
+ *  and verify the page is genuinely unparked (no other modal holding it
+ *  hidden) BEFORE delivering the verdict, then hold later queued cards behind
+ *  a title-bar button so they cannot re-park the page mid-action. */
+async function releaseThen(action: "allow" | "deny" | "submit" | "skip") {
+  if (releasing.value) return;
+  const c = pendingConfirm.value;
+  const a = pendingAsk.value;
+  if (!c && !a) return;
+  const kind = c ? "confirm" : "ask";
+  const id = (c ?? a)!.requestId;
+  const arm = action === "allow" && rememberAllow.value;
+  const answers = action === "submit" ? snapshotAskAnswers() : undefined;
+
+  releasing.value = true;
+  try {
+    if (kind === "confirm" && action === "allow") {
+      suppressCard.value = true;
+      await nextTick();
+      // If queue was suppressed, overlayOpen loses mcpDialogOpen (unless a
+      // Settings/other modal is also open) and App calls showContent("overlay").
+      await contentApplied();
+      if (isContentHidden()) {
+        // Another modal/reason still parks the page: never approve real input
+        // into a hidden page. Restore this card unanswered for the user.
+        suppressCard.value = false;
+        useToastStore().show(
+          "仍有其他弹窗遮挡页面，请先关闭其他弹窗再批准操作",
+          "error",
+        );
+        return;
+      }
+      await answerConfirmById(id, true, arm);
+      // Keep any later queued requests un-shown (and page unparked) until the
+      // user explicitly opens the next one from the title bar.
+      holdNext.value = queueSize.value > 0;
+      return;
+    }
+
+    // Non-allow verdicts never trigger real input; remove and resolve at once,
+    // keeping remaining cards queued without takeover false/[] answers.
+    removeLocalById(id);
+    if (kind === "confirm") {
+      await answerConfirmById(id, false, false);
+    } else if (action === "skip") {
+      await skipAskById(id);
+    } else {
+      await submitAskById(id, answers ?? []);
+    }
+  } finally {
+    suppressCard.value = false;
+    releasing.value = false;
+    mcpPendingQueueCount.value = holdNext.value ? queueSize.value : 0;
+  }
+}
+onMounted(() => document.addEventListener("keydown", onEscape, true));
+onBeforeUnmount(() => {
+  document.removeEventListener("keydown", onEscape, true);
+  window.clearTimeout(disarmTimer);
+  holdNext.value = false;
+  suppressCard.value = false;
+  mcpPendingQueueCount.value = 0;
+  mcpDialogOpen.value = false;
+});
+
+function describeAction(action: string): string {
+  return (
+    {
+      click: "点击",
+      navigate: "导航到",
+      upload: "上传本地文件",
+      fill_secret: "填入系统凭据",
+      download: "下载文件",
+    }[action] ?? `执行 ${action || "操作"}`
+  );
+}
+</script>
+
+<template>
+  <div v-if="dialogOpen" ref="modalRoot" class="modal-overlay">
+    <div v-if="pendingConfirm" class="modal-card mcp-dialog">
+      <div class="title">外部 MCP 客户端请求确认</div>
+      <div class="body">
+        请求{{ describeAction(pendingConfirm.action) }}「{{ pendingConfirm.label || pendingConfirm.elementId }}」
+      </div>
+      <div v-if="pendingConfirm.reason" class="reason">{{ pendingConfirm.reason }}</div>
+      <label class="remember">
+        <input v-model="rememberAllow" type="checkbox" />
+        <span>本会话默认允许</span>
+      </label>
+      <div class="actions">
+        <button class="primary" :disabled="releasing" @click="releaseThen('allow')">允许</button>
+        <button class="ghost" :disabled="releasing" @click="releaseThen('deny')">拒绝</button>
+      </div>
+    </div>
+
+    <div v-else-if="pendingAsk" class="modal-card mcp-dialog">
+      <div class="title">外部 MCP 智能体提问</div>
+      <div v-for="(q, qi) in pendingAsk.questions" :key="qi" class="ask-item">
+        <div class="ask-question">{{ q.question }}</div>
+        <div v-if="q.options && q.options.length" class="ask-options">
+          <label v-for="(opt, oi) in q.options" :key="oi" class="ask-option">
+            <input
+              v-if="q.multi_select"
+              type="checkbox"
+              :checked="askState[qi] && askState[qi].selected.includes(opt.label)"
+              @change="toggleAsk(qi, opt.label)"
+            />
+            <input
+              v-else
+              type="radio"
+              :name="'mcp-ask-' + qi"
+              :checked="askState[qi] && askState[qi].selected[0] === opt.label"
+              @change="pickAsk(qi, opt.label)"
+            />
+            <span>{{ opt.label }}</span>
+            <span v-if="opt.description" class="ask-desc">{{ opt.description }}</span>
+          </label>
+        </div>
+        <input v-model="askState[qi].custom" class="ask-custom" placeholder="或直接输入答案…" />
+      </div>
+      <div class="actions">
+        <button class="primary" :disabled="releasing" @click="releaseThen('submit')">提交</button>
+        <button class="ghost" :disabled="releasing" @click="releaseThen('skip')">跳过</button>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.mcp-dialog {
+  width: min(440px, calc(100vw - 48px));
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--text);
+}
+.title {
+  font-weight: 600;
+  font-size: 13px;
+}
+.body {
+  line-height: 1.5;
+  word-break: break-word;
+}
+.reason {
+  font-size: 11.5px;
+  color: var(--warn, var(--text-dim));
+  background: var(--chrome-bg-2);
+  border-radius: var(--radius);
+  padding: 6px 8px;
+  word-break: break-word;
+}
+.remember {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-dim);
+  cursor: pointer;
+  user-select: none;
+}
+.actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+button {
+  padding: 5px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-light);
+  cursor: pointer;
+  font-size: 12px;
+}
+button.primary {
+  background: var(--accent);
+  color: var(--accent-text, #14161a);
+  border-color: var(--accent);
+}
+button.ghost {
+  background: transparent;
+  color: var(--text-dim);
+}
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.ask-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ask-question {
+  font-weight: 500;
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+.ask-options {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ask-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.ask-desc {
+  color: var(--text-faint);
+  font-size: 11px;
+}
+.ask-custom {
+  width: 100%;
+  box-sizing: border-box;
+}
+</style>

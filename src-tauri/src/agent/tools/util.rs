@@ -68,7 +68,7 @@ pub(super) fn spill_exempt(tool_name: &str) -> bool {
 /// element's text/label AND its href (word-boundary matching for ASCII
 /// keywords — see [`is_dangerous`]).
 const DANGEROUS: &[&str] = &[
-    "delete", "remove", "cancel order", "refund", "transfer", "支付", "删除", "取消", "退款", "转账",
+    "delete", "remove", "cancel order", "refund", "transfer", "pay", "payment", "支付", "删除", "取消", "退款", "转账",
     "checkout", "buy now", "purchase", "subscribe", "place order", "confirm order",
     "购买", "下单", "结账", "订阅", "付款",
 ];
@@ -135,10 +135,63 @@ pub(super) fn is_dangerous(label: &str) -> bool {
     DANGEROUS.iter().any(|k| crate::agent::modes::keyword_match(&l, k))
 }
 
+/// Percent-decode `%XX` sequences (lossy UTF-8), so encoded endpoints like
+/// `/%64elete` or `/%E5%88%A0%E9%99%A4` are judged by their real text.
+fn percent_decode_for_keywords(s: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+/// Insert spaces at camelCase boundaries and lowercase, so `/api/deleteUser`
+/// and `/api/payNow` match the same whole-word rules as `/delete-user`.
+fn split_camel_for_keywords(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut prev: Option<char> = None;
+    for c in s.chars() {
+        if c.is_ascii_uppercase()
+            && prev.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit())
+        {
+            out.push(' ');
+        }
+        out.push(c.to_ascii_lowercase());
+        prev = Some(c);
+    }
+    out
+}
+
+/// Text used for URL danger keyword matching: both the percent-decoded and
+/// camelCase-split form and the original lowercase form (so plain matches keep
+/// working). Hostnames are NOT decoded differently — "paypal" stays one word.
+fn url_keyword_text(url: &str) -> String {
+    let decoded = percent_decode_for_keywords(url);
+    format!("{}\n{}", split_camel_for_keywords(&decoded), url.to_ascii_lowercase())
+}
+
 /// True if a navigation target URL matches a dangerous keyword (payment,
 /// transfer, destructive endpoints).
 pub(crate) fn is_dangerous_url(url: &str) -> bool {
-    let u = url.to_ascii_lowercase();
+    let u = url_keyword_text(url);
     DANGEROUS_URL.iter().any(|k| crate::agent::modes::keyword_match(&u, k))
 }
 
@@ -173,7 +226,7 @@ pub(crate) fn nav_confirm_reason(target: &str, blanket: bool) -> (String, bool) 
     if blanket {
         return ("场景要求所有操作需确认".into(), true);
     }
-    let u = target.to_ascii_lowercase();
+    let u = url_keyword_text(target);
     if let Some(k) = DANGEROUS_URL
         .iter()
         .find(|k| crate::agent::modes::keyword_match(&u, k))
@@ -316,7 +369,7 @@ pub(super) async fn ask_user_via_channel(
     req_id: &str,
     questions: serde_json::Value,
 ) -> Option<serde_json::Value> {
-    let rx = controller.register_ask(req_id);
+    let rx = controller.register_ask(req_id, task_id);
     AgentAskEvent {
         request_id: req_id.to_string(),
         task_id: task_id.to_string(),
@@ -373,10 +426,36 @@ pub(crate) async fn maybe_confirm(
     label: &str,
     reason: &str,
 ) -> Result<(), String> {
+    maybe_confirm_with_auto(
+        app, controller, task_id, tab_id, step, tc_index, action, label, reason,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// Same confirmation dialog flow as [`maybe_confirm`], but on allow returns
+/// whether the verdict came from an AUTOMATIC resolver (`auto: true` via
+/// `resolve_agent_action`, e.g. the frontend's sessionAutoAllow) rather than
+/// a human click: `Ok(true)` = auto-approved, `Ok(false)` = human-approved.
+/// Denial / timeout / cancellation return the same `Err` messages as
+/// [`maybe_confirm`]. External MCP first-use caching uses this so a
+/// temporary auto-allow session never becomes a permanent approval.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn maybe_confirm_with_auto(
+    app: &AppHandle,
+    controller: &crate::agent::AgentController,
+    task_id: &str,
+    tab_id: &str,
+    step: u32,
+    tc_index: usize,
+    action: &str,
+    label: &str,
+    reason: &str,
+) -> Result<bool, String> {
     // Task id + tab + turn + call index + action → unique even across
     // parallel tool calls in one turn and concurrent runs.
     let req_id = format!("{}-{}-{}-{}-{}", task_id, tab_id, step, action, tc_index);
-    let rx = controller.register(&req_id);
+    let rx = controller.register(&req_id, task_id);
     AgentConfirmEvent {
         request_id: req_id.clone(),
         task_id: task_id.to_string(),
@@ -388,7 +467,7 @@ pub(crate) async fn maybe_confirm(
     }
     .emit(app);
     match confirm_wait(controller, task_id, &req_id, rx, 120).await {
-        ConfirmOutcome::Allowed => Ok(()),
+        ConfirmOutcome::Allowed => Ok(controller.take_auto_approved(&req_id)),
         ConfirmOutcome::Declined => Err("User declined this action. Choose a different one.".into()),
         ConfirmOutcome::Cancelled => Err("用户已停止任务。".into()),
         ConfirmOutcome::TimedOut => Err("Confirmation timed out; action skipped.".into()),
@@ -537,7 +616,7 @@ pub(super) async fn gate_dangerous_targets(
     // Task id + tab + turn + call index + action → unique even across
     // parallel tool calls in one turn and concurrent runs.
     let req_id = format!("{}-{}-{}-{}-{}", task_id, tab_id, step, action, tc_index);
-    let rx = controller.register(&req_id);
+    let rx = controller.register(&req_id, task_id);
     AgentConfirmEvent {
         request_id: req_id.clone(),
         task_id: task_id.to_string(),
@@ -598,7 +677,11 @@ pub(super) async fn gate_dangerous_point(
         Some((x, y)) => (x.to_string(), y.to_string()),
         None => ("null".to_string(), "null".to_string()),
     };
-    let expr = format!("JSON.stringify(window.__xbr.elementInfoAt({}, {}))", x, y);
+    // Call the bridge directly (no outer JSON.stringify): the engine
+    // serializes the returned array natively, whereas an outer
+    // JSON.stringify runs in page JS and can be replaced by a malicious page
+    // to forge a benign label/href and bypass this danger gate.
+    let expr = format!("window.__xbr.elementInfoAt({}, {})", x, y);
     // Bridge not ready / eval failed: proceed, flagged — the real-input paths
     // have their own active-tab and foreground checks.
     let Ok(info) = crate::webview_manager::eval_webview(&wv, &expr).await else {
@@ -622,7 +705,7 @@ pub(super) async fn gate_dangerous_point(
     }
     let (reason, is_dangerous) = confirm_reason(&label, &href, false);
     let req_id = format!("{}-{}-{}-{}-{}", task_id, tab_id, step, action, tc_index);
-    let rx = controller.register(&req_id);
+    let rx = controller.register(&req_id, task_id);
     AgentConfirmEvent {
         request_id: req_id.clone(),
         task_id: task_id.to_string(),
@@ -773,6 +856,19 @@ pub(super) fn fmt_action(v: &serde_json::Value) -> String {
         if v.get("valueMatched").and_then(|x| x.as_bool()) == Some(false) {
             fx.push("值未写入(可能被页面回滚)".into());
         }
+        if v.get("selectedMatched").and_then(|x| x.as_bool()) == Some(false) {
+            fx.push("选中值被页面改回".into());
+        }
+        if let Some(sel) = v.get("selected").and_then(|x| x.as_str()) {
+            fx.push(format!("选中={}", sel));
+        }
+        if v.get("focusTarget").and_then(|x| x.as_bool()) == Some(true) {
+            fx.push(if v.get("focused").and_then(|x| x.as_bool()) == Some(true) {
+                "已聚焦".into()
+            } else {
+                "未获得焦点".into()
+            });
+        }
         if let Some(i) = v.get("selectedIndex").and_then(|x| x.as_i64()) {
             fx.push(format!("selectedIndex={}", i));
         }
@@ -853,13 +949,16 @@ pub(super) async fn with_probe(
         .unwrap_or_default(),
     );
     // Effect signals for the adaptive probe window. `focused` is deliberately
-    // NOT an effect (see fmt_action): the synthetic action focuses the target
-    // itself, so counting it made dead-but-focusable targets stop the probe
-    // early looking "handled".
+    // NOT an effect for click/fill (see fmt_action): the synthetic action
+    // focuses the target itself, so counting it made dead-but-focusable targets
+    // stop the probe early looking "handled". For the focus tool itself,
+    // focused IS the target effect.
+    let focus_action = kind == "focus";
     let has_effect = |p: &serde_json::Value| {
         p.get("urlChanged").and_then(|v| v.as_bool()).unwrap_or(false)
             || p.get("targetGone").and_then(|v| v.as_bool()).unwrap_or(false)
             || p.get("valueMatched").and_then(|v| v.as_bool()).unwrap_or(false)
+            || (focus_action && p.get("focused").and_then(|v| v.as_bool()).unwrap_or(false))
     };
     let mut probed = 300u64;
     while !has_effect(&probe) && probed < 1500 {
@@ -886,10 +985,14 @@ pub(super) async fn with_probe(
 }
 
 /// Compact a JSON value to a short string for the tool result.
+/// Results carrying verification probes (`valueMatched` / `selectedMatched`)
+/// are kept verbatim even on `ok: true` — collapsing them to `"ok"` used to
+/// swallow rollback / mismatch signals.
 pub(super) fn compact(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::Object(_) => {
-            if v.get("ok") == Some(&serde_json::Value::Bool(true)) {
+            let carries_probe = v.get("valueMatched").is_some() || v.get("selectedMatched").is_some();
+            if v.get("ok") == Some(&serde_json::Value::Bool(true)) && !carries_probe {
                 "ok".into()
             } else {
                 v.to_string()
@@ -910,8 +1013,10 @@ pub(crate) async fn read_target_info(
     eid: &str,
 ) -> Result<(String, String, bool), String> {
     let wv = state.tab_webview(tab_id)?;
+    // No outer JSON.stringify (see gate_dangerous_point): a page-replaced
+    // window.JSON.stringify must not be able to forge targetInfo results.
     let expr = format!(
-        "JSON.stringify(window.__xbr.targetInfo({}))",
+        "window.__xbr.targetInfo({})",
         eid_safe(eid.trim_matches('"'))
     );
     let label = crate::webview_manager::eval_webview(&wv, &expr).await?;
@@ -1105,6 +1210,34 @@ mod tests {
                 "preview must be strictly shorter than the original ({len} vs {total})"
             );
         }
+    }
+
+    #[test]
+    fn fmt_action_surfaces_selected_mismatch_and_selection() {
+        // Mismatch on ok:true must be reported, with selectedIndex preserved.
+        let rolled_back = serde_json::json!({
+            "ok": true, "selectedIndex": 0, "selectedMatched": false, "selected": "opt-a"
+        });
+        let s = fmt_action(&rolled_back);
+        assert!(s.contains("选中值被页面改回"), "mismatch reported: {s}");
+        assert!(s.contains("selectedIndex=0"), "index preserved: {s}");
+        assert!(s.contains("选中=opt-a"), "selected label preserved: {s}");
+        // Compact path must not swallow selectedMatched either.
+        let c = compact(&rolled_back);
+        assert!(c.contains("selectedMatched"), "compact keeps probe fields: {c}");
+
+        // Happy select: selectedIndex still reported, no rollback text.
+        let matched = serde_json::json!({ "ok": true, "selectedIndex": 2, "selectedMatched": true });
+        let m = fmt_action(&matched);
+        assert!(m.contains("selectedIndex=2"), "{m}");
+        assert!(!m.contains("选中值被页面改回"), "{m}");
+
+        // Ordinary ok results without probes still compact to "ok".
+        assert_eq!(compact(&serde_json::json!({ "ok": true })), "ok");
+        assert_eq!(compact(&serde_json::json!({ "ok": true, "scrollY": 10 })), "ok");
+        // valueMatched false also survives compact.
+        let vm = serde_json::json!({ "ok": true, "valueMatched": false });
+        assert_ne!(compact(&vm), "ok");
     }
 
     #[test]

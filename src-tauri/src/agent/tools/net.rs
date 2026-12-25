@@ -32,11 +32,18 @@ pub(super) async fn run(
             }
             // The download carries the tab's cookies to the target URL (same
             // channel curl's use_cookies opens), so it asks like a dangerous
-            // navigation does (see `download_needs_confirm`).
-            if download_needs_confirm(is_dangerous_url(&url), cfg.gate_required("download")) {
+            // navigation does (see `download_needs_confirm`). Even a benign
+            // URL carrying the user's session cookies asks in Auto mode.
+            let dangerous = is_dangerous_url(&url);
+            let gate = cfg.gate_required("download");
+            let has_cookies = download_would_send_cookies(state, tab_id, &url);
+            if download_needs_confirm(dangerous, gate, has_cookies) {
                 let req_id = format!("{}-{}-{}-dl-{}", task_id, tab_id, step, tc_index);
-                let rx = controller.register(&req_id);
-                let (reason, _) = confirm_reason(&url, "", cfg.gate_required("download"));
+                let rx = controller.register(&req_id, task_id);
+                let (mut reason, _) = confirm_reason(&url, "", gate);
+                if !dangerous && !gate && has_cookies {
+                    reason = "下载请求将携带当前标签页的 Cookie（登录会话将发送到该地址）".into();
+                }
                 AgentConfirmEvent {
                     request_id: req_id.clone(),
                     task_id: task_id.to_string(),
@@ -113,7 +120,7 @@ pub(super) async fn run(
             let carries_credentials = headers.iter().any(|(k, _)| is_credential_header(k));
             if curl_needs_confirm(use_cookies, carries_credentials, cfg.gate_required("curl")) {
                 let req_id = format!("{}-{}-{}-curl-{}", task_id, tab_id, step, tc_index);
-                let rx = controller.register(&req_id);
+                let rx = controller.register(&req_id, task_id);
                 let reason = curl_confirm_reason(use_cookies, carries_credentials);
                 AgentConfirmEvent {
                     request_id: req_id.clone(),
@@ -222,18 +229,45 @@ pub(super) async fn run(
             };
             // eval_webview returns the page's string result — compact the
             // embedded JSON for readability, keep the raw text as fallback.
-            let mut text = serde_json::from_str::<serde_json::Value>(&raw)
+            let meta = serde_json::from_str::<serde_json::Value>(&raw).ok();
+            let mut text = meta
+                .as_ref()
                 .map(|v| v.to_string())
-                .unwrap_or_else(|_| raw.clone());
+                .unwrap_or_else(|| raw.clone());
             // Optionally pull the external scripts/styles server-side: the page
             // itself can't fetch cross-origin resources (CORS), the engine can.
             if with_scripts {
                 let mut urls: Vec<String> = Vec::new();
-                if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(meta) = meta.as_ref() {
                     for key in ["scripts", "styles"] {
                         if let Some(arr) = meta.get(key).and_then(|v| v.as_array()) {
                             urls.extend(arr.iter().filter_map(|u| u.as_str()).map(String::from));
                         }
+                    }
+                }
+                // Only inspect/fetch the resources we will actually fetch —
+                // a hostile page can list thousands of script URLs.
+                urls.truncate(PAGE_SOURCE_MAX_RESOURCES);
+                let internal = urls.iter().any(|u| url_is_internal(u));
+                if page_source_needs_confirm(
+                    with_scripts,
+                    cfg.gate_required("page_source"),
+                    internal,
+                ) {
+                    if let Err(msg) = maybe_confirm(
+                        app,
+                        controller,
+                        task_id,
+                        tab_id,
+                        step,
+                        tc_index,
+                        "page_source",
+                        "由引擎抓取页面引用的外部脚本/样式内容",
+                        "将从引擎进程发起外部网络请求（最多 6 个 URL，可能访问内网/本机地址）",
+                    )
+                    .await
+                    {
+                        return Ok(msg);
                     }
                 }
                 text.push_str(&fetch_page_resources(&urls).await);
@@ -292,7 +326,7 @@ pub(super) async fn run(
                             tc_index,
                             "clear_site_data",
                             &format!("清除站点 {} 的数据", target),
-                            "将删除该站点的 Cookie 与本地存储（该站点退出登录），无法恢复",
+                            "跨源目标：将删除目标站点的 Cookie（该站点退出登录），本地存储不会清除（会返回未完成提示），不会误清当前页存储",
                         )
                         .await
                         {
@@ -376,6 +410,15 @@ pub(crate) async fn download_url(
         })
         .collect();
     let path = unique_download_path(dir.join(&name));
+    // Write to a hidden temp file and rename on success, so an interrupted
+    // download never leaves a truncated stub visible under the final name.
+    let part_path = dir.join(format!(
+        ".{}.{}.part",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("download"),
+        uuid::Uuid::new_v4().simple()
+    ));
     // Attach the CURRENT TAB's cookies so authenticated downloads
     // (exports, invoices, private files) succeed. Reading the webview
     // cookie manager from this async context is safe (the WebView2
@@ -406,9 +449,9 @@ pub(crate) async fn download_url(
         return Ok(DownloadOutcome::HttpStatus(status));
     }
     let mut file = tokio::io::BufWriter::new(
-        tokio::fs::File::create(&path)
+        tokio::fs::File::create(&part_path)
             .await
-            .map_err(|e| format!("create {}: {}", path.display(), e))?,
+            .map_err(|e| format!("create {}: {}", part_path.display(), e))?,
     );
     let mut total: u64 = 0;
     loop {
@@ -424,7 +467,7 @@ pub(crate) async fn download_url(
                     // remove it before reporting the stop.
                     let _ = tokio::io::AsyncWriteExt::shutdown(&mut file).await;
                     drop(file);
-                    let _ = tokio::fs::remove_file(&path).await;
+                    let _ = tokio::fs::remove_file(&part_path).await;
                     return Ok(DownloadOutcome::Cancelled);
                 }
                 continue;
@@ -439,23 +482,32 @@ pub(crate) async fn download_url(
                 // above already did this; the error paths did not, so
                 // list_downloads later showed a random-sized stub).
                 drop(file);
-                let _ = tokio::fs::remove_file(&path).await;
+                let _ = tokio::fs::remove_file(&part_path).await;
                 return Err(format!("下载中断: {e}"));
             }
         };
         total += chunk.len() as u64;
         if total > 512 * 1024 * 1024 {
             drop(file);
-            let _ = tokio::fs::remove_file(&path).await;
+            let _ = tokio::fs::remove_file(&part_path).await;
             return Err("download too large (max 512MB)".into());
         }
-        tokio::io::AsyncWriteExt::write_all(&mut file, &chunk)
-            .await
-            .map_err(|e| format!("write: {}", e))?;
+        if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(format!("write: {}", e));
+        }
     }
-    tokio::io::AsyncWriteExt::flush(&mut file)
-        .await
-        .map_err(|e| format!("flush: {}", e))?;
+    if let Err(e) = tokio::io::AsyncWriteExt::flush(&mut file).await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(format!("flush: {}", e));
+    }
+    drop(file);
+    if let Err(e) = tokio::fs::rename(&part_path, &path).await {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(format!("rename download into place: {}", e));
+    }
     let _ = app.emit(
         "xbr://agent-download",
         json!({ "taskId": task_id, "url": url, "path": path.display().to_string(), "bytes": total }),
@@ -474,9 +526,10 @@ pub(crate) fn list_downloads_text(app: &tauri::AppHandle) -> Result<String, Stri
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for e in entries.flatten() {
             let Ok(meta) = e.metadata() else { continue };
-            if meta.is_file() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if meta.is_file() && !(name.starts_with('.') && name.ends_with(".part")) {
                 items.push(DownloadEntry {
-                    name: e.file_name().to_string_lossy().into_owned(),
+                    name,
                     size: meta.len(),
                     modified: meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
                 });
@@ -620,6 +673,38 @@ const PAGE_SOURCE_FETCH_BUDGET_SECS: u64 = 20;
 const PAGE_SOURCE_RESOURCE_MAX_BYTES: usize = 64 * 1024;
 /// Chars kept per resource.
 const PAGE_SOURCE_RESOURCE_MAX_CHARS: usize = 15_000;
+/// Maximum redirects followed per resource URL in `page_source`.
+const PAGE_SOURCE_MAX_REDIRECTS: usize = 5;
+
+/// No-redirect clients dedicated to `page_source` resource fetches. The shared
+/// `crate::net` clients follow redirects automatically, which used to let a
+/// public script URL 302 to `http://127.0.0.1/...` (or 100.64/10, link-local
+/// metadata, RFC1918) AFTER the initial-URL internal check had already passed.
+/// Here each hop is requested manually and checked BEFORE sending it.
+static PAGE_SOURCE_HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("page_source HTTP client init")
+});
+static PAGE_SOURCE_HTTP_NO_PROXY: std::sync::LazyLock<reqwest::Client> =
+    std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("page_source no-proxy HTTP client init")
+    });
+
+fn page_source_client_for(url: &str) -> &'static reqwest::Client {
+    if crate::agent::mcp_client::is_loopback_url(url) {
+        &PAGE_SOURCE_HTTP_NO_PROXY
+    } else {
+        &PAGE_SOURCE_HTTP
+    }
+}
 
 /// `page_source` with `scripts: true` — fetch the page's external
 /// scripts/styles from the engine and render them as appended sections.
@@ -650,28 +735,121 @@ async fn fetch_page_resources_within(urls: &[String], budget: std::time::Duratio
             ));
             continue;
         }
-        let body = match crate::net::client_for(url)
-            .get(url)
-            .timeout(left.min(std::time::Duration::from_secs(15)))
-            .send()
-            .await
-        {
-            Ok(resp) => read_body_capped(resp, PAGE_SOURCE_RESOURCE_MAX_BYTES).await,
-            Err(_) => String::new(),
-        };
-        let body = if body.is_empty() {
-            "(unavailable)".into()
-        } else if body.len() > PAGE_SOURCE_RESOURCE_MAX_CHARS {
-            format!(
-                "{}…(truncated)",
-                crate::truncate_utf8(&body, PAGE_SOURCE_RESOURCE_MAX_CHARS)
-            )
-        } else {
-            body
+        let body = match fetch_page_resource(url, deadline).await {
+            Ok(body) if body.is_empty() => "(unavailable)".into(),
+            Ok(body) if body.len() > PAGE_SOURCE_RESOURCE_MAX_CHARS => {
+                format!(
+                    "{}…(truncated)",
+                    crate::truncate_utf8(&body, PAGE_SOURCE_RESOURCE_MAX_CHARS)
+                )
+            }
+            Ok(body) => body,
+            // Policy refusal (e.g. public → internal redirect): surface a clear
+            // message instead of pretending the resource was merely unavailable.
+            Err(reason) => format!("(refused: {} — user confirmation required for that target; the redirected request was NOT sent)", reason),
         };
         out.push_str(&format!("\n\n--- resource {}: {} ---\n{}", i + 1, url, body));
     }
     out
+}
+
+/// Fetch one `page_source` resource following redirects by hand (capped at
+/// [`PAGE_SOURCE_MAX_REDIRECTS`]), checking every hop BEFORE requesting it.
+/// `Ok(body)` on a response (or empty string on network error, matching the
+/// historical `(unavailable)` rendering); `Err(reason)` on a policy refusal.
+async fn fetch_page_resource(
+    url: &str,
+    deadline: tokio::time::Instant,
+) -> Result<String, String> {
+    let mut current = url.to_string();
+    let mut hops = 0usize;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return Ok(String::new());
+        }
+        let resp = match page_source_client_for(&current)
+            .get(&current)
+            .timeout(left.min(std::time::Duration::from_secs(15)))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => return Ok(String::new()),
+        };
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok());
+        match page_source_redirect_decision(resp.status(), location, &current, hops) {
+            PageSourceHop::Read => {
+                return Ok(read_body_capped(resp, PAGE_SOURCE_RESOURCE_MAX_BYTES).await);
+            }
+            PageSourceHop::Follow(next) => {
+                current = next;
+                hops += 1;
+            }
+            PageSourceHop::Refuse(reason) => return Err(reason),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PageSourceHop {
+    /// Not an actionable redirect: read this response's body.
+    Read,
+    /// Follow to this resolved http(s) URL.
+    Follow(String),
+    /// Refuse to follow — never send a request to this target.
+    Refuse(String),
+}
+
+/// Pure redirect policy for `page_source` hops.
+/// - Only 301/302/303/307/308 with a non-empty `Location` are followed.
+/// - Only `http`/`https` targets are allowed.
+/// - A redirect from a non-internal URL to an internal one (loopback, RFC1918,
+///   link-local, CGNAT 100.64/10, `.local`, …) is refused: the initial URL's
+///   confirmation never covered an internal target it bounced to. Redirects
+///   between internal URLs stay allowed (an initial internal URL already
+///   passed the internal-target confirmation).
+fn page_source_redirect_decision(
+    status: reqwest::StatusCode,
+    location: Option<&str>,
+    current_url: &str,
+    redirects_followed: usize,
+) -> PageSourceHop {
+    if !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return PageSourceHop::Read;
+    }
+    let Some(loc) = location.map(str::trim).filter(|s| !s.is_empty()) else {
+        return PageSourceHop::Read;
+    };
+    if redirects_followed >= PAGE_SOURCE_MAX_REDIRECTS {
+        return PageSourceHop::Refuse(format!(
+            "重定向次数超过上限（{} 次），已停止跟随",
+            PAGE_SOURCE_MAX_REDIRECTS
+        ));
+    }
+    let resolved = url::Url::parse(current_url)
+        .ok()
+        .and_then(|base| base.join(loc).ok());
+    let Some(next) = resolved else {
+        return PageSourceHop::Refuse("重定向目标 URL 无法解析，已拒绝跟随".into());
+    };
+    if !matches!(next.scheme(), "http" | "https") {
+        return PageSourceHop::Refuse(format!(
+            "重定向目标协议 {} 不允许（仅 http/https），已拒绝跟随",
+            next.scheme()
+        ));
+    }
+    let next_str = next.to_string();
+    if url_is_internal(&next_str) && !url_is_internal(current_url) {
+        return PageSourceHop::Refuse(format!(
+            "外部地址重定向到内网/本机目标（{}），已拦截（重定向目标未经确认）",
+            next.host_str().unwrap_or("?")
+        ));
+    }
+    PageSourceHop::Follow(next_str)
 }
 
 /// Pick a non-existing path instead of truncating an existing file with
@@ -740,12 +918,32 @@ fn is_credential_header(name: &str) -> bool {
     )
 }
 
+/// Whether a `download` to `url` from `tab_id` would attach non-empty cookies
+/// from the browser jar (the same jar the request actually sends).
+pub(crate) fn download_would_send_cookies(
+    state: &crate::webview_manager::WebviewManager,
+    tab_id: &str,
+    url: &str,
+) -> bool {
+    let Ok(wv) = state.tab_webview(tab_id) else {
+        return false;
+    };
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    wv.cookies_for_url(parsed)
+        .map(|cookies| !cookies.is_empty())
+        .unwrap_or(false)
+}
+
 /// When `download` asks before it runs. It is a `Custom` tool, so
 /// execute_tool's generic gate skips it and the blanket 手动/白名单 policy
 /// (`gate`) has to be honored here — it was the one state-changing tool that
-/// ran unasked under 手动 mode. A danger-keyword target asks in every mode.
-fn download_needs_confirm(dangerous_url: bool, gate: bool) -> bool {
-    dangerous_url || gate
+/// ran unasked under 手动 mode. A danger-keyword target asks in every mode,
+/// and so does a request that would ship the browser's session cookies (same
+/// credential channel as curl's `use_cookies`).
+fn download_needs_confirm(dangerous_url: bool, gate: bool, has_cookies: bool) -> bool {
+    dangerous_url || gate || has_cookies
 }
 
 /// When `curl` asks before it runs: it ships a session (see
@@ -791,15 +989,122 @@ fn foreign_site_needs_confirm(target: &str, current_href: &str) -> bool {
     }
 }
 
+/// Whether `page_source(scripts: true)` must ask before making the engine
+/// fetch the page's resources: under the blanket 手动/白名单 gate, or when
+/// any resource points at a local/private/internal address (the engine fetch
+/// bypasses the page's origin and could reach local services).
+fn page_source_needs_confirm(with_scripts: bool, gate: bool, has_internal_url: bool) -> bool {
+    with_scripts && (gate || has_internal_url)
+}
+
+/// Whether a URL targets a loopback / private / link-local host (or a
+/// `.local`/`.internal` name). Only http(s) URLs can be fetched.
+fn url_is_internal(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
+        return true;
+    }
+    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || ipv4_is_cgnat(&v4)
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_loopback()
+                        || v4.is_private()
+                        || v4.is_link_local()
+                        || v4.is_unspecified()
+                        || ipv4_is_cgnat(&v4)
+                })
+        }
+    }
+}
+
+/// Carrier-grade NAT shared address space `100.64.0.0/10` (`100.64.0.0` –
+/// `100.127.255.255`): used by tailnets / ISP NATs to reach internal nodes.
+fn ipv4_is_cgnat(v4: &std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 100 && (64..=127).contains(&o[1])
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         civil_from_days, curl_body_allowed, curl_confirm_reason, curl_method, curl_needs_confirm,
         download_needs_confirm, fetch_page_resources_within, foreign_site_needs_confirm, format_utc,
-        is_credential_header, json_type_name, newest_downloads, read_body_capped,
-        unique_download_path, wipe_needs_own_confirm, DownloadEntry, PAGE_SOURCE_FETCH_BUDGET_SECS,
-        PAGE_SOURCE_MAX_RESOURCES, PAGE_SOURCE_RESOURCE_MAX_BYTES, PAGE_SOURCE_RESOURCE_MAX_CHARS,
+        is_credential_header, json_type_name, newest_downloads, page_source_needs_confirm,
+        read_body_capped, unique_download_path, url_is_internal, wipe_needs_own_confirm,
+        DownloadEntry, PAGE_SOURCE_FETCH_BUDGET_SECS, PAGE_SOURCE_MAX_RESOURCES,
+        PAGE_SOURCE_RESOURCE_MAX_BYTES, PAGE_SOURCE_RESOURCE_MAX_CHARS,
     };
+
+    #[test]
+    fn page_source_scripts_confirm_on_gate_or_internal_targets() {
+        assert!(!page_source_needs_confirm(false, true, true));
+        assert!(!page_source_needs_confirm(true, false, false));
+        assert!(page_source_needs_confirm(true, true, false));
+        assert!(page_source_needs_confirm(true, false, true));
+        for internal in [
+            "http://127.0.0.1:8080/app.js",
+            "http://[::1]/app.js",
+            "http://localhost/app.js",
+            "http://foo.localhost/app.js",
+            "http://printer.local/app.js",
+            "http://10.0.0.5/app.js",
+            "https://172.16.0.1/app.js",
+            "http://192.168.1.10/app.js",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[fc00::1]/app.js",
+            "http://[::ffff:127.0.0.1]/app.js",
+            // CGNAT 100.64.0.0/10 boundaries (inclusive) and IPv4-mapped form.
+            "http://100.64.0.0/app.js",
+            "http://100.100.1.2/app.js",
+            "http://100.127.255.255/app.js",
+            "http://[::ffff:100.64.0.1]/app.js",
+        ] {
+            assert!(url_is_internal(internal), "{internal} should be internal");
+        }
+        for public in [
+            "https://cdn.example.com/app.js",
+            "https://172.15.0.1/app.js",
+            "https://8.8.8.8/app.js",
+            "http://100.63.255.255/app.js",
+            "http://100.128.0.0/app.js",
+            "http://101.0.0.1/app.js",
+            "file:///etc/passwd",
+            "not a url",
+        ] {
+            assert!(!url_is_internal(public), "{public} should not be internal");
+        }
+    }
 
     /// Clearing the CURRENT site's data is what the tool is for; a target on
     /// another origin wipes somebody else's cookies and storage, so it asks.
@@ -953,18 +1258,19 @@ mod tests {
     /// skips them, so the blanket 手动/白名单 policy has to reach them here.
     #[test]
     fn custom_net_tools_honor_the_execution_mode_gate() {
-        // An ordinary download / curl runs unasked under Auto…
-        assert!(!download_needs_confirm(false, false));
+        // An ordinary cookie-free download / curl runs unasked under Auto…
+        assert!(!download_needs_confirm(false, false, false));
         assert!(!curl_needs_confirm(false, false, false));
         // …but not under 手动, or a whitelist that leaves it out.
-        assert!(download_needs_confirm(false, true));
+        assert!(download_needs_confirm(false, true, false));
+        assert!(download_needs_confirm(false, false, true));
         assert!(curl_needs_confirm(false, false, true));
         assert_eq!(
             curl_confirm_reason(false, false),
             "场景/执行模式要求所有操作需确认"
         );
         // Standing dangers confirm in every mode, each with its own reason.
-        assert!(download_needs_confirm(true, false));
+        assert!(download_needs_confirm(true, false, false));
         assert!(curl_needs_confirm(true, false, false));
         assert!(curl_confirm_reason(true, false).contains("Cookie"));
         assert!(curl_needs_confirm(false, true, false));
@@ -1099,5 +1405,130 @@ mod tests {
         assert!(out.starts_with(head.as_str()), "{out}");
         assert!(out.ends_with("…(truncated)"), "{out}");
         assert_eq!(out.matches('y').count(), PAGE_SOURCE_RESOURCE_MAX_CHARS);
+    }
+
+    /// Pure redirect policy: public → internal is refused BEFORE any request
+    /// goes to the target; non-http(s), hop overflow and bad URLs refused;
+    /// ordinary public → public and relative redirects resolve and follow.
+    #[test]
+    fn page_source_redirect_policy_blocks_public_to_internal() {
+        use super::{page_source_redirect_decision, PageSourceHop};
+        use reqwest::StatusCode;
+
+        // Non-redirect statuses read body; 3xx without Location also reads.
+        assert_eq!(
+            page_source_redirect_decision(StatusCode::OK, Some("http://127.0.0.1/"), "https://cdn.example.com/a.js", 0),
+            PageSourceHop::Read
+        );
+        assert_eq!(
+            page_source_redirect_decision(StatusCode::FOUND, None, "https://cdn.example.com/a.js", 0),
+            PageSourceHop::Read
+        );
+
+        // Public -> public (relative and absolute) follows.
+        assert_eq!(
+            page_source_redirect_decision(StatusCode::FOUND, Some("/b.js"), "https://cdn.example.com/a/a.js", 0),
+            PageSourceHop::Follow("https://cdn.example.com/b.js".into())
+        );
+        assert_eq!(
+            page_source_redirect_decision(StatusCode::TEMPORARY_REDIRECT, Some("https://other.example/b.js"), "https://cdn.example.com/a.js", 4),
+            PageSourceHop::Follow("https://other.example/b.js".into())
+        );
+
+        // Public -> internal refused for loopback, RFC1918, link-local and CGNAT.
+        for loc in [
+            "http://127.0.0.1:8080/admin",
+            "http://localhost/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.5/a.js",
+            "http://100.64.1.1/a.js",
+            "http://printer.local/a.js",
+        ] {
+            match page_source_redirect_decision(StatusCode::MOVED_PERMANENTLY, Some(loc), "https://cdn.example.com/a.js", 0) {
+                PageSourceHop::Refuse(msg) => {
+                    assert!(msg.contains("内网") || msg.contains("确认"), "clear reason: {msg}");
+                }
+                other => panic!("{loc} must be refused, got {other:?}"),
+            }
+        }
+        // Chain: public -> public ok, second hop public -> internal still refused.
+        let hop1 = page_source_redirect_decision(
+            StatusCode::FOUND,
+            Some("https://edge.example.com/step2"),
+            "https://cdn.example.com/step1",
+            0,
+        );
+        assert!(matches!(hop1, PageSourceHop::Follow(_)));
+        let PageSourceHop::Follow(u1) = hop1 else { unreachable!() };
+        assert!(matches!(
+            page_source_redirect_decision(StatusCode::FOUND, Some("http://100.64.0.1/x"), &u1, 1),
+            PageSourceHop::Refuse(_)
+        ));
+
+        // Internal -> internal stays allowed (initial internal URL was confirmed).
+        assert!(matches!(
+            page_source_redirect_decision(StatusCode::FOUND, Some("http://127.0.0.1:9000/b.js"), "http://127.0.0.1:8000/a.js", 0),
+            PageSourceHop::Follow(_)
+        ));
+
+        // Hop cap (5 hops followed already -> refuse 6th), non-http scheme, invalid URL.
+        assert!(matches!(
+            page_source_redirect_decision(StatusCode::FOUND, Some("/next"), "https://cdn.example.com/a", super::PAGE_SOURCE_MAX_REDIRECTS),
+            PageSourceHop::Refuse(_)
+        ));
+        assert!(matches!(
+            page_source_redirect_decision(StatusCode::FOUND, Some("file:///etc/passwd"), "https://cdn.example.com/a", 0),
+            PageSourceHop::Refuse(_)
+        ));
+        assert!(matches!(
+            page_source_redirect_decision(StatusCode::FOUND, Some("data:text/plain,hi"), "https://cdn.example.com/a", 0),
+            PageSourceHop::Refuse(_)
+        ));
+    }
+
+    /// End-to-end manual redirect loop: relative and absolute redirects are
+    /// followed and the final body returned; an endless redirect loop stops
+    /// after PAGE_SOURCE_MAX_REDIRECTS with a refusal message.
+    #[tokio::test]
+    async fn page_source_follows_bounded_redirects_without_auto_redirect_client() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server_base = base.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let base = server_base.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let reply = match path.as_str() {
+                        "/start.js" => "HTTP/1.1 302 Found\r\nLocation: /hop.js\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string(),
+                        "/hop.js" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {}/final.js\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            base
+                        ),
+                        "/loop.js" => {
+                            "HTTP/1.1 302 Found\r\nLocation: /loop.js\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                        }
+                        _ => "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndone!\n".to_string(),
+                    };
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+
+        let out = fetch_page_resources_within(
+            &[format!("{base}/start.js"), format!("{base}/loop.js")],
+            std::time::Duration::from_secs(10),
+        )
+        .await;
+        assert!(out.contains("done!"), "redirect chain followed to body: {out}");
+        assert!(out.contains("refused:"), "loop refused instead of infinite follow: {out}");
+        assert!(out.contains("重定向次数超过上限"), "redirect cap named: {out}");
+        // Exactly 5 redirects followed for the looping URL (start->hop->final
+        // used 2 hops for resource 1; loop used 5 for resource 2, then refused).
     }
 }

@@ -118,6 +118,73 @@ pub async fn clear_site_cookies(
     Ok(serde_json::json!({ "removed": removed }))
 }
 
+/// Extract the origin string from an `eval_webview(wv, "location.origin")`
+/// value. `eval_webview` already decodes the script envelope, so a plain JS
+/// string arrives as `Value::String(s)`. An opaque origin (`about:blank`,
+/// `data:`) has the literal four-character JS string `"null"`, which
+/// `unwrap_json_string` misparses as JSON `null` — turning it into `""` via
+/// `.as_str()` and misdetecting `about:blank` as a foreign origin. Only unwrap
+/// an extra JSON-string layer when `s` is itself a JSON-quoted string; an actual
+/// JSON `null` maps to `""` (never `"null"`, so failed evals can't fake an
+/// opaque-origin match).
+fn page_origin_from_value(v: serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => {
+            if s == "null" {
+                return "null".to_string();
+            }
+            if let Ok(inner) = serde_json::from_str::<String>(&s) {
+                return inner;
+            }
+            s
+        }
+        _ => String::new(),
+    }
+}
+
+/// Whether the JS storage wipe (which always runs on the active document's
+/// origin) may run for `target_origin`. An unknown/empty `page_origin` never
+/// matches (not even opaque `"null"`). Chromium reports `file:` pages' origin
+/// as `"file://"` while `url` serializes that origin as opaque `"null"`.
+fn is_same_origin(page_origin: &str, target_origin: &str, target_scheme: &str) -> bool {
+    (!page_origin.is_empty() && page_origin == target_origin)
+        || (target_scheme == "file" && page_origin == "file://")
+}
+
+/// Error returned after a FOREIGN-origin clear deleted the target origin's
+/// cookies but deliberately skipped the JS storage wipe (which would have
+/// wiped the CURRENT page's origin instead). Returned as `Err` (not
+/// `{ok:true}`) because every caller surfaces `Err` as non-success:
+/// - agent tool (`net.rs`): `.await?` -> `Err` tool result (`error: …`), and
+///   plain `chat.rs` marks `ok = false`;
+/// - MCP tool: `Err(e) => CallToolResult::error(e)` (`isError: true`, whereas
+///   `Ok` uses `Self::text` which is always `isError: false` even for an
+///   `{ok:false}` body);
+/// - Tauri `clear_site_data` command: `Result` rejects the IPC promise.
+///
+/// The message states both what DID happen (cookies removed) and what did NOT
+/// (local storage NOT cleared), so the model never claims a full logout.
+fn foreign_origin_storage_error(
+    target_origin: &str,
+    page_origin: &str,
+    removed_cookies: usize,
+) -> String {
+    let page_desc = if page_origin.is_empty() {
+        "unknown (origin eval failed)".to_string()
+    } else {
+        page_origin.to_string()
+    };
+    format!(
+        "clear_site_data incomplete (storageCleared=false, partial result — NOT a full site reset): \
+         already removed {removed_cookies} cookie(s) for target origin {target_origin}, but localStorage, \
+         sessionStorage, IndexedDB, Cache Storage and service workers were NOT cleared because the tab's \
+         current page origin is {page_desc} and JS storage wipe only clears the current document's origin \
+         (refused to wipe the wrong site's storage). The target site may STILL BE LOGGED IN via localStorage. \
+         To finish clearing it: navigate a tab to {target_origin} and call clear_site_data without `url` \
+         (or with that exact origin's url), or use `all: true` with explicit user confirmation to purge the whole profile."
+    )
+}
+
 /// Clear a site's stored data — the agent's "clear site data" action, matching
 /// the DevTools Storage panel. With `all: false` (default) it clears the
 /// CURRENT origin only: localStorage, sessionStorage, IndexedDB, Cache
@@ -142,27 +209,9 @@ pub(crate) async fn clear_site_data_inner(
         }));
     }
 
-    // 2. Clear the CURRENT origin's storage via JS. localStorage/sessionStorage
-    //    are synchronous; IndexedDB/Cache Storage/service workers are async so
-    //    their delete calls are dispatched (fire-and-forget) and reported as
-    //    "scheduled" — the browser finishes them right after. Eval runs on the
-    //    live page, so location.origin is the exact site being cleared.
-    let js = r#"JSON.stringify((function(){
-      var out = { origin: location.origin, localStorageCount: 0, async: [] };
-      try { out.localStorageCount = localStorage.length; localStorage.clear(); } catch (e) { out.error = e.message; }
-      try { sessionStorage.clear(); } catch (e) {}
-      try { if (window.indexedDB && indexedDB.databases) indexedDB.databases().then(function(dbs){ dbs.forEach(function(db){ indexedDB.deleteDatabase(db.name); }); }); out.async.push("indexedDB"); } catch (e) {}
-      try { if (window.caches && caches.keys) caches.keys().then(function(ks){ ks.forEach(function(k){ caches.delete(k); }); }); out.async.push("cacheStorage"); } catch (e) {}
-      try { if (navigator.serviceWorker) navigator.serviceWorker.getRegistrations().then(function(rs){ rs.forEach(function(r){ r.unregister(); }); }); out.async.push("serviceWorkers"); } catch (e) {}
-      return out;
-    })())"#;
-    let cleared = match eval_webview(wv, js).await {
-        Ok(v) => unwrap_json_string(v),
-        Err(_) => serde_json::json!({ "origin": "", "async": [] }),
-    };
-
-    // 3. Clear the site's cookies (HttpOnly/Secure included) via the cookie
-    //    manager. Defaults to the tab's current URL when none is given.
+    // 2. Validate the target URL BEFORE clearing anything: the old order
+    //    evaluated the JS storage wipe first and only then parsed `url`, so an
+    //    invalid URL failed AFTER wiping the current page's storage.
     let target = match url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
         Some(u) => u.to_string(),
         None => match eval_webview(wv, "location.href").await? {
@@ -171,6 +220,42 @@ pub(crate) async fn clear_site_data_inner(
         },
     };
     let parsed = url::Url::parse(&target).map_err(|e| format!("invalid url: {}", e))?;
+    let target_origin = parsed.origin().ascii_serialization();
+    let page_origin = match eval_webview(wv, "location.origin").await {
+        Ok(v) => page_origin_from_value(v),
+        Err(_) => String::new(),
+    };
+    // The JS below always clears the CURRENT document's origin. Only do it
+    // when the target URL is that same origin — otherwise a request confirmed
+    // as "clear site B" would wipe site A (the current page) instead.
+    // Chromium serialises a local file's origin as "file://" while `url` calls
+    // it opaque ("null"): a file page clearing its own data must still match.
+    let same_origin = is_same_origin(&page_origin, &target_origin, parsed.scheme());
+
+    // 3. Clear the CURRENT origin's storage via JS (same-origin target only).
+    //    localStorage/sessionStorage are synchronous; IndexedDB/Cache
+    //    Storage/service workers are async so their delete calls are
+    //    dispatched (fire-and-forget) and reported as "scheduled".
+    let cleared = if same_origin {
+        let js = r#"JSON.stringify((function(){
+      var out = { origin: location.origin, localStorageCount: 0, async: [] };
+      try { out.localStorageCount = localStorage.length; localStorage.clear(); } catch (e) { out.error = e.message; }
+      try { sessionStorage.clear(); } catch (e) { out.sessionError = e.message; }
+      try { if (window.indexedDB && indexedDB.databases) indexedDB.databases().then(function(dbs){ dbs.forEach(function(db){ indexedDB.deleteDatabase(db.name); }); }); out.async.push("indexedDB"); } catch (e) {}
+      try { if (window.caches && caches.keys) caches.keys().then(function(ks){ ks.forEach(function(k){ caches.delete(k); }); }); out.async.push("cacheStorage"); } catch (e) {}
+      try { if (navigator.serviceWorker) navigator.serviceWorker.getRegistrations().then(function(rs){ rs.forEach(function(r){ r.unregister(); }); }); out.async.push("serviceWorkers"); } catch (e) {}
+      return out;
+    })())"#;
+        match eval_webview(wv, js).await {
+            Ok(v) => unwrap_json_string(v),
+            Err(_) => serde_json::json!({ "origin": "", "async": [] }),
+        }
+    } else {
+        serde_json::json!({ "origin": page_origin, "async": [] })
+    };
+
+    // 4. Clear the site's cookies (HttpOnly/Secure included) via the cookie
+    //    manager. Defaults to the tab's current URL when none is given.
     let cookies = wv
         .cookies_for_url(parsed.clone())
         .map_err(crate::error::AppError::from)?;
@@ -181,8 +266,29 @@ pub(crate) async fn clear_site_data_inner(
         }
     }
 
-    let mut cleared_list: Vec<String> =
-        vec!["localStorage".into(), "sessionStorage".into()];
+    // Foreign-origin partial path: cookies above ARE already removed, local
+    // storage is NOT. Never return `{ok:true, …}` here — callers propagate
+    // `Err` as a tool/command failure (see `foreign_origin_storage_error`).
+    if !same_origin {
+        return Err(foreign_origin_storage_error(
+            &target_origin,
+            &page_origin,
+            removed_cookies,
+        ));
+    }
+
+    let mut cleared_list: Vec<String> = if same_origin {
+        let mut list: Vec<String> = Vec::new();
+        if cleared.get("error").is_none() {
+            list.push("localStorage".into());
+        }
+        if cleared.get("sessionError").is_none() {
+            list.push("sessionStorage".into());
+        }
+        list
+    } else {
+        Vec::new()
+    };
     if let Some(arr) = cleared.get("async").and_then(|v| v.as_array()) {
         for v in arr {
             if let Some(s) = v.as_str() {
@@ -193,11 +299,21 @@ pub(crate) async fn clear_site_data_inner(
     Ok(serde_json::json!({
         "ok": true,
         "scope": "origin",
-        "origin": cleared.get("origin").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        "localStorageItems": cleared.get("localStorageCount").cloned().unwrap_or(serde_json::Value::Null),
+        "origin": if same_origin {
+            cleared.get("origin").and_then(|v| v.as_str()).unwrap_or("").to_string()
+        } else {
+            target_origin.clone()
+        },
+        "storageOrigin": if same_origin { page_origin.clone() } else { String::new() },
+        "localStorageItems": if same_origin {
+            cleared.get("localStorageCount").cloned().unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::Value::Null
+        },
         "cleared": cleared_list,
         "removedCookies": removed_cookies,
         "cookieUrl": target,
+        "storageError": cleared.get("error").and_then(|v| v.as_str()).map(|s| s.to_string()),
     }))
 }
 
@@ -804,7 +920,64 @@ pub async fn insert_to_page(
 
 #[cfg(test)]
 mod tests {
-    use super::step_zoom;
+    use super::{foreign_origin_storage_error, is_same_origin, page_origin_from_value, step_zoom};
+    use serde_json::json;
+
+    #[test]
+    fn opaque_origin_null_string_is_not_unwrapped_to_json_null() {
+        // Literal JS `location.origin` on about:blank is the string "null":
+        // the old `unwrap_json_string(v).as_str()` chain turned it into "".
+        assert_eq!(
+            crate::webview_manager::unwrap_json_string(json!("null")).as_str(),
+            None,
+            "precondition: unwrap_json_string misparses literal 'null'"
+        );
+        assert_eq!(page_origin_from_value(json!("null")), "null");
+        assert_eq!(page_origin_from_value(json!("\"null\"")), "null");
+        assert_eq!(
+            page_origin_from_value(json!("https://a.example:8443")),
+            "https://a.example:8443"
+        );
+        assert_eq!(
+            page_origin_from_value(json!("\"https://a.example\"")),
+            "https://a.example"
+        );
+        assert_eq!(page_origin_from_value(json!("file://")), "file://");
+        // A real JSON null / missing value stays empty, never opaque "null".
+        assert_eq!(page_origin_from_value(json!(null)), "");
+        assert_eq!(page_origin_from_value(json!({})), "");
+    }
+
+    #[test]
+    fn same_origin_matching_handles_opaque_file_and_unknown_origins() {
+        assert!(is_same_origin("https://a.test", "https://a.test", "https"));
+        assert!(!is_same_origin("https://a.test", "https://b.test", "https"));
+        // about:blank / data: opaque origins on both sides compare equal.
+        assert!(is_same_origin("null", "null", "about"));
+        // Unknown page origin must NOT match opaque target origin.
+        assert!(!is_same_origin("", "null", "about"));
+        assert!(!is_same_origin("", "", "https"));
+        // file page vs url-crate opaque file origin.
+        assert!(is_same_origin("file://", "null", "file"));
+        assert!(!is_same_origin("https://a.test", "null", "file"));
+    }
+
+    #[test]
+    fn foreign_origin_partial_clear_reports_non_success_with_both_halves() {
+        let msg = foreign_origin_storage_error("https://other.example", "https://current.example", 3);
+        assert!(msg.contains("https://other.example"));
+        assert!(msg.contains("https://current.example"));
+        assert!(msg.contains('3'));
+        assert!(msg.contains("storageCleared=false"));
+        assert!(msg.contains("NOT a full site reset"));
+        assert!(msg.contains("already removed") && msg.contains("cookie(s)"));
+        assert!(msg.contains("NOT cleared") && msg.contains("localStorage"));
+        assert!(msg.contains("STILL BE LOGGED IN"));
+
+        // Unknown current page origin is stated explicitly, not blank.
+        let unknown = foreign_origin_storage_error("https://other.example", "", 0);
+        assert!(unknown.contains("unknown (origin eval failed)"));
+    }
 
     #[test]
     fn the_ladder_steps_from_wherever_the_engine_left_the_zoom() {

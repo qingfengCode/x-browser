@@ -84,6 +84,14 @@ const { height: composerH, onDown: onComposerResize } = useDragResize(composerEl
 /** Sent-message recall: empty input + ↑ browses history, ↓ goes forward. */
 const { push: pushHistory, recall: recallHistory } = useInputHistory(input);
 const listEl = ref<HTMLElement | null>(null);
+// Only auto-follow streamed output while the user is near the bottom; scrolling
+// up to read earlier messages must not be undone by every delta.
+const stickToBottom = ref(true);
+function onListScroll() {
+  const el = listEl.value;
+  if (!el) return;
+  stickToBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+}
 const attachedImages = ref<string[]>([]); // pending image data URIs
 const fileInput = ref<HTMLInputElement | null>(null);
 /** Per-message reasoning collapse state (index-keyed, like AgentPanel). */
@@ -158,6 +166,8 @@ function moreItems(): MenuItem[] {
  *  `m` lets callers archive a conversation under the mode being LEFT — the
  *  mode watcher fires after `mode.value` already switched, so it must tell
  *  this function which mode's content to read. */
+const extractingUsers = new WeakSet<object>();
+
 function saveCurrent(m?: Mode) {
   const cm = m ?? mode.value;
   let snap: SavedSession | null = null;
@@ -167,9 +177,21 @@ function saveCurrent(m?: Mode) {
     // placeholder as a "complete" message. Hints are the app's own bubbles —
     // archived, they would come back as ordinary replies after a restore.
     const msgs = messages.value.filter(
-      (m) => (m.content || m.images?.length) && !m.pending && !m.cancelled && !m.kind
+      (m) =>
+        (m.content || m.images?.length) &&
+        !m.pending &&
+        !m.cancelled &&
+        !m.kind &&
+        !extractingUsers.has(m)
     );
-    if (!msgs.length) return;
+    if (!msgs.length) {
+      // Conversation emptied (turns deleted, or a first-turn stop during
+      // extraction removed its un-answered user message): drop the stored
+      // archive too instead of leaving stale messages in localStorage
+      // (mirrors the agent-mode branch below).
+      removeSession(currentId.value);
+      return;
+    }
     snap = {
       id: currentId.value,
       mode: "ask",
@@ -243,6 +265,11 @@ function stopModeRun(m: Mode) {
   }
 }
 
+/** Monotonic generation of the open conversation — bumped on new / open /
+ *  mode-switch so an async send aborted during `extractTab` can tell whether
+ *  it still belongs to the conversation currently on screen. */
+let sessionEpoch = 0;
+
 /** Start a fresh conversation (previous one is archived first). */
 function newConversation() {
   // Cancel whatever is still running FIRST — a live stream/turn must not keep
@@ -257,7 +284,10 @@ function newConversation() {
   } else agentRef.value?.clearConversation();
   agentTitle.value = "";
   currentId.value = newId();
+  sessionEpoch++;
   showHistory.value = false;
+  stickToBottom.value = true;
+  void scrollToBottom(true);
 }
 
 /** True while openSession() is switching `mode` — the mode watcher must not
@@ -272,6 +302,7 @@ function openSession(s: SavedSession) {
   clearScheduledSave();
   saveCurrent();
   currentId.value = s.id;
+  sessionEpoch++;
   openingSession = true;
   try {
     if (s.mode === "agent") {
@@ -299,7 +330,8 @@ function openSession(s: SavedSession) {
     openingSession = false;
   }
   showHistory.value = false;
-  scrollToBottom();
+  stickToBottom.value = true;
+  void scrollToBottom(true);
   if (s.mode !== "agent" && s.mode !== "script") focusComposer();
 }
 
@@ -622,12 +654,19 @@ function pairIndex(i: number): number | null {
   // reply. Pairing it with the NEXT user message made "delete" silently remove
   // the user's following question (and its reply was left orphaned).
   if (m.kind === "hint") return null;
-  const want = m.role === "user" ? "assistant" : "user";
-  const order = m.role === "user" ? [i + 1, i - 1] : [i - 1, i + 1];
-  for (const j of order) {
-    if (j >= 0 && j < messages.value.length && messages.value[j].role === want) return j;
+  // Strictly directional pairing: a user question only pairs with the reply
+  // right after it (never a hint bubble), an assistant message only with the
+  // user question right before it. The old bidirectional fallback meant that
+  // deleting an unanswered user message reached BACK and deleted the previous
+  // turn's unrelated assistant reply (and persisted the damaged conversation).
+  if (m.role === "user") {
+    const j = i + 1;
+    const next = messages.value[j];
+    return next && next.role === "assistant" && next.kind !== "hint" ? j : null;
   }
-  return null;
+  const j = i - 1;
+  const prev = messages.value[j];
+  return prev && prev.role === "user" ? j : null;
 }
 
 /** Regenerate the LAST assistant reply: drop it together with its request,
@@ -654,16 +693,25 @@ function deleteTurn(i: number) {
   const pair = pairIndex(i);
   // Never delete a reply that is still streaming — cancel it first.
   if (pair !== null && messages.value[pair].pending) return;
+  // pairIndex deliberately refuses to pair a user message with a hint bubble.
+  // Narrowly clean the IMMEDIATELY adjacent app notice (e.g. "⏹ 已终止" or
+  // "出错了…") that belongs to this question so deleting the question cannot
+  // leave an orphan hint bubble behind — never reach past it to another turn.
+  const adjacentHint =
+    pair === null &&
+    m.role === "user" &&
+    messages.value[i + 1]?.kind === "hint" &&
+    !messages.value[i + 1]?.pending
+      ? i + 1
+      : null;
   if (pair !== null && pair > i) removeMsgAt(pair);
+  else if (adjacentHint !== null) removeMsgAt(adjacentHint);
   removeMsgAt(i);
   if (pair !== null && pair < i) removeMsgAt(pair);
-  // Keep the archived session in sync: an emptied conversation is dropped
-  // from history, otherwise the snapshot is refreshed without the deleted msgs.
-  if (!messages.value.length) {
-    removeSession(currentId.value);
-  } else {
-    saveCurrent();
-  }
+  // Keep the archived session in sync: an emptied conversation (or one left
+  // with only non-archivable hints) is dropped from history by saveCurrent,
+  // otherwise the snapshot is refreshed without the deleted msgs.
+  saveCurrent();
 }
 
 // --- image attachment (paste / pick) ---
@@ -722,8 +770,9 @@ function removeImage(i: number) {
   attachedImages.value.splice(i, 1);
 }
 
-async function scrollToBottom() {
+async function scrollToBottom(force = false) {
   await nextTick();
+  if (!force && !stickToBottom.value) return;
   if (listEl.value) listEl.value.scrollTop = listEl.value.scrollHeight;
 }
 
@@ -731,9 +780,14 @@ async function scrollToBottom() {
 let scrollPending = false;
 let lastScrollAt = 0;
 function scheduleScroll() {
+  if (!stickToBottom.value) return;
   if (scrollPending) return;
   const elapsed = Date.now() - lastScrollAt;
   const flush = () => {
+    if (!stickToBottom.value) {
+      scrollPending = false;
+      return;
+    }
     if (listEl.value) listEl.value.scrollTop = listEl.value.scrollHeight;
     lastScrollAt = Date.now();
     scrollPending = false;
@@ -772,11 +826,21 @@ async function send() {
       return;
     }
 
-    messages.value.push({ id: newId(), role: "user", content: text || IMAGE_ONLY_CONTENT, images: imgs.length ? imgs : undefined });
+    const userMsg: UIMsg = {
+      id: newId(),
+      role: "user",
+      content: text || IMAGE_ONLY_CONTENT,
+      images: imgs.length ? imgs : undefined,
+    };
+    const convId = currentId.value;
+    const epochAtSend = sessionEpoch;
+    messages.value.push(userMsg);
+    extractingUsers.add(userMsg);
     if (text) pushHistory(text);
     input.value = "";
     attachedImages.value = [];
-    scrollToBottom();
+    stickToBottom.value = true;
+    scrollToBottom(true);
 
     // Generate the task id up front and mark the turn running BEFORE the slow
     // page-context extraction: a mode switch or stop arriving during
@@ -785,6 +849,14 @@ async function send() {
     // afterwards instead of streaming into a detached message list.
     const jobId = "chat-" + (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2));
     currentJob.value = jobId;
+
+    // Create the reply placeholder BEFORE the slow page-context extraction:
+    // cancelling or deleting the user message while `extractTab` is running
+    // needs a pending assistant bubble to mark/stop (without one, the stop
+    // button did nothing, the typed text vanished, and the orphan user message
+    // stayed in the conversation).
+    const placeholder = reactive<UIMsg>({ id: newId(), role: "assistant", content: "", pending: true });
+    messages.value.push(placeholder);
 
     let pageContext = "";
     const id = tabs.activeId;
@@ -797,17 +869,47 @@ async function send() {
       }
     }
 
+    extractingUsers.delete(userMsg);
     // Cancelled or superseded while extracting context → abandon this send
     // (and release the busy lock — it would otherwise stick forever).
     if (mode.value !== "ask" || currentJob.value !== jobId) {
+      placeholder.pending = false;
+      placeholder.cancelled = true;
       if (currentJob.value === jobId) currentJob.value = null;
+
+      // Remove BOTH the placeholder (never a "⏹ 已终止" hint bubble) and the
+      // un-answered user bubble it belongs to. Leaving the user bubble while
+      // restoring its text into the input duplicated the text on screen and
+      // archived it as an unanswered user turn.
+      const pi = messages.value.findIndex((m) => m.id === placeholder.id);
+      const ui = messages.value.findIndex((m) => m.id === userMsg.id);
+      const userUnanswered = ui >= 0 && messages.value[ui + 1]?.id === placeholder.id;
+      // Remove placeholder first: ui < pi, so removing pi cannot shift ui.
+      if (pi >= 0) removeMsgAt(pi);
+      if (userUnanswered) removeMsgAt(ui);
+
+      // Restore the draft and sync the archive ONLY into the SAME conversation
+      // this send started in — never into a session opened/switched meanwhile.
+      const sameSession =
+        mode.value === "ask" && currentId.value === convId && sessionEpoch === epochAtSend;
+      if (sameSession) {
+        clearScheduledSave();
+        if (userUnanswered) {
+          if (!input.value.trim()) input.value = text;
+          if (!attachedImages.value.length && imgs.length) attachedImages.value = [...imgs];
+          focusComposer();
+        }
+        // Immediately persist (or removeSession when no archivable messages
+        // remain) rather than a 1.2s-debounced save that could resurrect it.
+        saveCurrent();
+      }
       return;
     }
 
     // Hints are the app's own notices (config prompt, 填入失败, 已终止, 出错了) —
     // as assistant turns they would put words in the model's mouth.
     const history = messages.value
-      .filter((m) => !m.pending && !m.kind)
+      .filter((m) => !m.pending && !m.cancelled && !m.kind)
       .map((m) => {
         if (m.images && m.images.length) {
           const parts: api.ContentPart[] = [];
@@ -822,8 +924,6 @@ async function send() {
     // once per ~16ms frame instead of re-rendering the bubble on EVERY token.
     // Long replies used to re-run markdown parsing + v-html DOM rebuild + scroll
     // layout on each delta, which froze the UI thread.
-    const placeholder = reactive<UIMsg>({ id: newId(), role: "assistant", content: "", pending: true });
-    messages.value.push(placeholder);
     scrollToBottom();
 
     let deltaBuf = "";
@@ -949,6 +1049,9 @@ function cancelTask() {
       last.content = "⏹ 已终止";
       last.kind = "hint";
     }
+    // `extractingUsers` WeakSet already excludes pre-extraction user bubbles
+    // from interim archives while extraction is still in flight; once in the
+    // stream phase a visible user question must stay archived with its turn.
   }
   api.cancelAgentTask(id).catch(() => {});
   currentJob.value = null; // release the input immediately; backend drains in background
@@ -988,6 +1091,7 @@ watch(
     clearScheduledSave();
     saveCurrent(oldMode);
     currentId.value = newId();
+    sessionEpoch++;
     // Start the new mode's conversation fresh: the old ask messages would
     // otherwise linger under a new session id and duplicate in history on the
     // next send.
@@ -1091,7 +1195,9 @@ watch(
           <span class="hist-icon"><Icon :name="s.mode === 'script' ? 'list' : 'sparkles'" :size="12" /></span>
           <span class="hist-text">{{ s.title || "未命名会话" }}</span>
           <span class="hist-time">{{ fmtTime(s.ts) }}</span>
-          <button class="hist-del" title="删除" aria-label="删除会话" @click.stop="deleteSession(s.id)">
+          <!-- `keydown.stop` only: Enter / Space on the focused button is a
+               native click, and must not also reach the row's open handler. -->
+          <button class="hist-del" title="删除" aria-label="删除会话" @click.stop="deleteSession(s.id)" @keydown.stop>
             <Icon name="trash" :size="12" />
           </button>
         </div>
@@ -1114,7 +1220,7 @@ watch(
 
     <!-- Ask mode: chat -->
     <template v-if="mode === 'ask'">
-      <div class="messages" ref="listEl">
+      <div class="messages" ref="listEl" @scroll.passive="onListScroll">
         <div v-if="!messages.length" class="empty">
           <div class="welcome">
             <div class="welcome-orb" aria-hidden="true">✦</div>

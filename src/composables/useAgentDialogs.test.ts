@@ -41,11 +41,14 @@ vi.mock("../lib/tauri", async (importOriginal) => {
 import { useAgentDialogs } from "./useAgentDialogs";
 import { useToastStore } from "../stores/toast";
 
-async function mountDialogs(isCurrent: (taskId: string | undefined) => boolean = () => true) {
+async function mountDialogs(
+  isCurrent: (taskId: string | undefined) => boolean = () => true,
+  extra: { queue?: boolean; onAutoAllow?: () => void } = {},
+) {
   let exposed: ReturnType<typeof useAgentDialogs> | undefined;
   const Host = defineComponent({
     setup() {
-      exposed = useAgentDialogs({ isCurrent });
+      exposed = useAgentDialogs({ isCurrent, ...extra });
       return () => null;
     },
   });
@@ -197,10 +200,12 @@ describe("useAgentDialogs", () => {
     resolveAction.mockClear();
 
     // Next confirm: allowed immediately, no dialog shows, no deny-takeover.
+    // Auto-allow passes auto=true so the backend does not mint a permanent
+    // first-use approval from a temporary session auto-allow.
     confirmHandlers[0](confirm("c2"));
     expect(d.pendingConfirm.value).toBeNull();
     expect(resolveAction).toHaveBeenCalledTimes(1);
-    expect(resolveAction).toHaveBeenCalledWith("c2", true);
+    expect(resolveAction).toHaveBeenCalledWith("c2", true, true);
     resolveAction.mockClear();
 
     // resetAutoAllow (撤销 / new session) brings the dialog back.
@@ -222,5 +227,158 @@ describe("useAgentDialogs", () => {
     confirmHandlers[0](confirm("c2"));
     expect(d.pendingConfirm.value).toMatchObject({ requestId: "c2" });
     expect(resolveAction).not.toHaveBeenCalledWith("c2", true);
+  });
+
+  it("normalizes string options and drops options without label/description in all modes", async () => {
+    const { d } = await mountDialogs();
+    askHandlers[0]({
+      requestId: "n1",
+      taskId: "t1",
+      questions: [
+        {
+          question: "选择",
+          options: ["a", "", "  ", { label: "b", description: "desc" }, { description: "only-desc" }, {}, null],
+          multi_select: false,
+        },
+        { question: "无选项", options: "oops", multi_select: false },
+      ],
+    });
+    expect(d.pendingAsk.value?.questions[0].options).toEqual([
+      { label: "a", description: "" },
+      { label: "b", description: "desc" },
+      { label: "only-desc", description: "only-desc" },
+    ]);
+    expect(d.pendingAsk.value?.questions[1].options).toEqual([]);
+    d.toggleAsk(0, "a");
+    expect(d.askState.value[0].selected).toEqual(["a"]);
+    await d.submitAsk();
+    expect(resolveAsk).toHaveBeenCalledWith("n1", [
+      { question: "选择", answer: "a" },
+      { question: "无选项", answer: "" },
+    ]);
+  });
+
+  describe("queue mode", () => {
+    it("queues distinct requests FIFO without denying displaced items and exposes head only", async () => {
+      const { d } = await mountDialogs(() => true, { queue: true });
+      confirmHandlers[0](confirm("c1", "mcp"));
+      confirmHandlers[0](confirm("c2", "mcp-uuid1"));
+      askHandlers[0](ask("a1", "mcp-uuid2"));
+      // Duplicate requestId is deduped (even across kinds).
+      confirmHandlers[0](confirm("c1", "mcp"));
+      askHandlers[0]({ ...ask("c2", "mcp"), questions: [] });
+
+      expect(d.queueSize.value).toBe(3);
+      expect(resolveAction).not.toHaveBeenCalled();
+      expect(resolveAsk).not.toHaveBeenCalled();
+      expect(d.pendingConfirm.value?.requestId).toBe("c1");
+      expect(d.pendingAsk.value).toBeNull();
+
+      await d.answerConfirmById("c1", true);
+      expect(resolveAction).toHaveBeenCalledTimes(1);
+      expect(resolveAction).toHaveBeenCalledWith("c1", true);
+      expect(d.pendingConfirm.value?.requestId).toBe("c2");
+      expect(d.pendingAsk.value).toBeNull();
+
+      await d.answerConfirmById("c2", false);
+      expect(d.pendingConfirm.value).toBeNull();
+      expect(d.pendingAsk.value?.requestId).toBe("a1");
+    });
+
+    it("answerConfirmById resolves the captured id even after later arrivals and never both kinds non-null", async () => {
+      const { d } = await mountDialogs(() => true, { queue: true });
+      confirmHandlers[0](confirm("c1", "mcp-1"));
+      const captured = d.pendingConfirm.value!.requestId;
+
+      // While C1's caller awaits page unpark, unrelated requests arrive.
+      askHandlers[0](ask("a1", "mcp-2"));
+      confirmHandlers[0](confirm("c2", "mcp-3"));
+      // Simulate removeLocalById having removed C1 before unpark.
+      d.removeLocalById(captured);
+      expect(resolveAction).not.toHaveBeenCalled();
+      expect(d.pendingAsk.value?.requestId).toBe("a1");
+      expect(d.pendingConfirm.value).toBeNull();
+
+      await d.answerConfirmById(captured, true);
+      expect(resolveAction).toHaveBeenCalledWith("c1", true);
+      expect(resolveAction).toHaveBeenCalledTimes(1);
+      // C2 still queued behind a1; head is a1 (ask), confirm null.
+      expect(d.pendingAsk.value?.requestId).toBe("a1");
+      expect(d.pendingConfirm.value).toBeNull();
+      expect(d.queueSize.value).toBe(2);
+    });
+
+    it("syncs askState to the displayed head without leaking selections/custom text", async () => {
+      const { d } = await mountDialogs(() => true, { queue: true });
+      askHandlers[0](ask("a1", "mcp-1"));
+      askHandlers[0](ask("a2", "mcp-2"));
+      expect(d.askState.value).toHaveLength(2);
+
+      d.pickAsk(0, "a");
+      d.toggleAsk(1, "x");
+      d.askState.value[1].custom = "prev custom";
+      d.rememberAllow.value = true;
+
+      await d.submitAskById("a1", d.snapshotAskAnswers());
+      expect(resolveAsk).toHaveBeenCalledWith("a1", [
+        { question: "单选", answer: "a" },
+        { question: "多选", answer: ["prev custom"] },
+      ]);
+      expect(d.pendingAsk.value?.requestId).toBe("a2");
+      expect(d.askState.value).toEqual([
+        { selected: [], custom: "" },
+        { selected: [], custom: "" },
+      ]);
+      expect(d.rememberAllow.value).toBe(false);
+    });
+
+    it("clearPendingLocal clears cards without sending resolves and works for task cancel", async () => {
+      const { d } = await mountDialogs(() => true, { queue: true });
+      confirmHandlers[0](confirm("c1", "mcp-1"));
+      askHandlers[0](ask("a1", "mcp-1"));
+      d.clearPendingLocal();
+      expect(d.pendingConfirm.value).toBeNull();
+      expect(d.pendingAsk.value).toBeNull();
+      expect(d.askState.value).toEqual([]);
+      expect(d.queueSize.value).toBe(0);
+      expect(resolveAction).not.toHaveBeenCalled();
+      expect(resolveAsk).not.toHaveBeenCalled();
+    });
+
+    it("sessionAutoAllow in queue mode resolves with auto=true and leaves queue/askState clean", async () => {
+      const { d } = await mountDialogs(() => true, { queue: true });
+      askHandlers[0](ask("a1", "mcp-1"));
+      d.pickAsk(0, "b");
+      d.sessionAutoAllow.value = true;
+      confirmHandlers[0](confirm("c-auto", "mcp-2"));
+
+      expect(resolveAction).toHaveBeenCalledWith("c-auto", true, true);
+      // Queued ask is still the head, its selection untouched, no confirm queued.
+      expect(d.queueSize.value).toBe(1);
+      expect(d.pendingConfirm.value).toBeNull();
+      expect(d.pendingAsk.value?.requestId).toBe("a1");
+      expect(d.askState.value[0].selected).toEqual(["b"]);
+    });
+
+    it("skipAskById resolves only that id with empty answers", async () => {
+      const { d } = await mountDialogs(() => true, { queue: true });
+      askHandlers[0](ask("a1", "mcp-1"));
+      askHandlers[0](ask("a2", "mcp-2"));
+      await d.skipAskById("a1");
+      expect(resolveAsk).toHaveBeenCalledWith("a1", []);
+      expect(resolveAsk).toHaveBeenCalledTimes(1);
+      expect(d.pendingAsk.value?.requestId).toBe("a2");
+    });
+  });
+
+  it("clearPendingLocal in takeover mode drops cards without resolving on the backend", async () => {
+    const { d } = await mountDialogs();
+    confirmHandlers[0](confirm("c1"));
+    askHandlers[0](ask("a1"));
+    d.clearPendingLocal();
+    expect(d.pendingConfirm.value).toBeNull();
+    expect(d.pendingAsk.value).toBeNull();
+    expect(resolveAction).not.toHaveBeenCalled();
+    expect(resolveAsk).not.toHaveBeenCalled();
   });
 });

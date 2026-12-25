@@ -101,7 +101,10 @@ export const useAgentStore = defineStore("agent", {
       try {
         await cancelAgentTask(id);
       } catch (e) {
+        // Cancel did not reach the backend: keep tracking the run so the
+        // global stop button / running badge stays available for a retry.
         console.error("[agent] cancel failed:", e);
+        return;
       }
       // The backend's done event clears the badge too; drop the run locally
       // as well so the UI reacts instantly.

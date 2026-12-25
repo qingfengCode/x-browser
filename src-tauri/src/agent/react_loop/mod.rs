@@ -240,7 +240,11 @@ pub async fn run_agent_task_inner(
     // frontend's global "running" badge would stick forever (its done handler
     // ignores events from other task ids, so no later done would clear it).
     controller.try_begin_run(&task_id)?;
-    emit_agent_running(app, &task_id, scene_label);
+    // RAII status guard: emits `agent-status` now and `agent-done` on Drop, so
+    // a panic or a dropped future cannot leave the cross-window "AI running"
+    // badge stuck forever (the manual emit_agent_done after `.await` never ran
+    // in that case).
+    let mut status = StatusGuard::new(app, task_id.clone(), scene_label);
     // Cleanup safety net for every exit path (including panics).
     let _run_guard = RunGuard::new(controller, &task_id);
     // Capture before the params are moved into the core loop (job persistence
@@ -277,7 +281,8 @@ pub async fn run_agent_task_inner(
         }
     };
     run_result.usage = Some(usage);
-    emit_agent_done(app, &task_id, &run_result.summary, &run_result.outcome);
+    status.finish(&run_result.summary, &run_result.outcome);
+    drop(status);
     persist_job(
         app,
         &task_id,
@@ -380,7 +385,7 @@ pub(crate) async fn run_agent_loop(
     usage: &mut crate::llm::Usage,
 ) -> Result<AgentRunResult, String> {
     let scene = params.scene;
-    let (system, tool_names, mut cfg) = scene_spec(scene, &params.task);
+    let (mut system, tool_names, mut cfg) = scene_spec(scene, &params.task);
     // Execution mode (自动/手动/白名单): the run's picker overrides the stored
     // default; resolved ONCE here so every gating point downstream sees the
     // same require_confirmation + auto_approve pair.
@@ -404,14 +409,33 @@ pub(crate) async fn run_agent_loop(
     }
     .ok_or_else(|| "未配置 AI 模型".to_string())?;
     let context_window = provider.context_length;
+    // Step budget: the provider's explicit `max_rounds`, else the built-in
+    // default (500) — the value the settings UI promises for 0. Scene-level
+    // defaults used to silently cap Generic at 15 / Analytics at 12, making
+    // the documented 500 and the 64-round goal budget unreachable.
     let max_steps = if provider.max_rounds > 0 {
         provider.max_rounds
-    } else if cfg.max_steps > 0 {
-        cfg.max_steps
     } else {
         MAX_STEPS
     };
+    // Non-multimodal models must never receive image content: force text
+    // observations and drop the screenshot tool (mirrors chat.rs). Previously
+    // the default non-multimodal provider ran autonomous/vision scenes with
+    // base64 images attached and failed every request with a provider 400.
+    let multimodal = provider.multimodal;
+    let obs_mode = if multimodal { obs_mode } else { ObsMode::Text };
+    let tool_names: Vec<&'static str> = if multimodal {
+        tool_names
+    } else {
+        tool_names
+            .into_iter()
+            .filter(|name| !crate::agent::modes::is_vision_only_tool(name))
+            .collect()
+    };
     let tools = tools_by_names(&tool_names);
+    if !multimodal {
+        system = crate::agent::scenes::text_scene_prompt(scene, &params.task);
+    }
 
     // A stop can arrive before this loop starts (queued run, slow provider
     // resolution). Capture it BEFORE resetting the flag: a blind clear used to
@@ -433,7 +457,6 @@ pub(crate) async fn run_agent_loop(
     // Site knowledge (phase 3): notes remembered from earlier tasks on this
     // host are appended to the system prompt so the run starts already
     // knowing the site's quirks (login flow, banner dismissal, quirks).
-    let mut system = system;
     if let Ok(wv) = state.tab_webview(&params.tab_id) {
         if let Ok(serde_json::Value::String(host)) = eval_webview(&wv, "location.host").await {
             let extra = tauri::async_runtime::spawn_blocking({
@@ -645,9 +668,29 @@ pub(crate) async fn run_agent_loop(
             tools: tools.clone(),
             temperature: cfg.temperature,
         };
-        let resp = match crate::llm::chat_with_provider(&provider, &req).await {
-            Ok(r) => r,
-            Err(e) => {
+        // select! on the task cancel flag: a stopped run must not keep waiting
+        // through a long provider request / retry backoff (it used to keep
+        // billing until the whole HTTP round-trip finished, and only then
+        // noticed the cancel).
+        let waited = tokio::select! {
+            r = crate::llm::chat_with_provider(&provider, &req) => Some(r),
+            _ = controller.wait_cancelled(&task_id) => None,
+        };
+        let resp = match waited {
+            None => {
+                emit_step(
+                    app,
+                    Some(&task_id),
+                    step_index,
+                    &page_state,
+                    "已取消",
+                    "",
+                    true,
+                );
+                return Ok(AgentRunResult::cancelled(step_index));
+            }
+            Some(Ok(r)) => r,
+            Some(Err(e)) => {
                 let msg = format!("LLM error: {}", e);
                 // Context-window overflow (deepseek-harness 'context-overflow'
                 // trigger): the provider refused the request because the
@@ -737,13 +780,18 @@ pub(crate) async fn run_agent_loop(
         ));
 
         if resp.tool_calls.is_empty() {
-            // No tool call: the model's plain text IS the final result. Whether
-            // that means success is for the caller to judge — the engine just
-            // hands the content back.
-            let mut summary = if resp.content.is_empty() {
-                "Agent stopped without an action.".to_string()
+            // No tool call: the model's plain text IS the final result — unless
+            // it produced no text at all (e.g. a reasoning model that spent the
+            // whole output budget on thinking and stopped). That used to be
+            // reported as `completed` with the placeholder "Agent stopped
+            // without an action."; a truncated plain reply also came back as a
+            // normal completion with no truncation hint.
+            let truncated = resp.truncated;
+            let empty_reply = resp.content.trim().is_empty();
+            let mut summary = if empty_reply {
+                "模型没有返回任何内容（未调用工具，也未给出文本回复）。".to_string()
             } else {
-                resp.content
+                resp.content.trim().to_string()
             };
             // A goal still ACTIVE here used to be dropped on the floor: the
             // reply ends the run, so the objective was never marked complete
@@ -753,10 +801,17 @@ pub(crate) async fn run_agent_loop(
             // reported here rather than disarmed just before: disarming left it
             // Paused, this check skips paused goals, and the run finished
             // "completed" on half a reply with nobody told.
-            if let Some(notice) =
-                crate::agent::goal::abandon_active(&task_id, text_reply_end_reason(resp.truncated))
-            {
+            let abandoned =
+                crate::agent::goal::abandon_active(&task_id, text_reply_end_reason(truncated));
+            let unfinished = abandoned.is_some()
+                || crate::agent::goal::unfinished_reason(&task_id).is_some();
+            if let Some(notice) = abandoned {
                 summary.push_str(&format!("\n\n{}", notice));
+            } else if let Some(reason) = crate::agent::goal::unfinished_reason(&task_id) {
+                summary.push_str(&format!("\n\n注意：目标「{}」未完成。", reason));
+            }
+            if truncated {
+                summary.push_str("\n\n（回复因输出长度上限被截断，以上为可见部分。）");
             }
             emit_step(
                 app,
@@ -767,7 +822,11 @@ pub(crate) async fn run_agent_loop(
                 &summary,
                 true,
             );
-            return Ok(AgentRunResult::completed(summary, step_index));
+            return Ok(if empty_reply || unfinished {
+                AgentRunResult::error(summary, step_index)
+            } else {
+                AgentRunResult::completed(summary, step_index)
+            });
         }
 
         // 3. Execute EVERY tool call the model returned (models may emit several
@@ -940,7 +999,7 @@ pub(crate) async fn run_agent_loop(
                         .and_then(|s| s.as_bool())
                         .unwrap_or(true);
                     let error = args.get("error").and_then(|e| e.as_str()).unwrap_or("");
-                    let summary = if !success && !error.is_empty() {
+                    let mut summary = if !success && !error.is_empty() {
                         format!("{}\n原因: {}", summary, error)
                     } else {
                         summary
@@ -985,6 +1044,14 @@ pub(crate) async fn run_agent_loop(
                         goal_round_prompt = Some(prompt);
                         continue;
                     }
+                    // A goal that was auto-blocked (consecutive failures / round
+                    // budget) or explicitly blocked still ends the run unfinished
+                    // even when the model calls done() with its default success=true.
+                    // A PAUSED goal is intentional and finishes cleanly here.
+                    let goal_unfinished = crate::agent::goal::unfinished_reason(&task_id);
+                    if let Some(reason) = &goal_unfinished {
+                        summary.push_str(&format!("\n\n注意：目标未完成（{}）。", reason));
+                    }
                     steps.push(json!({
                         "index": step_index,
                         "action": "done",
@@ -1008,7 +1075,7 @@ pub(crate) async fn run_agent_loop(
                     // returned to MCP clients with isError:false — every
                     // consumer read a run the model itself declared failed as a
                     // success. The reason is already folded into `summary`.
-                    return Ok(if success {
+                    return Ok(if success && goal_unfinished.is_none() {
                         AgentRunResult::completed(summary, step_index)
                     } else {
                         AgentRunResult::error(summary, step_index)
@@ -1075,7 +1142,9 @@ pub(crate) async fn run_agent_loop(
                 //    into `round_images` and attach as a user message after the
                 //    loop — see the note on `round_images` above.
                 messages.push(Message::tool_result(&tc.id, &result_text));
-                round_images.extend(pending_images);
+                if multimodal {
+                    round_images.extend(pending_images);
+                }
             }
         } // end sequential path
           // Attach this turn's tool screenshots (superseded in place — repeated
@@ -1128,8 +1197,10 @@ pub(crate) fn readonly_batch_allowed(
     calls.len() > 1
         && calls.iter().all(|tc| {
             let name = tc.function.name.as_str();
-            let args_ok = tc.function.arguments.trim().is_empty()
-                || serde_json::from_str::<serde_json::Value>(&tc.function.arguments).is_ok();
+            let args_raw = tc.function.arguments.trim();
+            let args_ok = args_raw.is_empty()
+                || serde_json::from_str::<serde_json::Value>(args_raw)
+                    .is_ok_and(|v| v.is_object());
             name != "done"
                 && args_ok
                 && crate::agent::tools::is_parallel_safe(name)

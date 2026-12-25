@@ -126,16 +126,16 @@ pub fn create_tab_inner(
             // Always Deny the native popup: we've handled it ourselves.
             NewWindowResponse::Deny
         })
-        // Every new document re-runs the bridge, which starts without the
-        // tickets its browser-shortcut reports are honoured against. Hand it
-        // a batch as soon as the document begins loading.
+        // Every new document re-runs the bridge, which starts without its
+        // shortcut tickets and document activation sequence. Issue both as
+        // soon as the document begins loading (before its `load` reports).
         .on_page_load(move |_, payload| {
             if !matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
                 return;
             }
             if let Some(state) = app_for_load.try_state::<WebviewManager>() {
                 let tab_id = load_label.strip_prefix("tab-").unwrap_or(&load_label).to_string();
-                shortcuts::arm_shortcuts(&state, &tab_id);
+                shortcuts::arm_new_document(&state, &tab_id);
             }
         });
     // Proxy is fixed at webview creation time (WebView2 limitation), so read
@@ -198,6 +198,7 @@ pub fn create_tab_inner(
         viewports: Viewports::default(),
         automation_applied: false,
         linkage_applied: false,
+        doc_seq: 0,
         last_history_url: None,
         page_origin: None,
         ua_mobile: false,
@@ -216,7 +217,14 @@ pub fn create_tab_inner(
     // in the ledger (a no-op while the engine is still on the target).
     if !is_newtab {
         if let Ok(u) = webview.url() {
-            super::record_real_navigation(app, state, &format!("tab-{}", id), &u);
+            // Before the first navigation commits `webview.url()` reports
+            // about:blank — replaying THAT overwrote the ledger with
+            // about:blank and trusted_origin "null", locking the address bar
+            // and history bookkeeping to the wrong page forever. Only replay a
+            // real web/file URL.
+            if matches!(u.scheme(), "http" | "https" | "file") {
+                super::record_real_navigation(app, state, &format!("tab-{}", id), &u);
+            }
         }
     }
     // Placement happens AFTER the ledger entry exists, because an ACTIVE new
@@ -378,6 +386,9 @@ pub fn activate_tab(
     }
     activate_tab_inner(&state, &id);
     *state.active_id.lock() = Some(id.clone());
+    // The persisted session remembers the ACTIVE tab too — switching without
+    // any title/url change used to leave session.json pointing at the old tab.
+    state.session_changed(&app);
     let _ = app.emit("xbr://active-changed", &id);
     Ok(())
 }

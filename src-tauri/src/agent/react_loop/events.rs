@@ -82,7 +82,9 @@ impl<'a> StatusGuard<'a> {
             app,
             task_id,
             summary: None,
-            outcome: "completed".into(),
+            // An abnormal exit (panic / dropped future) must not announce
+            // itself as a completed run; callers explicitly `finish(..., "completed")`.
+            outcome: "error".into(),
         }
     }
 

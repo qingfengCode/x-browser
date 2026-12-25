@@ -63,6 +63,11 @@ pub fn find_sse_frame_sep_from(buf: &[u8], from: usize) -> Option<(usize, usize)
 /// separator scan resumes where the previous chunk left off instead of
 /// restarting at the front of the buffer, and the consumed prefix is dropped
 /// once per chunk instead of shifting the remainder after every frame.
+/// Hard cap on a single not-yet-terminated SSE frame. A server that trickles
+/// bytes without ever sending a blank-line separator otherwise grows `buf`
+/// without bound (reqwest's read_timeout resets on every received byte).
+const MAX_PENDING_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Default)]
 pub struct SseFramer {
     buf: Vec<u8>,
@@ -70,16 +75,29 @@ pub struct SseFramer {
     start: usize,
     /// Bytes of that frame already scanned for a separator.
     scanned: usize,
+    overflowed: bool,
 }
 
 impl SseFramer {
-    /// Add a chunk. Returns `true` when `on_frame` asked to stop.
+    /// Add a chunk. Returns `true` when `on_frame` asked to stop (or the
+    /// pending frame exceeded [`MAX_PENDING_FRAME_BYTES`] — check
+    /// [`Self::overflowed`] to tell the two apart).
     pub fn push(&mut self, chunk: &[u8], on_frame: &mut impl FnMut(&str) -> bool) -> bool {
         self.buf.extend_from_slice(chunk);
         loop {
             let pending = self.buf.len() - self.start;
             let found = find_sse_frame_sep_from(&self.buf[self.start..], self.scanned);
             let Some((idx, sep_len)) = found else {
+                // Only the UNTERMINATED tail counts against the cap: judging
+                // the whole chunk up front aborted a healthy stream whenever a
+                // single large chunk carried many complete frames.
+                if pending > MAX_PENDING_FRAME_BYTES {
+                    self.buf.clear();
+                    self.start = 0;
+                    self.scanned = 0;
+                    self.overflowed = true;
+                    return true;
+                }
                 // Nothing complete yet: next time resume just before the
                 // longest separator that may be straddling the chunk boundary.
                 self.scanned = pending.saturating_sub(SSE_SEP_MAX_LEN - 1);
@@ -99,6 +117,12 @@ impl SseFramer {
             self.start = 0;
         }
         false
+    }
+
+    /// Whether the last `push` aborted because a single frame grew past the
+    /// safety cap.
+    pub fn overflowed(&self) -> bool {
+        self.overflowed
     }
 
     /// The trailing frame of a finished stream. A final frame without a
@@ -238,6 +262,16 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn framer_stops_an_unterminated_frame_at_the_size_cap() {
+        let mut framer = SseFramer::default();
+        let mut frame = b"data: ".to_vec();
+        frame.resize(MAX_PENDING_FRAME_BYTES + 1, b'x');
+        let stopped = framer.push(&frame, &mut |_| false);
+        assert!(stopped);
+        assert!(framer.overflowed());
+    }
 
     #[test]
     fn sse_sep_matches_mixed_line_endings() {

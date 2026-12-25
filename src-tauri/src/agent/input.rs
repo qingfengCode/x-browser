@@ -425,11 +425,10 @@ mod windows_impl {
         if let Some(why) = crate::webview_manager::content_hidden_blocker(state) {
             return Err(why);
         }
-        let metrics = eval_webview(
-            wv,
-            "JSON.stringify({sx: Math.round(window.scrollX||0), sy: Math.round(window.scrollY||0), dpr: window.devicePixelRatio||1})",
-        )
-        .await?;
+        // Bridge-snapshotted native getters (page scripts can replace
+        // window.scrollX / redefine devicePixelRatio to desync the danger gate
+        // from the coordinate math).
+        let metrics = eval_webview(wv, "window.__xbr.viewportMetricsJson()").await?;
         // eval results that are JSON.stringify'd strings come back double-encoded
         // (the JS string itself is JSON-encoded); unwrap one layer.
         let m = match metrics {
@@ -458,9 +457,10 @@ mod windows_impl {
         let page_dpr = m
             .get("dpr")
             .and_then(|v| v.as_f64())
+            .filter(|d| d.is_finite() && *d > 0.0)
             .unwrap_or(1.0)
-            .max(0.25);
-        let sf = wv.window().scale_factor().unwrap_or(1.0).max(0.25);
+            .clamp(0.1, 16.0);
+        let sf = wv.window().scale_factor().unwrap_or(1.0).clamp(0.1, 16.0);
 
         // The webview's effective position inside the window client area
         // (logical px) — the content rect, or the letterboxed viewport when a
@@ -480,7 +480,9 @@ mod windows_impl {
         let viewport_h = rect.height / zoom;
         let vx = x - sx;
         let vy = y - sy;
-        const EDGE_SLOP: f64 = 4.0;
+        // No tolerance: allowing a negative vx let a slightly-out-of-view
+        // coordinate pass while the real click landed outside the checked box.
+        const EDGE_SLOP: f64 = 0.0;
         if !vx.is_finite()
             || !vy.is_finite()
             || vx < -EDGE_SLOP
@@ -501,10 +503,11 @@ mod windows_impl {
         unsafe {
             let _ = ClientToScreen(hwnd, &mut origin);
         }
-        Ok((
-            origin.x + (rect.x * sf + (x - sx) * page_dpr).round() as i32,
-            origin.y + (rect.y * sf + (y - sy) * page_dpr).round() as i32,
-        ))
+        let sx_phys = (origin.x as f64 + (rect.x * sf + (x - sx) * page_dpr).round())
+            .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+        let sy_phys = (origin.y as f64 + (rect.y * sf + (y - sy) * page_dpr).round())
+            .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+        Ok((sx_phys, sy_phys))
     }
 
     /// Bring the tab's window to the foreground so real input lands in it.
@@ -538,6 +541,14 @@ mod windows_impl {
             std::thread::sleep(Duration::from_millis(50));
             let fg = unsafe { GetForegroundWindow() };
             if fg == hwnd {
+                // The top-level window being foreground is not enough: the
+                // keyboard focus may still sit in the chrome (address bar /
+                // sidebar), which is a separate WebView. Hand focus to the
+                // target page webview or SendInput types into the address bar.
+                if let Err(e) = wv.set_focus() {
+                    return Err(format!("无法将键盘焦点交给目标页面: {e}"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
                 return Ok(());
             }
         }

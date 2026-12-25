@@ -13,6 +13,8 @@ export interface PageAskPayload {
   text: string;
   url: string;
   title: string;
+  /** Monotonic backend sequence for deduping live vs cold-start delivery. */
+  seq?: number;
 }
 
 export const setLinkageMode = (enabled: boolean) =>
@@ -28,6 +30,14 @@ export const insertToPage = (id: string, text: string) =>
 export function onPageAskAi(cb: (p: PageAskPayload) => void): Promise<UnlistenFn> {
   return listen<PageAskPayload>("xbr://page-ask-ai", (e) => cb(e.payload));
 }
+
+/** Take a selection that arrived before the sidebar listener was ready
+ *  (cold start of the sidebar window). */
+export const takePendingPageAsk = (afterSeq?: number) =>
+  invoke<PageAskPayload | null>(
+    "take_pending_page_ask",
+    afterSeq != null ? { afterSeq } : {},
+  );
 
 // --- Standalone sidebar window ----------------------------------------------
 

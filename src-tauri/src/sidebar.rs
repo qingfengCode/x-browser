@@ -33,6 +33,78 @@ use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUr
 
 pub const SIDEBAR_LABEL: &str = "sidebar";
 pub const SIDEBAR_WIDTH: f64 = 380.0;
+
+/// Last page→AI selection that arrived before the sidebar webview had its
+/// listener registered. Stored as `(seq, payload)` where `seq` is also embedded
+/// in `payload["seq"]` and sent on the live event. The frontend pulls with
+/// `after_seq = last_seen_seq`, so a delayed cold-start response can never
+/// overwrite a newer live selection, and `take` never consumes a newer slot
+/// than the caller asked for.
+static PENDING_PAGE_ASK: std::sync::LazyLock<
+    parking_lot::Mutex<Option<(u64, serde_json::Value)>>,
+> = std::sync::LazyLock::new(|| parking_lot::Mutex::new(None));
+static NEXT_PAGE_ASK_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub fn remember_page_ask(mut payload: serde_json::Value, store_slot: bool) -> serde_json::Value {
+    let seq = NEXT_PAGE_ASK_SEQ
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .saturating_add(1);
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("seq".to_string(), serde_json::json!(seq));
+    }
+    let mut slot = PENDING_PAGE_ASK.lock();
+    if store_slot {
+        *slot = Some((seq, payload.clone()));
+    } else {
+        // A live sidebar window's listener gets the event directly; don't leave
+        // an already-delivered quote in the slot to replay on a future remount.
+        *slot = None;
+    }
+    drop(slot);
+    payload
+}
+
+/// Take the pending slot iff its sequence is strictly newer than `after_seq`
+/// (atomic compare-and-take under the slot lock). Without `after_seq`, takes
+/// whatever is pending.
+fn take_slot_if_newer(
+    slot: &mut Option<(u64, serde_json::Value)>,
+    after_seq: Option<u64>,
+) -> Option<serde_json::Value> {
+    let min_seq = after_seq.unwrap_or(0);
+    let newer = slot.as_ref().is_some_and(|(seq, _)| *seq > min_seq);
+    if newer {
+        slot.take().map(|(_, payload)| payload)
+    } else {
+        None
+    }
+}
+
+#[tauri::command]
+pub fn take_pending_page_ask(after_seq: Option<u64>) -> Option<serde_json::Value> {
+    take_slot_if_newer(&mut PENDING_PAGE_ASK.lock(), after_seq)
+}
+
+#[cfg(test)]
+mod page_ask_tests {
+    use super::*;
+
+    #[test]
+    fn conditional_take_never_consumes_or_replays_older_slot() {
+        let mut slot = Some((2, serde_json::json!({ "text": "P2", "seq": 2 })));
+        // Caller already saw seq 2 live: does not take or clear slot.
+        assert!(take_slot_if_newer(&mut slot, Some(2)).is_none());
+        assert!(slot.is_some());
+        // Caller last saw seq 1: atomically takes seq 2; a second pull sees none.
+        let got = take_slot_if_newer(&mut slot, Some(1)).unwrap();
+        assert_eq!(got["text"], "P2");
+        assert!(take_slot_if_newer(&mut slot, Some(1)).is_none());
+        // Slot holds newer seq 3; caller at seq 1 would only get 3, never 1.
+        slot = Some((3, serde_json::json!({ "text": "P3", "seq": 3 })));
+        assert_eq!(take_slot_if_newer(&mut slot, Some(2)).unwrap()["text"], "P3");
+    }
+}
 /// Minimum browser (main window) inner width while the sidebar is docked.
 const MAIN_MIN_INNER_W: f64 = 320.0;
 
@@ -114,6 +186,28 @@ fn dock_layout(orig: VisibleRect, sidebar_visible_w: f64, main_min_w: f64) -> Do
 /// Both are measured from `g`, never assumed, so the math holds for a
 /// frameless window on Windows (invisible borders), for a plain rect (other
 /// platforms: inner == visible, zero offsets) and at any DPI.
+/// Re-express a visible rect from one window's logical-pixel scale to
+/// another's (tao's LogicalPosition/LogicalSize multiply by the TARGET
+/// window's own scale factor, so cross-DPI docking must convert).
+fn scale_rect(r: VisibleRect, from_sf: f64, to_sf: f64) -> VisibleRect {
+    // A NaN / zero / negative scale (window gone mid-call) must never reach
+    // the division below.
+    let usable = from_sf.is_finite()
+        && from_sf > 0.0
+        && to_sf.is_finite()
+        && to_sf > 0.0;
+    if !usable || (from_sf - to_sf).abs() < 1e-9 {
+        return r;
+    }
+    let k = from_sf / to_sf;
+    VisibleRect {
+        left: r.left * k,
+        top: r.top * k,
+        width: r.width * k,
+        height: r.height * k,
+    }
+}
+
 fn setter_args_for(g: WindowGeometry, target: &VisibleRect) -> (f64, f64, f64, f64) {
     let dw = g.visible.width - g.inner.width;
     let dh = g.visible.height - g.inner.height;
@@ -539,8 +633,13 @@ fn shrink_and_dock(app: &AppHandle) -> Result<(), String> {
     let sb_g = OsRects::or_fallback(os_rects(&sb), &sb, ssf);
     let sbw = sb_g.visible.width.max(1.0);
     remember_sidebar_width(sbw);
+    // `main_g.visible` is in the main window's logical scale; the sidebar's
+    // width must be converted into that scale before subtracting it from the
+    // browser footprint (windows on different-DPI monitors have different
+    // logical scales).
+    let sbw_main = sbw * ssf / sf;
 
-    let layout = dock_layout(main_g.visible, sbw, {
+    let layout = dock_layout(main_g.visible, sbw_main, {
         // The OS clamps `set_size` to the window's REAL minimum
         // (tauri.conf.json `minWidth: 800`); tauri exposes no getter for it, so
         // read the config. `dock_layout` used the hard-coded 320, so for a
@@ -564,12 +663,26 @@ fn shrink_and_dock(app: &AppHandle) -> Result<(), String> {
     // window was maximized so `restore_main_width` can restore it when the
     // sidebar closes.
     MAIN_WAS_MAX.store(main.is_maximized().unwrap_or(false), std::sync::atomic::Ordering::Relaxed);
-    let main_target = VisibleRect {
+    let mut main_target = VisibleRect {
         left: main_g.visible.left,
         top: main_g.visible.top,
         width: layout.main_visible_width,
         height: main_g.visible.height,
     };
+    let mut sidebar_target = layout.sidebar; // in main-window logical px
+    let mut shifted = 0.0;
+    // If the browser is already against the monitor's right edge, the pair
+    // cannot fit in place (browser minimum width + sidebar): clamp_visible used
+    // to pull the sidebar left ON TOP of the browser. Shift the whole pair left
+    // as far as the work area allows instead.
+    if let Some((work_left, _, work_right, _)) = work_area(app, sf) {
+        let overflow = sidebar_target.left + sidebar_target.width - work_right;
+        if overflow > 0.0 {
+            shifted = overflow.min((main_target.left - work_left).max(0.0));
+            main_target.left -= shifted;
+            sidebar_target.left -= shifted;
+        }
+    }
     let (mx, my, mw, mh) = setter_args_for(main_g, &main_target);
     let _ = main.set_size(LogicalSize::new(mw, mh));
     // set_size on a maximized window cancels the maximize AND restores it to
@@ -577,12 +690,14 @@ fn shrink_and_dock(app: &AppHandle) -> Result<(), String> {
     // maximized origin so the shrunken window keeps the maximized placement
     // (work-area top-left) and the docked pair stays aligned, instead of the
     // sidebar overlapping wherever the window used to float.
-    if MAIN_WAS_MAX.load(std::sync::atomic::Ordering::Relaxed) {
+    if MAIN_WAS_MAX.load(std::sync::atomic::Ordering::Relaxed) || shifted > 0.0 {
         let _ = main.set_position(LogicalPosition::new(mx, my));
     }
     // Dock explicitly from the computed layout (don't re-read the main
     // window: its resize may not have been applied synchronously yet).
-    dock_to(app, layout.sidebar);
+    // Convert the target from main logical px to the sidebar's own logical px:
+    // tao multiplies LogicalPosition/Size by the TARGET window's scale factor.
+    dock_to(app, scale_rect(sidebar_target, sf, ssf));
     Ok(())
 }
 
@@ -668,10 +783,24 @@ fn restore_main_width(app: &AppHandle, sbw: f64) {
     let is_max_now = main.is_maximized().unwrap_or(false);
     let main_g = OsRects::or_fallback(os_rects(&main), &main, sf);
     let v = main_g.visible;
+    // `sbw` was remembered in the sidebar's own logical scale; convert it into
+    // the main window's scale before adding it back.
+    let sb_sf = app
+        .get_window(SIDEBAR_LABEL)
+        .and_then(|sb| sb.scale_factor().ok())
+        .unwrap_or(sf);
+    let sbw_main = sbw * sb_sf / sf;
+    let mut target_width = v.width + sbw_main;
+    // Never push the restored browser past the monitor's right edge (the old
+    // code blindly added the sidebar width to a window that had been dragged
+    // against the screen edge, leaving part of it off-screen).
+    if let Some((_, _, work_right, _)) = work_area(app, sf) {
+        target_width = target_width.min((work_right - v.left).max(1.0));
+    }
     let target = VisibleRect {
         left: v.left,
         top: v.top,
-        width: v.width + sbw,
+        width: target_width,
         height: v.height,
     };
     let (_, _, w, h) = setter_args_for(main_g, &target);
@@ -733,15 +862,35 @@ pub fn dock_sidebar(app: &AppHandle) {
     let Ok(ssf) = sb.scale_factor() else { return };
     let sb_g = OsRects::or_fallback(os_rects(&sb), &sb, ssf);
     let m = main_g.visible;
-    dock_to(
-        app,
-        VisibleRect {
-            left: m.left + m.width,
-            top: m.top,
-            width: sb_g.visible.width.max(1.0),
-            height: m.height,
-        },
-    );
+    let sbw_main = sb_g.visible.width.max(1.0) * ssf / sf;
+    let mut target_left = m.left + m.width;
+    // Dragged flush against the monitor's right edge: the sidebar clamped to
+    // the work area used to sit ON TOP of the browser. Move the whole pair
+    // left (bounded by the work area) so both stay visible side by side.
+    if let Some((work_left, _, work_right, _)) = work_area(app, sf) {
+        let overflow = target_left + sbw_main - work_right;
+        if overflow > 0.0 {
+            let shift = overflow.min((m.left - work_left).max(0.0));
+            if shift > 0.0 {
+                let moved = VisibleRect {
+                    left: m.left - shift,
+                    top: m.top,
+                    width: m.width,
+                    height: m.height,
+                };
+                let (mx, my, _, _) = setter_args_for(main_g, &moved);
+                let _ = main.set_position(LogicalPosition::new(mx, my));
+                target_left -= shift;
+            }
+        }
+    }
+    let target_main = VisibleRect {
+        left: target_left,
+        top: m.top,
+        width: sbw_main,
+        height: m.height,
+    };
+    dock_to(app, scale_rect(target_main, sf, ssf));
 }
 
 /// Keep the sidebar's minimize state in lockstep with the main window: when

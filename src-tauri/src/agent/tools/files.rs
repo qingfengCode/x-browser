@@ -99,6 +99,7 @@ pub(super) async fn run(
                     if entries.is_empty() {
                         return Ok("workspace is empty".into());
                     }
+                    let truncated = entries.len() >= crate::workspace::MAX_LIST_ENTRIES;
                     let lines: Vec<String> = entries
                         .iter()
                         .map(|e| {
@@ -109,7 +110,14 @@ pub(super) async fn run(
                             }
                         })
                         .collect();
-                    Ok(truncate_json(&lines.join("\n"), 20000))
+                    let mut text = lines.join("\n");
+                    if truncated {
+                        text.push_str(&format!(
+                            "\n… (listing truncated at {} entries; narrow the `dir` argument to see more)",
+                            crate::workspace::MAX_LIST_ENTRIES
+                        ));
+                    }
+                    Ok(truncate_json(&text, 20000))
                 }
                 // Back-end analysis is optional: report a soft failure so the
                 // model can fall back to front-end analysis only.
@@ -139,7 +147,7 @@ pub(super) async fn run(
                             format!("=== {} ===\n(no lines in range)", path)
                         }
                         Ok(content) => format!(
-                            "=== {} (lines {}..={}) ===\n{}",
+                            "=== {} (requested lines {}..={}) ===\n{}",
                             path, start, e, content
                         ),
                         Err(e) => format!("workspace unavailable: {}", e),

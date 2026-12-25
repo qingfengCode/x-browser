@@ -173,6 +173,15 @@ const input = ref("");
 /** Sent-task recall: empty input + ↑ browses history, ↓ goes forward. */
 const { push: pushHistory, recall: recallHistory } = useInputHistory(input);
 const listEl = ref<HTMLElement | null>(null);
+// Follow new output only while the user is at (or near) the bottom. Scrolling
+// up to read earlier steps used to be impossible: every delta/action yanked
+// the list back to the bottom.
+const stickToBottom = ref(true);
+function onListScroll() {
+  const el = listEl.value;
+  if (!el) return;
+  stickToBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+}
 /** Task textarea — autofocused when the panel mounts (entering agent mode). */
 const inputEl = ref<HTMLTextAreaElement | null>(null);
 /** Drag the grip above the input box to fix its height (up = taller). */
@@ -194,6 +203,8 @@ const {
   toggleAsk,
   pickAsk,
   submitAsk,
+  dismissAll,
+  clearPendingLocal,
 } = useAgentDialogs({
   isCurrent: (taskId) => !!currentJob.value && taskId === currentJob.value,
 });
@@ -297,8 +308,9 @@ const totalActions = computed(() =>
   turns.value.reduce((n, t) => n + t.items.filter((i) => i.kind === "action").length, 0)
 );
 
-async function scrollBottom() {
+async function scrollBottom(force = false) {
   await nextTick();
+  if (!force && !stickToBottom.value) return;
   if (listEl.value) listEl.value.scrollTop = listEl.value.scrollHeight;
 }
 
@@ -337,7 +349,8 @@ async function send() {
   const turn: Turn = reactive({ user: full, items: [], pending: true });
   turns.value.push(turn);
   if (turns.value.length === 1) emit("title", text);
-  await scrollBottom();
+  stickToBottom.value = true;
+  await scrollBottom(true);
 
   // Build history from prior turns: user msg + assistant reply each. We omit
   // the tool-call internals (the backend re-derives tool use per turn).
@@ -437,6 +450,7 @@ async function send() {
         // event — render it as the stop it is instead of a failed turn.
         if (/已取消|cancelled/i.test(e.message || "")) {
           turn.cancelled = true;
+          turn.error = undefined;
         } else {
           turn.error = friendlyError(e.message);
         }
@@ -454,11 +468,16 @@ async function send() {
       turn.items.push({ kind: "text", text: "(无回复)" });
     }
   } catch (e) {
-    // Keep the text that arrived before the failure visible.
+    // Keep the text that arrived before the failure.
     flushNow();
     // A user-initiated stop rejects the stream — don't paint it as an error
     // (the event handlers above already ignore events for cancelled turns).
-    if (!turn.cancelled) turn.error = friendlyError(errorMessage(e));
+    if (/已取消|cancelled/i.test(errorMessage(e))) {
+      turn.cancelled = true;
+      turn.error = undefined;
+    } else if (!turn.cancelled) {
+      turn.error = friendlyError(errorMessage(e));
+    }
     turn.pending = false;
   } finally {
     // Only release the slots if this turn still owns them (a stop may have
@@ -478,7 +497,27 @@ function cancelTask() {
   const t = activeTurn.value;
   if (!busy.value || !id || !t) return;
   t.cancelled = true;
-  api.cancelAgentTask(id).catch(() => {});
+  t.pending = false;
+  // Clear pending confirm/ask cards LOCALLY ONLY (never resolve false / []):
+  // a "deny" resolution turns Stop into "User declined" / "User answered:\n[]"
+  // and races the backend cancel flag so sibling tools may still execute.
+  // Cancelling the task unwinds its pending gates on the backend instead.
+  clearPendingLocal();
+  // Settle still-pending tool chips in memory right away (same shape as
+  // getTurns export) so the UI leaves the clock icon before the stream drains.
+  for (const turn of turns.value) {
+    for (const item of turn.items) {
+      if (item.kind === "action" && item.pending) {
+        item.pending = false;
+        item.ok = false;
+        item.result = "⏹ 已取消（未完成）";
+      }
+    }
+  }
+  api.cancelAgentTask(id).catch((e) => {
+    console.error("[agent] cancelAgentTask failed:", e);
+    toast.error("终止任务失败", e);
+  });
   // Release the input immediately; the backend drains in the background.
   activeTurn.value = null;
   currentJob.value = null;
@@ -647,9 +686,12 @@ defineExpose({
   },
   /** Restore a previously saved conversation (from session history). */
   loadTurns(saved: Turn[]) {
+    dismissAll();
     turns.value = saved.map(sanitizeTurn);
     expanded.value = {};
     rOpen.value = {};
+    input.value = "";
+    selectedSkill.value = null;
     // Switching to another session disarms its "本会话默认允许" — the choice
     // was made in (and scoped to) the previous conversation's context.
     resetAutoAllow();
@@ -657,16 +699,22 @@ defineExpose({
     const last = [...turns.value].reverse().find((t) => t.plan && t.plan.length);
     planItems.value = last?.plan ? [...last.plan] : [];
     planOpen.value = planItems.value.length > 0;
+    stickToBottom.value = true;
+    void scrollBottom(true);
   },
   /** Start fresh: drop all turns. */
   clearConversation() {
+    dismissAll();
     turns.value = [];
     expanded.value = {};
     rOpen.value = {};
     planItems.value = [];
+    input.value = "";
     selectedSkill.value = null;
     modeNotice.value = "";
     resetAutoAllow();
+    stickToBottom.value = true;
+    void scrollBottom(true);
   },
   /** Snapshot the conversation as serializable JSON for saving. */
   getTurns(): Turn[] {
@@ -707,7 +755,7 @@ defineExpose({
 <template>
   <div class="agent-chat">
     <!-- Messages -->
-    <div class="messages" ref="listEl">
+    <div class="messages" ref="listEl" @scroll.passive="onListScroll">
       <div v-if="!turns.length" class="empty">
         <div class="empty-orb"><Icon name="sparkles" :size="22" /></div>
         <div class="empty-title">自主智能体</div>

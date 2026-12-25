@@ -83,11 +83,12 @@ fn quarantine_corrupt_store(app: &AppHandle) {
 /// deserialize: `#[serde(other)]` maps any other value to Openai instead of
 /// failing the whole Settings parse (a parse failure used to silently reset
 /// EVERYTHING to defaults, wiping all provider keys on the next save).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ApiFormat {
     /// OpenAI `/v1/chat/completions`. Also works for 智谱 GLM, DeepSeek and
     /// Ollama.
+    #[default]
     #[serde(other)]
     Openai,
 }
@@ -126,6 +127,7 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub name: String,
     /// Which wire protocol to use.
+    #[serde(default)]
     pub format: ApiFormat,
     /// Base URL up to (not including) the chat path, e.g.
     /// `https://open.bigmodel.cn/api/paas/v4` for GLM or
@@ -185,8 +187,10 @@ fn default_multimodal() -> bool {
 pub struct McpServerConfig {
     /// Display name, e.g. "web-search". Also used to namespace tool names
     /// (`mcp_<name>_<tool>`) so multiple servers never collide.
+    #[serde(default)]
     pub name: String,
     /// Streamable HTTP endpoint, e.g. `http://127.0.0.1:16699/mcp`.
+    #[serde(default)]
     pub url: String,
     /// Optional bearer token for authenticated servers (kept server-side).
     #[serde(default)]
@@ -638,6 +642,13 @@ pub(crate) fn normalize_mcp_server(cfg: &mut McpServerSettings) -> Result<(), St
             MIN_MCP_TOKEN_LEN
         ));
     }
+    if cfg.enabled
+        && !cfg.api_key.chars().all(|c| c.is_ascii_graphic())
+    {
+        return Err(
+            "MCP 令牌只能包含可见 ASCII 字符（不能有空格、换行或非 ASCII 字符）".into(),
+        );
+    }
     if cfg.port == 0 {
         return Err("端口无效 (1-65535)".into());
     }
@@ -673,9 +684,47 @@ pub(crate) fn normalize_mcp_server(cfg: &mut McpServerSettings) -> Result<(), St
         } else {
             return Err(format!("监听地址无效：{}（IPv6 地址请写成 [::1] 形式）", host));
         }
+    } else if host.starts_with('[') {
+        // Already bracketed: validate the contents are a real IPv6 literal
+        // (reject "[::1", "[::1]:1234", "[not-ipv6]" before bind time).
+        let valid = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .is_some_and(|inner| inner.parse::<std::net::Ipv6Addr>().is_ok());
+        if !valid {
+            return Err(format!("监听地址无效：{}（IPv6 地址请写成 [::1] 形式）", host));
+        }
+        cfg.host = host;
     } else {
         cfg.host = host;
     }
+    Ok(())
+}
+
+/// Switch the active provider and persist ONLY that field. The model picker
+/// used to call the full `save_settings` path with its local Pinia snapshot,
+/// which rolled back MCP tokens / exposed tools / provider keys changed in
+/// another window. Returns Ok immediately when the provider is already active.
+pub fn set_active_provider(app: &AppHandle, id: String) -> Result<(), String> {
+    let _guard = STORE_WRITE_LOCK.lock();
+    let state = app
+        .try_state::<SettingsState>()
+        .ok_or("settings state unavailable")?;
+    let next = {
+        let current = state.0.lock();
+        if !current.providers.contains_key(&id) {
+            return Err(format!("未知的模型配置：{}", id));
+        }
+        if current.active.as_deref() == Some(id.as_str()) {
+            return Ok(());
+        }
+        let mut next = current.clone();
+        next.active = Some(id);
+        next
+    };
+    save_raw(app, &next)?;
+    state.0.lock().active = next.active.clone();
+    let _ = app.emit("xbr://settings-changed", ());
     Ok(())
 }
 
@@ -686,15 +735,23 @@ pub fn set_mcp_server_settings(app: &AppHandle, mut cfg: McpServerSettings) -> R
     let state = app
         .try_state::<SettingsState>()
         .ok_or("settings state unavailable")?;
-    let mut current = state.0.lock();
-    if cfg.api_key == KEY_SENTINEL {
-        cfg.api_key = current.mcp_server.api_key.clone();
-    }
-    normalize_mcp_server(&mut cfg)?;
-    current.mcp_server = cfg.clone();
-    let to_save = current.clone();
-    drop(current);
-    save_raw(app, &to_save)
+    // Apply to a copy, persist FIRST, and only update the in-memory mirror
+    // after the disk write succeeded. The old order left the new token /
+    // exec-mode live in memory when persistence failed, while the caller saw
+    // an error and no restart happened.
+    let next = {
+        let current = state.0.lock();
+        if cfg.api_key == KEY_SENTINEL {
+            cfg.api_key = current.mcp_server.api_key.clone();
+        }
+        normalize_mcp_server(&mut cfg)?;
+        let mut next = current.clone();
+        next.mcp_server = cfg;
+        next
+    };
+    save_raw(app, &next)?;
+    state.0.lock().mcp_server = next.mcp_server;
+    Ok(())
 }
 
 /// Persist the workspace directory (script panel) in memory and on disk.
@@ -703,11 +760,15 @@ pub fn set_workspace_dir(app: &AppHandle, dir: String) -> Result<(), String> {
     let state = app
         .try_state::<SettingsState>()
         .ok_or("settings state unavailable")?;
-    let mut current = state.0.lock();
-    current.workspace_dir = Some(dir);
-    let to_save = current.clone();
-    drop(current);
-    save_raw(app, &to_save)
+    let next = {
+        let current = state.0.lock();
+        let mut next = current.clone();
+        next.workspace_dir = Some(dir);
+        next
+    };
+    save_raw(app, &next)?;
+    state.0.lock().workspace_dir = next.workspace_dir;
+    Ok(())
 }
 
 /// Save the full settings object from the frontend. API keys: if a provider's
@@ -735,6 +796,18 @@ pub async fn save_settings(app: AppHandle, settings: Settings) -> Result<(), cra
     crate::mcp::apply_if_changed(app, mcp_before).await
 }
 
+/// Whether the external MCP server map changed in any id, URL or API key
+/// (display-name-only edits are ignored by the client, so they keep approvals).
+fn mcp_servers_changed(
+    before: &std::collections::BTreeMap<String, McpServerConfig>,
+    after: &std::collections::BTreeMap<String, McpServerConfig>,
+) -> bool {
+    before.len() != after.len()
+        || before.iter().any(|(id, b)| {
+            !after.get(id).is_some_and(|a| b.url == a.url && b.api_key == a.api_key)
+        })
+}
+
 fn save_settings_inner(app: &AppHandle, settings: Settings) -> Result<(), crate::error::AppError> {
     let state = app.state::<SettingsState>();
     let _guard = STORE_WRITE_LOCK.lock();
@@ -746,6 +819,11 @@ fn save_settings_inner(app: &AppHandle, settings: Settings) -> Result<(), crate:
     // `STORE_WRITE_LOCK` still serializes all writers, so no update is lost.
     let current = state.0.lock().clone();
     let next = merged_settings(&current, settings, |merged| save_raw(app, merged))?;
+    // External MCP server configs changed: previously cached first-use tool
+    // approvals belong to the old server set/endpoints and must not carry over.
+    if mcp_servers_changed(&current.mcp_servers, &next.mcp_servers) {
+        crate::agent::mcp_client::clear_tool_approvals();
+    }
     // The mirror follows the disk, not the other way round: a failed write
     // used to leave the new settings live until the next launch, where they
     // were gone again.
@@ -970,6 +1048,25 @@ mod tests {
     use super::*;
     use crate::agent::exec_mode::ExecutionMode;
     use crate::error::AppErrorCode;
+
+    #[test]
+    fn external_mcp_server_changes_detected_only_for_connection_fields() {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("s1".into(), McpServerConfig {
+            name: "A".into(), url: "https://a.example/mcp".into(), api_key: "k".into(),
+        });
+        let mut renamed = map.clone();
+        renamed.get_mut("s1").unwrap().name = "B".into();
+        assert!(!mcp_servers_changed(&map, &renamed), "display name edit keeps approvals");
+        let mut url_edit = map.clone();
+        url_edit.get_mut("s1").unwrap().url = "https://b.example/mcp".into();
+        assert!(mcp_servers_changed(&map, &url_edit));
+        let mut key_edit = map.clone();
+        key_edit.get_mut("s1").unwrap().api_key = "k2".into();
+        assert!(mcp_servers_changed(&map, &key_edit));
+        assert!(mcp_servers_changed(&map, &std::collections::BTreeMap::new()));
+        assert!(mcp_servers_changed(&std::collections::BTreeMap::new(), &map));
+    }
 
     fn provider(base_url: &str) -> ProviderConfig {
         ProviderConfig {

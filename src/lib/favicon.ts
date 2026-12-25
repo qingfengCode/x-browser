@@ -40,7 +40,13 @@ let known: Record<string, string> | null = null;
 function sites(): Record<string, string> {
   if (!known) {
     try {
-      known = JSON.parse(localStorage.getItem(KEY) || "{}") as Record<string, string>;
+      const parsed = JSON.parse(localStorage.getItem(KEY) || "{}") as unknown;
+      // `"null"` / `"123"` are valid JSON but not a map: indexing them threw
+      // a TypeError during tab events and <Favicon> render.
+      known =
+        parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+          ? (parsed as Record<string, string>)
+          : {};
     } catch {
       known = {};
     }

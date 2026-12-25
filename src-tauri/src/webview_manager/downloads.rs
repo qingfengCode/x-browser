@@ -106,16 +106,20 @@ fn unix_ms() -> u64 {
 /// snapshot with a monotonic revision (the same out-of-order guard the tab
 /// mirror uses), so a late snapshot can never roll the list back.
 impl WebviewManager {
+    /// A snapshot stamped with a FRESH, never-before-used revision while the
+    /// downloads lock is held. Both pushes and `list_downloads` pulls use this
+    /// so a reply can never share a `rev` with an in-flight older event (which
+    /// would pass the frontend's `<` guard and roll the list back).
+    fn snapshot_downloads(&self) -> (u64, Vec<DownloadInfo>) {
+        let list = self.downloads.lock();
+        let rev = self.downloads_rev
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        (rev, list.clone())
+    }
+
     fn emit_downloads(&self, app: &AppHandle) {
-        let (rev, list) = {
-            let list = self.downloads.lock();
-            (
-                self.downloads_rev
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                    + 1,
-                list.clone(),
-            )
-        };
+        let (rev, list) = self.snapshot_downloads();
         let _ = app.emit(
             "xbr://downloads",
             serde_json::json!({ "rev": rev, "downloads": list }),
@@ -241,10 +245,13 @@ async fn download_ticker(app: AppHandle) {
 
 // --- commands ---------------------------------------------------------------
 
-/// The download mirror, newest first.
+/// The download mirror, newest first, with the revision it was read at. The
+/// frontend applies it through the same `rev` guard as live events, so a late
+/// startup reply can no longer overwrite a newer event snapshot.
 #[tauri::command]
-pub fn list_downloads(state: State<'_, WebviewManager>) -> Vec<DownloadInfo> {
-    state.downloads.lock().clone()
+pub fn list_downloads(state: State<'_, WebviewManager>) -> serde_json::Value {
+    let (rev, list) = state.snapshot_downloads();
+    serde_json::json!({ "rev": rev, "downloads": list })
 }
 
 /// Cancel a running download. The record changes when the engine reports the
@@ -897,8 +904,13 @@ fn state_changed(app: &AppHandle, id: &str) {
     if !state.download_in_progress(id) {
         return;
     }
-    poll_download(&state, id);
-    if !state.download_in_progress(id) {
+    let changed = poll_download(&state, id);
+    // Emit not only when the download ENDED: the engine's transition to
+    // USER_PAUSED arrives here (not in the byte ticker), and dropping that
+    // `changed=true` left the paused flag in memory while the UI still showed
+    // "not paused" — pressing the button again then hit the `already == paused`
+    // early return and the download stayed stuck forever.
+    if changed || !state.download_in_progress(id) {
         state.emit_downloads(app);
     }
 }
@@ -986,6 +998,15 @@ fn set_engine_paused(_id: &str, _paused: bool) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pulled_and_pushed_snapshots_never_share_a_revision() {
+        let state = WebviewManager::new();
+        let (rev1, _) = state.snapshot_downloads();
+        let (rev2, _) = state.snapshot_downloads();
+        assert!(rev1 > 0);
+        assert!(rev2 > rev1);
+    }
 
     #[test]
     fn a_suggested_name_is_kept_and_made_safe() {

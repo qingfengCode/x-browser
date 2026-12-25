@@ -28,6 +28,7 @@ const nameEl = ref<HTMLInputElement | null>(null);
 // would take the same Esc for "close the overlay behind" (or for nothing at
 // all). Capture phase, so no field handler can swallow it first.
 function onEscape(e: KeyboardEvent) {
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key !== "Escape") return;
   e.preventDefault();
   e.stopPropagation();

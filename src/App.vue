@@ -15,6 +15,7 @@ import SettingsView from "./views/SettingsView.vue";
 import LibraryView from "./views/LibraryView.vue";
 import NewTabView from "./views/NewTabView.vue";
 import AboutDialog from "./components/AboutDialog.vue";
+import McpConfirmHost from "./components/McpConfirmHost.vue";
 import ToastHost from "./components/ToastHost.vue";
 import { useTabsStore } from "./stores/tabs";
 import { useSettingsStore } from "./stores/settings";
@@ -26,6 +27,7 @@ import * as api from "./lib/tauri";
 import { comboOf, isCombo, type Combo } from "./lib/combos";
 import { hideContent, showContent } from "./lib/contentHidden";
 import { RefreshBookmarksKey, BookmarkVersionKey, OverlayOpenKey } from "./lib/injection-keys";
+import { mcpDialogOpen, mcpPendingQueueCount, openNextMcpDialog } from "./lib/mcpDialog";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 
 const tabs = useTabsStore();
@@ -80,7 +82,12 @@ const assistantOn = ref(false);
 // A page is a window of its own: when one had the keyboard, the overlay has
 // to take it (or Esc would never reach it) and hands it back on close.
 let pageHadKeyboard = false;
-const overlayOpen = computed(() => showSettings.value || showLibrary.value || showAbout.value);
+// `mcpDialogOpen` (the external-MCP confirmation host) is an overlay too: its
+// dialog is drawn by the same chrome webview, and without the parking /
+// keyboard hand-off below it rendered behind the page and never got focus.
+const overlayOpen = computed(
+  () => showSettings.value || showLibrary.value || showAbout.value || mcpDialogOpen.value,
+);
 // The address bar reads this too: an overlay owns the keyboard while it is
 // open, and the bar's Esc handling must not eat it (see AddressBar.vue).
 provide(OverlayOpenKey, overlayOpen);
@@ -474,6 +481,9 @@ function onKeyDown(e: KeyboardEvent) {
   // rest acted on UI the user cannot see — Ctrl+D bookmarked the hidden page,
   // Ctrl+L focused the address bar behind the dialog, Ctrl+F opened the find
   // bar behind it.
+  // IME composition keys (Esc cancels candidates, Enter picks one) belong to
+  // the input method — never close dialogs or trigger shortcuts for them.
+  if (e.isComposing || e.keyCode === 229) return;
   if (overlayOpen.value && e.key !== "Escape") {
     return;
   }
@@ -581,7 +591,20 @@ onBeforeUnmount(() => {
       @open-about="showAbout = true"
       @open-settings="showSettings = true"
       @exit-fullscreen="exitFullscreen"
-    />
+    >
+      <template #actions>
+        <button
+          v-if="mcpPendingQueueCount > 0 && !mcpDialogOpen"
+          class="mcp-queue-btn"
+          type="button"
+          title="打开下一个排队的 MCP 请求确认"
+          @click.stop="openNextMcpDialog"
+          @dblclick.stop
+        >
+          下一个 MCP 请求 ({{ mcpPendingQueueCount }})
+        </button>
+      </template>
+    </TitleBar>
     <!-- The tab strip and the toolbar go in full screen: the content area
          (and with it the page) then takes the window, minus the title strip. -->
     <header v-show="!chromeless" class="chrome-top">
@@ -616,6 +639,10 @@ onBeforeUnmount(() => {
 
     <AboutDialog v-if="showAbout" @close="showAbout = false" />
 
+    <!-- External MCP client confirmations: always mounted, independent of the
+         chat/scene panels, so its dialogs are never dropped by task-id filters. -->
+    <McpConfirmHost />
+
     <!-- Error / info notices. The free middle of the title bar: the only strip
          a notice can occupy and still be seen over the tab webviews. -->
     <ToastHost :top="4" :left="100" :right="210" single-line />
@@ -629,6 +656,23 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   height: 100vh;
+}
+
+.mcp-queue-btn {
+  margin-left: 8px;
+  height: 22px;
+  padding: 0 10px;
+  border: none;
+  border-radius: 11px;
+  background: var(--accent);
+  color: var(--accent-text, #14161a);
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.mcp-queue-btn:hover {
+  filter: brightness(1.08);
 }
 
 .chrome-top {

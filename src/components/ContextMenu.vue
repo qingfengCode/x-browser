@@ -92,7 +92,15 @@ function onDocClick() {
   emit("close");
 }
 function onKey(e: KeyboardEvent) {
-  if (e.key === "Escape") emit("close");
+  // IME composition keys belong to the input method (Esc cancels candidates).
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key === "Escape") {
+    // The context menu owns this Escape: keep it from also closing the
+    // Library / Settings overlay that hosts the menu.
+    e.preventDefault();
+    e.stopPropagation();
+    emit("close");
+  }
 }
 // Defer the close-on-outside-click listener to a macrotask: this menu can be
 // opened by a LEFT click (e.g. the sidebar header's ⋯ button), and a listener

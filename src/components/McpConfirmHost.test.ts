@@ -1,0 +1,228 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createPinia, setActivePinia } from "pinia";
+import { nextTick, watch } from "vue";
+import { flushPromises, mount } from "@vue/test-utils";
+
+const { confirmHandlers, askHandlers, resolveAction, resolveAsk, contentAppliedMock, isContentHiddenMock } = vi.hoisted(() => ({
+  confirmHandlers: [] as ((c: unknown) => void)[],
+  askHandlers: [] as ((a: unknown) => void)[],
+  resolveAction: vi.fn().mockResolvedValue(undefined),
+  resolveAsk: vi.fn().mockResolvedValue(undefined),
+  contentAppliedMock: vi.fn().mockResolvedValue(undefined),
+  isContentHiddenMock: vi.fn(() => false),
+}));
+
+vi.mock("../lib/tauri", async (importOriginal) => {
+  const orig = await importOriginal<typeof import("../lib/tauri")>();
+  return {
+    ...orig,
+    onAgentConfirm: (h: (c: unknown) => void) => {
+      confirmHandlers.push(h);
+      return Promise.resolve(() => {});
+    },
+    onAgentAsk: (h: (a: unknown) => void) => {
+      askHandlers.push(h);
+      return Promise.resolve(() => {});
+    },
+    resolveAgentAction: resolveAction,
+    resolveAgentAsk: resolveAsk,
+  };
+});
+
+vi.mock("../lib/contentHidden", () => ({
+  contentApplied: contentAppliedMock,
+  isContentHidden: isContentHiddenMock,
+}));
+
+import McpConfirmHost from "./McpConfirmHost.vue";
+import { mcpDialogOpen, mcpPendingQueueCount, openNextMcpDialog } from "../lib/mcpDialog";
+
+const confirm = (requestId: string, taskId = "mcp") => ({
+  requestId,
+  taskId,
+  description: "d",
+  action: "click",
+  elementId: "el-1",
+  label: "按钮",
+});
+
+const ask = (requestId: string, taskId = "mcp") => ({
+  requestId,
+  taskId,
+  questions: [{ question: "选哪个", options: ["甲", "乙"], multi_select: false }],
+});
+
+function deferred<T = void>() {
+  let resolve!: (v: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+async function mountHost() {
+  const wrapper = mount(McpConfirmHost, { attachTo: document.body });
+  await flushPromises();
+  return wrapper;
+}
+
+describe("McpConfirmHost", () => {
+  let wrapper: ReturnType<typeof mountHost> extends Promise<infer W> ? W : never;
+
+  beforeEach(() => {
+    setActivePinia(createPinia());
+    confirmHandlers.length = 0;
+    askHandlers.length = 0;
+    resolveAction.mockClear();
+    resolveAsk.mockClear();
+    contentAppliedMock.mockReset();
+    contentAppliedMock.mockResolvedValue(undefined);
+    isContentHiddenMock.mockReset();
+    isContentHiddenMock.mockReturnValue(false);
+    mcpPendingQueueCount.value = 0;
+    mcpDialogOpen.value = false;
+  });
+
+  afterEach(() => {
+    wrapper?.unmount();
+    document.body.innerHTML = "";
+    mcpPendingQueueCount.value = 0;
+    mcpDialogOpen.value = false;
+    vi.restoreAllMocks();
+  });
+
+  it("H01: unpark in flight + new arrival + double click never approves wrong request or re-parks R1 action", async () => {
+    wrapper = await mountHost();
+    confirmHandlers[0](confirm("c1", "mcp-a"));
+    await nextTick();
+    expect(wrapper.text()).toContain("按钮");
+    expect(mcpDialogOpen.value).toBe(true);
+
+    const unpark = deferred();
+    contentAppliedMock.mockReturnValueOnce(unpark.promise);
+
+    const firstBtn = wrapper.find("button.primary").element as HTMLButtonElement;
+    firstBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    firstBtn.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    await nextTick();
+    // Card hidden for unpark; C1 still in backend until page is really visible.
+    expect(wrapper.find(".modal-overlay").exists()).toBe(false);
+    expect(resolveAction).not.toHaveBeenCalled();
+
+    // Another client's confirm C2 arrives during unpark: it is queued but HELD
+    // hidden (cannot be clicked, and does not re-park page for R1).
+    confirmHandlers[0](confirm("c2", "mcp-b"));
+    await nextTick();
+    expect(wrapper.find(".modal-overlay").exists()).toBe(false);
+
+    unpark.resolve();
+    await flushPromises();
+
+    expect(resolveAction).toHaveBeenCalledTimes(1);
+    expect(resolveAction).toHaveBeenCalledWith("c1", true);
+    // Page stays unparked for C1's approved action; C2 waits behind title-bar entry.
+    expect(mcpDialogOpen.value).toBe(false);
+    expect(mcpPendingQueueCount.value).toBe(1);
+    expect(wrapper.find(".modal-overlay").exists()).toBe(false);
+
+    openNextMcpDialog();
+    await nextTick();
+    await flushPromises();
+    expect(mcpDialogOpen.value).toBe(true);
+    expect(wrapper.find(".modal-overlay").exists()).toBe(true);
+    await wrapper.find("button.ghost").trigger("click");
+    await flushPromises();
+    expect(resolveAction).toHaveBeenCalledTimes(2);
+    expect(resolveAction).toHaveBeenLastCalledWith("c2", false);
+  });
+
+  it("allow while another modal still hides the page is NOT sent and restores card", async () => {
+    wrapper = await mountHost();
+    confirmHandlers[0](confirm("c-block", "mcp-x"));
+    await nextTick();
+    isContentHiddenMock.mockReturnValue(true);
+    await wrapper.find("button.primary").trigger("click");
+    await flushPromises();
+    expect(resolveAction).not.toHaveBeenCalled();
+    expect(wrapper.find(".modal-overlay").exists()).toBe(true);
+
+    isContentHiddenMock.mockReturnValue(false);
+    await wrapper.find("button.primary").trigger("click");
+    await flushPromises();
+    expect(resolveAction).toHaveBeenCalledTimes(1);
+    expect(resolveAction).toHaveBeenCalledWith("c-block", true);
+  });
+
+  it("H02: concurrent confirm+ask never unparks between cards and never hides the ask permanently", async () => {
+    wrapper = await mountHost();
+    const openHistory: boolean[] = [];
+    const stop = watch(mcpDialogOpen, (v) => openHistory.push(v), { flush: "sync" });
+
+    confirmHandlers[0](confirm("c1", "mcp-1"));
+    askHandlers[0](ask("a1", "mcp-2"));
+    await nextTick();
+
+    // Only one card visible (the head confirm); mcpDialogOpen true.
+    expect(wrapper.findAll(".modal-card")).toHaveLength(1);
+    expect(wrapper.find(".ask-question").exists()).toBe(false);
+    expect(mcpDialogOpen.value).toBe(true);
+
+    // Deny C1 -> A1 becomes head WITHOUT unparking in between.
+    await wrapper.find("button.ghost").trigger("click");
+    await flushPromises();
+
+    expect(resolveAction).toHaveBeenCalledWith("c1", false);
+    expect(resolveAsk).not.toHaveBeenCalled(); // ask NOT empty-answered on takeover
+    expect(contentAppliedMock).not.toHaveBeenCalled(); // never unparked
+    expect(mcpDialogOpen.value).toBe(true);
+    expect(openHistory).not.toContain(false);
+    expect(wrapper.find(".ask-question").exists()).toBe(true);
+
+    // Selecting normalized option labels submits a defined label for A1.
+    const radios = wrapper.findAll('input[type="radio"]');
+    expect(radios).toHaveLength(2);
+    await radios[0].setValue(true);
+    await wrapper.find("button.primary").trigger("click");
+    await flushPromises();
+
+    expect(resolveAsk).toHaveBeenCalledWith("a1", [{ question: "选哪个", answer: "甲" }]);
+    expect(mcpDialogOpen.value).toBe(false);
+    stop();
+  });
+
+  it("M01: Escape ignores IME, stops sibling document listeners, and yields to a higher overlay", async () => {
+    wrapper = await mountHost();
+    const sibling = vi.fn();
+    // Registered AFTER McpConfirmHost's onMounted listener on the same target.
+    document.addEventListener("keydown", sibling, true);
+
+    confirmHandlers[0](confirm("c1", "mcp"));
+    await nextTick();
+
+    // IME composing Escape is ignored.
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true }));
+    await flushPromises();
+    expect(resolveAction).not.toHaveBeenCalled();
+    expect(sibling).toHaveBeenCalledTimes(1);
+    sibling.mockClear();
+
+    // A later .modal-overlay in DOM order is on top -> McpConfirmHost must NOT eat its Esc.
+    const above = document.createElement("div");
+    above.className = "modal-overlay";
+    document.body.appendChild(above);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await flushPromises();
+    expect(resolveAction).not.toHaveBeenCalled();
+    expect(sibling).toHaveBeenCalledTimes(1);
+    above.remove();
+    sibling.mockClear();
+
+    // Now McpConfirmHost is topmost: handles Esc and stops sibling listeners.
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
+    await flushPromises();
+    expect(resolveAction).toHaveBeenCalledWith("c1", false);
+    expect(sibling).not.toHaveBeenCalled();
+    expect(mcpDialogOpen.value).toBe(false);
+    document.removeEventListener("keydown", sibling, true);
+  });
+});

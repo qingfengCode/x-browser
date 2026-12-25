@@ -176,7 +176,7 @@ fn build_registry() -> Vec<ToolSpec> {
           "Return the compact page state: url, title, visible text, the list of interactive elements (each with a numeric id), a `regions` layout skeleton (landmarks like banner/navigation/main/form, each with regionId + rect), and a structured `changes` diff since the last call (elements added/removed/attr changes). If a CAPTCHA / bot challenge is detected, an `obstacles` field lists it — STOP and ask the user for help instead of clicking it. Element ids are stable across scrolls and small re-renders; elements carry a `region` field (zoom_region(region_id) lists ALL elements of one region, bypassing the cap) and form controls carry a `label` field (their associated <label> text). Re-call this whenever an action reports 'not found'.",
           json!({ "type":"object","properties":{} })),
         s("find_element", Group::Observe, Confirm::ReadOnly,
-          &[Scene::Generic, Scene::Agent, Scene::Test, Scene::Crawler], true, true, Some("find_element"),
+          &[Scene::Generic, Scene::Agent, Scene::Test, Scene::Crawler], true, false, Some("find_element"),
           "Locate an element ANYWHERE on the page by description, auto-scrolling to scan it like a human: it indexes → searches (`by`: text/role/selector) → scrolls one viewport → searches again, covering the whole page including below-the-fold and lazy-loaded content. On success the target is scrolled into view and returned with its CURRENT id, ready for click/fill. Use this when locate_element/get_state can't see the target (long pages, virtual lists).",
           json!({ "type":"object","properties":{
             "query":{ "type":"string","description":"Search text, role/tag name, or CSS selector depending on `by`." },
@@ -408,8 +408,8 @@ fn build_registry() -> Vec<ToolSpec> {
             "use_cookies":{ "type":"boolean","description":"True to attach the current page's cookies (keeps the browser session)." }
           },"required":["url"] })),
         // --- front-end / back-end source analysis (enhanced mode) ---
-        s("page_source", Group::Net, Confirm::ReadOnly,
-          &[], true, false, None,
+        s("page_source", Group::Net, Confirm::Custom,
+          &[], false, false, None,
           "Return the current page's FRONT-END source: url, title, the rendered HTML (truncated to 50k chars), and the URLs of its external scripts and stylesheets. Use this to analyze how the page is built — layout, forms, inline logic, and which API endpoints it talks to. Set `scripts: true` to ALSO fetch the contents of the page's external scripts/styles from the engine (first 6 resources, each truncated to 15k chars, whole fetch bounded to ~20s; total result capped at 90k chars) for analyzing inline anti-bot or API-key logic. Otherwise use evaluate() to read a specific external script's content.",
           json!({ "type":"object","properties":{
             "scripts":{ "type":"boolean","description":"Also fetch the contents of the page's external scripts/styles (truncated). Default false." }

@@ -54,6 +54,10 @@ pub struct McpAuditLog {
     /// Whether the persisted file has been read into memory (once per run;
     /// only attempted while persisting is enabled).
     persisted_loaded: AtomicBool,
+    /// Serializes load/merge/write/clear cycles. Without it two concurrent
+    /// first calls raced past `persisted_loaded` and the second overwrote the
+    /// on-disk history with a one-entry buffer.
+    io_lock: Mutex<()>,
 }
 
 impl Default for McpAuditLog {
@@ -68,6 +72,7 @@ impl McpAuditLog {
             entries: Mutex::new(VecDeque::new()),
             next_id: AtomicU64::new(1),
             persisted_loaded: AtomicBool::new(false),
+            io_lock: Mutex::new(()),
         }
     }
 
@@ -92,32 +97,42 @@ impl McpAuditLog {
         if !Self::persist_enabled(app) {
             return;
         }
-        if self.persisted_loaded.swap(true, Ordering::SeqCst) {
+        let _guard = self.io_lock.lock();
+        self.ensure_persisted_loaded_locked(app);
+    }
+
+    /// Caller must hold `io_lock`.
+    fn ensure_persisted_loaded_locked(&self, app: &AppHandle) {
+        if !Self::persist_enabled(app) {
             return;
         }
-        let Some(path) = audit_file(app) else {
-            return;
-        };
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return;
-        };
-        let mut loaded: Vec<AuditEntry> = text
-            .lines()
-            .filter_map(|line| serde_json::from_str::<AuditEntry>(line.trim()).ok())
-            .collect();
-        if loaded.is_empty() {
+        if self.persisted_loaded.load(Ordering::SeqCst) {
             return;
         }
+        let mut loaded: Vec<AuditEntry> = audit_file(app)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| {
+                text.lines()
+                    .filter_map(|line| serde_json::from_str::<AuditEntry>(line.trim()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
         let max = Self::max_entries(app);
         if loaded.len() > max {
             loaded.drain(..loaded.len() - max);
         }
-        let max_id = loaded.iter().map(|e| e.id).max().unwrap_or(0);
-        self.next_id.fetch_max(max_id + 1, Ordering::SeqCst);
-        let mut entries = self.entries.lock();
-        if entries.is_empty() {
-            entries.extend(loaded);
+        if !loaded.is_empty() {
+            let max_id = loaded.iter().map(|e| e.id).max().unwrap_or(0);
+            self.next_id.fetch_max(max_id + 1, Ordering::SeqCst);
+            let mut entries = self.entries.lock();
+            if entries.is_empty() {
+                entries.extend(loaded);
+            }
         }
+        // Only mark loaded after the merge finishes: another thread that saw
+        // the flag early used to append to an empty buffer and overwrite the
+        // persisted history on its next write.
+        self.persisted_loaded.store(true, Ordering::SeqCst);
     }
 }
 
@@ -127,16 +142,17 @@ pub fn record(app: &AppHandle, mut entry: AuditEntry) {
     let Some(state) = app.try_state::<McpAuditLog>() else {
         return;
     };
-    state.ensure_persisted_loaded(app);
+    // One lock across load → append → write makes concurrent calls (and
+    // clear/sync_settings) strictly serialized, so an older snapshot can never
+    // rename over a newer one or race the initial load.
+    let _io = state.io_lock.lock();
+    state.ensure_persisted_loaded_locked(app);
     entry.id = state.next_id.fetch_add(1, Ordering::SeqCst);
     if entry.time == 0 {
         entry.time = now_ms();
     }
     let max = McpAuditLog::max_entries(app);
     let persist = McpAuditLog::persist_enabled(app);
-    // Hold the entries lock across the (small, capped) file rewrite so two
-    // concurrent calls can never persist their snapshots out of order and
-    // leave the file missing the later entry.
     let mut entries = state.entries.lock();
     push_bounded(&mut entries, entry, max);
     if !persist {
@@ -176,13 +192,16 @@ pub fn sync_settings(app: &AppHandle) {
     let Some(state) = app.try_state::<McpAuditLog>() else {
         return;
     };
-    state.ensure_persisted_loaded(app);
+    let _io = state.io_lock.lock();
+    state.ensure_persisted_loaded_locked(app);
     let max = McpAuditLog::max_entries(app);
-    let entries = state.entries.lock();
-    let mut trimmed: Vec<AuditEntry> = entries.iter().cloned().collect();
-    if trimmed.len() > max {
-        trimmed.drain(..trimmed.len() - max);
+    let mut entries = state.entries.lock();
+    // Trim the in-memory ring too, not just the copy written to disk — the
+    // comment promised this but the old code only trimmed the clone.
+    while entries.len() > max {
+        entries.pop_front();
     }
+    let trimmed: Vec<AuditEntry> = entries.iter().cloned().collect();
     if trimmed.is_empty() {
         return;
     }
@@ -196,7 +215,12 @@ pub fn sync_settings(app: &AppHandle) {
 
 /// Clear memory and delete the persisted file (if any).
 pub fn clear(app: &AppHandle) -> Result<(), String> {
-    if let Some(state) = app.try_state::<McpAuditLog>() {
+    // Hold the io lock across memory clear + file removal so a concurrent
+    // record() cannot append into the old buffer and write it back after the
+    // file was deleted (or have its fresh entry removed).
+    let state = app.try_state::<McpAuditLog>();
+    let _io = state.as_ref().map(|s| s.io_lock.lock());
+    if let Some(state) = state.as_ref() {
         state.entries.lock().clear();
         // Do not reload the just-deleted file on the next read.
         state.persisted_loaded.store(true, Ordering::SeqCst);
@@ -235,10 +259,13 @@ pub fn summarize_arguments(
     };
     let mut value = serde_json::Value::Object(args.clone());
     redact_sensitive(&mut value, false);
-    // Filling text fields may carry credentials even though the key is just
-    // `value` — mask it for the text-entry tools so passwords never land in
-    // the audit log.
-    if matches!(tool, "fill_element" | "type_text" | "type" | "fill") {
+    // Filling text fields / answering a page prompt may carry credentials even
+    // though the key is just `value` — mask it for those tools so passwords
+    // and OTPs never land in the audit log.
+    if matches!(
+        tool,
+        "fill_element" | "type_text" | "type" | "fill" | "set_dialog_response"
+    ) {
         if let Some(obj) = value.as_object_mut() {
             for key in ["value", "text"] {
                 if obj.contains_key(key) {
@@ -247,6 +274,9 @@ pub fn summarize_arguments(
             }
         }
     }
+    // URLs anywhere in the arguments (presigned download links, magic-login
+    // URLs) lose userinfo/query before being persisted.
+    redact_urls_in_value(&mut value);
     let text = serde_json::to_string(&value).unwrap_or_else(|_| "{}".into());
     if text.len() <= MAX_ARG_CHARS {
         text
@@ -255,25 +285,50 @@ pub fn summarize_arguments(
     }
 }
 
-/// Truncate an error/result summary for storage.
+/// Truncate an error/result summary for storage, scrubbing any embedded URL
+/// (download failures echo the signed URL with its query token) first.
 pub fn truncate_error(text: &str) -> String {
-    if text.len() <= MAX_ERROR_CHARS {
-        text.to_string()
+    let cleaned = crate::llm::openai::redact_urls(text);
+    if cleaned.len() <= MAX_ERROR_CHARS {
+        cleaned
     } else {
-        format!("{}…", crate::truncate_utf8(text, MAX_ERROR_CHARS))
+        format!("{}…", crate::truncate_utf8(&cleaned, MAX_ERROR_CHARS))
+    }
+}
+
+fn redact_urls_in_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) if s.contains("http://") || s.contains("https://") => {
+            *s = crate::llm::openai::redact_urls(s);
+        }
+        serde_json::Value::Object(map) => {
+            for child in map.values_mut() {
+                redact_urls_in_value(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items.iter_mut() {
+                redact_urls_in_value(child);
+            }
+        }
+        _ => {}
     }
 }
 
 fn is_sensitive_key(lower: &str) -> bool {
-    lower.contains("password")
-        || lower.contains("passwd")
-        || lower.contains("secret")
-        || lower.contains("token")
-        || lower.contains("apikey")
-        || lower.contains("api_key")
-        || lower.contains("authorization")
-        || lower.contains("cookie")
-        || lower.contains("credential")
+    let compact: String = lower
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .collect();
+    compact.contains("password")
+        || compact.contains("passwd")
+        || compact.contains("secret")
+        || compact.contains("token")
+        || compact.contains("apikey")
+        || compact.contains("authorization")
+        || compact.contains("cookie")
+        || compact.contains("credential")
+        || compact == "otp"
 }
 
 fn redact_sensitive(value: &mut serde_json::Value, in_sensitive: bool) {

@@ -19,14 +19,22 @@ export function useDragResize(
     const startY = e.clientY;
     const startH = target.value.offsetHeight;
     const onMove = (ev: MouseEvent) => {
+      // Mouseup outside the window (another app / the adjacent window) never
+      // reaches us: a 0-buttons move means the drag is over.
+      if (ev.buttons === 0) {
+        onUp();
+        return;
+      }
       height.value = Math.round(Math.min(max, Math.max(min, startH - (ev.clientY - startY))));
     };
     const onUp = () => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("blur", onUp);
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+    window.addEventListener("blur", onUp);
   }
 
   return { height, onDown };

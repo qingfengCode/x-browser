@@ -134,7 +134,10 @@ export const useSettingsStore = defineStore("settings", {
       const prev = this.active;
       this.active = id;
       try {
-        await this.save();
+        // Only the active field: never ship the whole (possibly stale) store
+        // snapshot — that rolled back MCP tokens / exposed tools / provider
+        // keys saved in another window.
+        await api.setActiveProvider(id);
       } catch (e) {
         // Don't leave the UI pointing at a model the backend never persisted.
         this.active = prev;

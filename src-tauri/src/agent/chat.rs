@@ -174,23 +174,50 @@ pub async fn agent_chat(
     // MCP mode needs at least one reachable configured server.
     if mode == AgentMode::Mcp {
         let servers = crate::storage::config::mcp_servers(&app);
-        let failed = if servers.is_empty() {
-            Some("未配置 MCP 服务器".to_string())
+        let outcome = if servers.is_empty() {
+            Err("未配置 MCP 服务器".to_string())
         } else {
-            crate::agent::mcp_client::ensure_connected(&app).await.err()
-        };
-        if let Some(reason) = failed {
-            if explicit_mcp {
-                let msg = format!("{}（请到 ⚙ 设置 → MCP 服务器 中配置）", reason);
-                on_event.send(AgentChatEvent::Error { message: msg.clone() }).ok();
-                // Turn ends before the cancel check below — clear the flag so
-                // a stop arriving during classification can't poison a later
-                // turn that reuses this task id.
-                controller.clear_cancel(&task_id);
-                return Err(msg);
+            let waited = tokio::select! {
+                r = crate::agent::mcp_client::ensure_connected(&app) => Some(r),
+                _ = controller.wait_cancelled(&task_id) => None,
+            };
+            match waited {
+                Some(r) => r,
+                None => {
+                    // Single-channel cancel (same as the other cancel branches
+                    // below): emit the channel terminal Error and return
+                    // Ok(task_id) — sending Error AND rejecting invoke raced
+                    // two failure signals into the UI.
+                    on_event.send(cancel_terminal_event()).ok();
+                    controller.clear_cancel(&task_id);
+                    return Ok(task_id);
+                }
             }
-            mode = AgentMode::Screenshot;
-            mode_note = Some(format!("{}，已切换为截图模式", reason));
+        };
+        match outcome {
+            // Partial success: at least one server connected — stay in MCP mode
+            // and tell the user which configured servers failed.
+            Ok(warnings) => {
+                if !warnings.is_empty() {
+                    mode_note = Some(format!(
+                        "部分 MCP 服务器连接失败：{}",
+                        crate::truncate_utf8(&warnings.join("；"), 300)
+                    ));
+                }
+            }
+            Err(reason) => {
+                if explicit_mcp {
+                    let msg = format!("{}（请到 ⚙ 设置 → MCP 服务器 中配置）", reason);
+                    on_event.send(AgentChatEvent::Error { message: msg.clone() }).ok();
+                    // Turn ends before the cancel check below — clear the flag so
+                    // a stop arriving during classification can't poison a later
+                    // turn that reuses this task id.
+                    controller.clear_cancel(&task_id);
+                    return Err(msg);
+                }
+                mode = AgentMode::Screenshot;
+                mode_note = Some(format!("{}，已切换为截图模式", reason));
+            }
         }
     }
     // Vision modes (screenshot / human) re-observe the page with screenshots
@@ -198,7 +225,8 @@ pub async fn agent_chat(
     // mode degrades to text-state driving (no images) and the screenshot tool
     // is dropped below, so images never enter the model's context.
     let multimodal = provider.multimodal;
-    if modes::is_vision_mode(mode) && !multimodal {
+    let degraded_vision = modes::is_vision_mode(mode) && !multimodal;
+    if degraded_vision {
         mode_note = Some(format!(
             "模型不支持多模态：{}模式无法截图，已切换为文本状态驱动",
             mode.label()
@@ -206,7 +234,11 @@ pub async fn agent_chat(
     }
 
     // --- mode-specific prompt + tools ----------------------------------------
-    let (mode_prompt, tool_names) = modes::mode_spec(mode, &params.message);
+    let (mode_prompt, tool_names) = if degraded_vision {
+        modes::text_mode_spec(&params.message)
+    } else {
+        modes::mode_spec(mode, &params.message)
+    };
     let mut tools = tools_by_names(&tool_names);
     // The plan-maintenance tool is chat-only: the chat UI renders the checklist
     // panel from its PlanUpdate events (batch scenes have no such panel).
@@ -214,10 +246,11 @@ pub async fn agent_chat(
     if mode == AgentMode::Mcp {
         tools.extend(crate::agent::mcp_client::tool_schemas(&app).await);
     }
-    // Text-only models can't see images — drop the screenshot tool from every
-    // mode so a model call can never attach an image to its context.
+    // Text-only models can't see images — drop screenshots and the REAL
+    // coordinate mouse/keyboard tools from every mode so the model is neither
+    // fed images nor asked to guess screen coordinates.
     if !multimodal {
-        tools.retain(|t| t.function.name != "screenshot");
+        tools.retain(|t| !modes::is_vision_only_tool(&t.function.name));
     }
     // Exact tool names offered this turn (mode list + update_plan + MCP
     // schemas, minus screenshot for text-only models). The dispatcher refuses
@@ -233,12 +266,8 @@ pub async fn agent_chat(
     let was_cancelled = controller.is_cancelled(&task_id);
     controller.clear_cancel(&task_id);
     if was_cancelled {
-        on_event
-            .send(AgentChatEvent::Error {
-                message: "已取消".to_string(),
-            })
-            .ok();
-        return Err("已取消".to_string());
+        on_event.send(cancel_terminal_event()).ok();
+        return Ok(task_id);
     }
 
     // Global "AI running" indicator for this turn; cleared on drop (v8).
@@ -304,6 +333,7 @@ pub async fn agent_chat(
 
     let mut final_text = String::new();
     let mut rounds = 0u32;
+    let mut done_failed = false;
     // Chat turns aren't persisted as jobs, but tools like save_procedure read
     // the run's action trajectory — collect it in the same shape react_loop
     // uses so those tools work identically in chat mode.
@@ -340,9 +370,10 @@ pub async fn agent_chat(
         last_round_started = round;
         if controller.is_cancelled(&task_id) {
             _status.finish("用户已停止任务。", "cancelled");
-            on_event
-                .send(AgentChatEvent::Done { text: final_text, rounds, usage: Some(usage_total) })
-                .ok();
+            // Same terminal Error as the mid-stream and post-loop cancel
+            // paths: a Done here made a tab-bar stop look like a completed
+            // reply ("(无回复)" / "已完成操作，但模型未返回总结").
+            on_event.send(cancel_terminal_event()).ok();
             // The turn is over — drop its cancel flag (this return path used
             // to leak it into the controller; a later turn reusing the same
             // task id would then die instantly with "已取消").
@@ -387,9 +418,22 @@ pub async fn agent_chat(
         // wait for the entire reply), and the assembled result — text, tool
         // calls, truncation flag, usage — comes back exactly like the
         // non-streaming ChatResponse used to.
-        let resp = match stream_chat_turn(&provider, &req, &on_event).await {
-            Ok(r) => r,
-            Err(e) => {
+        // Interrupt the in-flight stream (and any provider retry sleeps inside
+        // it) as soon as the user hits Stop: dropping the future aborts the
+        // HTTP request instead of letting it bill tokens to completion.
+        let waited = tokio::select! {
+            r = stream_chat_turn(&provider, &req, &on_event) => Some(r),
+            _ = controller.wait_cancelled(&task_id) => None,
+        };
+        let resp = match waited {
+            None => {
+                _status.finish("用户已停止任务。", "cancelled");
+                on_event.send(cancel_terminal_event()).ok();
+                controller.clear_cancel(&task_id);
+                return Ok(task_id);
+            }
+            Some(Ok(r)) => r,
+            Some(Err(e)) => {
                 _status.finish(&format!("error: {}", e), "error");
                 on_event
                     .send(AgentChatEvent::Error { message: e.to_string() })
@@ -540,21 +584,8 @@ pub async fn agent_chat(
             // execute so every tool_call keeps its tool_result (pairing is
             // enforced by every OpenAI-compatible server).
             if tc.function.name == "done" {
-                let summary = args
-                    .get("summary")
-                    .and_then(|s| s.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| {
-                        if resp.content.trim().is_empty() { "任务已完成。" } else { resp.content.trim() }
-                    })
-                    .to_string();
-                let success = args.get("success").and_then(|s| s.as_bool()).unwrap_or(true);
-                let error = args.get("error").and_then(|e| e.as_str()).unwrap_or("");
-                let summary = if !success && !error.is_empty() {
-                    format!("{}\n原因: {}", summary, error)
-                } else {
-                    summary
-                };
+                let (summary, failed) = resolve_done_args(&args, &resp.content);
+                let success = !failed;
                 steps.push(json!({
                     "index": round,
                     "action": "done",
@@ -564,16 +595,25 @@ pub async fn agent_chat(
                     "done": true,
                 }));
                 emit_step(&app, Some(&task_id), round, &json!({}), "done", &summary, true);
+                // The LAST `done` call in the turn supplies both the final text
+                // (`done_summary` below) and the status — not a sticky failure
+                // flag left over from an earlier sibling `done`.
+                done_failed = failed;
+                let ack = if success {
+                    "已收到完成报告"
+                } else {
+                    "模型报告任务未完成"
+                };
                 on_event
                     .send(AgentChatEvent::ActionResult {
                         round,
                         call: tc_index,
                         name: tc.function.name.clone(),
-                        result: "已收到完成报告".into(),
-                        ok: true,
+                        result: ack.into(),
+                        ok: success,
                     })
                     .ok();
-                messages.push(Message::tool_result(&tc.id, "已收到完成报告"));
+                messages.push(Message::tool_result(&tc.id, ack));
                 done_summary = Some(summary);
                 continue;
             }
@@ -602,7 +642,10 @@ pub async fn agent_chat(
             )
             .await
             {
-                Ok(t) => (t, true),
+                Ok(t) => {
+                    let ok = !result_is_refusal(&t);
+                    (t, ok)
+                }
                 Err(e) => (format!("error: {}", e), false),
             };
 
@@ -652,9 +695,11 @@ pub async fn agent_chat(
     // limit" error below — a user stop must not look like a failure.
     if controller.is_cancelled(&task_id) {
         _status.finish("用户已停止任务。", "cancelled");
-        on_event
-            .send(AgentChatEvent::Done { text: final_text, rounds, usage: Some(usage_total) })
-            .ok();
+        // Emit the same terminal Error the pre-start cancel path uses: the UI
+        // recognizes "已取消" as a stop, whereas a Done event made a global
+        // tab-bar stop look like a completed reply (and appended "(无回复)" /
+        // "（已完成操作，但模型未返回总结）" to the conversation history).
+        on_event.send(cancel_terminal_event()).ok();
         controller.clear_cancel(&task_id);
         return Ok(task_id);
     }
@@ -674,7 +719,11 @@ pub async fn agent_chat(
         return Err(msg);
     }
 
-    _status.finish(&final_text, "completed");
+    if done_failed {
+        _status.finish(&final_text, "error");
+    } else {
+        _status.finish(&final_text, "completed");
+    }
     on_event
         .send(AgentChatEvent::Done { text: final_text, rounds, usage: Some(usage_total) })
         .ok();
@@ -790,6 +839,60 @@ fn history_window_start(history: &[Message], max: usize) -> usize {
 /// round budget is a "round limit": a model that answers with nothing at all
 /// (after the one nudge) ends the turn long before that, and it used to be
 /// reported as the limit too.
+/// Tool results that are actually refusals/timeouts delivered as `Ok(msg)`
+/// (user clicked "deny", confirmation expired, mode/plan gate blocked it, or
+/// the task was cancelled). The UI must not paint these as green success
+/// cards just because dispatch itself returned `Ok`.
+fn result_is_refusal(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with("User declined")
+        || t.starts_with("Confirmation timed out")
+        || t.starts_with("用户已停止任务")
+        || t.starts_with("PLAN MODE")
+        || t.starts_with("Could not verify the target")
+        || t.starts_with("fill_secret refused")
+        || t.starts_with("key_press refused")
+        || (t.starts_with("工具 `") && t.contains("未在当前场景/模式中启用，已拒绝执行"))
+}
+
+/// Terminal channel event for a cancelled chat turn. Every cancel branch in
+/// `agent_chat` sends THIS on the channel and returns `Ok(task_id)` from the
+/// invoke — never `Error` on the channel plus `Err("已取消")` from invoke,
+/// which raced two terminal signals into the UI. The UI's channel handler
+/// recognizes `"已取消"` (`/已取消|cancelled/i`) as a user stop and marks the
+/// placeholder `cancelled` instead of a failure bubble.
+fn cancel_terminal_event() -> AgentChatEvent {
+    AgentChatEvent::Error {
+        message: "已取消".to_string(),
+    }
+}
+
+/// Extract `(summary, failed)` from a `done(...)` tool call's arguments and
+/// the round's assistant content. Pure so summary/error fallback and status
+/// folding are unit-tested without running a chat turn.
+fn resolve_done_args(args: &serde_json::Value, content: &str) -> (String, bool) {
+    let summary = args
+        .get("summary")
+        .and_then(|s| s.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if content.trim().is_empty() {
+                "任务已完成。"
+            } else {
+                content.trim()
+            }
+        })
+        .to_string();
+    let success = args.get("success").and_then(|s| s.as_bool()).unwrap_or(true);
+    let error = args.get("error").and_then(|e| e.as_str()).unwrap_or("");
+    let text = if !success && !error.is_empty() {
+        format!("{}\n原因: {}", summary, error)
+    } else {
+        summary
+    };
+    (text, !success)
+}
+
 fn empty_reply_error(round_limit_hit: bool, max_rounds: u32) -> String {
     if round_limit_hit {
         format!(
@@ -830,6 +933,17 @@ async fn build_vision_observation(
             text
         )));
     }
+    // A chrome modal overlay (settings / library / about) parks every tab
+    // webview off-screen and paints itself over the content rect — the
+    // PrintWindow capture would be the dialog (settings shows the plaintext
+    // MCP token) and hand it to the remote model. Same guard as the ReAct /
+    // screenshot tool paths: degrade to a text-only observation.
+    if crate::webview_manager::content_hidden_blocker(state).is_some() {
+        return Some(Message::user(format!(
+            "{}\n（注意：浏览器弹层正打开，页面内容被遮挡，本次不截图；以下元素列表仍然有效，请基于它继续操作。）",
+            text
+        )));
+    }
     let wv = state.tab_webview(tab_id).ok()?;
     let rect = state
         .webview_rect(tab_id)
@@ -848,11 +962,68 @@ async fn build_vision_observation(
 
 #[cfg(test)]
 mod history_tests {
-    use super::{empty_reply_error, history_window_start};
+    use super::{
+        cancel_terminal_event, empty_reply_error, history_window_start, resolve_done_args,
+        result_is_refusal,
+    };
     use crate::llm::Message;
+
+    #[test]
+    fn cancel_terminal_event_is_single_channel_stop_event() {
+        let v = serde_json::to_value(cancel_terminal_event()).unwrap();
+        assert_eq!(v["kind"], "error");
+        assert_eq!(v["message"], "已取消");
+        let msg = v["message"].as_str().unwrap();
+        assert!(msg.contains("已取消"), "UI regex /已取消|cancelled/i matches channel stop");
+    }
+
+    #[test]
+    fn done_args_last_call_determines_text_and_status() {
+        let (t1, f1) = resolve_done_args(
+            &serde_json::json!({ "summary": "first failed", "success": false, "error": "boom" }),
+            "",
+        );
+        assert!(f1);
+        assert_eq!(t1, "first failed\n原因: boom");
+
+        // Later done(success=true) replaces both text and failure flag.
+        let (t2, f2) = resolve_done_args(&serde_json::json!({ "summary": "recovered" }), "");
+        assert!(!f2, "success=true after an earlier failure is not failed");
+        assert_eq!(t2, "recovered");
+
+        // Reverse order: success then failure -> failure wins (last call).
+        let (_, f3) = resolve_done_args(&serde_json::json!({ "success": false }), "text");
+        assert!(f3);
+
+        // Missing summary falls back to content then to default text.
+        let (t4, _) = resolve_done_args(&serde_json::json!({}), "  hello  ");
+        assert_eq!(t4, "hello");
+        let (t5, _) = resolve_done_args(&serde_json::json!({}), "  ");
+        assert_eq!(t5, "任务已完成。");
+    }
 
     /// A model that keeps answering with nothing ends the turn early — that
     /// must not be reported as "round limit reached" when it wasn't.
+    #[test]
+    fn refusals_delivered_as_ok_are_not_marked_success() {
+        for refused in [
+            "User declined this action. Choose a different one.",
+            "Confirmation timed out; action skipped.",
+            "PLAN MODE：`click` 在规划阶段被禁止执行",
+            "工具 `click` 未在当前场景/模式中启用，已拒绝执行。请只使用本轮提供给你的工具。",
+            "Could not verify the target (bridge not ready); action declined.",
+            "用户已停止任务。",
+            "fill_secret refused: the current page is not served over HTTPS (origin: http://x.test). Refusing to write a vault secret into a non-encrypted page.",
+            "fill_secret refused: the page changed after you confirmed (origin no longer matches). Action skipped.",
+            "key_press refused: 'alt+f4' 是窗口/系统级快捷键，不允许由工具发送",
+        ] {
+            assert!(result_is_refusal(refused), "{refused:?}");
+        }
+        for ok in ["clicked #3", "some page text mentioning User declined", "ok"] {
+            assert!(!result_is_refusal(ok), "{ok:?}");
+        }
+    }
+
     #[test]
     fn empty_turn_error_distinguishes_round_limit_from_silent_model() {
         let early = empty_reply_error(false, 200);

@@ -83,6 +83,9 @@ export function useInputHistory(input: Ref<string>, max = 100) {
         input.value = history.value[idx];
         return true;
       }
+      // Multi-line recalled entry: ↑ inside the text moves the caret to the
+      // previous line first; only from the first line does it browse older.
+      if (!caretOnFirstLine(e)) return false;
       idx = Math.max(0, idx - 1);
       input.value = history.value[idx];
       return true;

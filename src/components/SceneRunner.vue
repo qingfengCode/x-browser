@@ -11,6 +11,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import * as api from "../lib/tauri";
 import { errorMessage, friendlyError } from "../lib/errors";
 import { OpenSettingsKey } from "../lib/injection-keys";
+import { isMcpTask } from "../lib/mcpDialog";
 import { useAgentDialogs } from "../composables/useAgentDialogs";
 import { useAgentStore } from "../stores/agent";
 import { useSettingsStore } from "../stores/settings";
@@ -106,7 +107,14 @@ const {
   toggleAsk,
   pickAsk,
   submitAsk,
-} = useAgentDialogs({ isCurrent: (taskId) => showRun(taskId) });
+} = useAgentDialogs({
+  // MCP-raised runs ("mcp" / "mcp-<uuid>") are answered by the global
+  // McpConfirmHost. An idle runner treats any task in the agent store as the
+  // one it is showing, so claiming those here too put the SAME request in two
+  // dialogs — and this runner's unmount dismissed its copy with a DENY while
+  // the user was still looking at the host's.
+  isCurrent: (taskId) => !isMcpTask(taskId) && showRun(taskId),
+});
 
 // A foreign run starting (agent store picks up a new active task that isn't
 // ours) clears the panel so its steps don't merge into a previous run's log.

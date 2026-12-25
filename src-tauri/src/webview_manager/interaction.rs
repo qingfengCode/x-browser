@@ -248,7 +248,112 @@ async fn wait_poll(
     promise_expr: String,
     timeout_ms: u64,
 ) -> Result<serde_json::Value, String> {
-    eval_promise_poll_wait(webview, &promise_expr, timeout_ms, || false).await
+    wait_poll_cancelled(webview, promise_expr, timeout_ms, || false).await
+}
+
+async fn wait_poll_cancelled(
+    webview: &Webview,
+    promise_expr: String,
+    timeout_ms: u64,
+    cancelled: impl Fn() -> bool,
+) -> Result<serde_json::Value, String> {
+    eval_promise_poll_wait(webview, &promise_expr, timeout_ms, cancelled).await
+}
+
+/// Script-runnable wait wrappers: same as the Tauri commands, but the poll
+/// closure observes the script run's stop flag so pressing Stop ends an
+/// in-flight wait immediately instead of sitting out its timeout.
+pub(crate) async fn wait_for_selector_cancellable(
+    state: &WebviewManager,
+    id: &str,
+    selector: String,
+    timeout: Option<u64>,
+    state_: Option<String>,
+    cancelled: impl Fn() -> bool,
+) -> Result<serde_json::Value, String> {
+    let tab = state.tab_webview(id)?;
+    let sel = serde_json::to_string(&selector).unwrap_or_else(|_| "''".into());
+    let to = wait_timeout(timeout, 8000);
+    let st = serde_json::to_string(&state_.unwrap_or_else(|| "visible".into()))
+        .unwrap_or_else(|_| "\"visible\"".into());
+    wait_poll_cancelled(
+        &tab,
+        format!("window.__xbr.waitForSelector({}, {}, {})", sel, to, st),
+        to,
+        cancelled,
+    )
+    .await
+}
+
+pub(crate) async fn wait_for_text_cancellable(
+    state: &WebviewManager,
+    id: &str,
+    text: String,
+    timeout: Option<u64>,
+    cancelled: impl Fn() -> bool,
+) -> Result<serde_json::Value, String> {
+    let tab = state.tab_webview(id)?;
+    let t = serde_json::to_string(&text).unwrap_or_else(|_| "''".into());
+    let to = wait_timeout(timeout, 10000);
+    wait_poll_cancelled(
+        &tab,
+        format!("window.__xbr.waitForText({}, {})", t, to),
+        to,
+        cancelled,
+    )
+    .await
+}
+
+static NEXT_NETWORK_IDLE_LEASE: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Releases the bridge-side network-idle lease (and any temporary network
+/// wrappers it holds) on EVERY Rust exit path — normal return, error, cancel
+/// or future drop (Tauri command cancelled / script future aborted).
+struct NetworkIdleLeaseGuard {
+    tab: Webview,
+    lease_id: u64,
+}
+
+impl NetworkIdleLeaseGuard {
+    fn new(tab: Webview) -> Self {
+        let lease_id = NEXT_NETWORK_IDLE_LEASE
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            .saturating_add(1);
+        Self { tab, lease_id }
+    }
+}
+
+impl Drop for NetworkIdleLeaseGuard {
+    fn drop(&mut self) {
+        let _ = self.tab.eval(format!(
+            "window.__xbr && window.__xbr.cancelNetworkIdleWait && window.__xbr.cancelNetworkIdleWait({})",
+            self.lease_id
+        ));
+    }
+}
+
+pub(crate) async fn wait_for_network_idle_cancellable(
+    state: &WebviewManager,
+    id: &str,
+    timeout: Option<u64>,
+    quiet_ms: Option<u64>,
+    cancelled: impl Fn() -> bool,
+) -> Result<serde_json::Value, String> {
+    let tab = state.tab_webview(id)?;
+    let to = wait_timeout(timeout, 15000);
+    let quiet = quiet_ms.unwrap_or(800);
+    let guard = NetworkIdleLeaseGuard::new(tab.clone());
+    let lease_id = guard.lease_id;
+    let result = wait_poll_cancelled(
+        &tab,
+        format!("window.__xbr.waitForNetworkIdle({}, {}, {})", to, quiet, lease_id),
+        to,
+        cancelled,
+    )
+    .await;
+    drop(guard);
+    result
 }
 
 /// Wait until a CSS selector reaches a given state (returns {found}).
@@ -318,12 +423,17 @@ pub async fn wait_for_network_idle(
     let tab = state.tab_webview(&id)?;
     let to = wait_timeout(timeout, 15000);
     let quiet = quiet_ms.unwrap_or(800);
-    wait_poll(
+    let guard = NetworkIdleLeaseGuard::new(tab.clone());
+    let lease_id = guard.lease_id;
+    let result = wait_poll(
         &tab,
-        format!("window.__xbr.waitForNetworkIdle({}, {})", to, quiet),
+        format!("window.__xbr.waitForNetworkIdle({}, {}, {})", to, quiet, lease_id),
         to,
     )
-    .await.map_err(crate::error::AppError::from)
+    .await
+    .map_err(crate::error::AppError::from);
+    drop(guard);
+    result
 }
 
 /// Search the page's CURRENT element index for elements matching `query`:
@@ -369,8 +479,16 @@ pub async fn select_option(
 ) -> Result<serde_json::Value, crate::error::AppError> {
     let tab = state.tab_webview(&id)?;
     let eid = as_number_or_string(&element_id);
-    let v = serde_json::to_string(&value.unwrap_or_default()).unwrap_or_else(|_| "\"\"".into());
-    let l = serde_json::to_string(&label.unwrap_or_default()).unwrap_or_else(|_| "\"\"".into());
+    // Preserve "not supplied" as JSON null: a blank string is a real option
+    // value (`<option value="">`) and used to be indistinguishable.
+    let v = match &value {
+        Some(s) => serde_json::to_string(s).unwrap_or_else(|_| "null".into()),
+        None => "null".into(),
+    };
+    let l = match &label {
+        Some(s) => serde_json::to_string(s).unwrap_or_else(|_| "null".into()),
+        None => "null".into(),
+    };
     Ok(unwrap_json_string(
         eval_webview(
             &tab,

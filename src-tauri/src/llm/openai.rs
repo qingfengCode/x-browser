@@ -47,7 +47,19 @@ pub(super) fn max_output_tokens(provider: &ProviderConfig) -> u32 {
 }
 
 fn cap_key(provider: &ProviderConfig) -> String {
-    format!("{}\n{}", provider.base_url.trim(), provider.model.trim())
+    use std::hash::{Hash, Hasher};
+    // Include the API key (hashed) and the configured output cap so two
+    // accounts / differently-configured entries on the same endpoint+model do
+    // not lower each other's cap.
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    provider.api_key.hash(&mut hasher);
+    format!(
+        "{}\n{}\n{:x}\n{}",
+        provider.base_url.trim(),
+        provider.model.trim(),
+        hasher.finish(),
+        provider.max_output_tokens
+    )
 }
 
 /// Whether a failed request is the provider refusing the OUTPUT CAP it was
@@ -74,18 +86,59 @@ fn refuses_output_cap(status: u16, body: &str) -> bool {
         return false;
     }
     let lower = body.to_ascii_lowercase();
-    (lower.contains("max_tokens") || lower.contains("max_completion_tokens"))
+    if (lower.contains("max_tokens") || lower.contains("max_completion_tokens"))
         && SIZE_CUES.iter().any(|cue| lower.contains(cue))
+    {
+        return true;
+    }
+    // vLLM-style context-length refusal caused by an oversized default output
+    // cap: "maximum context length is 32768 ... requested 47000 tokens (15000
+    // in the messages, 32000 in the completion)". The body never mentions
+    // `max_tokens`, so the old check missed it and retries kept sending 32000.
+    // Only treat it as a cap refusal when the completion ask itself is large.
+    if let Some(pos) = lower.find("in the completion") {
+        let before = &lower[..pos];
+        let digits: String = before
+            .chars()
+            .rev()
+            .skip_while(|c| *c == ' ' || *c == ')')
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if let Ok(asked) = digits.parse::<u32>() {
+            if asked > SAFE_MAX_TOKENS {
+                return true;
+            }
+        }
+    }
+    false
 }
 
-/// Bring a provider that just refused its output cap down to
-/// [`SAFE_MAX_TOKENS`]. `false` when its cap was already that low or lower —
-/// a retry would send the same request, so the refusal is ours to report.
-fn lower_output_cap(provider: &ProviderConfig) -> bool {
-    if max_output_tokens(provider) <= SAFE_MAX_TOKENS {
+/// The safe cap to fall back to: never more than a quarter of the configured
+/// context window (a fixed 8192 still overflows an 8k-window model).
+fn safe_cap_for(provider: &ProviderConfig) -> u32 {
+    if provider.context_length > 0 {
+        SAFE_MAX_TOKENS.min((provider.context_length / 4).max(256))
+    } else {
+        SAFE_MAX_TOKENS
+    }
+}
+
+/// Bring a provider that just refused its output cap down to its safe cap.
+/// `sent_cap` is the cap THIS request actually carried: two concurrent first
+/// requests both send 32000; after A learns 8192, B's `sent_cap` is still
+/// 32000, so B must also be allowed its one retry instead of reading the
+/// global map and giving up on a request it never resent.
+fn lower_output_cap(provider: &ProviderConfig, sent_cap: u32) -> bool {
+    let target = safe_cap_for(provider);
+    if sent_cap <= target {
         return false;
     }
-    REFUSED_CAPS.lock().insert(cap_key(provider), SAFE_MAX_TOKENS);
+    let mut caps = REFUSED_CAPS.lock();
+    let entry = caps.entry(cap_key(provider)).or_insert(target);
+    *entry = (*entry).min(target);
     true
 }
 
@@ -171,18 +224,48 @@ pub(crate) fn redact_urls(text: &str) -> String {
             continue;
         }
         out.push_str(&rest[..pos]);
-        let url_end = tail
-            .find(|c: char| c.is_whitespace() || c == ')' || c == '"' || c == '\'')
+        // The whitespace / quote / parenthesis-delimited run the URL sits in.
+        // A query or fragment is searched for in ALL of it: cutting the run
+        // at a comma or closing bracket FIRST turned `https://host/a,b?key=…`
+        // into `https://host/a` and printed `,b?key=…` as plain text — the
+        // key the cut exists to remove.
+        let token_end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\''))
             .unwrap_or(tail.len());
-        let url = &tail[..url_end];
-        let cut = url.find(['?', '#']).unwrap_or(url.len());
-        out.push_str(&url[..cut]);
-        if cut < url.len() {
+        let token = &tail[..token_end];
+        let cut = token.find(['?', '#']).unwrap_or(token.len());
+        if cut < token.len() {
+            out.push_str(&redact_userinfo(&token[..cut]));
             out.push_str("?<redacted>");
+            rest = &tail[token_end..];
+            continue;
         }
+        // No query or fragment inside the run: the delimiters that may hug
+        // the URL (markdown / JSON closers, a comma in prose) end it.
+        let url_end = token.find([']', '}', '>', ',']).unwrap_or(token.len());
+        out.push_str(&redact_userinfo(&token[..url_end]));
         rest = &tail[url_end..];
     }
     out
+}
+
+/// `scheme://user:pass@host/…` → `scheme://***@host/…`. Basic-auth / proxy
+/// URLs embed `user:pass@` in the authority — strip it too, a query-only cut
+/// left the password in errors.
+fn redact_userinfo(base: &str) -> String {
+    let Some(scheme_end) = base.find("://") else {
+        return base.to_string();
+    };
+    let rest_after = &base[scheme_end + 3..];
+    let auth_end = rest_after.find('/').unwrap_or(rest_after.len());
+    match rest_after[..auth_end].rfind('@') {
+        Some(at) => format!(
+            "{}://***@{}",
+            &base[..scheme_end],
+            &rest_after[at + 1..]
+        ),
+        None => base.to_string(),
+    }
 }
 
 /// Longest provider error body kept in memory. Providers answer with anything
@@ -190,6 +273,32 @@ pub(crate) fn redact_urls(text: &str) -> String {
 /// again (lowercased) by the retry classifier — a hostile or misconfigured
 /// gateway could turn one failed request into an unbounded allocation.
 const ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
+
+/// Cap on a whole non-streaming completion body. A legitimate 32k-token
+/// answer is a few hundred KB; 32MB leaves room for verbose JSON while
+/// stopping a hostile/misbehaving gateway from buffering gigabytes into the
+/// process (the request timeout alone does not bound bytes).
+const NON_STREAM_RESPONSE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Read a response body up to `max` bytes, failing if the server sends more.
+async fn response_bytes_capped(
+    resp: reqwest::Response,
+    max: usize,
+) -> Result<Vec<u8>, LlmError> {
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(transport_error)?;
+        if buf.len().saturating_add(chunk.len()) > max {
+            return Err(LlmError::Parse(format!(
+                "模型服务响应体超过上限（{} MB），已中止读取",
+                max / (1024 * 1024)
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
 
 /// Read at most [`ERROR_BODY_MAX_BYTES`] of an error response, chunk by chunk
 /// so the rest of the body is never buffered.
@@ -387,18 +496,61 @@ fn completion_response(parsed: RespBody) -> Result<ChatResponse, LlmError> {
         .into_iter()
         .next()
         .ok_or_else(|| LlmError::Parse("no choices in response".into()))?;
+    // A failed finish_reason (content_filter / refusal / error …) is a failed
+    // reply even when it carries some text — never wrap it as a success.
+    if let Some(reason) = choice
+        .finish_reason
+        .as_deref()
+        .filter(|r| is_failed_finish(r))
+    {
+        return Err(LlmError::Interrupted(format!(
+            "模型服务以异常原因结束了输出（finish_reason: {reason}）"
+        )));
+    }
     let msg = choice.message;
+    if let Some(refusal) = msg.refusal.as_deref().filter(|s| !s.trim().is_empty()) {
+        return Err(LlmError::Interrupted(format!(
+            "模型拒绝回答：{}",
+            refusal.trim()
+        )));
+    }
 
+    // Non-streaming responses from some OpenAI-compatible servers omit `id`
+    // (or send null) on tool calls. `Message.tool_call_id` is skipped when
+    // empty, so an empty id here produced tool messages with NO tool_call_id
+    // on the wire — a hard 400 on strict servers. Synthesize a unique id for
+    // any blank one, mirroring the streaming path's `call_{index}` fallback.
+    let mut used_ids: std::collections::HashSet<String> = msg
+        .tool_calls
+        .iter()
+        .map(|t| t.id.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     let tool_calls = msg
         .tool_calls
         .into_iter()
-        .map(|t| ToolCall {
-            id: t.id,
-            kind: t.kind,
-            function: FunctionCall {
-                name: t.function.name,
-                arguments: t.function.arguments,
-            },
+        .enumerate()
+        .map(|(index, t)| {
+            let mut id = t.id.trim().to_string();
+            if id.is_empty() {
+                let mut n = index;
+                loop {
+                    let candidate = format!("call_{n}");
+                    if used_ids.insert(candidate.clone()) {
+                        id = candidate;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
+            ToolCall {
+                id,
+                kind: t.kind,
+                function: FunctionCall {
+                    name: t.function.name,
+                    arguments: t.function.arguments,
+                },
+            }
         })
         .collect();
 
@@ -474,7 +626,13 @@ struct ThinkingParam<'a> {
 }
 
 impl<'a> ReqBody<'a> {
-    fn build(provider: &'a ProviderConfig, req: &'a ChatRequest, stream: bool) -> Self {
+    /// Build the request body and also return the exact `max_tokens`/completion
+    /// cap placed in it (the cap-refusal retry needs the value actually sent).
+    fn build_with_cap(
+        provider: &'a ProviderConfig,
+        req: &'a ChatRequest,
+        stream: bool,
+    ) -> (Self, u32) {
         let cap = max_output_tokens(provider);
         // Thinking switch, sent in both vendor dialects (see field docs).
         // `Auto` sends nothing so strict endpoints keep working. Reasoning
@@ -494,29 +652,35 @@ impl<'a> ReqBody<'a> {
             ),
         };
         if is_openai_reasoning_model(&provider.model) {
-            ReqBody {
-                model: &provider.model,
-                messages: &req.messages,
-                tools: &req.tools,
-                temperature: None,
-                max_tokens: None,
-                max_completion_tokens: Some(cap),
-                thinking,
-                enable_thinking,
-                stream,
-            }
+            (
+                ReqBody {
+                    model: &provider.model,
+                    messages: &req.messages,
+                    tools: &req.tools,
+                    temperature: None,
+                    max_tokens: None,
+                    max_completion_tokens: Some(cap),
+                    thinking,
+                    enable_thinking,
+                    stream,
+                },
+                cap,
+            )
         } else {
-            ReqBody {
-                model: &provider.model,
-                messages: &req.messages,
-                tools: &req.tools,
-                temperature: Some(req.temperature),
-                max_tokens: Some(cap),
-                max_completion_tokens: None,
-                thinking,
-                enable_thinking,
-                stream,
-            }
+            (
+                ReqBody {
+                    model: &provider.model,
+                    messages: &req.messages,
+                    tools: &req.tools,
+                    temperature: Some(req.temperature),
+                    max_tokens: Some(cap),
+                    max_completion_tokens: None,
+                    thinking,
+                    enable_thinking,
+                    stream,
+                },
+                cap,
+            )
         }
     }
 }
@@ -543,11 +707,41 @@ struct RespBody {
     usage: Option<RespUsage>,
 }
 
+/// Token counts occasionally arrive as JSON floats (`12.0`) or numeric
+/// strings from gateways that serialize every number through a float type.
+/// Plain `Option<u64>` rejected `12.0`, failing the whole chunk — including
+/// an otherwise harmless trailing usage frame.
+fn opt_u64_lenient<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(n)) => n.as_u64().or_else(|| {
+            n.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f as u64)
+        }),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    })
+}
+
+/// `usage` is best-effort metadata: a trailer whose `usage` is shaped oddly
+/// must never make an otherwise valid chat chunk fail to parse.
+fn opt_usage_lenient<'de, D>(deserializer: D) -> Result<Option<RespUsage>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|v| serde_json::from_value::<RespUsage>(v).ok()))
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct RespUsage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_u64_lenient")]
     prompt_tokens: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_u64_lenient")]
     completion_tokens: Option<u64>,
 }
 
@@ -568,6 +762,9 @@ struct RespMessage {
     /// OpenAI o-series non-streaming `reasoning` field.
     #[serde(default)]
     reasoning: Option<String>,
+    /// OpenAI's explicit refusal field (`content: null`, `refusal: "..."`).
+    #[serde(default)]
+    refusal: Option<String>,
     #[serde(default, deserialize_with = "default_when_null")]
     tool_calls: Vec<RespToolCall>,
 }
@@ -618,7 +815,7 @@ async fn send(
         crate::net::client()
     };
     loop {
-        let body = ReqBody::build(provider, req, stream);
+        let (body, sent_cap) = ReqBody::build_with_cap(provider, req, stream);
         let mut rb = client.post(url.clone()).json(&body);
         if !stream {
             rb = rb.timeout(std::time::Duration::from_secs(request_timeout_secs(
@@ -634,7 +831,7 @@ async fn send(
             return Ok(resp);
         }
         let text = error_body(resp).await;
-        if refuses_output_cap(status.as_u16(), &text) && lower_output_cap(provider) {
+        if refuses_output_cap(status.as_u16(), &text) && lower_output_cap(provider, sent_cap) {
             continue;
         }
         return Err(LlmError::Api {
@@ -655,7 +852,7 @@ pub async fn chat(
     // `choices`" and an HTML page as "expected value at line 1 column 1" —
     // whatever said what went wrong, discarded.
     let content_type = content_type(resp.headers());
-    let bytes = resp.bytes().await.map_err(transport_error)?;
+    let bytes = response_bytes_capped(resp, NON_STREAM_RESPONSE_MAX_BYTES).await?;
     let body = String::from_utf8_lossy(&bytes);
     match classify_body(&body) {
         BodyVerdict::Completion(parsed) => completion_response(parsed),
@@ -693,7 +890,7 @@ struct StreamChunk {
     /// `choices` (usually only when `stream_options.include_usage` was asked;
     /// we don't ask, to stay compatible with older OpenAI-compatible servers,
     /// so this is best effort).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "opt_usage_lenient")]
     usage: Option<RespUsage>,
 }
 
@@ -742,6 +939,9 @@ struct StreamDelta {
     /// OpenAI o-series streaming reasoning (before `content`).
     #[serde(default)]
     reasoning: Option<String>,
+    /// OpenAI explicit refusal text (finish_reason may still be "stop").
+    #[serde(default)]
+    refusal: Option<String>,
     /// Streamed tool calls (OpenAI shape): fragments arrive per index —
     /// `function.name` once (usually in the first fragment) and
     /// `function.arguments` incrementally across fragments. The field every
@@ -793,6 +993,64 @@ fn stream_client(read_timeout_secs: u64) -> Result<reqwest::Client, LlmError> {
     Ok(client)
 }
 
+/// Split one SSE frame into lines, honoring `\n`, `\r\n`, AND bare `\r` (the
+/// SSE spec allows all three; `str::lines()` does not split bare `\r`, which
+/// merged adjacent fields into one corrupted line).
+fn split_sse_frame_lines(frame: &str) -> Vec<&str> {
+    let bytes = frame.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                lines.push(&frame[start..i]);
+                i += 1;
+                start = i;
+            }
+            b'\r' => {
+                lines.push(&frame[start..i]);
+                i += if bytes.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < bytes.len() {
+        lines.push(&frame[start..]);
+    }
+    lines
+}
+
+/// Individual `data:` field payloads of one SSE frame, in order (only one
+/// leading space after the colon stripped).
+fn sse_data_lines(frame: &str) -> Vec<&str> {
+    let mut parts: Vec<&str> = Vec::new();
+    for line in split_sse_frame_lines(frame) {
+        if let Some(rest) = line.strip_prefix("data:") {
+            parts.push(rest.strip_prefix(' ').unwrap_or(rest));
+        }
+    }
+    parts
+}
+
+/// The event payload of one SSE frame per the SSE spec: every `data:` field
+/// is joined with `\n` and dispatched as ONE event (only one leading space
+/// after the colon is stripped). A gateway that pretty-prints JSON across
+/// multiple `data:` lines was previously split into several unparseable
+/// fragments and silently dropped. When the joined payload is not ONE event
+/// (gateways that pack several complete JSON events as separate `data:` lines
+/// in one frame), the caller falls back to handling each `data:` line on its
+/// own via [`sse_data_lines`].
+fn extract_sse_event_data(frame: &str) -> Option<String> {
+    let parts = sse_data_lines(frame);
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
 /// Stream tokens via `on_event`. Aggregates the full text and emits `Done`.
 ///
 /// A success status is no proof of an answer. An error the provider wrapped
@@ -837,120 +1095,247 @@ pub async fn chat_stream(
     let mut failed_finish: Option<String> = None;
     let mut unparsed_chunks = 0usize;
     let mut first_parse_error: Option<String> = None;
+    let mut saw_done = false;
+    let mut saw_finish_reason = false;
+    let mut refusal_text = String::new();
     // Read by the loop between frames (it decides whether to keep buffering
     // the raw body). An atomic rather than another captured variable: the
     // closure borrows its captures exclusively until its last use, and this
     // one has to stay readable in between. (`Cell` would do, but it isn't
     // `Sync`, which a command future holding it across an await must be.)
     let data_lines = std::sync::atomic::AtomicUsize::new(0);
-    // Process one SSE frame. Returns true when the stream must stop (the
-    // `[DONE]` marker was seen, or an error frame was captured).
-    let mut handle_frame = |frame: &str| -> bool {
-        for line in frame.lines() {
-            let line = line.trim();
-            if !line.starts_with("data:") {
-                continue;
-            }
-            let data = line["data:".len()..].trim();
-            data_lines.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if data == "[DONE]" {
-                return true;
-            }
-            if first_payload.is_none() {
-                first_payload = Some(body_excerpt(data));
-            }
-            match serde_json::from_str::<StreamChunk>(data) {
-                Ok(parsed) => {
-                    // Checked here (not only in the Err arm): an error frame
-                    // parses fine because every other StreamChunk field has a
-                    // default, so the Err arm never runs for it.
-                    if let Some(e) = parsed
-                        .error
-                        .as_ref()
-                        .filter(|e| is_stream_error_value(e))
+    enum DataHandle {
+        /// `[DONE]` or a captured `error` frame: stop reading the stream.
+        Stop,
+        /// Consumed as one event (parsed `StreamChunk`, or empty payload).
+        Handled,
+        /// Failed `StreamChunk` parse. `Some(reason)` when this payload is
+        /// plausible pre-terminal chat data worth failing over; `None` for
+        /// heartbeats, metadata, or frames after clean terminal.
+        Unparsed(Option<String>),
+    }
+    // Process one `data:` payload. Does NOT record `unparsed_chunks`,
+    // `first_parse_error` or `data_lines` itself: `handle_frame` may discard a
+    // failed joined-payload attempt when it falls back to per-line handling,
+    // and must never double-count or double-emit.
+    let mut handle_data = |data: &str| -> DataHandle {
+        let data = data.trim();
+        if data.is_empty() {
+            return DataHandle::Handled;
+        }
+        if data == "[DONE]" {
+            saw_done = true;
+            return DataHandle::Stop;
+        }
+        if first_payload.is_none() {
+            first_payload = Some(body_excerpt(data));
+        }
+        // Past clean terminal (`[DONE]` or any `finish_reason` — finish_reason
+        // is the terminal marker even for tool_calls streams; pending_tool_calls
+        // is a result accumulator drained after the loop, never emptied at
+        // finish_reason), trailing unparsed frames must never fail a complete
+        // stream. Valid parsed frames after finish_reason still run in Ok below.
+        let past_terminal = saw_done || saw_finish_reason;
+        match serde_json::from_str::<StreamChunk>(data) {
+            Ok(parsed) => {
+                // Checked here (not only in the Err arm): an error frame
+                // parses fine because every other StreamChunk field has a
+                // default, so the Err arm never runs for it.
+                if let Some(e) = parsed
+                    .error
+                    .as_ref()
+                    .filter(|e| is_stream_error_value(e))
+                {
+                    stream_error = Some(stream_error_message(e));
+                    return DataHandle::Stop;
+                }
+                if let Some(u) = parsed.usage {
+                    stream_usage = Some(super::provider::Usage {
+                        prompt_tokens: u.prompt_tokens.unwrap_or(0),
+                        completion_tokens: u.completion_tokens.unwrap_or(0),
+                    });
+                }
+                if let Some(choice) = parsed.choices.into_iter().next() {
+                    choice_frames += 1;
+                    if let Some(reason) = choice.finish_reason {
+                        saw_finish_reason = true;
+                        truncated |= is_output_limit(&reason);
+                        if is_failed_finish(&reason) {
+                            failed_finish = Some(reason);
+                        }
+                    }
+                    let delta = choice.delta;
+                    if let Some(refusal) = delta.refusal.filter(|r| !r.trim().is_empty()) {
+                        refusal_text.push_str(&refusal);
+                    }
+                    if let Some(text) = delta.content {
+                        if !text.is_empty() {
+                            full.push_str(&text);
+                            on_event(StreamEvent::Delta { text });
+                        }
+                    }
+                    // Reasoning chunks have content == None; forward them
+                    // as `Thinking` so the UI can show the chain of thought.
+                    if let Some(r) = delta
+                        .reasoning_content
+                        .or(delta.reasoning)
+                        .filter(|r| !r.is_empty())
                     {
-                        stream_error = Some(stream_error_message(e));
-                        return true;
+                        on_event(StreamEvent::Thinking { text: r });
                     }
-                    if let Some(u) = parsed.usage {
-                        stream_usage = Some(super::provider::Usage {
-                            prompt_tokens: u.prompt_tokens.unwrap_or(0),
-                            completion_tokens: u.completion_tokens.unwrap_or(0),
-                        });
-                    }
-                    if let Some(choice) = parsed.choices.into_iter().next() {
-                        choice_frames += 1;
-                        if let Some(reason) = choice.finish_reason {
-                            truncated |= is_output_limit(&reason);
-                            if is_failed_finish(&reason) {
-                                failed_finish = Some(reason);
-                            }
+                    for tc in delta.tool_calls {
+                        let entry = pending_tool_calls
+                            .entry(tc.index)
+                            .or_insert_with(|| (String::new(), String::new(), String::new()));
+                        if let Some(id) = tc.id.filter(|s| !s.is_empty()) {
+                            entry.0 = id;
                         }
-                        let delta = choice.delta;
-                        if let Some(text) = delta.content {
-                            if !text.is_empty() {
-                                full.push_str(&text);
-                                on_event(StreamEvent::Delta { text });
-                            }
-                        }
-                        // Reasoning chunks have content == None; forward them
-                        // as `Thinking` so the UI can show the chain of thought.
-                        if let Some(r) = delta
-                            .reasoning_content
-                            .or(delta.reasoning)
-                            .filter(|r| !r.is_empty())
-                        {
-                            on_event(StreamEvent::Thinking { text: r });
-                        }
-                        for tc in delta.tool_calls {
-                            let entry = pending_tool_calls
-                                .entry(tc.index)
-                                .or_insert_with(|| (String::new(), String::new(), String::new()));
-                            if let Some(id) = tc.id.filter(|s| !s.is_empty()) {
-                                entry.0 = id;
-                            }
-                            if let Some(f) = tc.function {
-                                if let Some(name) = f.name.filter(|s| !s.is_empty()) {
-                                    // Most providers send the name once, but a
-                                    // few stream it in fragments — overwriting
-                                    // kept only the LAST fragment ("na" + "me"
-                                    // → "me"), which dispatched as an unknown
-                                    // tool while `arguments` (appended below)
-                                    // was fine. Append unless this is a repeat
-                                    // of the name already accumulated.
-                                    if entry.1 != name {
-                                        entry.1.push_str(&name);
-                                    }
+                        if let Some(f) = tc.function {
+                            if let Some(name) = f.name.filter(|s| !s.is_empty()) {
+                                // Most providers send the name once, but a
+                                // few stream it in fragments — overwriting
+                                // kept only the LAST fragment ("na" + "me"
+                                // → "me"), which dispatched as an unknown
+                                // tool while `arguments` (appended below)
+                                // was fine. Append unless this is a repeat
+                                // of the name already accumulated.
+                                if entry.1 != name {
+                                    entry.1.push_str(&name);
                                 }
-                                if let Some(arguments) = f.arguments {
-                                    entry.2.push_str(&arguments);
-                                }
+                            }
+                            if let Some(arguments) = f.arguments {
+                                entry.2.push_str(&arguments);
                             }
                         }
                     }
                 }
-                Err(e) => {
-                    // Not a chunk — check for the error shape before ignoring
-                    // it (keep-alive comments and unknown frames stay skipped).
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
+                DataHandle::Handled
+            }
+            Err(e) => {
+                // Not a chunk — check for the error shape before ignoring
+                // it (keep-alive comments and unknown frames stay skipped).
+                match serde_json::from_str::<serde_json::Value>(data) {
+                    Ok(v) => {
                         if let Some(e) = v.get("error").filter(|e| is_stream_error_value(e)) {
                             stream_error = Some(stream_error_message(e));
-                            return true;
+                            return DataHandle::Stop;
                         }
-                        // It IS a chat chunk (`choices`), only not one this
-                        // parser understands. Every frame of a reply can be
-                        // one of these, so remember why the first one failed.
-                        if v.get("choices").is_some() {
-                            unparsed_chunks += 1;
-                            first_parse_error.get_or_insert_with(|| {
-                                format!("{e}；帧内容：{}", body_excerpt(data))
-                            });
+                        // Only a non-empty `choices` array is an unreadable
+                        // chat chunk: `choices: []` usage trailers and
+                        // metadata objects do not count. And past terminal,
+                        // trailing unparsed frames never count.
+                        let non_empty_choices = v
+                            .get("choices")
+                            .and_then(|c| c.as_array())
+                            .is_some_and(|a| !a.is_empty());
+                        if non_empty_choices && !past_terminal {
+                            DataHandle::Unparsed(Some(format!(
+                                "{e}；帧内容：{}",
+                                body_excerpt(data)
+                            )))
+                        } else {
+                            DataHandle::Unparsed(None)
+                        }
+                    }
+                    Err(_) => {
+                        // Broken JSON (e.g. a frame cut in half): count only
+                        // `{`-started payloads carrying chat fields such as
+                        // `"choices"`/`"error"`. Heartbeat text merely holding
+                        // brackets (`[keep-alive]`) or other prose noise must
+                        // not fail a reply, nor may trailing noise past
+                        // terminal.
+                        let looks_like_chat = data.starts_with('{')
+                            && (data.contains("\"choices\"") || data.contains("\"error\""));
+                        if looks_like_chat && !past_terminal {
+                            DataHandle::Unparsed(Some(format!(
+                                "无效的 JSON 帧；帧内容：{}",
+                                body_excerpt(data)
+                            )))
+                        } else {
+                            DataHandle::Unparsed(None)
                         }
                     }
                 }
             }
         }
-        false
+    };
+
+    // Process one SSE frame. Returns true when the stream must stop (the
+    // `[DONE]` marker was seen, or an error frame was captured).
+    let mut handle_frame = |frame: &str| -> bool {
+        let Some(raw_data) = extract_sse_event_data(frame) else {
+            return false;
+        };
+        if raw_data.trim().is_empty() {
+            return false;
+        }
+        match handle_data(&raw_data) {
+            DataHandle::Stop => {
+                data_lines.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            }
+            DataHandle::Handled => {
+                data_lines.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                false
+            }
+            DataHandle::Unparsed(reason) => {
+                let lines = sse_data_lines(frame);
+                // A single complete JSON value (e.g. pretty-printed multi-line
+                // JSON) that fails StreamChunk SCHEMA must NOT be fed line-by-line:
+                // fragments would each fail and their joined reason would be lost.
+                let single_json = serde_json::from_str::<serde_json::Value>(&raw_data).is_ok();
+                if lines.len() <= 1 || single_json {
+                    data_lines.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Some(reason) = reason {
+                        unparsed_chunks += 1;
+                        first_parse_error.get_or_insert(reason);
+                    }
+                    return false;
+                }
+                // Joined fields are not one JSON value: try per-line independent
+                // events (gateways packing multiple data: JSON objects in one frame).
+                let mut handled_any = false;
+                let mut line_errors: Vec<String> = Vec::new();
+                let mut counted = 0usize;
+                let mut stop = false;
+                for line in lines {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    counted += 1;
+                    match handle_data(line) {
+                        DataHandle::Stop => {
+                            handled_any = true;
+                            stop = true;
+                            break;
+                        }
+                        DataHandle::Handled => {
+                            handled_any = true;
+                        }
+                        DataHandle::Unparsed(Some(r)) => line_errors.push(r),
+                        DataHandle::Unparsed(None) => {}
+                    }
+                }
+                data_lines.fetch_add(counted, std::sync::atomic::Ordering::Relaxed);
+                if !handled_any {
+                    // Nothing line-parsed (broken multi-line JSON): record the
+                    // JOINED reason once so the chunk can never vanish silently.
+                    if let Some(reason) = reason {
+                        unparsed_chunks += 1;
+                        first_parse_error.get_or_insert(reason);
+                    }
+                    return false;
+                }
+                // Independent multi-event frame with some valid events: any
+                // line-level real chat parse failures still count.
+                for r in line_errors {
+                    unparsed_chunks += 1;
+                    first_parse_error.get_or_insert(r);
+                }
+                stop
+            }
+        }
     };
 
     // Buffer raw bytes, not decoded strings: a TCP chunk can split a
@@ -982,6 +1367,11 @@ pub async fn chat_stream(
             break;
         }
     }
+    if framer.overflowed() {
+        return Err(LlmError::Parse(
+            "SSE 单个事件帧超过 4 MB 上限，已中止读取".into(),
+        ));
+    }
     // A final frame without a trailing blank line is legal SSE — parse the
     // leftover instead of silently dropping the tail of the reply.
     if !stopped {
@@ -999,6 +1389,25 @@ pub async fn chat_stream(
         // mapper classified as `unknown` — a 401/429 inside a stream never
         // reached the UI as permission / not-ready.
         return Err(LlmError::Interrupted(err));
+    }
+    // A failed finish_reason must fail the stream even when some text/tool
+    // calls were already collected (the old check only ran when the stream
+    // was completely empty, swallowing content_filter on partial replies).
+    if let Some(reason) = failed_finish.clone() {
+        return Err(LlmError::Interrupted(format!(
+            "模型服务以异常原因结束了输出（finish_reason: {reason}）{}",
+            if full.is_empty() && pending_tool_calls.is_empty() {
+                "，没有返回任何内容"
+            } else {
+                "，已中止本次回复"
+            }
+        )));
+    }
+    if !refusal_text.trim().is_empty() {
+        return Err(LlmError::Interrupted(format!(
+            "模型拒绝回答：{}",
+            refusal_text.trim()
+        )));
     }
     let tool_calls = assemble_stream_tool_calls(std::mem::take(&mut pending_tool_calls));
     // No `data:` line ever came, so this never was an event stream. Whatever
@@ -1068,8 +1477,30 @@ pub async fn chat_stream(
             )));
         }
     }
-    // Stream ended — via an explicit [DONE], or clean EOF (some compatible
-    // endpoints omit the marker). Either way the assembled tool calls go out.
+    // Plausible chat/tool frames BEFORE terminal in a stream that DID produce
+    // content could not be parsed (dropped tool-argument fragments could
+    // otherwise assemble into valid-but-wrong JSON and execute). With output
+    // already emitted, a retry would re-bill the request — fail as Interrupted
+    // instead. Unparsed frames after `saw_done` / clean `finish_reason`, and
+    // non-chat noise (`[keep-alive]`, `choices: []` usage trailers, metadata),
+    // were never recorded into `first_parse_error`, so a complete reply is
+    // never failed solely by trailing metadata/heartbeat noise.
+    if let Some(reason) = first_parse_error {
+        return Err(LlmError::Interrupted(format!(
+            "流式响应里有 {unparsed_chunks} 帧对话数据无法解析，已中止本次回复：{reason}"
+        )));
+    }
+    // Clean EOF is only a complete answer when the provider actually marked
+    // the end: an explicit [DONE], or a finish_reason on the final chunk.
+    // Some compatible endpoints omit [DONE] but still send finish_reason; a
+    // stream that has NEITHER was cut off mid-reply (proxy/server reset).
+    if !saw_done && !saw_finish_reason {
+        return Err(LlmError::Interrupted(
+            "流式响应在未收到 [DONE] 或 finish_reason 前中断，回复可能不完整".into(),
+        ));
+    }
+    // Stream ended — via an explicit [DONE] or a final finish_reason. The
+    // assembled tool calls go out.
     on_event(StreamEvent::Done {
         full: full.clone(),
         tool_calls,
@@ -1099,7 +1530,7 @@ mod thinking_tests {
             thinking,
         };
         let req = ChatRequest { messages: vec![], tools: vec![], temperature: 0.7 };
-        serde_json::to_value(ReqBody::build(&provider, &req, false)).unwrap()
+        serde_json::to_value(ReqBody::build_with_cap(&provider, &req, false).0).unwrap()
     }
 
     #[test]
@@ -1469,7 +1900,7 @@ mod wire_tests {
     /// response, then holding the connection until the client goes away
     /// (closing first can reset a socket that still holds unread request
     /// bytes — same as the fetch tests in `agent::tools::net`).
-    async fn serve(status: &'static str, content_type: &'static str, body: &'static str) -> String {
+    pub(super) async fn serve(status: &'static str, content_type: &'static str, body: &'static str) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1495,7 +1926,7 @@ mod wire_tests {
     /// Each test picks its own read timeout, so each gets a stream client of
     /// its own (they are cached per timeout) rather than sharing one across
     /// test threads' runtimes.
-    fn provider(base: &str, timeout: u32) -> ProviderConfig {
+    pub(super) fn provider(base: &str, timeout: u32) -> ProviderConfig {
         ProviderConfig {
             name: "t".into(),
             format: ApiFormat::Openai,
@@ -1511,7 +1942,7 @@ mod wire_tests {
         }
     }
 
-    fn request() -> ChatRequest {
+    pub(super) fn request() -> ChatRequest {
         ChatRequest {
             messages: vec![Message::user("你好")],
             tools: vec![],
@@ -1521,7 +1952,7 @@ mod wire_tests {
 
     /// Stream once against `base`: the result, and the events that reached
     /// the caller, in order, as their Debug text.
-    async fn stream(base: &str, timeout: u32) -> (Result<(), LlmError>, Vec<String>) {
+    pub(super) async fn stream(base: &str, timeout: u32) -> (Result<(), LlmError>, Vec<String>) {
         let events = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
         let sink = events.clone();
         let result = chat_stream(&provider(base, timeout), &request(), Arc::new(move |event| {
@@ -1960,6 +2391,7 @@ mod wire_tests {
 #[cfg(test)]
 mod null_field_tests {
     use super::*;
+    use super::wire_tests::{provider, request, serve, stream};
 
     /// The first frame of a reply that arrived as "(空回复)" — a gateway
     /// fronting vLLM, which writes the fields it has no value for as JSON
@@ -2018,6 +2450,96 @@ mod null_field_tests {
         let call = &fragment.choices[0].delta.tool_calls[0];
         assert_eq!(call.index, 0);
         assert!(call.id.is_none());
+    }
+
+    #[tokio::test]
+    async fn multi_line_data_fields_and_bare_cr_separators_are_read() {
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            concat!(
+                // One event split over two `data:` lines, separated by a bare \r.
+                "data: {\"choices\":[{\"delta\":{\"content\":\"你\"},\r",
+                "data: \"finish_reason\":\"stop\"}]}\r\r",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        let (result, events) = stream(&base, 321).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            events.iter().any(|e| e.contains("Done { full: \"你\"")) && events.iter().any(|e| e.contains("Delta { text: \"你\" }")),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_eof_without_done_or_finish_reason_is_interrupted() {
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"半\"},\"finish_reason\":null}]}\n\n",
+        )
+        .await;
+        let (result, events) = stream(&base, 322).await;
+        assert!(events.iter().any(|e| e.contains("Delta { text: \"半\" }")), "{events:?}");
+        match result {
+            Err(LlmError::Interrupted(message)) => {
+                assert!(message.contains("DONE") || message.contains("finish_reason"), "{message}")
+            }
+            other => panic!("expected Interrupted, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_refusals_and_malformed_frames_fail_instead_of_succeeding() {
+        // Streaming refusal field: finish_reason is still "stop".
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":null,\"refusal\":\"无法协助\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        let (result, _) = stream(&base, 323).await;
+        match result {
+            Err(LlmError::Interrupted(message)) => assert!(message.contains("拒绝回答"), "{message}"),
+            other => panic!("expected refusal error, got {other:?}"),
+        }
+
+        // A broken JSON frame after content was already streamed must abort
+        // rather than let later fragments assemble into plausible-but-wrong args.
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":{\"bad\":\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        let (result, _) = stream(&base, 324).await;
+        match result {
+            Err(LlmError::Interrupted(message)) => assert!(message.contains("无法解析"), "{message}"),
+            other => panic!("expected parse-failure error, got {other:?}"),
+        }
+
+        // Non-streaming refusal: must not surface as an empty successful reply
+        // (which the chat loop then re-prompted with "空回复" nudges).
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "application/json",
+            r#"{"choices":[{"message":{"role":"assistant","content":null,"refusal":"无法协助"},"finish_reason":"stop"}]}"#,
+        )
+        .await;
+        match chat(&provider(&base, 325), &request()).await {
+            Err(LlmError::Interrupted(message)) => assert!(message.contains("拒绝回答"), "{message}"),
+            other => panic!("expected refusal error, got {other:?}"),
+        }
     }
 }
 
@@ -2082,5 +2604,247 @@ mod output_cap_tests {
         assert_eq!(max_output_tokens(&provider), 32_000);
         assert_eq!(DEFAULT_MAX_TOKENS, 32_000);
         assert_eq!(SAFE_MAX_TOKENS, 8192);
+    }
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::redact_urls;
+
+    #[test]
+    fn query_and_fragment_are_cut_whole() {
+        assert_eq!(
+            redact_urls("for url (https://h.test/v1/chat?key=sk-1)"),
+            "for url (https://h.test/v1/chat?<redacted>)"
+        );
+        assert_eq!(redact_urls("https://h.test/p#tok=1"), "https://h.test/p?<redacted>");
+    }
+
+    #[test]
+    fn a_delimiter_never_leaks_the_part_of_the_url_after_it() {
+        // A comma before the query used to END the URL, printing `,b?key=sk-1`.
+        assert_eq!(
+            redact_urls("failed https://h.test/a,b?key=sk-1 and more"),
+            "failed https://h.test/a,b?<redacted> and more"
+        );
+        // …and a comma / bracket INSIDE the URL used to leak what followed it.
+        assert_eq!(redact_urls("https://h.test/p?a=1,b=2"), "https://h.test/p?<redacted>");
+        assert_eq!(redact_urls("https://h.test/a}b?key=sk-1"), "https://h.test/a}b?<redacted>");
+        assert_eq!(redact_urls("https://h.test/a>b?key=sk-1"), "https://h.test/a>b?<redacted>");
+    }
+
+    #[test]
+    fn query_free_urls_end_at_hugging_delimiters_and_hide_userinfo() {
+        assert_eq!(redact_urls("go to https://h.test/a, then"), "go to https://h.test/a, then");
+        assert_eq!(redact_urls("[https://h.test/x]"), "[https://h.test/x]");
+        assert_eq!(redact_urls("<https://u:p@h.test/x>"), "<https://***@h.test/x>");
+        assert_eq!(redact_urls("https://u:p@h.test/x"), "https://***@h.test/x");
+        assert_eq!(redact_urls("proxy http://admin:s3cret@10.0.0.1:8080/"), "proxy http://***@10.0.0.1:8080/");
+        assert_eq!(redact_urls("httpsomething stays"), "httpsomething stays");
+        assert_eq!(redact_urls("no url at all"), "no url at all");
+    }
+}
+
+/// Regressions where spec-compliant or compatible-gateway SSE framing used to
+/// turn an already-good reply into a stream error.
+#[cfg(test)]
+mod sse_frame_regression_tests {
+    use super::*;
+    use super::wire_tests::{serve, stream};
+
+    /// Several complete JSON events packed as separate `data:` lines inside
+    /// ONE blank-line-delimited SSE block (`data: {json1}\ndata: {json2}\n
+    /// data: [DONE]`): the joined payload is not a single JSON value, so it
+    /// must fall back to per-line handling without double-emitting or failing
+    /// on trailing characters.
+    #[tokio::test]
+    async fn multiple_complete_json_data_lines_in_one_frame_are_handled_per_line() {
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"你\"},\"finish_reason\":null}]}\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"好\"},\"finish_reason\":\"stop\"}]}\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        let (result, events) = stream(&base, 401).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            events,
+            [
+                r#"Delta { text: "你" }"#,
+                r#"Delta { text: "好" }"#,
+                r#"Done { full: "你好", tool_calls: [], truncated: false, usage: None }"#,
+            ]
+        );
+
+        // Same packing WITHOUT `[DONE]` in the multi-line frame: the stream
+        // continues to following frames, and the failed joined-parse attempt
+        // must not leave `first_parse_error` behind to fail the reply later.
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ab\"},\"finish_reason\":null}]}\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"cd\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"e\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        let (result, events) = stream(&base, 402).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            events,
+            [
+                r#"Delta { text: "ab" }"#,
+                r#"Delta { text: "cd" }"#,
+                r#"Delta { text: "e" }"#,
+                r#"Done { full: "abcde", tool_calls: [], truncated: false, usage: None }"#,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pretty_multiline_json_schema_failure_is_not_swallowed_by_per_line_fallback() {
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\n",
+                "data:   \"choices\": [{ \"delta\": 5, \"finish_reason\": \"stop\" }]\n",
+                "data: }\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"好\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        let (result, _events) = stream(&base, 406).await;
+        assert!(result.is_err(), "broken multi-line schema event must fail stream, got {result:?}");
+    }
+
+    #[tokio::test]
+    async fn tool_call_stream_with_trailing_noise_after_finish_reason_completes() {
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: {\"broken\":\"choices\"\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        let (result, events) = stream(&base, 407).await;
+        assert!(result.is_ok(), "tool stream after clean finish_reason must succeed: {result:?} {events:?}");
+    }
+
+    /// Trailing `[keep-alive]` heartbeats and metadata frames after
+    /// `finish_reason: "stop"` must not fail a complete reply (whether
+    /// `[DONE]` follows or the stream closes on a clean `finish_reason`).
+    #[tokio::test]
+    async fn keep_alive_and_metadata_noise_after_finish_reason_still_complete_done() {
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"完整回复\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [keep-alive]\n\n",
+                "data: [ping [1]]\n\n",
+                "data: {\"meta\":{\"progress\":[1,2,3]}}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        let (result, events) = stream(&base, 403).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            events,
+            [
+                r#"Delta { text: "完整回复" }"#,
+                r#"Done { full: "完整回复", tool_calls: [], truncated: false, usage: None }"#,
+            ]
+        );
+
+        // Clean terminal `finish_reason` (no `[DONE]`, then EOF) with a
+        // trailing heartbeat: still a complete answer, not Interrupted.
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"结束\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [keep-alive]\n\n",
+            ),
+        )
+        .await;
+        let (result, events) = stream(&base, 404).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            events.last().map(String::as_str),
+            Some(r#"Done { full: "结束", tool_calls: [], truncated: false, usage: None }"#),
+            "{events:?}"
+        );
+
+        // Heartbeat text merely containing brackets BEFORE terminal (both
+        // before and after content, mid-stream) is noise, never a parse error.
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            concat!(
+                "data: [keep-alive]\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"中\"},\"finish_reason\":null}]}\n\n",
+                "data: [keep-alive [0]]\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        let (result, events) = stream(&base, 405).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            events,
+            [
+                r#"Delta { text: "中" }"#,
+                r#"Done { full: "中", tool_calls: [], truncated: false, usage: None }"#,
+            ]
+        );
+    }
+
+    /// A usage-only trailer carrying float token counts (`12.0`) after the
+    /// complete reply used to fail `RespUsage`'s `Option<u64>` and then count
+    /// its `choices: []` as an unreadable chat chunk.
+    #[tokio::test]
+    async fn float_usage_trailer_after_complete_content_still_completes_done() {
+        let direct: StreamChunk = serde_json::from_str(
+            r#"{"choices":[],"usage":{"prompt_tokens":12.0,"completion_tokens":34.0}}"#,
+        )
+        .expect("float token counts must parse leniently");
+        let u = direct.usage.unwrap();
+        assert_eq!((u.prompt_tokens, u.completion_tokens), (Some(12), Some(34)));
+
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12.0,\"completion_tokens\":34.0,\"total_tokens\":46.0}}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        let (result, events) = stream(&base, 406).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            events,
+            [
+                r#"Delta { text: "ok" }"#,
+                r#"Done { full: "ok", tool_calls: [], truncated: false, usage: Some(Usage { prompt_tokens: 12, completion_tokens: 34 }) }"#,
+            ]
+        );
     }
 }

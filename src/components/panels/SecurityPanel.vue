@@ -16,6 +16,12 @@ const { task, runTask, runCount, run } = useSceneRun("security", {
       ? `全面安全审查当前页面，重点关注：${raw.trim()}`
       : "对当前页面进行完整的安全审查：表单安全、敏感信息泄露、不安全链接、混合内容、可疑外部资源。",
 });
+
+function onEnter(e: KeyboardEvent) {
+  // Enter during IME composition confirms a candidate — not a scan.
+  if (e.isComposing || e.keyCode === 229) return;
+  void run();
+}
 </script>
 
 <template>
@@ -30,7 +36,7 @@ const { task, runTask, runCount, run } = useSceneRun("security", {
         <input
           v-model="task"
           placeholder="（可选）重点关注项，例如：表单 CSRF、密码字段明文…"
-          @keydown.enter="run"
+          @keydown.enter="onEnter"
         />
         <template #left>
           <slot name="picker" />

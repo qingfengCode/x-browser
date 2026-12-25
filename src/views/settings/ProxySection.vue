@@ -22,7 +22,11 @@ watch(
 
 /** Hand the local draft to the shell for saving (port normalized to number). */
 function collect(): ProxySettings {
-  return { ...localProxy, port: Number(localProxy.port) || 0 };
+  // Clamp to u16 before it reaches serde: an out-of-range port otherwise
+  // rejects the WHOLE save_settings call (all other tabs' edits are lost).
+  const raw = Number(localProxy.port) || 0;
+  const port = Math.min(65535, Math.max(0, Math.round(Number.isFinite(raw) ? raw : 0)));
+  return { ...localProxy, port };
 }
 defineExpose({ collect });
 </script>
