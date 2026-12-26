@@ -19,7 +19,16 @@ pub(super) async fn run(
     tc: &ToolCall,
     args: &serde_json::Value,
 ) -> Result<String, String> {
-    let ToolCtx { app, state, controller, task_id, step, tc_index, cfg, .. } = ctx;
+    let ToolCtx {
+        app,
+        state,
+        controller,
+        task_id,
+        step,
+        tc_index,
+        cfg,
+        ..
+    } = ctx;
     let (step, tc_index) = (*step, *tc_index);
     let arg = |k: &str| arg(args, k);
 
@@ -36,7 +45,7 @@ pub(super) async fn run(
             // URL carrying the user's session cookies asks in Auto mode.
             let dangerous = is_dangerous_url(&url);
             let gate = cfg.gate_required("download");
-            let has_cookies = download_would_send_cookies(state, tab_id, &url);
+            let has_cookies = download_would_send_cookies(state, tab_id, &url).await;
             if download_needs_confirm(dangerous, gate, has_cookies) {
                 let req_id = format!("{}-{}-{}-dl-{}", task_id, tab_id, step, tc_index);
                 let rx = controller.register(&req_id, task_id);
@@ -65,10 +74,22 @@ pub(super) async fn run(
                     }
                 }
             }
-            match download_url(app, state, tab_id, &url, &filename, Some(controller), task_id)
-                .await?
+            match download_url(
+                app,
+                state,
+                tab_id,
+                &url,
+                &filename,
+                Some(controller),
+                task_id,
+            )
+            .await?
             {
-                DownloadOutcome::Saved { path, bytes, status } => Ok(format!(
+                DownloadOutcome::Saved {
+                    path,
+                    bytes,
+                    status,
+                } => Ok(format!(
                     "downloaded {} bytes to {} (HTTP {})",
                     bytes,
                     path.display(),
@@ -157,13 +178,15 @@ pub(super) async fn run(
                 let wv = state.tab_webview(tab_id)?;
                 let parsed = url::Url::parse(&url)
                     .map_err(|e| format!("curl: invalid url {}: {}", url, e))?;
-                let cookies = wv
-                    .cookies_for_url(parsed.clone())
-                    .map_err(|e| format!("curl: reading cookies: {}", e))?;
+                let cookies = crate::webview_manager::fetch_cookies_for_url(&wv, &parsed)
+                    .await
+                    .map_err(|e| format!("curl: reading cookies: {e}"))?;
                 let count = cookies.len();
                 if count > 0 {
-                    let jar: Vec<String> =
-                        cookies.iter().map(|c| format!("{}={}", c.name(), c.value())).collect();
+                    let jar: Vec<String> = cookies
+                        .iter()
+                        .map(|c| format!("{}={}", c.name, c.value))
+                        .collect();
                     // The jar supersedes a manual Cookie header: it is the
                     // superset the user just approved.
                     headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
@@ -175,19 +198,25 @@ pub(super) async fn run(
                     parsed.host_str().unwrap_or("?")
                 );
             }
-            // Pooled client (loopback targets bypass any system/env proxy —
-            // a proxy cannot reach the local machine's own services); the
-            // per-request budget rides on the request builder.
-            let mut req = crate::net::client_for(&url)
-                .request(method.clone(), &url)
-                .timeout(std::time::Duration::from_secs(30));
+            // Proxy-aware pooled client: honors Manual/Off/System dynamically,
+            // always bypasses proxy for loopback targets; per-request timeout.
+            let mut req = crate::net::client_for_request(
+                Some(*app),
+                &url,
+                std::time::Duration::from_secs(30),
+            )
+            .request(method.clone(), &url)
+            .timeout(std::time::Duration::from_secs(30));
             for (k, v) in &headers {
                 req = req.header(k.as_str(), v.as_str());
             }
             if !body.is_empty() {
                 req = req.body(body);
             }
-            let resp = req.send().await.map_err(|e| format!("curl {}: {}", url, e))?;
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| format!("curl {}: {}", url, e))?;
             let status = resp.status().as_u16();
             let headers_txt: String = resp
                 .headers()
@@ -214,21 +243,29 @@ pub(super) async fn run(
                 .get("scripts")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            // Cap the HTML on the page side so giant pages can't blow the
-            // prompt budget; the JSON wrapper is truncated again below.
-            let expr = "JSON.stringify((function(){var h=document.documentElement.outerHTML;return {\
-                url:location.href,title:document.title,\
-                html:h.length>50000?h.slice(0,50000)+'…(html truncated)':h,\
-                scripts:Array.from(document.querySelectorAll('script[src]')).map(function(s){return s.src}),\
-                styles:Array.from(document.querySelectorAll('link[rel=\"stylesheet\"]')).map(function(l){return l.href})\
-            }})())";
-            let r = crate::webview_manager::eval_webview(&wv, expr).await?;
+            // Return a NATIVE object (serialized by WebView2 outside page JS):
+            // no page `JSON.stringify`, no page-overridable Array.from/map or
+            // String.prototype.slice. HTML size is capped in Rust below before
+            // serializing the tool text.
+            let expr = "(function(){var s=[],t=[];var a=document.querySelectorAll('script[src]');for(var i=0;i<a.length;i++){s[s.length]=a[i].src;}var b=document.querySelectorAll('link[rel=\"stylesheet\"]');for(var j=0;j<b.length;j++){t[t.length]=b[j].href;}return {url:location.href,title:document.title,html:document.documentElement.outerHTML,scripts:s,styles:t};})()";
+            let mut r = crate::webview_manager::eval_webview(&wv, expr).await?;
+            if let Some(h) = r
+                .get("html")
+                .and_then(|v| v.as_str())
+                .filter(|h| h.len() > 50_000)
+                .map(|h| crate::truncate_utf8(h, 50_000).to_owned())
+            {
+                if let Some(obj) = r.as_object_mut() {
+                    obj.insert(
+                        "html".into(),
+                        serde_json::Value::String(format!("{h}…(html truncated)")),
+                    );
+                }
+            }
             let raw = match r.as_str() {
                 Some(s) => s.to_string(),
                 None => r.to_string(),
             };
-            // eval_webview returns the page's string result — compact the
-            // embedded JSON for readability, keep the raw text as fallback.
             let meta = serde_json::from_str::<serde_json::Value>(&raw).ok();
             let mut text = meta
                 .as_ref()
@@ -270,7 +307,7 @@ pub(super) async fn run(
                         return Ok(msg);
                     }
                 }
-                text.push_str(&fetch_page_resources(&urls).await);
+                text.push_str(&fetch_page_resources(&urls, Some(*app)).await);
             }
             Ok(truncate_json(&text, 90000))
         }
@@ -311,11 +348,12 @@ pub(super) async fn run(
             if !all && !cfg.gate_required("clear_site_data") {
                 let target = url.trim();
                 if !target.is_empty() {
-                    let current = match crate::webview_manager::eval_webview(&wv, "location.href").await {
-                        Ok(serde_json::Value::String(s)) => s,
-                        Ok(other) => other.to_string().trim_matches('"').to_string(),
-                        Err(_) => String::new(),
-                    };
+                    let current =
+                        match crate::webview_manager::eval_webview(&wv, "location.href").await {
+                            Ok(serde_json::Value::String(s)) => s,
+                            Ok(other) => other.to_string().trim_matches('"').to_string(),
+                            Err(_) => String::new(),
+                        };
                     if foreign_site_needs_confirm(target, &current) {
                         if let Err(msg) = maybe_confirm(
                             app,
@@ -337,11 +375,18 @@ pub(super) async fn run(
             }
             let r = crate::webview_manager::clear_site_data_inner(
                 &wv,
-                if url.trim().is_empty() { None } else { Some(url) },
+                if url.trim().is_empty() {
+                    None
+                } else {
+                    Some(url)
+                },
                 Some(all),
             )
             .await?;
-            Ok(truncate_json(&serde_json::to_string(&r).unwrap_or_default(), 4000))
+            Ok(truncate_json(
+                &serde_json::to_string(&r).unwrap_or_default(),
+                4000,
+            ))
         }
         other => Err(format!("net: unknown tool {}", other)),
     }
@@ -360,12 +405,339 @@ pub(crate) enum DownloadOutcome {
     Cancelled,
 }
 
-/// Download `url` into the app's downloads folder, attaching the current tab's
-/// cookies (authenticated exports / private files keep working). Shared by the
-/// agent's `download` tool and the local MCP server's `download` tool.
+/// Subdirectory of the OS Downloads folder used by `download_url` and listed by
+/// `list_downloads` (both call `downloads_dir`, so they can never disagree).
+const DOWNLOAD_SUBDIR: &str = "X-Browser";
+const MAX_FILENAME_BYTES: usize = 120;
+const DEFAULT_DOWNLOAD_FILENAME: &str = "download.bin";
+
+/// The directory `download_url` writes into and `list_downloads_text` lists:
+/// `<system Downloads>/X-Browser` (falling back to the app-private `downloads`
+/// folder only if the OS Downloads folder cannot be resolved).
+fn downloads_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    if let Ok(d) = app.path().download_dir() {
+        if d.is_absolute() {
+            return Ok(d.join(DOWNLOAD_SUBDIR));
+        }
+    }
+    Ok(app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("app data dir: {e}"))?
+        .join("downloads"))
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decode a URL path segment (UTF-8 lossy, `+` stays literal `+`,
+/// malformed `%` sequences stay literal). Path separators produced by `%2F`
+/// are neutralized by `sanitize_download_filename` afterwards.
+fn percent_decode_path_segment(seg: &str) -> String {
+    let bytes = seg.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_reserved_device_stem(stem: &str) -> bool {
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    RESERVED.iter().any(|r| stem.eq_ignore_ascii_case(r))
+}
+
+/// `archive.tar.gz` → (`archive.tar`, `.gz`); leading-dot names have no extension.
+fn split_stem_ext(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(i) if i > 0 && i + 1 < name.len() => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    }
+}
+
+/// Cut a filename to at most `max_bytes` bytes on a UTF-8 boundary, preserving a
+/// short extension; result is never `.` / `..` (empty falls back to download.bin).
+fn truncate_keep_ext(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
+        return name.to_string();
+    }
+    let (stem, ext) = split_stem_ext(name);
+    let ext = if ext.len() <= max_bytes / 3 { ext } else { "" };
+    let budget = max_bytes.saturating_sub(ext.len());
+    let mut cut = budget.min(stem.len());
+    while cut > 0 && !stem.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let stem_part = stem[..cut].trim_end_matches([' ', '.']);
+    let stem_part = if stem_part.is_empty() {
+        "download"
+    } else {
+        stem_part
+    };
+    let mut out = format!("{stem_part}{ext}");
+    if out.len() > max_bytes {
+        let mut c = max_bytes.min(stem.len());
+        while c > 0 && !stem.is_char_boundary(c) {
+            c -= 1;
+        }
+        out = stem[..c].trim_end_matches([' ', '.']).to_string();
+    }
+    out.trim_end_matches([' ', '.']).to_string()
+}
+
+/// Make a download filename safe on Windows and Unix and safe to print in
+/// `list_downloads`'s line-based output:
+/// - replaces `< > : " / \ | ? *` and control/line-separator characters;
+/// - trims leading spaces and trailing spaces/dots;
+/// - rejects empty / `.` / `..` (falls back to `download.bin`);
+/// - prefixes Windows reserved device basenames (`NUL.txt` → `_NUL.txt`, `CON` → `_CON`);
+/// - keeps final names listable (never ending in `.part` so the `.part` filter
+///   can't hide a completed download);
+/// - caps length at 120 UTF-8 bytes keeping the extension.
+fn sanitize_download_filename(raw: &str) -> String {
+    let mut name: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                || c.is_control()
+                || matches!(c, '\u{2028}' | '\u{2029}')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    name = name.trim_start().trim_end_matches([' ', '.']).to_string();
+    if name.is_empty() || name == "." || name == ".." {
+        return DEFAULT_DOWNLOAD_FILENAME.to_string();
+    }
+    if name.to_ascii_lowercase().ends_with(".part") {
+        name = format!("{name}.bin");
+    }
+    let first_stem = name.split('.').next().unwrap_or("");
+    if is_reserved_device_stem(first_stem) {
+        name = format!("_{name}");
+    }
+    let out = truncate_keep_ext(&name, MAX_FILENAME_BYTES);
+    if out.is_empty() || out == "." || out == ".." {
+        DEFAULT_DOWNLOAD_FILENAME.to_string()
+    } else {
+        out
+    }
+}
+
+/// Default download filename from a URL: `Url::path_segments()`'s last non-empty
+/// segment (so query and fragment are never included), percent-decoded, then
+/// sanitized. Fallback `download.bin`.
+fn default_download_filename_from_url(raw_url: &str) -> String {
+    let seg = url::Url::parse(raw_url.trim()).ok().and_then(|u| {
+        u.path_segments()
+            .and_then(|mut segs| segs.rfind(|s| !s.is_empty()).map(str::to_string))
+    });
+    match seg {
+        Some(s) => sanitize_download_filename(&percent_decode_path_segment(&s)),
+        None => DEFAULT_DOWNLOAD_FILENAME.to_string(),
+    }
+}
+
+fn is_partial_download_name(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".part")
+}
+
+/// Pure filter for `list_downloads`: regular completed files only — never
+/// `.part` partials, never empty names or names carrying control characters
+/// (a stray newline-bearing filename can't forge extra list lines).
+fn is_listable_download_name(name: &str) -> bool {
+    !name.is_empty()
+        && !is_partial_download_name(name)
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+fn candidate_download_name(name: &str, n: u32) -> String {
+    if n == 0 {
+        return name.to_string();
+    }
+    let base = if name.len() > MAX_FILENAME_BYTES.saturating_sub(14) {
+        truncate_keep_ext(name, MAX_FILENAME_BYTES.saturating_sub(14))
+    } else {
+        name.to_string()
+    };
+    let (stem, ext) = split_stem_ext(&base);
+    if ext.is_empty() {
+        format!("{stem} ({n})")
+    } else {
+        format!("{stem} ({n}){ext}")
+    }
+}
+
+/// Non-atomic candidate lookup for tests: NEVER returns an existing path
+/// (falls back to UUID suffixes instead of `path`), and always joins `dir` with a
+/// sanitized single file name (no `Path::parent` `.` escape).
+#[cfg(test)]
+fn unique_download_path(dir: &std::path::Path, raw_name: &str) -> std::path::PathBuf {
+    let name = sanitize_download_filename(raw_name);
+    for attempt in 0..10_000u32 {
+        let candidate = dir.join(candidate_download_name(&name, attempt));
+        if candidate.parent() == Some(dir) && !candidate.exists() {
+            return candidate;
+        }
+    }
+    let (stem, ext) = split_stem_ext(&name);
+    for _ in 0..1024 {
+        let candidate = dir.join(format!("{stem}-{}{ext}", uuid::Uuid::new_v4().simple()));
+        if candidate.parent() == Some(dir) && !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("download-{}{ext}", uuid::Uuid::new_v4().simple()))
+}
+
+fn is_plain_file_name(name: &str) -> bool {
+    if name.is_empty() || name == "." || name == ".." {
+        return false;
+    }
+    if name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return false;
+    }
+    let mut comps = std::path::Path::new(name).components();
+    matches!(
+        comps.next(),
+        Some(std::path::Component::Normal(c)) if c == std::ffi::OsStr::new(name)
+    ) && comps.next().is_none()
+}
+
+/// Attempt to publish `part_path` at `candidate` WITHOUT replacing anything
+/// that already exists. Returns `Ok(true)` when committed, `Ok(false)` when
+/// `candidate` is already taken (caller picks another candidate).
+fn try_commit_candidate(
+    part_path: &std::path::Path,
+    candidate: &std::path::Path,
+) -> std::io::Result<bool> {
+    match std::fs::hard_link(part_path, candidate) {
+        Ok(()) => {
+            // Atomic no-replace commit: `hard_link` fails if `candidate` exists,
+            // and on success `candidate` is a full directory entry of the
+            // finished file. Removing `.part` only drops the temp name link.
+            let _ = std::fs::remove_file(part_path);
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(_) => {
+            // Filesystem without hard-link support (e.g. exFAT): reserve the
+            // final name atomically with `create_new` (only succeeds if absent),
+            // then rename our `.part` over OUR OWN fresh empty placeholder —
+            // never over a file another process created.
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(candidate)
+            {
+                Ok(f) => {
+                    drop(f);
+                    match std::fs::rename(part_path, candidate) {
+                        Ok(()) => Ok(true),
+                        Err(re) => {
+                            let _ = std::fs::remove_file(candidate);
+                            if re.kind() == std::io::ErrorKind::AlreadyExists {
+                                Ok(false)
+                            } else {
+                                Err(re)
+                            }
+                        }
+                    }
+                }
+                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+                Err(ce) => Err(ce),
+            }
+        }
+    }
+}
+
+/// Publish finished `.part` into `dir` under `final_name` (or `name (n).ext` /
+/// UUID-suffixed name on collision), never truncating or overwriting an
+/// existing file. On error, `part_path` is left for the caller's Drop guard
+/// to clean up.
+fn commit_part_no_overwrite(
+    dir: &std::path::Path,
+    final_name: &str,
+    part_path: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    if !is_plain_file_name(final_name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "download file name must be a single normal file component",
+        ));
+    }
+    for attempt in 0..10_000u32 {
+        let candidate = dir.join(candidate_download_name(final_name, attempt));
+        if candidate.parent() != Some(dir) {
+            continue;
+        }
+        if try_commit_candidate(part_path, &candidate)? {
+            return Ok(candidate);
+        }
+    }
+    // Sequential candidates exhausted: random UUID suffixes (NEVER fall back
+    // to the original already-existing `final_name` path).
+    let (stem, ext) = split_stem_ext(final_name);
+    for _ in 0..1024 {
+        let candidate = dir.join(format!("{stem}-{}{ext}", uuid::Uuid::new_v4().simple()));
+        if try_commit_candidate(part_path, &candidate)? {
+            return Ok(candidate);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique download filename",
+    ))
+}
+
+/// RAII guard for an in-progress `.part` download file. On Drop it removes the
+/// `.part` file on a best-effort basis — covering HTTP/chunk/write/flush errors,
+/// cooperative cancellation, future drop (MCP client disconnect or outer
+/// timeout dropping the `download_url` future, even with `controller: None`),
+/// and panic unwind. Never touches a committed final file because after commit
+/// `.part` is already removed/renamed away.
+struct PartFileGuard {
+    part_path: std::path::PathBuf,
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.part_path);
+    }
+}
+
+/// Download `url` into `<system Downloads>/X-Browser` (see `downloads_dir`),
+/// attaching the current tab's cookies via the safe async cookie API.
+/// Writes to `<最终名>.<uuid>.part` inside that folder first, then atomically
+/// commits to a non-existing final name without overwriting any existing file.
+/// Shared by the agent's `download` tool and the local MCP server's `download` tool.
 ///
 /// `controller`/`task_id` enable cooperative cancellation for agent runs; MCP
-/// calls pass `None` and `"mcp"` as the event label.
+/// calls pass `None` and `"mcp"` — MCP cancellation still cleans up via
+/// `PartFileGuard` when the MCP future is dropped by the transport.
 #[allow(clippy::too_many_arguments)] // internal helper mirroring the tool inputs
 pub(crate) async fn download_url(
     app: &tauri::AppHandle,
@@ -376,59 +748,23 @@ pub(crate) async fn download_url(
     controller: Option<&crate::agent::AgentController>,
     task_id: &str,
 ) -> Result<DownloadOutcome, String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("app data dir: {}", e))?
-        .join("downloads");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("create download dir: {}", e))?;
-    let name = if filename.trim().is_empty() {
-        url.trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("download-{}", uuid::Uuid::new_v4().simple()))
+    let dir = downloads_dir(app)?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create download dir: {e}"))?;
+    let final_name = if filename.trim().is_empty() {
+        default_download_filename_from_url(url)
     } else {
-        filename.trim().to_string()
+        sanitize_download_filename(filename.trim())
     };
-    // Sanitize: path separators, drive/ADS colons and the other
-    // Windows-reserved characters must not reach the file system
-    // (a `:` in particular would write an NTFS alternate data stream
-    // instead of a visible file).
-    let name: String = name
-        .chars()
-        .map(|c| {
-            if matches!(
-                c,
-                '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*'
-            ) {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect();
-    let path = unique_download_path(dir.join(&name));
-    // Write to a hidden temp file and rename on success, so an interrupted
-    // download never leaves a truncated stub visible under the final name.
-    let part_path = dir.join(format!(
-        ".{}.{}.part",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("download"),
-        uuid::Uuid::new_v4().simple()
-    ));
-    // Attach the CURRENT TAB's cookies so authenticated downloads
-    // (exports, invoices, private files) succeed. Reading the webview
-    // cookie manager from this async context is safe (the WebView2
-    // deadlock only hits sync command handlers).
+    // Attach the CURRENT TAB's cookies so authenticated downloads succeed,
+    // using the panic-safe async cookie query (no sync `rx.recv().unwrap()`).
     let mut headers = reqwest::header::HeaderMap::new();
     if let Ok(wv) = state.tab_webview(tab_id) {
         if let Ok(parsed) = url::Url::parse(url) {
-            if let Ok(cookies) = wv.cookies_for_url(parsed) {
-                let jar: Vec<String> =
-                    cookies.iter().map(|c| format!("{}={}", c.name(), c.value())).collect();
+            if let Ok(cookies) = crate::webview_manager::fetch_cookies_for_url(&wv, &parsed).await {
+                let jar: Vec<String> = cookies
+                    .iter()
+                    .map(|c| format!("{}={}", c.name, c.value))
+                    .collect();
                 if !jar.is_empty() {
                     if let Ok(hv) = reqwest::header::HeaderValue::from_str(&jar.join("; ")) {
                         headers.insert(reqwest::header::COOKIE, hv);
@@ -437,37 +773,49 @@ pub(crate) async fn download_url(
             }
         }
     }
-    let mut resp = crate::net::client_for(url)
-        .get(url)
-        .timeout(std::time::Duration::from_secs(120))
-        .headers(headers)
-        .send()
-        .await
-        .map_err(|e| format!("download {}: {}", url, e))?;
+    // Proxy-aware pooled client (`Manual`/`Off`/`System` + loopback bypass).
+    let mut resp =
+        crate::net::client_for_request(Some(app), url, std::time::Duration::from_secs(120))
+            .get(url)
+            .timeout(std::time::Duration::from_secs(120))
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| format!("download {url}: {e}"))?;
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
+        // Non-2xx creates no `.part` at all.
         return Ok(DownloadOutcome::HttpStatus(status));
     }
-    let mut file = tokio::io::BufWriter::new(
-        tokio::fs::File::create(&part_path)
-            .await
-            .map_err(|e| format!("create {}: {}", part_path.display(), e))?,
-    );
+
+    // Unique `<最终名>.<uuid>.part` in the target directory, created atomically.
+    let part_path = dir.join(format!(
+        "{final_name}.{}.part",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
+        .await
+        .map_err(|e| format!("create {}: {e}", part_path.display()))?;
+    // Declared BEFORE `writer` so on scope drop `writer` (later local, drops
+    // first) closes its handle BEFORE `_part_guard` unlinks `.part` on Windows.
+    let _part_guard = PartFileGuard {
+        part_path: part_path.clone(),
+    };
+    let mut writer = tokio::io::BufWriter::new(file);
+
     let mut total: u64 = 0;
     loop {
-        // "stop" must reach a download in progress. The check rides on
-        // a timer, not on the stream: a stalled server leaves
-        // `chunk()` pending until the request times out, and data
-        // arriving was the only moment a stop could be noticed.
+        // "stop" must reach a download in progress. The check rides on a
+        // timer, not on the stream: a stalled server leaves `chunk()` pending
+        // until timeout. Dropping this future (cancel/disconnect) also drops
+        // `writer` and `_part_guard`, cleaning `.part` without any signal.
         let chunk = tokio::select! {
             chunk = resp.chunk() => chunk,
             _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
                 if controller.is_some_and(|c| c.is_cancelled(task_id)) {
-                    // A truncated file is not a download: close and
-                    // remove it before reporting the stop.
-                    let _ = tokio::io::AsyncWriteExt::shutdown(&mut file).await;
-                    drop(file);
-                    let _ = tokio::fs::remove_file(&part_path).await;
                     return Ok(DownloadOutcome::Cancelled);
                 }
                 continue;
@@ -476,58 +824,62 @@ pub(crate) async fn download_url(
         let chunk = match chunk {
             Ok(Some(c)) => c,
             Ok(None) => break,
-            Err(e) => {
-                // A truncated file is not a download: close and remove
-                // it before reporting the failure (the cancel path
-                // above already did this; the error paths did not, so
-                // list_downloads later showed a random-sized stub).
-                drop(file);
-                let _ = tokio::fs::remove_file(&part_path).await;
-                return Err(format!("下载中断: {e}"));
-            }
+            Err(e) => return Err(format!("下载中断: {e}")),
         };
-        total += chunk.len() as u64;
+        total = total.saturating_add(chunk.len() as u64);
         if total > 512 * 1024 * 1024 {
-            drop(file);
-            let _ = tokio::fs::remove_file(&part_path).await;
             return Err("download too large (max 512MB)".into());
         }
-        if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await {
-            drop(file);
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(format!("write: {}", e));
-        }
+        tokio::io::AsyncWriteExt::write_all(&mut writer, &chunk)
+            .await
+            .map_err(|e| format!("write: {e}"))?;
     }
-    if let Err(e) = tokio::io::AsyncWriteExt::flush(&mut file).await {
-        drop(file);
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(format!("flush: {}", e));
+    tokio::io::AsyncWriteExt::flush(&mut writer)
+        .await
+        .map_err(|e| format!("flush: {e}"))?;
+    writer
+        .get_ref()
+        .sync_all()
+        .await
+        .map_err(|e| format!("sync: {e}"))?;
+    // Close the file handle before committing on Windows.
+    drop(writer);
+
+    let path = commit_part_no_overwrite(&dir, &final_name, &part_path)
+        .map_err(|e| format!("commit download into place: {e}"))?;
+    // Canonical containment check: resolved file must be a direct child of the
+    // resolved download directory (never `.`/`..` parent escape).
+    let canon_dir =
+        std::fs::canonicalize(&dir).map_err(|e| format!("canonicalize download dir: {e}"))?;
+    let canon_file = std::fs::canonicalize(&path)
+        .map_err(|e| format!("canonicalize saved download {}: {e}", path.display()))?;
+    if canon_file.parent() != Some(canon_dir.as_path()) {
+        let _ = std::fs::remove_file(&canon_file);
+        return Err("下载路径不在目标下载目录内，已拒绝保存".into());
     }
-    drop(file);
-    if let Err(e) = tokio::fs::rename(&part_path, &path).await {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(format!("rename download into place: {}", e));
-    }
+
     let _ = app.emit(
         "xbr://agent-download",
         json!({ "taskId": task_id, "url": url, "path": path.display().to_string(), "bytes": total }),
     );
-    Ok(DownloadOutcome::Saved { path, bytes: total, status })
+    Ok(DownloadOutcome::Saved {
+        path,
+        bytes: total,
+        status,
+    })
 }
 
-/// Render the downloads folder listing (shared by agent + MCP).
+/// Render the downloads folder listing (shared by agent + MCP). Lists the
+/// exact same directory `download_url` saves into (`downloads_dir`), skipping
+/// `.part` partials and control-char names.
 pub(crate) fn list_downloads_text(app: &tauri::AppHandle) -> Result<String, String> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|e| format!("app data dir: {}", e))?
-        .join("downloads");
+    let dir = downloads_dir(app)?;
     let mut items: Vec<DownloadEntry> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for e in entries.flatten() {
             let Ok(meta) = e.metadata() else { continue };
             let name = e.file_name().to_string_lossy().into_owned();
-            if meta.is_file() && !(name.starts_with('.') && name.ends_with(".part")) {
+            if meta.is_file() && is_listable_download_name(&name) {
                 items.push(DownloadEntry {
                     name,
                     size: meta.len(),
@@ -560,7 +912,11 @@ struct DownloadEntry {
 /// Same-mtime entries are ordered by NAME: the directory enumeration order
 /// differs between file systems, and the listing must not.
 fn newest_downloads(items: &mut [DownloadEntry], limit: usize) -> Vec<String> {
-    items.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name)));
+    items.sort_by(|a, b| {
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     let (shown, hidden) = items.split_at(limit.min(items.len()));
     let mut lines: Vec<String> = shown
         .iter()
@@ -676,52 +1032,26 @@ const PAGE_SOURCE_RESOURCE_MAX_CHARS: usize = 15_000;
 /// Maximum redirects followed per resource URL in `page_source`.
 const PAGE_SOURCE_MAX_REDIRECTS: usize = 5;
 
-/// No-redirect clients dedicated to `page_source` resource fetches. The shared
-/// `crate::net` clients follow redirects automatically, which used to let a
-/// public script URL 302 to `http://127.0.0.1/...` (or 100.64/10, link-local
-/// metadata, RFC1918) AFTER the initial-URL internal check had already passed.
-/// Here each hop is requested manually and checked BEFORE sending it.
-static PAGE_SOURCE_HTTP: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
-    reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .expect("page_source HTTP client init")
-});
-static PAGE_SOURCE_HTTP_NO_PROXY: std::sync::LazyLock<reqwest::Client> =
-    std::sync::LazyLock::new(|| {
-        reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(15))
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("page_source no-proxy HTTP client init")
-    });
-
-fn page_source_client_for(url: &str) -> &'static reqwest::Client {
-    if crate::agent::mcp_client::is_loopback_url(url) {
-        &PAGE_SOURCE_HTTP_NO_PROXY
-    } else {
-        &PAGE_SOURCE_HTTP
-    }
-}
-
 /// `page_source` with `scripts: true` — fetch the page's external
 /// scripts/styles from the engine and render them as appended sections.
-/// Sequential requests share one deadline: once it is used up, the remaining
-/// resources are listed as skipped instead of each waiting its own timeout,
-/// so whatever arrived before the budget ran out is still returned.
-async fn fetch_page_resources(urls: &[String]) -> String {
+/// Uses `net::no_redirect_client_for_request` (redirect policy `none` + proxy
+/// settings + loopback bypass) so each hop is checked BEFORE sending it.
+async fn fetch_page_resources(urls: &[String], app: Option<&tauri::AppHandle>) -> String {
     fetch_page_resources_within(
         urls,
         std::time::Duration::from_secs(PAGE_SOURCE_FETCH_BUDGET_SECS),
+        app,
     )
     .await
 }
 
 /// [`fetch_page_resources`] under an explicit budget, so the deadline logic
 /// is testable without a 20s wait.
-async fn fetch_page_resources_within(urls: &[String], budget: std::time::Duration) -> String {
+async fn fetch_page_resources_within(
+    urls: &[String],
+    budget: std::time::Duration,
+    app: Option<&tauri::AppHandle>,
+) -> String {
     let deadline = tokio::time::Instant::now() + budget;
     let mut out = String::new();
     for (i, url) in urls.iter().take(PAGE_SOURCE_MAX_RESOURCES).enumerate() {
@@ -735,7 +1065,7 @@ async fn fetch_page_resources_within(urls: &[String], budget: std::time::Duratio
             ));
             continue;
         }
-        let body = match fetch_page_resource(url, deadline).await {
+        let body = match fetch_page_resource(url, deadline, app).await {
             Ok(body) if body.is_empty() => "(unavailable)".into(),
             Ok(body) if body.len() > PAGE_SOURCE_RESOURCE_MAX_CHARS => {
                 format!(
@@ -748,18 +1078,22 @@ async fn fetch_page_resources_within(urls: &[String], budget: std::time::Duratio
             // message instead of pretending the resource was merely unavailable.
             Err(reason) => format!("(refused: {} — user confirmation required for that target; the redirected request was NOT sent)", reason),
         };
-        out.push_str(&format!("\n\n--- resource {}: {} ---\n{}", i + 1, url, body));
+        out.push_str(&format!(
+            "\n\n--- resource {}: {} ---\n{}",
+            i + 1,
+            url,
+            body
+        ));
     }
     out
 }
 
 /// Fetch one `page_source` resource following redirects by hand (capped at
 /// [`PAGE_SOURCE_MAX_REDIRECTS`]), checking every hop BEFORE requesting it.
-/// `Ok(body)` on a response (or empty string on network error, matching the
-/// historical `(unavailable)` rendering); `Err(reason)` on a policy refusal.
 async fn fetch_page_resource(
     url: &str,
     deadline: tokio::time::Instant,
+    app: Option<&tauri::AppHandle>,
 ) -> Result<String, String> {
     let mut current = url.to_string();
     let mut hops = 0usize;
@@ -768,7 +1102,12 @@ async fn fetch_page_resource(
         if left.is_zero() {
             return Ok(String::new());
         }
-        let resp = match page_source_client_for(&current)
+        let client = crate::net::no_redirect_client_for_request(
+            app,
+            &current,
+            std::time::Duration::from_secs(15),
+        );
+        let resp = match client
             .get(&current)
             .timeout(left.min(std::time::Duration::from_secs(15)))
             .send()
@@ -852,34 +1191,6 @@ fn page_source_redirect_decision(
     PageSourceHop::Follow(next_str)
 }
 
-/// Pick a non-existing path instead of truncating an existing file with
-/// `File::create` — a re-download of the same filename used to overwrite the
-/// user's previous copy silently. Appends " (n)" before the extension.
-fn unique_download_path(path: std::path::PathBuf) -> std::path::PathBuf {
-    if !path.exists() {
-        return path;
-    }
-    let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("download")
-        .to_string();
-    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-    for n in 1..10_000 {
-        let name = if ext.is_empty() {
-            format!("{stem} ({n})")
-        } else {
-            format!("{stem} ({n}).{ext}")
-        };
-        let candidate = parent.join(name);
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    path
-}
-
 /// Read at most `max_bytes` of a response body. `Response::text()` buffered
 /// the WHOLE body first, so a malicious endpoint (or a prompt-injected URL)
 /// returning gigabytes could OOM the process before the 12k display
@@ -919,8 +1230,10 @@ fn is_credential_header(name: &str) -> bool {
 }
 
 /// Whether a `download` to `url` from `tab_id` would attach non-empty cookies
-/// from the browser jar (the same jar the request actually sends).
-pub(crate) fn download_would_send_cookies(
+/// from the browser jar (the same jar the request actually sends). Async via
+/// `fetch_cookies_for_url` (no synchronous `rx.recv().unwrap()` panic when a
+/// tab closes concurrently).
+pub(crate) async fn download_would_send_cookies(
     state: &crate::webview_manager::WebviewManager,
     tab_id: &str,
     url: &str,
@@ -931,8 +1244,9 @@ pub(crate) fn download_would_send_cookies(
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
-    wv.cookies_for_url(parsed)
-        .map(|cookies| !cookies.is_empty())
+    crate::webview_manager::fetch_cookies_for_url(&wv, &parsed)
+        .await
+        .map(|c| !c.is_empty())
         .unwrap_or(false)
 }
 
@@ -1059,11 +1373,11 @@ fn ipv4_is_cgnat(v4: &std::net::Ipv4Addr) -> bool {
 mod tests {
     use super::{
         civil_from_days, curl_body_allowed, curl_confirm_reason, curl_method, curl_needs_confirm,
-        download_needs_confirm, fetch_page_resources_within, foreign_site_needs_confirm, format_utc,
-        is_credential_header, json_type_name, newest_downloads, page_source_needs_confirm,
-        read_body_capped, unique_download_path, url_is_internal, wipe_needs_own_confirm,
-        DownloadEntry, PAGE_SOURCE_FETCH_BUDGET_SECS, PAGE_SOURCE_MAX_RESOURCES,
-        PAGE_SOURCE_RESOURCE_MAX_BYTES, PAGE_SOURCE_RESOURCE_MAX_CHARS,
+        download_needs_confirm, fetch_page_resources_within, foreign_site_needs_confirm,
+        format_utc, is_credential_header, json_type_name, newest_downloads,
+        page_source_needs_confirm, read_body_capped, unique_download_path, url_is_internal,
+        wipe_needs_own_confirm, DownloadEntry, PAGE_SOURCE_FETCH_BUDGET_SECS,
+        PAGE_SOURCE_MAX_RESOURCES, PAGE_SOURCE_RESOURCE_MAX_BYTES, PAGE_SOURCE_RESOURCE_MAX_CHARS,
     };
 
     #[test]
@@ -1112,13 +1426,22 @@ mod tests {
     fn clearing_another_origin_asks() {
         let current = "https://shop.example/cart?x=1";
         assert!(!foreign_site_needs_confirm("https://shop.example", current));
-        assert!(!foreign_site_needs_confirm("https://shop.example/other", current));
+        assert!(!foreign_site_needs_confirm(
+            "https://shop.example/other",
+            current
+        ));
         assert!(foreign_site_needs_confirm("https://bank.example", current));
         // Same host, different scheme/port is a different origin.
         assert!(foreign_site_needs_confirm("http://shop.example", current));
-        assert!(foreign_site_needs_confirm("https://shop.example:8443", current));
+        assert!(foreign_site_needs_confirm(
+            "https://shop.example:8443",
+            current
+        ));
         // A subdomain is a different site (its own cookies).
-        assert!(foreign_site_needs_confirm("https://admin.shop.example", current));
+        assert!(foreign_site_needs_confirm(
+            "https://admin.shop.example",
+            current
+        ));
         // Unparseable target / unknown current page: cannot prove it is the
         // current site, so ask.
         assert!(foreign_site_needs_confirm("not a url", current));
@@ -1131,24 +1454,52 @@ mod tests {
     /// ones), and every line carries a timestamp.
     #[test]
     fn downloads_are_listed_newest_first_with_a_timestamp() {
-        let t = |secs: u64| std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let t =
+            |secs: u64| std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
         let mut items = vec![
-            DownloadEntry { name: "a-old.csv".into(), size: 10, modified: t(1000) },
-            DownloadEntry { name: "zz-newest.zip".into(), size: 20, modified: t(5000) },
-            DownloadEntry { name: "mid.txt".into(), size: 30, modified: t(3000) },
+            DownloadEntry {
+                name: "a-old.csv".into(),
+                size: 10,
+                modified: t(1000),
+            },
+            DownloadEntry {
+                name: "zz-newest.zip".into(),
+                size: 20,
+                modified: t(5000),
+            },
+            DownloadEntry {
+                name: "mid.txt".into(),
+                size: 30,
+                modified: t(3000),
+            },
             // Same mtime: the tie is broken by NAME, whatever order the
             // directory happened to be enumerated in ("-" sorts before ".").
-            DownloadEntry { name: "mid-2.txt".into(), size: 31, modified: t(3000) },
+            DownloadEntry {
+                name: "mid-2.txt".into(),
+                size: 31,
+                modified: t(3000),
+            },
         ];
         let lines = newest_downloads(&mut items, 60);
         let names: Vec<&str> = lines.iter().map(|l| l.split(' ').next().unwrap()).collect();
-        assert_eq!(names, ["zz-newest.zip", "mid-2.txt", "mid.txt", "a-old.csv"]);
+        assert_eq!(
+            names,
+            ["zz-newest.zip", "mid-2.txt", "mid.txt", "a-old.csv"]
+        );
         assert!(lines[0].contains("20 B"), "{}", lines[0]);
         assert!(lines[0].contains("1970-01-01 01:23:20 UTC"), "{}", lines[0]);
         // Enumerating the same-mtime pair the other way round changes nothing.
         let mut swapped = vec![
-            DownloadEntry { name: "mid-2.txt".into(), size: 31, modified: t(3000) },
-            DownloadEntry { name: "mid.txt".into(), size: 30, modified: t(3000) },
+            DownloadEntry {
+                name: "mid-2.txt".into(),
+                size: 31,
+                modified: t(3000),
+            },
+            DownloadEntry {
+                name: "mid.txt".into(),
+                size: 30,
+                modified: t(3000),
+            },
         ];
         let lines = newest_downloads(&mut swapped, 60);
         let names: Vec<&str> = lines.iter().map(|l| l.split(' ').next().unwrap()).collect();
@@ -1156,14 +1507,30 @@ mod tests {
         // The limit keeps the NEWEST entries, not the alphabetically first,
         // and says how many older ones it dropped.
         let mut items = vec![
-            DownloadEntry { name: "a.csv".into(), size: 1, modified: t(1) },
-            DownloadEntry { name: "m.csv".into(), size: 1, modified: t(5) },
-            DownloadEntry { name: "z.csv".into(), size: 1, modified: t(9) },
+            DownloadEntry {
+                name: "a.csv".into(),
+                size: 1,
+                modified: t(1),
+            },
+            DownloadEntry {
+                name: "m.csv".into(),
+                size: 1,
+                modified: t(5),
+            },
+            DownloadEntry {
+                name: "z.csv".into(),
+                size: 1,
+                modified: t(9),
+            },
         ];
         let lines = newest_downloads(&mut items, 1);
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("z.csv"));
-        assert!(lines[1].contains("2 older file(s) not shown"), "{}", lines[1]);
+        assert!(
+            lines[1].contains("2 older file(s) not shown"),
+            "{}",
+            lines[1]
+        );
         assert!(newest_downloads(&mut [], 60).is_empty());
     }
 
@@ -1183,7 +1550,10 @@ mod tests {
         assert_eq!(civil_from_days(11_017), (2000, 3, 1)); // 2000 IS a leap year
         assert_eq!(civil_from_days(19_782), (2024, 2, 29));
         assert_eq!(civil_from_days(20_783), (2026, 11, 26));
-        assert_eq!(format_utc(t(20_783 * 86_400 + 13 * 3600 + 45 * 60 + 7)), "2026-11-26 13:45:07");
+        assert_eq!(
+            format_utc(t(20_783 * 86_400 + 13 * 3600 + 45 * 60 + 7)),
+            "2026-11-26 13:45:07"
+        );
         assert_eq!(format_utc(t(86_399)), "1970-01-01 23:59:59");
         assert_eq!(format_utc(t(-1)), "1969-12-31 23:59:59");
         assert_eq!(format_utc(t(365 * 86_400)), "1971-01-01 00:00:00");
@@ -1223,8 +1593,17 @@ mod tests {
 
     #[test]
     fn credential_headers_are_case_insensitive() {
-        for name in ["Cookie", "cookie", "COOKIE", " Authorization ", "Proxy-Authorization"] {
-            assert!(is_credential_header(name), "{name:?} must require confirmation");
+        for name in [
+            "Cookie",
+            "cookie",
+            "COOKIE",
+            " Authorization ",
+            "Proxy-Authorization",
+        ] {
+            assert!(
+                is_credential_header(name),
+                "{name:?} must require confirmation"
+            );
         }
     }
 
@@ -1242,14 +1621,26 @@ mod tests {
         let first = dir.join("report.csv");
         std::fs::write(&first, b"old").unwrap();
 
-        let second = unique_download_path(first.clone());
+        let second = unique_download_path(&dir, "report.csv");
         assert_ne!(second, first);
-        assert_eq!(second.file_name().unwrap().to_str().unwrap(), "report (1).csv");
+        assert_eq!(
+            second.file_name().unwrap().to_str().unwrap(),
+            "report (1).csv"
+        );
         assert!(!second.exists());
+        assert_eq!(second.parent(), Some(dir.as_path()));
 
         std::fs::write(&second, b"new").unwrap();
-        let third = unique_download_path(first.clone());
-        assert_eq!(third.file_name().unwrap().to_str().unwrap(), "report (2).csv");
+        let third = unique_download_path(&dir, "report.csv");
+        assert_eq!(
+            third.file_name().unwrap().to_str().unwrap(),
+            "report (2).csv"
+        );
+
+        // Never escapes `dir` even for "." / ".." raw names.
+        let dot = unique_download_path(&dir, ".");
+        assert_eq!(dot.parent(), Some(dir.as_path()));
+        assert_ne!(dot.file_name().unwrap(), ".");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1277,7 +1668,10 @@ mod tests {
         assert!(curl_confirm_reason(false, true).contains("Authorization"));
         // Both channels at once: the jar is the stronger one, and it is named.
         assert!(curl_needs_confirm(true, true, false));
-        assert_eq!(curl_confirm_reason(true, true), curl_confirm_reason(true, false));
+        assert_eq!(
+            curl_confirm_reason(true, true),
+            curl_confirm_reason(true, false)
+        );
     }
 
     /// A whole-profile wipe asks in EVERY mode — and never twice.
@@ -1343,7 +1737,8 @@ mod tests {
             .map(|i| format!("{base}/r{i}.js"))
             .collect();
         let started = std::time::Instant::now();
-        let out = fetch_page_resources_within(&urls, std::time::Duration::from_millis(400)).await;
+        let out =
+            fetch_page_resources_within(&urls, std::time::Duration::from_millis(400), None).await;
         let elapsed = started.elapsed();
 
         assert_eq!(
@@ -1377,7 +1772,11 @@ mod tests {
             &[b'x'; 128 * 1024],
         )
         .await;
-        let resp = crate::net::client_for(&url).get(&url).send().await.unwrap();
+        let resp = crate::net::client_for_request(None, &url, std::time::Duration::from_secs(15))
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
         let started = std::time::Instant::now();
         let body = read_body_capped(resp, PAGE_SOURCE_RESOURCE_MAX_BYTES).await;
         assert_eq!(body.len(), PAGE_SOURCE_RESOURCE_MAX_BYTES);
@@ -1398,9 +1797,12 @@ mod tests {
             &[b'y'; 20_000],
         )
         .await;
-        let out =
-            fetch_page_resources_within(std::slice::from_ref(&url), std::time::Duration::from_secs(5))
-                .await;
+        let out = fetch_page_resources_within(
+            std::slice::from_ref(&url),
+            std::time::Duration::from_secs(5),
+            None,
+        )
+        .await;
         let head = format!("\n\n--- resource 1: {url} ---\ny");
         assert!(out.starts_with(head.as_str()), "{out}");
         assert!(out.ends_with("…(truncated)"), "{out}");
@@ -1417,21 +1819,41 @@ mod tests {
 
         // Non-redirect statuses read body; 3xx without Location also reads.
         assert_eq!(
-            page_source_redirect_decision(StatusCode::OK, Some("http://127.0.0.1/"), "https://cdn.example.com/a.js", 0),
+            page_source_redirect_decision(
+                StatusCode::OK,
+                Some("http://127.0.0.1/"),
+                "https://cdn.example.com/a.js",
+                0
+            ),
             PageSourceHop::Read
         );
         assert_eq!(
-            page_source_redirect_decision(StatusCode::FOUND, None, "https://cdn.example.com/a.js", 0),
+            page_source_redirect_decision(
+                StatusCode::FOUND,
+                None,
+                "https://cdn.example.com/a.js",
+                0
+            ),
             PageSourceHop::Read
         );
 
         // Public -> public (relative and absolute) follows.
         assert_eq!(
-            page_source_redirect_decision(StatusCode::FOUND, Some("/b.js"), "https://cdn.example.com/a/a.js", 0),
+            page_source_redirect_decision(
+                StatusCode::FOUND,
+                Some("/b.js"),
+                "https://cdn.example.com/a/a.js",
+                0
+            ),
             PageSourceHop::Follow("https://cdn.example.com/b.js".into())
         );
         assert_eq!(
-            page_source_redirect_decision(StatusCode::TEMPORARY_REDIRECT, Some("https://other.example/b.js"), "https://cdn.example.com/a.js", 4),
+            page_source_redirect_decision(
+                StatusCode::TEMPORARY_REDIRECT,
+                Some("https://other.example/b.js"),
+                "https://cdn.example.com/a.js",
+                4
+            ),
             PageSourceHop::Follow("https://other.example/b.js".into())
         );
 
@@ -1444,9 +1866,17 @@ mod tests {
             "http://100.64.1.1/a.js",
             "http://printer.local/a.js",
         ] {
-            match page_source_redirect_decision(StatusCode::MOVED_PERMANENTLY, Some(loc), "https://cdn.example.com/a.js", 0) {
+            match page_source_redirect_decision(
+                StatusCode::MOVED_PERMANENTLY,
+                Some(loc),
+                "https://cdn.example.com/a.js",
+                0,
+            ) {
                 PageSourceHop::Refuse(msg) => {
-                    assert!(msg.contains("内网") || msg.contains("确认"), "clear reason: {msg}");
+                    assert!(
+                        msg.contains("内网") || msg.contains("确认"),
+                        "clear reason: {msg}"
+                    );
                 }
                 other => panic!("{loc} must be refused, got {other:?}"),
             }
@@ -1459,7 +1889,9 @@ mod tests {
             0,
         );
         assert!(matches!(hop1, PageSourceHop::Follow(_)));
-        let PageSourceHop::Follow(u1) = hop1 else { unreachable!() };
+        let PageSourceHop::Follow(u1) = hop1 else {
+            unreachable!()
+        };
         assert!(matches!(
             page_source_redirect_decision(StatusCode::FOUND, Some("http://100.64.0.1/x"), &u1, 1),
             PageSourceHop::Refuse(_)
@@ -1467,21 +1899,41 @@ mod tests {
 
         // Internal -> internal stays allowed (initial internal URL was confirmed).
         assert!(matches!(
-            page_source_redirect_decision(StatusCode::FOUND, Some("http://127.0.0.1:9000/b.js"), "http://127.0.0.1:8000/a.js", 0),
+            page_source_redirect_decision(
+                StatusCode::FOUND,
+                Some("http://127.0.0.1:9000/b.js"),
+                "http://127.0.0.1:8000/a.js",
+                0
+            ),
             PageSourceHop::Follow(_)
         ));
 
         // Hop cap (5 hops followed already -> refuse 6th), non-http scheme, invalid URL.
         assert!(matches!(
-            page_source_redirect_decision(StatusCode::FOUND, Some("/next"), "https://cdn.example.com/a", super::PAGE_SOURCE_MAX_REDIRECTS),
+            page_source_redirect_decision(
+                StatusCode::FOUND,
+                Some("/next"),
+                "https://cdn.example.com/a",
+                super::PAGE_SOURCE_MAX_REDIRECTS
+            ),
             PageSourceHop::Refuse(_)
         ));
         assert!(matches!(
-            page_source_redirect_decision(StatusCode::FOUND, Some("file:///etc/passwd"), "https://cdn.example.com/a", 0),
+            page_source_redirect_decision(
+                StatusCode::FOUND,
+                Some("file:///etc/passwd"),
+                "https://cdn.example.com/a",
+                0
+            ),
             PageSourceHop::Refuse(_)
         ));
         assert!(matches!(
-            page_source_redirect_decision(StatusCode::FOUND, Some("data:text/plain,hi"), "https://cdn.example.com/a", 0),
+            page_source_redirect_decision(
+                StatusCode::FOUND,
+                Some("data:text/plain,hi"),
+                "https://cdn.example.com/a",
+                0
+            ),
             PageSourceHop::Refuse(_)
         ));
     }
@@ -1523,12 +1975,325 @@ mod tests {
         let out = fetch_page_resources_within(
             &[format!("{base}/start.js"), format!("{base}/loop.js")],
             std::time::Duration::from_secs(10),
+            None,
         )
         .await;
-        assert!(out.contains("done!"), "redirect chain followed to body: {out}");
-        assert!(out.contains("refused:"), "loop refused instead of infinite follow: {out}");
-        assert!(out.contains("重定向次数超过上限"), "redirect cap named: {out}");
+        assert!(
+            out.contains("done!"),
+            "redirect chain followed to body: {out}"
+        );
+        assert!(
+            out.contains("refused:"),
+            "loop refused instead of infinite follow: {out}"
+        );
+        assert!(
+            out.contains("重定向次数超过上限"),
+            "redirect cap named: {out}"
+        );
         // Exactly 5 redirects followed for the looping URL (start->hop->final
         // used 2 hops for resource 1; loop used 5 for resource 2, then refused).
+    }
+}
+
+#[cfg(test)]
+mod m29_download_tests {
+    use super::{
+        candidate_download_name, commit_part_no_overwrite, default_download_filename_from_url,
+        is_listable_download_name, is_partial_download_name, is_plain_file_name,
+        percent_decode_path_segment, sanitize_download_filename, PartFileGuard,
+        DEFAULT_DOWNLOAD_FILENAME, MAX_FILENAME_BYTES,
+    };
+    use std::path::PathBuf;
+    use std::sync::{Arc, Barrier};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("xbr-m29-{tag}-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn url_default_names_strip_query_fragment_and_decode_percent() {
+        assert_eq!(
+            default_download_filename_from_url("https://example.com/files/report.csv?token=abc#/x"),
+            "report.csv"
+        );
+        assert_eq!(
+            default_download_filename_from_url("https://example.com/export?format=csv"),
+            "export",
+            "query must never become part of the filename"
+        );
+        assert_eq!(
+            default_download_filename_from_url(
+                "https://example.com/a/%E4%B8%AD%E6%96%87%20file.pdf"
+            ),
+            "中文 file.pdf"
+        );
+        assert_eq!(
+            default_download_filename_from_url("https://example.com/a/b/"),
+            "b",
+            "last non-empty path segment"
+        );
+        assert_eq!(
+            default_download_filename_from_url("https://example.com/"),
+            DEFAULT_DOWNLOAD_FILENAME
+        );
+        assert_eq!(
+            default_download_filename_from_url("https://example.com/%2e%2e/%2e%2e"),
+            DEFAULT_DOWNLOAD_FILENAME,
+            "percent-encoded .. cannot escape"
+        );
+        // Encoded `/` inside one segment decodes to `/` then becomes `_`.
+        assert_eq!(
+            default_download_filename_from_url("https://example.com/a%2Fb.txt"),
+            "a_b.txt"
+        );
+        assert_eq!(
+            percent_decode_path_segment("a+b%20c"),
+            "a+b c",
+            "'+' stays literal in paths"
+        );
+        assert_eq!(
+            percent_decode_path_segment("%ZZ%2"),
+            "%ZZ%2",
+            "malformed % kept literal"
+        );
+    }
+
+    #[test]
+    fn sanitizer_covers_reserved_names_controls_dots_and_unicode_length() {
+        assert_eq!(sanitize_download_filename("NUL.txt"), "_NUL.txt");
+        assert_eq!(sanitize_download_filename("nul"), "_nul");
+        assert_eq!(sanitize_download_filename("CON"), "_CON");
+        assert_eq!(sanitize_download_filename("con.txt"), "_con.txt");
+        assert_eq!(sanitize_download_filename("com1.tar.gz"), "_com1.tar.gz");
+        assert_eq!(sanitize_download_filename("LPT9.log"), "_LPT9.log");
+        assert_eq!(sanitize_download_filename("lpt1"), "_lpt1");
+        assert_eq!(sanitize_download_filename("PRN.md"), "_PRN.md");
+        assert_eq!(sanitize_download_filename("console.log"), "console.log");
+        assert_eq!(sanitize_download_filename("nul-note.txt"), "nul-note.txt");
+
+        let bad_chars = sanitize_download_filename("a\nb\r\tc<d>:e\"f/g\\h|i?j*k.txt");
+        assert!(is_plain_file_name(&bad_chars));
+        assert!(!bad_chars.chars().any(char::is_control));
+        for ch in ['/', '\\', ':', '*', '?', '"', '<', '>', '|'] {
+            assert!(!bad_chars.contains(ch), "{bad_chars} contains {ch}");
+        }
+        assert_eq!(
+            bad_chars.lines().count(),
+            1,
+            "single line (no list spoofing)"
+        );
+
+        for dots in [".", "..", "...", "   ", "", "  ..  "] {
+            let s = sanitize_download_filename(dots);
+            assert!(is_plain_file_name(&s), "{dots:?} → {s}");
+            assert_ne!(s, ".");
+            assert_ne!(s, "..");
+        }
+        assert_eq!(sanitize_download_filename("file.txt. "), "file.txt");
+
+        // `.part` final names must still be visible in list_downloads.
+        let part_named = sanitize_download_filename("archive.part");
+        assert!(!part_named.ends_with(".part"));
+        assert!(is_listable_download_name(&part_named));
+
+        // Long ASCII + extension preserved within byte budget.
+        let long_ascii = sanitize_download_filename(&format!("{}.csv", "a".repeat(400)));
+        assert!(
+            long_ascii.len() <= MAX_FILENAME_BYTES,
+            "{len}",
+            len = long_ascii.len()
+        );
+        assert!(long_ascii.ends_with(".csv"));
+
+        // Long CJK filename: UTF-8 safe cut, extension kept, byte cap respected.
+        let long_cjk = sanitize_download_filename(&format!("{}.pdf", "报".repeat(200)));
+        assert!(long_cjk.len() <= MAX_FILENAME_BYTES);
+        assert!(long_cjk.ends_with(".pdf"));
+        assert!(long_cjk.chars().any(|c| c == '报'));
+
+        // Candidate names past 10,000 switch to non-clashing numbering without panic.
+        assert_ne!(
+            candidate_download_name("a.csv", 0),
+            candidate_download_name("a.csv", 1)
+        );
+    }
+
+    #[test]
+    fn partial_and_control_name_listing_filter() {
+        assert!(is_partial_download_name("report.csv.0123456789abcdef.part"));
+        assert!(is_partial_download_name(".report.csv.abc.part"));
+        assert!(is_partial_download_name("UPPER.PART"));
+        assert!(!is_partial_download_name("report.csv"));
+        assert!(!is_partial_download_name("report.csv.part.done"));
+
+        assert!(is_listable_download_name("report.csv"));
+        assert!(!is_listable_download_name("report.csv.123.part"));
+        assert!(!is_listable_download_name("a\nfake-line (10 B) — 2026.txt"));
+        assert!(!is_listable_download_name("bad\r\nname.txt"));
+        assert!(!is_listable_download_name(""));
+    }
+
+    #[test]
+    fn part_guard_cleans_on_drop_panic_unwind_and_future_drop() {
+        // 1) Plain scope drop (simulates error `?` early return path).
+        let dir = temp_dir("guard-drop");
+        let p1 = dir.join("a.bin.111.part");
+        std::fs::write(&p1, b"partial").unwrap();
+        {
+            let _g = PartFileGuard {
+                part_path: p1.clone(),
+            };
+            assert!(p1.exists());
+        }
+        assert!(!p1.exists(), "guard drop removes .part");
+
+        // 2) Panic unwind cleanup.
+        let p2 = dir.join("b.bin.222.part");
+        let res = std::panic::catch_unwind({
+            let p2 = p2.clone();
+            move || {
+                std::fs::write(&p2, b"partial").unwrap();
+                let _g = PartFileGuard {
+                    part_path: p2.clone(),
+                };
+                panic!("simulated download panic");
+            }
+        });
+        assert!(res.is_err());
+        assert!(!p2.exists(), "panic unwind removes .part");
+
+        // 3) Future dropped mid-await (simulates MCP client disconnect / outer
+        // timeout dropping `download_url` with controller: None — no cancel signal).
+        let dir2 = dir.clone();
+        let p3 = dir.join("c.bin.333.part");
+        let p3_inner = p3.clone();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let p3_task = p3_inner.clone();
+                let mut fut = Box::pin(async move {
+                    std::fs::write(&p3_task, b"partial").unwrap();
+                    let _g = PartFileGuard {
+                        part_path: p3_task.clone(),
+                    };
+                    std::future::pending::<()>().await;
+                });
+                let polled = futures_util::poll!(fut.as_mut());
+                assert!(polled.is_pending(), "future parked mid-download");
+                assert!(p3_task_path_exists(&dir2, "c.bin.333.part"));
+                drop(fut);
+            });
+        assert!(
+            !p3.exists(),
+            "dropping future mid-await cleans .part via Drop"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn p3_task_path_exists(dir: &std::path::Path, name: &str) -> bool {
+        dir.join(name).exists()
+    }
+
+    #[test]
+    fn commit_is_atomic_and_never_overwrites_existing_files() {
+        let dir = temp_dir("commit");
+        let original = dir.join("report.csv");
+        std::fs::write(&original, b"OLD CONTENT").unwrap();
+
+        let part = dir.join("report.csv.uuid1.part");
+        std::fs::write(&part, b"NEW CONTENT").unwrap();
+        let saved = commit_part_no_overwrite(&dir, "report.csv", &part).unwrap();
+        assert_eq!(saved.file_name().unwrap(), "report (1).csv");
+        assert_eq!(
+            std::fs::read(&original).unwrap(),
+            b"OLD CONTENT",
+            "original untouched"
+        );
+        assert_eq!(std::fs::read(&saved).unwrap(), b"NEW CONTENT");
+        assert!(!part.exists(), ".part alias removed after commit");
+
+        // Guard drop AFTER commit never deletes the committed file.
+        let part2 = dir.join("report.csv.uuid2.part");
+        std::fs::write(&part2, b"SECOND").unwrap();
+        let guard = PartFileGuard {
+            part_path: part2.clone(),
+        };
+        let saved2 = commit_part_no_overwrite(&dir, "report.csv", &part2).unwrap();
+        drop(guard);
+        assert!(saved2.exists());
+        assert_eq!(std::fs::read(&saved2).unwrap(), b"SECOND");
+        assert_eq!(std::fs::read(&original).unwrap(), b"OLD CONTENT");
+
+        // Rejects path-like final names outright.
+        assert!(commit_part_no_overwrite(&dir, "..", &part).is_err());
+        assert!(commit_part_no_overwrite(&dir, "a/b.csv", &part).is_err());
+
+        // Canonical containment check works for committed files.
+        let canon_dir = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&saved2).unwrap().parent(),
+            Some(canon_dir.as_path())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_commits_to_same_name_never_clobber_each_other() {
+        let dir = temp_dir("race");
+        std::fs::write(dir.join("race.txt"), b"pre-existing").unwrap();
+
+        const N: usize = 8;
+        let barrier = Arc::new(Barrier::new(N));
+        let mut handles = Vec::new();
+        for i in 0..N {
+            let dir_c = dir.clone();
+            let bar = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let part = dir_c.join(format!("race.txt.{i}.part"));
+                std::fs::write(&part, format!("worker-{i}")).unwrap();
+                bar.wait();
+                let _g = PartFileGuard {
+                    part_path: part.clone(),
+                };
+                commit_part_no_overwrite(&dir_c, "race.txt", &part).unwrap()
+            }));
+        }
+        let mut paths: Vec<PathBuf> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(paths.len(), N);
+        paths.sort();
+        paths.dedup();
+        assert_eq!(
+            paths.len(),
+            N,
+            "every concurrent download got its own unique path"
+        );
+
+        let mut contents = std::collections::HashSet::new();
+        for p in &paths {
+            contents.insert(std::fs::read_to_string(p).unwrap());
+            assert_eq!(
+                std::fs::canonicalize(p).unwrap().parent(),
+                Some(std::fs::canonicalize(&dir).unwrap().as_path())
+            );
+        }
+        assert_eq!(contents.len(), N, "no download was overwritten by another");
+        assert_eq!(
+            std::fs::read(dir.join("race.txt")).unwrap(),
+            b"pre-existing",
+            "pre-existing file never touched"
+        );
+        // No leftover `.part` files in the folder at all.
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(!is_partial_download_name(&name), "leftover part {name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

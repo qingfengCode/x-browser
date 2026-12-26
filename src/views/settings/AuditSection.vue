@@ -4,7 +4,7 @@
 // default latest 100) and optionally a JSONL file; the two settings below ride
 // on McpServerSettings and are saved through the dialog's footer 保存.
 
-import { computed, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { errorMessage } from "../../lib/errors";
 import * as api from "../../lib/tauri";
 import type { McpAuditEntry, McpServerSettings } from "../../lib/tauri";
@@ -15,7 +15,9 @@ const props = defineProps<{
   active: boolean;
 }>();
 
-const draft = reactive({
+// `v-model.number` on <input type="number"> yields a string when the input is
+// empty or non-numeric, so keep the draft union-typed and validate explicitly.
+const draft = reactive<{ auditLogPersist: boolean; auditLogMaxEntries: number | string }>({
   auditLogPersist: false,
   auditLogMaxEntries: 100,
 });
@@ -28,12 +30,44 @@ watch(
   { immediate: true, deep: true },
 );
 
-/** Hand the audit settings to the shell for the footer 保存. */
+interface MaxEntriesValidation {
+  value: number | null;
+  error: string;
+}
+
+function validateMaxEntries(raw: number | string): MaxEntriesValidation {
+  if (typeof raw === "string" && raw.trim() === "") {
+    return { value: null, error: "保留条数不能为空，请输入 1–5000 的整数" };
+  }
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(n) || !Number.isInteger(n)) {
+    return { value: null, error: "保留条数必须是整数（范围 1–5000）" };
+  }
+  if (n < 1) {
+    return { value: null, error: "保留条数不能小于 1（范围 1–5000）" };
+  }
+  if (n > 5000) {
+    return { value: null, error: "保留条数不能超过 5000（范围 1–5000）" };
+  }
+  return { value: n, error: "" };
+}
+
+const maxValidation = computed(() => validateMaxEntries(draft.auditLogMaxEntries));
+const maxError = computed(() => maxValidation.value.error);
+
+/**
+ * Hand the audit settings to the shell for the footer 保存.
+ * Invalid input (non-integer, <1, >5000) throws so SettingsView's save() aborts
+ * before invoking the backend and shows the message in its footer error area;
+ * the user's typed value is NEVER silently rewritten to 100.
+ */
 function collect(): { auditLogPersist: boolean; auditLogMaxEntries: number } {
-  let max = Number(draft.auditLogMaxEntries) || 100;
-  if (!Number.isInteger(max) || max < 1 || max > 5000) max = 100;
-  draft.auditLogMaxEntries = max;
-  return { auditLogPersist: !!draft.auditLogPersist, auditLogMaxEntries: max };
+  const v = validateMaxEntries(draft.auditLogMaxEntries);
+  if (v.error || v.value === null) {
+    throw new Error(v.error || "保留条数无效（范围 1–5000）");
+  }
+  draft.auditLogMaxEntries = v.value;
+  return { auditLogPersist: !!draft.auditLogPersist, auditLogMaxEntries: v.value };
 }
 defineExpose({ collect });
 
@@ -45,26 +79,78 @@ const visible = computed(() =>
   onlyFailures.value ? entries.value.filter((e) => !e.ok) : entries.value,
 );
 
+let loading = false;
+
 async function load() {
+  if (loading) return;
+  loading = true;
   try {
     entries.value = await api.getMcpAuditLog();
     error.value = "";
   } catch (e) {
     error.value = errorMessage(e);
+  } finally {
+    loading = false;
   }
 }
 
-async function clearAll() {
+// Clear uses a custom in-app modal (never window.confirm, which WebView2 /
+// embedded webviews may suppress). Escape closes only this topmost modal.
+const clearDialogOpen = ref(false);
+const clearModalEl = ref<HTMLElement | null>(null);
+
+function requestClear() {
+  if (busy.value || !entries.value.length) return;
+  error.value = "";
+  clearDialogOpen.value = true;
+}
+
+function closeClearDialog() {
+  if (busy.value) return;
+  clearDialogOpen.value = false;
+}
+
+async function confirmClearAll() {
+  if (busy.value) return;
   busy.value = true;
   try {
     await api.clearMcpAuditLog();
+    clearDialogOpen.value = false;
     entries.value = [];
+    // Refresh list and counts from backend (also picks up any entry recorded
+    // in the brief window while clearing).
+    entries.value = await api.getMcpAuditLog();
     error.value = "";
   } catch (e) {
     error.value = errorMessage(e);
+    clearDialogOpen.value = false;
   } finally {
     busy.value = false;
   }
+}
+
+function isTopmostClearModal(): boolean {
+  const el = clearModalEl.value;
+  if (!el) return false;
+  const overlays = Array.from(document.querySelectorAll<HTMLElement>(".modal-overlay")).filter(
+    (o) => {
+      if (o.style.display === "none" || o.style.visibility === "hidden" || o.hidden) return false;
+      const cs = window.getComputedStyle(o);
+      return cs.display !== "none" && cs.visibility !== "hidden";
+    },
+  );
+  const last = overlays[overlays.length - 1];
+  return !!last && (last === el || el.contains(last));
+}
+
+function onModalKey(e: KeyboardEvent) {
+  if (e.key !== "Escape" || !clearDialogOpen.value) return;
+  if (e.isComposing || e.keyCode === 229) return;
+  if (!isTopmostClearModal()) return;
+  e.preventDefault();
+  e.stopPropagation();
+  e.stopImmediatePropagation();
+  closeClearDialog();
 }
 
 function formatTime(ms: number): string {
@@ -74,23 +160,66 @@ function formatTime(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+// Poll lightly while the audit tab is active and the window is visible so new
+// MCP tool calls (and `<auth>` security failures) appear without clicking 刷新.
+const POLL_INTERVAL_MS = 2000;
+let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+function pageVisible(): boolean {
+  return typeof document === "undefined" || document.visibilityState !== "hidden";
+}
+
+function syncPolling() {
+  const shouldRun = props.active && pageVisible();
+  if (shouldRun && pollTimer === null) {
+    pollTimer = setInterval(() => {
+      if (props.active && pageVisible()) void load();
+    }, POLL_INTERVAL_MS);
+  } else if (!shouldRun && pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+function onVisibilityChange() {
+  syncPolling();
+  if (props.active && pageVisible()) void load();
+}
+
 // Reload on every nav entry into this section (and when the dialog opens on
 // this tab) so freshly completed tool calls show up without reopening it.
 watch(
   () => props.active,
   (a) => {
-    if (a) load();
+    if (a) void load();
+    syncPolling();
   },
   { immediate: true },
 );
+
+onMounted(() => {
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  document.addEventListener("keydown", onModalKey, true);
+  syncPolling();
+});
+
+onBeforeUnmount(() => {
+  if (pollTimer !== null) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+  document.removeEventListener("visibilitychange", onVisibilityChange);
+  document.removeEventListener("keydown", onModalKey, true);
+});
 </script>
 
 <template>
   <div class="audit-section">
     <h3 class="section-title">审计日志</h3>
     <p class="hint">
-      记录外部 MCP 客户端每次调用工具：工具名、参数（敏感字段已脱敏）、成功 / 失败、耗时与客户端。
-      默认只保存在内存中（最近 100 条）；开启持久化后写入应用数据目录的
+      记录外部 MCP 客户端每次调用工具：工具名、参数（敏感字段已脱敏）、成功 / 失败、耗时与客户端，
+      并限流汇总未通过认证（401）或被限流（429）的安全拒绝。默认只保存在内存中（最近 100
+      条）；开启持久化后写入应用数据目录的
       <code>mcp-audit-log.jsonl</code>，重启应用仍保留。
     </p>
 
@@ -98,14 +227,22 @@ watch(
       <div class="settings-row">
         <label class="field">
           <span class="field-label">保留条数（默认 100）</span>
-          <input v-model.number="draft.auditLogMaxEntries" type="number" min="1" max="5000" />
+          <input
+            v-model.number="draft.auditLogMaxEntries"
+            type="number"
+            min="1"
+            max="5000"
+            :class="{ invalid: !!maxError }"
+            :aria-invalid="maxError ? 'true' : 'false'"
+          />
+          <span v-if="maxError" class="field-error">{{ maxError }}</span>
         </label>
         <label class="toggle">
           <input v-model="draft.auditLogPersist" type="checkbox" />
           <span>持久化到磁盘（重启后保留）</span>
         </label>
       </div>
-      <p class="hint card-hint">以上设置修改后，点击底部「保存」生效。</p>
+      <p class="hint card-hint">以上设置修改后，点击底部「保存」生效（范围 1–5000 整数）。</p>
     </div>
 
     <div class="log-card">
@@ -122,7 +259,7 @@ watch(
         <button
           class="link log-action log-clear"
           :disabled="busy || !entries.length"
-          @click="clearAll"
+          @click="requestClear"
         >
           清空
         </button>
@@ -142,6 +279,40 @@ watch(
           </div>
           <div class="log-args">{{ e.arguments }}</div>
           <div v-if="e.error" class="log-error">{{ e.error }}</div>
+        </div>
+      </div>
+    </div>
+
+    <div
+      v-if="clearDialogOpen"
+      ref="clearModalEl"
+      class="modal-overlay clear-overlay"
+      @click.self="closeClearDialog"
+    >
+      <div
+        class="modal-card clear-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label="确认清空审计日志"
+      >
+        <h3>确认清空审计日志？</h3>
+        <p class="clear-tip">
+          将同时清空内存中的 {{ entries.length }} 条记录并删除已持久化的
+          <code>mcp-audit-log.jsonl</code> 文件，此操作不可恢复。
+        </p>
+        <div class="modal-actions">
+          <button type="button" class="ghost" :disabled="busy" @click="closeClearDialog">
+            取消
+          </button>
+          <button
+            type="button"
+            class="danger-btn"
+            data-test="confirm-clear"
+            :disabled="busy"
+            @click="confirmClearAll"
+          >
+            {{ busy ? "清空中…" : "确认清空" }}
+          </button>
         </div>
       </div>
     </div>
@@ -188,6 +359,14 @@ watch(
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
+}
+.field input.invalid {
+  border-color: var(--danger);
+}
+.field-error {
+  font-size: 11px;
+  color: var(--danger);
+  line-height: 1.35;
 }
 .toggle {
   display: inline-flex;
@@ -342,5 +521,60 @@ watch(
   font-size: 10.5px;
   color: var(--danger);
   word-break: break-word;
+}
+
+/* Clear confirmation modal — shell comes from global .modal-overlay/.modal-card. */
+.clear-overlay {
+  z-index: var(--z-modal);
+}
+.clear-card {
+  width: 380px;
+  max-width: 90%;
+  padding: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+.clear-card h3 {
+  margin: 0;
+  font-size: 14px;
+}
+.clear-tip {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-dim);
+  line-height: 1.55;
+}
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+}
+.modal-actions .ghost {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: var(--radius);
+  padding: 6px 16px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.modal-actions .ghost:hover:not(:disabled) {
+  background: var(--hover);
+}
+.danger-btn {
+  background: var(--danger);
+  color: #14161a;
+  font-weight: 600;
+  border: none;
+  border-radius: var(--radius);
+  padding: 6px 16px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.modal-actions button:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 </style>

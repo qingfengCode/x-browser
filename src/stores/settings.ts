@@ -100,17 +100,28 @@ export const useSettingsStore = defineStore("settings", {
       this.loaded = true;
     },
 
-    /** Persist current state. */
+    /** Persist current state. On failure, prefer reloading the backend's
+     *  authoritative state (the save may have committed or rolled back) before
+     *  surfacing the error so UI and backend never diverge. */
     async save() {
-      await api.saveSettings({
-        active: this.active,
-        providers: this.providers,
-        searchEngineUrl: this.searchEngineUrl || undefined,
-        mcpServers: this.mcpServers,
-        mcpServer: this.mcpServer,
-        proxy: this.proxy,
-        agentExec: this.agentExec,
-      });
+      try {
+        await api.saveSettings({
+          active: this.active,
+          providers: this.providers,
+          searchEngineUrl: this.searchEngineUrl || undefined,
+          mcpServers: this.mcpServers,
+          mcpServer: this.mcpServer,
+          proxy: this.proxy,
+          agentExec: this.agentExec,
+        });
+      } catch (e) {
+        try {
+          await this.load();
+        } catch {
+          /* reload unavailable — caller decides local fallback */
+        }
+        throw e;
+      }
     },
 
     /** Seed a sensible default provider entry for a new id. */
@@ -139,8 +150,15 @@ export const useSettingsStore = defineStore("settings", {
         // keys saved in another window.
         await api.setActiveProvider(id);
       } catch (e) {
-        // Don't leave the UI pointing at a model the backend never persisted.
-        this.active = prev;
+        // Don't leave the UI pointing at a model the backend is not using.
+        // Prefer the backend's real `active` over blind local rollback: on a
+        // committed-but-apply-failed save the backend may already have rolled
+        // back (or committed), which blind local `prev` would misrepresent.
+        try {
+          await this.load();
+        } catch {
+          this.active = prev;
+        }
         throw e;
       }
     },

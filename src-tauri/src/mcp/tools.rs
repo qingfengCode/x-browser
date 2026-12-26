@@ -13,7 +13,7 @@ use rmcp::{
     service::RequestContext,
     tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler,
 };
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use crate::agent::tools::{
     tabs::explicit_tab_ref,
@@ -47,8 +47,22 @@ pub(super) fn is_local_file_tool(name: &str) -> bool {
 pub(super) struct BrowserMcp {
     app: AppHandle,
     /// Tools the user chose to expose (empty = all). Snapshot taken per
-    /// connection so a settings change applies without restarting the server.
+    /// connection; changing `exposed_tools` restarts the listener so existing
+    /// sessions cannot keep calling revoked tools.
     exposed: std::collections::HashSet<String>,
+}
+
+/// One predicate for bridge action envelopes. Handles `ok:false` (bridge refusals
+/// that carry no `error` field), non-null/non-empty `error`, cancellation and
+/// post-action verification mismatches. Used by `json_checked` so a failed
+/// bridge action is never sent to an external client with `isError:false`.
+fn action_value_failed(v: &serde_json::Value) -> bool {
+    v.get("ok").and_then(|x| x.as_bool()) == Some(false)
+        || v.get("error")
+            .is_some_and(|e| !e.is_null() && !e.as_str().is_some_and(|s| s.is_empty()))
+        || v.get("cancelled").and_then(|c| c.as_bool()) == Some(true)
+        || v.get("valueMatched").and_then(|c| c.as_bool()) == Some(false)
+        || v.get("selectedMatched").and_then(|c| c.as_bool()) == Some(false)
 }
 
 impl BrowserMcp {
@@ -58,7 +72,14 @@ impl BrowserMcp {
         let _ = Self::tool_router();
         let exposed = app
             .try_state::<SettingsState>()
-            .map(|s| s.0.lock().mcp_server.exposed_tools.iter().cloned().collect())
+            .map(|s| {
+                s.0.lock()
+                    .mcp_server
+                    .exposed_tools
+                    .iter()
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         Self { app, exposed }
     }
@@ -97,7 +118,10 @@ impl BrowserMcp {
         let (mode, auto) = {
             let s = self.app.state::<SettingsState>();
             let g = s.0.lock();
-            (g.mcp_server.exec_mode, g.mcp_server.auto_approve_tools.clone())
+            (
+                g.mcp_server.exec_mode,
+                g.mcp_server.auto_approve_tools.clone(),
+            )
         };
         if !crate::agent::tools::registry::mcp_is_mutating(tool) {
             return Ok(());
@@ -115,7 +139,8 @@ impl BrowserMcp {
         } else {
             "MCP 执行模式为「白名单」：该工具未在白名单中"
         };
-        self.ask_user(tool, format!("MCP {tool} — {desc}"), reason).await
+        self.ask_user(tool, format!("MCP {tool} — {desc}"), reason)
+            .await
     }
 
     /// Pop the agent's confirm dialog for one MCP call and await the verdict.
@@ -162,7 +187,12 @@ impl BrowserMcp {
         }
     }
 
-    async fn ask_user(&self, tool: &str, label: String, reason: &str) -> Result<(), CallToolResult> {
+    async fn ask_user(
+        &self,
+        tool: &str,
+        label: String,
+        reason: &str,
+    ) -> Result<(), CallToolResult> {
         let controller = self.app.state::<crate::agent::AgentController>();
         // Fresh per-call nonce for the step dimension of the confirmation
         // req_id: everything else is constant here, so two concurrent calls
@@ -226,11 +256,11 @@ impl BrowserMcp {
         if state.active_id().as_deref() == Some(id.as_str()) {
             return Ok(());
         }
-        crate::webview_manager::activate_tab_inner(&state, &id);
-        state.set_active_id(id.clone());
-        state.session_changed(&self.app);
-        let _ = self.app.emit("xbr://active-changed", &id);
-        Ok(())
+        if crate::webview_manager::activate_tab_inner(&state, &id) {
+            Ok(())
+        } else {
+            Err(format!("标签页 {id} 已关闭，无法切换"))
+        }
     }
 
     fn text(text: impl Into<String>) -> CallToolResult {
@@ -247,14 +277,9 @@ impl BrowserMcp {
     /// wrapping that in `success` told external clients a timed-out wait had
     /// succeeded — and clients branch on `isError`, not on the body.
     fn json_checked(v: &serde_json::Value) -> CallToolResult {
-        let text = serde_json::to_string_pretty(v).unwrap_or_default();
-        let failed = v
-            .get("error")
-            .is_some_and(|e| !e.is_null() && !e.as_str().is_some_and(|s| s.is_empty()))
-            || v.get("cancelled").and_then(|c| c.as_bool()) == Some(true)
-            || v.get("valueMatched").and_then(|c| c.as_bool()) == Some(false)
-            || v.get("selectedMatched").and_then(|c| c.as_bool()) == Some(false);
-        if failed {
+        let v = crate::webview_manager::unwrap_json_string(v.clone());
+        let text = serde_json::to_string_pretty(&v).unwrap_or_default();
+        if action_value_failed(&v) {
             CallToolResult::error(vec![ContentBlock::text(text)])
         } else {
             CallToolResult::success(vec![ContentBlock::text(text)])
@@ -266,12 +291,10 @@ impl BrowserMcp {
     /// payload has no `error`/`cancelled` key, so it used to be reported as
     /// `isError=false` success to external clients.
     fn json_wait_checked(v: &serde_json::Value, done_field: &str) -> CallToolResult {
-        let text = serde_json::to_string_pretty(v).unwrap_or_default();
-        let failed = v
-            .get("error")
-            .is_some_and(|e| !e.is_null() && !e.as_str().is_some_and(|s| s.is_empty()))
-            || v.get("cancelled").and_then(|c| c.as_bool()) == Some(true)
-            || v.get(done_field).and_then(|x| x.as_bool()) == Some(false);
+        let v = crate::webview_manager::unwrap_json_string(v.clone());
+        let text = serde_json::to_string_pretty(&v).unwrap_or_default();
+        let failed =
+            action_value_failed(&v) || v.get(done_field).and_then(|x| x.as_bool()) == Some(false);
         if failed {
             CallToolResult::error(vec![ContentBlock::text(text)])
         } else {
@@ -445,8 +468,7 @@ impl BrowserMcp {
         }
         // JSON-encode so a string id becomes a quoted JS literal — a bare
         // splice like window.__xbr.click(abc) is a ReferenceError.
-        let eid =
-            serde_json::to_string(&element_id.into_value()).unwrap_or_else(|_| "\"\"".into());
+        let eid = serde_json::to_string(&element_id.into_value()).unwrap_or_else(|_| "\"\"".into());
         // click + 300ms effect probe (urlChanged/targetGone/focused) + real-input
         // fallback when the synthetic click has no observable effect.
         match crate::webview_manager::click_with_probe(&state, &wv, &id, &eid).await {
@@ -673,8 +695,14 @@ impl BrowserMcp {
         }
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
-        match crate::webview_manager::select_option(state, id, element_id.into_value(), value, label)
-            .await
+        match crate::webview_manager::select_option(
+            state,
+            id,
+            element_id.into_value(),
+            value,
+            label,
+        )
+        .await
         {
             Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
@@ -756,9 +784,12 @@ impl BrowserMcp {
         // the string layer first.
         let annos = crate::agent::screenshot::annotations_from_state(
             &crate::webview_manager::unwrap_json_string(
-                crate::webview_manager::eval_webview(&wv, "JSON.stringify(window.__xbr.getState())")
-                    .await
-                    .unwrap_or_default(),
+                crate::webview_manager::eval_webview(
+                    &wv,
+                    "window.__xbr.json(window.__xbr.getState())",
+                )
+                .await
+                .unwrap_or_default(),
             )
             .to_string(),
         );
@@ -797,7 +828,10 @@ impl BrowserMcp {
         &self,
         Parameters(params): Parameters<AgentTaskParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if let Err(r) = self.exec_gate("run_agent_task", "委托内置 Agent 执行任务").await {
+        if let Err(r) = self
+            .exec_gate("run_agent_task", "委托内置 Agent 执行任务")
+            .await
+        {
             return Ok(r);
         }
         let state = self.app.state::<WebviewManager>();
@@ -926,11 +960,11 @@ impl BrowserMcp {
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::resolve_tab_ref(&state, &tab_id) {
             Ok(real) => {
-                crate::webview_manager::activate_tab_inner(&state, &real);
-                state.set_active_id(real.clone());
-                state.session_changed(&self.app);
-                let _ = self.app.emit("xbr://active-changed", &real);
-                Ok(Self::text(format!("Switched to tab {}", real)))
+                if crate::webview_manager::activate_tab_inner(&state, &real) {
+                    Ok(Self::text(format!("Switched to tab {}", real)))
+                } else {
+                    Ok(Self::err(format!("tab {} no longer exists", real)))
+                }
             }
             Err(e) => Ok(Self::err(e)),
         }
@@ -960,7 +994,7 @@ impl BrowserMcp {
     }
 
     #[tool(
-        description = "Execute arbitrary JavaScript on the page and return the result as JSON (escape hatch)."
+        description = "Execute JavaScript in the page and return its JSON-serializable result (escape hatch; host-injected so page CSP does not block it). Pass an expression, or statements with an explicit `return` to return a value. `var` is scoped to this call; use `window.x` to persist state across calls."
     )]
     async fn evaluate(
         &self,
@@ -973,21 +1007,13 @@ impl BrowserMcp {
             Ok(w) => w,
             Err(r) => return Ok(r),
         };
-        // eval() (not a parenthesized expression) so multi-statement scripts
-        // and expression sequences work — the tool is documented as arbitrary JS.
-        let js = format!(
-            "JSON.stringify((function(){{try{{return eval({})}}catch(e){{return {{error:e.message}}}}}})())",
-            serde_json::to_string(&expression).unwrap_or_else(|_| "\"\"".into())
-        );
-        match crate::webview_manager::eval_webview(&wv, &js).await {
-            Ok(v) => {
-                // eval_webview returns the JSON.stringify'd JS string as a
-                // Value::String — unwrap one layer so the client gets the
-                // actual JSON value and a caught JS error ({error: ...}) is
-                // reported as isError=true by json_checked.
-                let v = crate::webview_manager::unwrap_json_string(v);
-                Ok(Self::json_checked(&v))
-            }
+        // Host-injected expression / function-body execution: exempt from page
+        // CSP (unlike page `eval()`), immune to a replaced `window.eval` or
+        // `window.JSON.stringify`, and never double-encodes the JSON result.
+        match crate::webview_manager::eval_user_code(&wv, &expression).await {
+            // A returned value is data even if the user's object itself has an
+            // `error` key; actual JS exceptions arrive as `Err` above.
+            Ok(v) => Ok(Self::json(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1300,8 +1326,13 @@ impl BrowserMcp {
         }
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
-        match crate::webview_manager::go_back(self.app.clone(), state, id).await {
-            Ok(()) => Ok(Self::text("Went back")),
+        match crate::webview_manager::go_back_inner(&state, &id).await {
+            Ok(out) if out.moved => Ok(Self::text("Went back")),
+            Ok(out) => Ok(Self::text(format!(
+                "Did not navigate back: {}",
+                out.reason
+                    .unwrap_or_else(|| "already at the start of history".into())
+            ))),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1318,8 +1349,13 @@ impl BrowserMcp {
         }
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
-        match crate::webview_manager::go_forward(self.app.clone(), state, id).await {
-            Ok(()) => Ok(Self::text("Went forward")),
+        match crate::webview_manager::go_forward_inner(&state, &id).await {
+            Ok(out) if out.moved => Ok(Self::text("Went forward")),
+            Ok(out) => Ok(Self::text(format!(
+                "Did not navigate forward: {}",
+                out.reason
+                    .unwrap_or_else(|| "already at the end of history".into())
+            ))),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1341,7 +1377,7 @@ impl BrowserMcp {
     }
 
     #[tool(
-        description = "Emulate a viewport size (CSS px) for responsive testing: the webview is letterboxed to width×height and centered; screenshots crop to it. Width or height ≤ 0 resets to the full window."
+        description = "Emulate a viewport size (CSS px) for responsive testing: the webview is letterboxed to width×height and centered; screenshots crop to it. Pass width=0 and height=0 together to reset to the window default; other invalid values (negative, one-sided 0, non-finite, or >32768) are rejected."
     )]
     async fn resize_viewport(
         &self,
@@ -1356,17 +1392,16 @@ impl BrowserMcp {
         }
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
-        match crate::webview_manager::set_viewport(state, id, width, height) {
-            Ok(()) if width > 0.0 && height > 0.0 => Ok(Self::text(format!(
-                "Viewport set to {}×{}",
-                width.round() as i64,
-                height.round() as i64
+        match crate::webview_manager::set_viewport_report(&state, &id, width, height) {
+            Ok(out) if out.emulated => Ok(Self::text(format!(
+                "Viewport set to {}×{} (effective on-screen size {}×{})",
+                out.width, out.height, out.effective_width, out.effective_height
             ))),
-            Ok(()) => Ok(Self::text(format!(
-                "Viewport reset to the window default (both width and height must be > 0; got {}×{})",
-                width, height
+            Ok(out) => Ok(Self::text(format!(
+                "Viewport reset to the window default (effective on-screen size {}×{})",
+                out.effective_width, out.effective_height
             ))),
-            Err(e) => Ok(Self::err(e)),
+            Err(e) => Ok(Self::err(e.to_string())),
         }
     }
 
@@ -1390,8 +1425,7 @@ impl BrowserMcp {
             return Ok(r);
         }
         let state = self.app.state::<WebviewManager>();
-        match crate::webview_manager::double_click_element(state, id, element_id.into_value())
-            .await
+        match crate::webview_manager::double_click_element(state, id, element_id.into_value()).await
         {
             Ok(v) => Ok(Self::json_checked(&v)),
             Err(e) => Ok(Self::err(e)),
@@ -1433,20 +1467,21 @@ impl BrowserMcp {
         if let Err(e) = self.activate_for_real_input(&tab_id).await {
             return Ok(Self::err(e));
         }
-        let wv2 = wv.clone();
-        if let Err(e) = crate::agent::input::blocking_input(move || {
-            crate::agent::input::ensure_foreground(&wv2)
-        })
-        .await
-        {
-            return Ok(Self::err(e));
-        }
-        match crate::agent::input::type_text_async(text.clone()).await {
-            Ok(()) => Ok(Self::text(format!(
+        let seq = crate::agent::input::InputSeq::new();
+        let fut = crate::agent::input::type_text_with_foreground(seq.clone(), wv, text.clone());
+        match tokio::time::timeout(std::time::Duration::from_secs(30), fut).await {
+            Ok(Ok(())) => Ok(Self::text(format!(
                 "Typed {} characters",
                 text.chars().count()
             ))),
-            Err(e) => Ok(Self::err(e)),
+            Ok(Err(e)) => Ok(Self::err(e)),
+            Err(_) => {
+                // Drop of a spawn_blocking JoinHandle does NOT stop the thread;
+                // set the sequence abort flag so the blocking loop exits and
+                // its RAII releases any held keys/clipboard state.
+                seq.abort();
+                Ok(Self::err("type_text timed out after 30s and was aborted"))
+            }
         }
     }
 
@@ -1483,15 +1518,7 @@ impl BrowserMcp {
         if let Err(e) = self.activate_for_real_input(&tab_id).await {
             return Ok(Self::err(e));
         }
-        let wv2 = wv.clone();
-        if let Err(e) = crate::agent::input::blocking_input(move || {
-            crate::agent::input::ensure_foreground(&wv2)
-        })
-        .await
-        {
-            return Ok(Self::err(e));
-        }
-        match crate::agent::input::press_key_async(key.clone()).await {
+        match crate::agent::input::press_key_with_foreground(wv, key.clone()).await {
             Ok(()) => Ok(Self::text(format!("Pressed {}", key))),
             Err(e) => Ok(Self::err(e)),
         }
@@ -1522,20 +1549,13 @@ impl BrowserMcp {
         // Shipping local file bytes to whatever page the tab is on always asks
         // — the same standing as the agent tool (independent of exec mode).
         if let Err(r) = self
-            .ask_user(
-                "upload_file",
-                path.clone(),
-                "读取本地文件并上传到当前页面",
-            )
+            .ask_user("upload_file", path.clone(), "读取本地文件并上传到当前页面")
             .await
         {
             return Ok(r);
         }
         let state = self.app.state::<WebviewManager>();
-        match crate::agent::tools::interaction::perform_upload_file(
-            &state, &id, &eid, &path,
-        )
-        .await
+        match crate::agent::tools::interaction::perform_upload_file(&state, &id, &eid, &path).await
         {
             Ok(out) => Ok(Self::text(out)),
             Err(e) => Ok(Self::err(e)),
@@ -1543,7 +1563,7 @@ impl BrowserMcp {
     }
 
     #[tool(
-        description = "Download an http(s) URL to the local downloads folder (streaming; carries the current tab's cookies so authenticated exports work). Returns the saved path and byte count. Only available in local mode (server bound to loopback)."
+        description = "Download an http(s) URL to the OS Downloads/X-Browser folder (system Downloads subdirectory, streaming via .part + atomic rename; carries the current tab's cookies so authenticated exports work). Returns the full saved path and byte count. Only available in local mode (server bound to loopback)."
     )]
     async fn download(
         &self,
@@ -1561,11 +1581,7 @@ impl BrowserMcp {
         }
         let parsed = match url::Url::parse(url.trim()) {
             Ok(u) if matches!(u.scheme(), "http" | "https") => u,
-            _ => {
-                return Ok(Self::err(
-                    "download: url must be a valid http(s) URL",
-                ))
-            }
+            _ => return Ok(Self::err("download: url must be a valid http(s) URL")),
         };
         let url = parsed.to_string();
         let id = self.resolve_tab(&tab_id)?;
@@ -1578,7 +1594,7 @@ impl BrowserMcp {
             if let Err(r) = self.ask_user("download", url.clone(), &reason).await {
                 return Ok(r);
             }
-        } else if crate::agent::tools::net::download_would_send_cookies(&state, &id, &url) {
+        } else if crate::agent::tools::net::download_would_send_cookies(&state, &id, &url).await {
             if let Err(r) = self
                 .ask_user(
                     "download",
@@ -1599,7 +1615,7 @@ impl BrowserMcp {
             &url,
             filename.as_deref().unwrap_or(""),
             None,
-            "mcp",
+            &format!("mcp-download-{}", uuid::Uuid::new_v4().simple()),
         )
         .await
         {
@@ -1624,7 +1640,7 @@ impl BrowserMcp {
     }
 
     #[tool(
-        description = "List files in the local downloads folder (name, size, modified time), most recent first (up to 60). Only available in local mode (server bound to loopback)."
+        description = "List completed files in the OS Downloads/X-Browser folder (the exact folder download() writes to; .part partials excluded), most recent first (up to 60). Only available in local mode (server bound to loopback)."
     )]
     async fn list_downloads(&self) -> Result<CallToolResult, ErrorData> {
         if let Err(r) = self.ensure_local_file_mode() {
@@ -1668,13 +1684,17 @@ impl BrowserMcp {
                     "skills": list
                 })))
             }
-            Some(q) => match super::skills::find(&skills, q) {
-                Some(s) => Ok(Self::json(&serde_json::json!({
-                    "id": s.id,
-                    "name": s.name,
-                    "description": s.description,
-                    "content": s.content
-                }))),
+            Some(q) => match super::skills::find_index(&skills, q) {
+                Some(index) => {
+                    let s = &skills[index];
+                    Ok(Self::json(&serde_json::json!({
+                        "id": super::skills::prompt_name(index, s),
+                        "name": s.name,
+                        "description": s.description,
+                        // Same framed body as prompts/get, not a different raw format.
+                        "content": super::skills::prompt_text(s)
+                    })))
+                },
                 None => Ok(Self::err(format!(
                     "skill `{q}` is not exposed through MCP; call load_skill without a name to list the exposed skills"
                 ))),
@@ -1762,7 +1782,9 @@ impl ServerHandler for BrowserMcp {
         let mut result = ListPromptsResult::with_all_items(super::skills::to_prompts(&skills));
         if cache_hints_required(context.protocol_version().as_ref()) {
             result.ttl_ms = Some(0);
-            result.cache_scope = Some(CacheScope::Public);
+            // User skills are private local instructions, not public shared
+            // cache entries safe to serve across users.
+            result.cache_scope = Some(prompts_cache_scope());
         }
         Ok(result)
     }
@@ -1835,7 +1857,7 @@ impl ServerHandler for BrowserMcp {
              confirm/prompt dialogs automatically. resize_viewport + set_zoom support \
              responsive testing; go_back/go_forward navigate history. In local mode \
              (bound to loopback) upload_file / download / list_downloads move files \
-             between the page and the local downloads folder (uploads always confirm). \
+             between the page and OS Downloads/X-Browser (uploads always confirm). \
              Skills selected in the browser settings are exposed as MCP prompts \
              (prompts/list, prompts/get) and via the load_skill tool."
                 .into(),
@@ -1863,6 +1885,11 @@ fn server_capabilities() -> ServerCapabilities {
 /// lexically the same as chronologically — the same trick rmcp's own dispatch
 /// uses to decide whether `resultType` stays on the wire, so the hints appear
 /// exactly when the discriminator does.
+/// Prompts expose the user's private skills; never mark them public-cacheable.
+fn prompts_cache_scope() -> CacheScope {
+    CacheScope::Private
+}
+
 fn cache_hints_required(version: Option<&ProtocolVersion>) -> bool {
     version.is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str())
 }
@@ -1921,6 +1948,7 @@ mod tests {
         assert!(!cache_hints_required(Some(&ProtocolVersion::V_2025_11_25)));
         assert!(!cache_hints_required(Some(&ProtocolVersion::V_2025_06_18)));
         assert!(!cache_hints_required(None));
+        assert_eq!(prompts_cache_scope(), CacheScope::Private);
     }
 
     /// No tool's input schema may contain a boolean subschema (`true`).
@@ -1939,7 +1967,8 @@ mod tests {
                 !has_bool_subschema(&schema),
                 "tool `{}` advertises a boolean subschema — strict clients will drop the \
                  tool list: {}",
-                t.name, schema
+                t.name,
+                schema
             );
         }
     }
@@ -1967,6 +1996,31 @@ mod tests {
         }
         assert!(!is_local_file_tool("navigate"));
         assert_eq!(LOCAL_FILE_TOOLS.len(), 3);
+    }
+
+    #[test]
+    fn json_checked_failure_envelope_covers_refusals_and_timeouts() {
+        assert!(action_value_failed(&serde_json::json!({"ok": false})));
+        assert!(action_value_failed(
+            &serde_json::json!({"error": "timeout"})
+        ));
+        assert!(action_value_failed(&serde_json::json!({"cancelled": true})));
+        assert!(action_value_failed(
+            &serde_json::json!({"valueMatched": false})
+        ));
+        assert!(action_value_failed(
+            &serde_json::json!({"selectedMatched": false})
+        ));
+        assert!(!action_value_failed(
+            &serde_json::json!({"ok": true, "error": null})
+        ));
+        assert!(!action_value_failed(
+            &serde_json::json!({"ok": true, "error": ""})
+        ));
+        assert!(!action_value_failed(
+            &serde_json::json!({"valueMatched": true})
+        ));
+        assert!(!action_value_failed(&serde_json::Value::Null));
     }
 
     /// A blank `tab_id` is "the active tab", never a title prefix: every

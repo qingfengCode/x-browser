@@ -12,9 +12,10 @@
 //! - **human** — an extension of screenshot: same observation, but the agent
 //!   moves the REAL mouse/keyboard at page coordinates (native input).
 //! - **mcp** — a focused information mode: external MCP servers (web search,
-//!   …) are connected and their tools (`mcp_<server>_<tool>`) are the PRIMARY
-//!   tools; the built-in set is narrowed to page READING (navigate/extract/
-//!   screenshot/tabs), mirroring curl mode's narrow support set.
+//!   …) are connected and their tools (`mcp_<server>_<hash>_<tool>_<hash>`) are
+//!   the PRIMARY tools; the built-in set is narrowed to page READING
+//!   (navigate/extract/screenshot/tabs), mirroring curl mode's narrow support
+//!   set.
 //! - **enhanced** — 增强: joint analysis of the page's FRONT-END source
 //!   (`page_source`) and the project's BACK-END source in the workspace
 //!   (`list_files` / `read_file`) to understand the full stack, then drive the
@@ -92,7 +93,14 @@ pub fn is_vision_only_tool(name: &str) -> bool {
 /// cannot see screenshots: drive the page by element id from the live text
 /// state instead.
 pub fn text_mode_spec(task: &str) -> (String, Vec<&'static str>) {
-    (format!("{}{}", text_prompt(task), crate::agent::scenes::INJECTION_DEFENSE), full_interactive())
+    (
+        format!(
+            "{}{}",
+            text_prompt(task),
+            crate::agent::scenes::INJECTION_DEFENSE
+        ),
+        full_interactive(),
+    )
 }
 
 fn text_prompt(task: &str) -> String {
@@ -123,7 +131,10 @@ pub fn mode_spec(mode: AgentMode, task: &str) -> (String, Vec<&'static str>) {
         AgentMode::Enhanced => (enhanced_prompt(task), enhanced_tools()),
         AgentMode::Auto => (screenshot_prompt(task), screenshot_tools()),
     };
-    (format!("{}{}", prompt, crate::agent::scenes::INJECTION_DEFENSE), tools)
+    (
+        format!("{}{}", prompt, crate::agent::scenes::INJECTION_DEFENSE),
+        tools,
+    )
 }
 
 // --- tool whitelists ---------------------------------------------------------
@@ -150,28 +161,79 @@ fn screenshot_tools() -> Vec<&'static str> {
 /// `curl` backs the prompt's advice to fall back to raw HTTP when an in-page
 /// fetch() hits CORS.
 const CODE_TOOLS: &[&str] = &[
-    "evaluate", "curl", "navigate", "wait", "wait_for_load", "wait_for_selector",
-    "wait_for_url", "wait_for_text", "wait_for_network_idle",
-    "get_state", "locate_element", "extract", "extract_all", "extract_table", "extract_links",
-    "extract_structured", "screenshot", "switch_tab", "new_tab", "close_tab", "list_tabs",
+    "evaluate",
+    "curl",
+    "navigate",
+    "wait",
+    "wait_for_load",
+    "wait_for_selector",
+    "wait_for_url",
+    "wait_for_text",
+    "wait_for_network_idle",
+    "get_state",
+    "locate_element",
+    "extract",
+    "extract_all",
+    "extract_table",
+    "extract_links",
+    "extract_structured",
+    "screenshot",
+    "switch_tab",
+    "new_tab",
+    "close_tab",
+    "list_tabs",
     "done",
 ];
 
 /// curl mode: raw HTTP first, browser tools as support.
 const CURL_TOOLS: &[&str] = &[
-    "curl", "navigate", "wait", "wait_for_load",
-    "get_state", "extract", "extract_all", "extract_table", "screenshot",
-    "switch_tab", "new_tab", "close_tab", "list_tabs", "done",
+    "curl",
+    "navigate",
+    "wait",
+    "wait_for_load",
+    "get_state",
+    "extract",
+    "extract_all",
+    "extract_table",
+    "screenshot",
+    "switch_tab",
+    "new_tab",
+    "close_tab",
+    "list_tabs",
+    "done",
 ];
 
 /// Human mode: real mouse/keyboard + navigation + reading tools.
 const HUMAN_TOOLS: &[&str] = &[
-    "mouse_move", "mouse_click", "mouse_wheel", "mouse_drag", "key_press", "type_text",
-    "navigate", "wait", "wait_for_load", "wait_for_selector", "wait_for_url",
-    "wait_for_text", "wait_for_network_idle",
-    "get_state", "locate_element", "extract", "extract_all", "extract_table", "extract_links",
-    "extract_structured", "screenshot", "switch_tab", "new_tab", "close_tab", "list_tabs",
-    "scroll_element", "check", "upload_file", "done",
+    "mouse_move",
+    "mouse_click",
+    "mouse_wheel",
+    "mouse_drag",
+    "key_press",
+    "type_text",
+    "navigate",
+    "wait",
+    "wait_for_load",
+    "wait_for_selector",
+    "wait_for_url",
+    "wait_for_text",
+    "wait_for_network_idle",
+    "get_state",
+    "locate_element",
+    "extract",
+    "extract_all",
+    "extract_table",
+    "extract_links",
+    "extract_structured",
+    "screenshot",
+    "switch_tab",
+    "new_tab",
+    "close_tab",
+    "list_tabs",
+    "scroll_element",
+    "check",
+    "upload_file",
+    "done",
 ];
 
 /// MCP mode is a focused information mode (like curl): the `mcp_*` tools
@@ -181,16 +243,30 @@ const HUMAN_TOOLS: &[&str] = &[
 /// cookies / secrets: OPERATING the page is what the screenshot/code/human
 /// modes are for. Matches curl mode's support set minus curl itself.
 const MCP_TOOLS: &[&str] = &[
-    "navigate", "wait", "wait_for_load",
-    "get_state", "extract", "extract_all", "extract_table", "screenshot",
-    "switch_tab", "new_tab", "close_tab", "list_tabs",
+    "navigate",
+    "wait",
+    "wait_for_load",
+    "get_state",
+    "extract",
+    "extract_all",
+    "extract_table",
+    "screenshot",
+    "switch_tab",
+    "new_tab",
+    "close_tab",
+    "list_tabs",
     "done",
 ];
 
 /// 增强 mode extras on top of the full set: curl for direct API testing,
 /// front-end source (`page_source`), and the workspace's back-end source.
-const ENHANCED_EXTRA_TOOLS: &[&str] =
-    &["curl", "page_source", "list_files", "read_file", "search_files"];
+const ENHANCED_EXTRA_TOOLS: &[&str] = &[
+    "curl",
+    "page_source",
+    "list_files",
+    "read_file",
+    "search_files",
+];
 fn enhanced_tools() -> Vec<&'static str> {
     let mut tools = full_interactive();
     tools.extend_from_slice(ENHANCED_EXTRA_TOOLS);
@@ -289,7 +365,9 @@ fn mcp_prompt(task: &str) -> String {
     format!(
         "You are a conversational AI agent embedded in a web browser, operating in MCP mode — \
          a focused INFORMATION mode. External MCP servers are connected and their tools are your \
-         PRIMARY instruments, named `mcp_<server>_<tool>` (e.g. a web-searching server).\n\n\
+         PRIMARY instruments, all named `mcp_*` — server and tool slugs carrying short hash \
+         suffixes, so always call them by the exact names in your tool list (never by a guessed \
+         name).\n\n\
          - For searching / lookup / research tasks, call the mcp_* tools FIRST — they reach \
            information the page cannot provide.\n\
          - To follow up on a result, navigate() opens it in the browser; extract() / \
@@ -343,11 +421,54 @@ fn enhanced_prompt(task: &str) -> String {
 /// Keyword pre-classification. Priority: human → curl → code → enhanced → mcp → screenshot.
 pub fn classify_by_keywords(task: &str) -> Option<AgentMode> {
     let t = task.to_ascii_lowercase();
-    const HUMAN: &[&str] = &["拖动", "拖拽", "悬停", "右键", "真实鼠标", "鼠标操作", "键盘操作", "仿人"];
-    const CURL: &[&str] = &["curl", "接口", "api", "http 请求", "发请求", "抓包", "post ", "get 请求"];
-    const CODE: &[&str] = &["代码", "脚本", "js", "javascript", "写个函数", "正则", "写程序"];
-    const ENHANCED: &[&str] = &["前后端", "源码", "页面源码", "代码分析", "增强模式", "联调", "全栈"];
-    const MCP: &[&str] = &["搜索", "查找", "查一下", "搜一搜", "联网", "资讯", "新闻", "知识"];
+    const HUMAN: &[&str] = &[
+        "拖动",
+        "拖拽",
+        "悬停",
+        "右键",
+        "真实鼠标",
+        "鼠标操作",
+        "键盘操作",
+        "仿人",
+    ];
+    const CURL: &[&str] = &[
+        "curl",
+        "接口",
+        "api",
+        "http 请求",
+        "发请求",
+        "抓包",
+        "post ",
+        "get 请求",
+    ];
+    const CODE: &[&str] = &[
+        "代码",
+        "脚本",
+        "js",
+        "javascript",
+        "写个函数",
+        "正则",
+        "写程序",
+    ];
+    const ENHANCED: &[&str] = &[
+        "前后端",
+        "源码",
+        "页面源码",
+        "代码分析",
+        "增强模式",
+        "联调",
+        "全栈",
+    ];
+    const MCP: &[&str] = &[
+        "搜索",
+        "查找",
+        "查一下",
+        "搜一搜",
+        "联网",
+        "资讯",
+        "新闻",
+        "知识",
+    ];
     for kw in HUMAN {
         if keyword_match(&t, kw) {
             return Some(AgentMode::Human);
@@ -466,9 +587,15 @@ mod tests {
     fn keyword_match_is_safe_on_multibyte_text_and_empty_keywords() {
         assert!(!keyword_match("anything", ""));
         assert!(!keyword_match("", ""));
-        assert!(keyword_match("点击 js 按钮", "js"), "ASCII word between CJK");
+        assert!(
+            keyword_match("点击 js 按钮", "js"),
+            "ASCII word between CJK"
+        );
         assert!(!keyword_match("json 数据", "js"), "substring inside a word");
-        assert!(keyword_match("中文", "文"), "non-ASCII keyword is a plain substring");
+        assert!(
+            keyword_match("中文", "文"),
+            "non-ASCII keyword is a plain substring"
+        );
         // Repeated occurrences where the first fails the boundary check.
         assert!(keyword_match("json.js", "js"));
         assert!(!keyword_match("jsonjson", "js"));

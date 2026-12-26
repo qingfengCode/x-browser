@@ -2,10 +2,10 @@
 //! to the agent's settings (`settings.json`, with the API keys in it) and to
 //! the session (`session.json`).
 //!
-//! A file of their own, `browser.json`, written through a temp file and a
-//! rename like the session, and read ONCE at startup into the tab manager:
-//! the one who acts on them is the download pipeline, on the main thread,
-//! where no file may be read.
+//! A file of their own, `browser.json`, written through a per-write unique temp
+//! file and a rename like the session, and read ONCE at startup into the tab
+//! manager: the one who acts on them is the download pipeline, on the main
+//! thread, where no file may be read.
 
 use std::path::{Path, PathBuf};
 
@@ -29,19 +29,38 @@ fn parse(bytes: &[u8]) -> Prefs {
     serde_json::from_slice(bytes).unwrap_or_default()
 }
 
-/// Serializes preference writes so concurrent toggles cannot share/interleave
-/// the same temp file.
-static WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+/// Monotonic dirty/saved generations for `browser.json` writes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PrefSaveGen {
+    dirty_gen: u64,
+    saved_gen: u64,
+}
 
-/// Write through a unique temp file and a rename: at any instant the file on
-/// disk is either the old preferences or the new ones.
-fn write(path: &Path, prefs: &Prefs) -> std::io::Result<()> {
-    let _guard = WRITE_LOCK.lock();
+/// ONE serial write lock covering `dirty_gen` bump + write-to-tmp + rename +
+/// in-memory commit + `saved_gen` advance. All writers (`set_browser_prefs`
+/// and tests) go through this lock, so:
+/// - two writers never share/interleave a temp file and renames cannot land
+///   out of order;
+/// - an older failing write never rolls back a newer preference (we never
+///   write memory before disk succeeds in the first place);
+/// - a failed write leaves both the previous `browser.json` and the previous
+///   in-memory value intact.
+static WRITE_LOCK: parking_lot::Mutex<PrefSaveGen> = parking_lot::Mutex::new(PrefSaveGen {
+    dirty_gen: 0,
+    saved_gen: 0,
+});
+
+/// Write through a unique temp file and a rename WITHOUT touching `WRITE_LOCK`
+/// (caller holds `WRITE_LOCK` in production; tests call this directly for IO
+/// round-trips). At any instant `browser.json` on disk is either the old
+/// preferences or the new ones — a failure leaves the old file untouched.
+fn write_file(path: &Path, prefs: &Prefs) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension(format!(
-        "json.{}.tmp",
+        "json.{}.{}.tmp",
+        std::process::id(),
         uuid::Uuid::new_v4().simple()
     ));
     let bytes = serde_json::to_vec(prefs).map_err(std::io::Error::other)?;
@@ -49,7 +68,18 @@ fn write(path: &Path, prefs: &Prefs) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
-    std::fs::rename(&tmp, path)
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// [`write_file`] under the shared `WRITE_LOCK` (test convenience).
+#[cfg(test)]
+fn write(path: &Path, prefs: &Prefs) -> std::io::Result<()> {
+    let _guard = WRITE_LOCK.lock();
+    write_file(path, prefs)
 }
 
 fn prefs_file(app: &AppHandle) -> Option<PathBuf> {
@@ -79,6 +109,10 @@ impl WebviewManager {
 
 /// Read the preferences at startup, before the first tab can start a download.
 pub(crate) fn load_prefs(app: &AppHandle, state: &WebviewManager) {
+    // `load_prefs` runs inside Tauri's `setup` hook on the main thread: record
+    // that thread id for `is_main_thread` and cache the AppHandle.
+    state.note_main_thread();
+    state.cache_app_handle(app);
     state.apply_prefs(&load(app));
 }
 
@@ -90,33 +124,35 @@ pub fn get_browser_prefs(state: State<'_, WebviewManager>) -> Prefs {
     }
 }
 
-/// Change the preferences. In effect at once and written at once — the user
-/// may well start a download, or close the app, right after flipping a switch.
+/// Change the preferences. Persisted to disk FIRST inside the serial write
+/// lock, then committed to memory in the SAME lock — so memory and disk never
+/// diverge across concurrent toggles, and a failed write never clobbers a newer
+/// preference via rollback.
 #[tauri::command]
 pub async fn set_browser_prefs(
     app: AppHandle,
-    state: State<'_, WebviewManager>,
+    _state: State<'_, WebviewManager>,
     prefs: Prefs,
 ) -> Result<(), AppError> {
-    let previous = Prefs {
-        ask_where_to_save: state.ask_where_to_save(),
-    };
-    state.apply_prefs(&prefs);
-    let saved = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut gen = WRITE_LOCK.lock();
+        gen.dirty_gen = gen.dirty_gen.saturating_add(1);
+        let written_gen = gen.dirty_gen;
         let Some(path) = prefs_file(&app) else {
             return Err(AppError::io("无法确定设置文件的位置"));
         };
-        write(&path, &prefs).map_err(|e| AppError::from(format!("保存设置失败：{e}")))
+        write_file(&path, &prefs).map_err(|e| AppError::from(format!("保存设置失败：{e}")))?;
+        // Only now that disk succeeded do memory and `saved_gen` advance.
+        if let Some(state) = app.try_state::<WebviewManager>() {
+            state.apply_prefs(&prefs);
+        }
+        if written_gen > gen.saved_gen {
+            gen.saved_gen = written_gen;
+        }
+        Ok(())
     })
     .await
-    .map_err(|e| AppError::from(format!("保存设置任务失败：{e}")))?;
-    if let Err(e) = saved {
-        // The frontend flips its switch back on the error; the backend must
-        // not keep acting on a preference it could not save.
-        state.apply_prefs(&previous);
-        return Err(e);
-    }
-    Ok(())
+    .map_err(|e| AppError::from(format!("保存设置任务失败：{e}")))?
 }
 
 #[cfg(test)]
@@ -166,6 +202,64 @@ mod tests {
             std::fs::read(&path).ok().map(|b| parse(&b)),
             Some(Prefs::default())
         );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_previous_file_and_memory_untouched() {
+        let dir = std::env::temp_dir().join(format!(
+            "xbr-prefs-fail-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join(FILE);
+        write(
+            &path,
+            &Prefs {
+                ask_where_to_save: true,
+            },
+        )
+        .unwrap();
+        // Target a path that cannot be a file (its "parent" is a regular file):
+        // tmp creation or write must fail cleanly without touching `path`.
+        let blocker = dir.join("not-a-dir");
+        std::fs::write(&blocker, b"file").unwrap();
+        let impossible = blocker.join("browser.json");
+        assert!(write_file(&impossible, &Prefs::default()).is_err());
+        assert_eq!(
+            std::fs::read(&path).ok().map(|b| parse(&b)),
+            Some(Prefs {
+                ask_where_to_save: true
+            })
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_preference_writes_serialize_through_one_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "xbr-prefs-conc-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join(FILE);
+        let mut handles = Vec::new();
+        for t in 0..8u32 {
+            let path = path.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..20u32 {
+                    let prefs = Prefs {
+                        ask_where_to_save: (i + t) % 2 == 0,
+                    };
+                    let _g = WRITE_LOCK.lock();
+                    write_file(&path, &prefs).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let parsed = std::fs::read(&path).ok().map(|b| parse(&b));
+        assert!(parsed.is_some());
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }

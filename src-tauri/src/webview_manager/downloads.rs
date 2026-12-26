@@ -112,7 +112,8 @@ impl WebviewManager {
     /// would pass the frontend's `<` guard and roll the list back).
     fn snapshot_downloads(&self) -> (u64, Vec<DownloadInfo>) {
         let list = self.downloads.lock();
-        let rev = self.downloads_rev
+        let rev = self
+            .downloads_rev
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
         (rev, list.clone())
@@ -263,21 +264,49 @@ pub async fn cancel_download(
     id: String,
 ) -> Result<(), AppError> {
     {
-        let mut list = state.downloads.lock();
+        let list = state.downloads.lock();
         let info = list
-            .iter_mut()
+            .iter()
             .find(|d| d.id == id)
             .ok_or_else(|| AppError::not_found("下载记录不存在"))?;
         if info.state != DownloadState::InProgress {
             return Err(AppError::invalid("该下载已结束，无法取消"));
         }
-        // First: the engine reports the stop from inside `Cancel()`, and the
-        // record must already say who asked for it by then.
-        info.cancel_requested = true;
     }
     // The engine handle belongs to the main thread — go there to use it,
-    // wherever this command happened to run.
-    on_main_thread(&app, move || cancel_engine(&id)).await?
+    // wherever this command happened to run. `cancel_requested` is ONLY set
+    // inside that main-thread closure, immediately next to engine `Cancel()`,
+    // and reset right there if `Cancel()` fails (L07).
+    let app_for_engine = app.clone();
+    on_main_thread(&app, move || cancel_engine_marked(&app_for_engine, &id)).await?
+}
+
+/// Runs inside the `on_main_thread` closure on the main thread: mark
+/// `cancel_requested` just before `Cancel()` so a synchronous `StateChanged`
+/// raised by `Cancel()` already sees the flag, and clear it again on `Err`
+/// before returning so a later network `Interrupted` cannot be mislabeled
+/// `Cancelled` (which would also suppress the frontend's failure toast).
+fn cancel_engine_marked(app: &AppHandle, id: &str) -> Result<(), AppError> {
+    if let Some(st) = app.try_state::<WebviewManager>() {
+        let mut list = st.downloads.lock();
+        match list.iter_mut().find(|d| d.id == id) {
+            Some(info) if info.state == DownloadState::InProgress => {
+                info.cancel_requested = true;
+            }
+            // Finished between the pre-check and the main-thread closure.
+            _ => return Err(AppError::invalid("该下载已结束，无法取消")),
+        }
+    }
+    let result = cancel_engine(id);
+    if result.is_err() {
+        if let Some(st) = app.try_state::<WebviewManager>() {
+            let mut list = st.downloads.lock();
+            if let Some(info) = list.iter_mut().find(|d| d.id == id) {
+                info.cancel_requested = false;
+            }
+        }
+    }
+    result
 }
 
 /// Pause a running download, or continue a paused one.

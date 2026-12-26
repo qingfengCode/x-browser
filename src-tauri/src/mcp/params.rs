@@ -410,9 +410,7 @@ pub(super) struct DownloadParams {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub(super) struct SkillParams {
-    #[schemars(
-        description = "Skill id or name; omit to list the skills exposed through MCP"
-    )]
+    #[schemars(description = "Skill id or name; omit to list the skills exposed through MCP")]
     pub(super) name: Option<String>,
 }
 
@@ -428,7 +426,10 @@ mod tests {
         for (wire, back) in [
             (serde_json::json!(7), serde_json::json!(7)),
             (serde_json::json!("7"), serde_json::json!("7")),
-            (serde_json::json!("btn-submit"), serde_json::json!("btn-submit")),
+            (
+                serde_json::json!("btn-submit"),
+                serde_json::json!("btn-submit"),
+            ),
         ] {
             let id: ElementId = serde_json::from_value(wire.clone())
                 .unwrap_or_else(|e| panic!("deserialize {wire}: {e}"));

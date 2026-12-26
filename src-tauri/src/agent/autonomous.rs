@@ -64,7 +64,7 @@ pub async fn run_autonomous_agent_inner(
     let started_at = crate::storage::now_millis();
     let mut steps: Vec<serde_json::Value> = Vec::new();
     let mut screenshots: Vec<String> = Vec::new();
-    let mut usage = crate::llm::Usage::default();
+    let mut usage: Option<crate::llm::Usage> = None;
     let result = react_loop::run_agent_loop(
         app,
         state,
@@ -90,7 +90,8 @@ pub async fn run_autonomous_agent_inner(
             AgentRunResult::error(e.clone(), turns)
         }
     };
-    run_result.usage = Some(usage);
+    // `Some` only if at least one model response reported usage; else `None`.
+    run_result.usage = usage;
     status.finish(&run_result.summary, &run_result.outcome);
     drop(status);
     react_loop::persist_job(

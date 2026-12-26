@@ -1,6 +1,7 @@
 <script setup lang="ts">
-// 网络代理 section: proxy for browser tabs (WebView2). Applies to NEW tabs
-// only — the proxy is fixed when a webview is created.
+// 网络代理 section: proxy for BOTH backend HTTP clients (LLM / curl / download
+// / external MCP — applied immediately on save, loopback bypasses proxy) and
+// browser tabs (WebView2 — fixed at webview creation, applies to new tabs).
 
 import { reactive, watch } from "vue";
 import type { ProxySettings } from "../../lib/tauri";
@@ -36,16 +37,18 @@ defineExpose({ collect });
     <h3 class="section-title">网络代理</h3>
     <div class="provider">
       <p class="hint">
-      为网页浏览（标签页）配置代理。代理在标签页创建时固定：<b>新开标签页生效</b>，
-      已打开的标签页不受影响（可关闭后重开）。本地地址（127.0.0.1）自动绕过代理，
-      远程控制服务不受影响。智能体 / 聊天的大模型请求不走此代理。
+      代理同时作用于<b>后端网络请求</b>（大模型对话 / Agent、curl、下载、外部 MCP 连接）与<b>网页标签页</b>：
+      <br />• 后端请求：手动代理（Manual）与直连（Off）等修改在点击「保存」后<b>立即生效</b>，无需重启应用；
+      本地回环地址（127.0.0.1、localhost）自动绕过代理；「直连」会禁用系统代理和 HTTP_PROXY 等环境变量代理。
+      <br />• 网页标签页：WebView2 在标签页创建时固定代理，因此只对<b>新建标签页</b>生效；已打开的标签页保持原代理，
+      需关闭后重新打开（新建标签页替换）才会使用新代理。本地远程控制监听服务不受出站代理影响。
     </p>
     <div class="grid">
       <label class="span2"
         >模式
         <select v-model="localProxy.mode">
           <option value="system">跟随系统（默认）</option>
-          <option value="off">直连（忽略系统代理）</option>
+          <option value="off">直连（禁用系统与环境变量代理）</option>
           <option value="manual">手动代理</option>
         </select>
       </label>

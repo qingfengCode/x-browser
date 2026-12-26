@@ -17,6 +17,7 @@ const procedures = ref<api.Procedure[]>([]);
 const memErr = ref("");
 const credName = ref("");
 const credSecret = ref("");
+const saving = ref(false);
 
 async function loadMemory() {
   try {
@@ -45,16 +46,25 @@ watch(
 );
 
 async function addCredential() {
-  const name = credName.value.trim();
-  const secret = credSecret.value;
-  if (!name || !secret) return;
+  if (saving.value) return;
+  // Snapshot the exact input values at submit time; the user may keep typing
+  // the NEXT credential while this IPC request is still in flight.
+  const submitted = { name: credName.value, secret: credSecret.value };
+  const name = submitted.name.trim();
+  if (!name || !submitted.secret) return;
+  saving.value = true;
   try {
-    await api.saveCredential(name, secret);
-    credName.value = "";
-    credSecret.value = "";
+    await api.saveCredential(name, submitted.secret);
+    // Clear each field ONLY if it still holds the submitted value — never
+    // wipe characters the user typed while awaiting the save.
+    if (credName.value === submitted.name) credName.value = "";
+    if (credSecret.value === submitted.secret) credSecret.value = "";
     await loadMemory();
   } catch (e) {
+    // Failure keeps the user's inputs intact and surfaces the error.
     memErr.value = errorMessage(e);
+  } finally {
+    saving.value = false;
   }
 }
 
@@ -125,8 +135,11 @@ async function removeProcedure(id: string) {
           />
         </label>
         <div class="span2 add">
-          <button @click="addCredential" :disabled="!credName.trim() || !credSecret">
-            + 保存凭据
+          <button
+            @click="addCredential"
+            :disabled="saving || !credName.trim() || !credSecret"
+          >
+            {{ saving ? "保存中…" : "+ 保存凭据" }}
           </button>
         </div>
       </div>

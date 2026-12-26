@@ -76,7 +76,7 @@ describe("settings store", () => {
     expect(wire).not.toHaveProperty("agent_exec");
   });
 
-  it("setActive persists the switch and rolls back when the save fails", async () => {
+  it("setActive persists the switch and aligns with backend on failure", async () => {
     const store = useSettingsStore();
     store.providers = { a: provider, b: { ...provider, model: "other" } };
     store.active = "a";
@@ -87,8 +87,49 @@ describe("settings store", () => {
     // Must NOT full-save: that is what rolled back other windows' MCP config.
     expect(saveSettings).not.toHaveBeenCalled();
 
+    // Switch fails AND backend reload also fails -> local snapshot fallback.
+    getSettings.mockRejectedValueOnce("offline");
     setActiveProvider.mockRejectedValueOnce("disk full");
     await expect(store.setActive("a")).rejects.toBe("disk full");
     expect(store.active).toBe("b");
+
+    // Switch fails BUT backend reload succeeds: backend state wins (proven by
+    // backend reporting a THIRD value different from both prev "b" and target "a").
+    store.providers = {
+      a: provider,
+      b: { ...provider, model: "other" },
+      c: { ...provider, model: "third" },
+    };
+    getSettings.mockResolvedValueOnce({
+      active: "c",
+      providers: store.providers,
+    });
+    setActiveProvider.mockRejectedValueOnce("MCP apply failed after commit");
+    await expect(store.setActive("a")).rejects.toBe("MCP apply failed after commit");
+    expect(store.active).toBe("c");
+    expect(getSettings).toHaveBeenCalled();
+  });
+
+  it("save reloads backend truth on failure and only falls back when reload fails", async () => {
+    const store = useSettingsStore();
+    store.active = "local-model";
+    store.providers = { "local-model": provider };
+
+    // Backend actually has another model (e.g. committed then rolled back to
+    // something else, or applied concurrently) — save rejects.
+    saveSettings.mockRejectedValueOnce(new Error("runtime apply failed"));
+    getSettings.mockResolvedValueOnce({
+      active: "backend-real",
+      providers: { "backend-real": { ...provider, model: "real" } },
+    });
+    await expect(store.save()).rejects.toThrow("runtime apply failed");
+    expect(store.active).toBe("backend-real");
+    expect(store.providers["backend-real"]?.model).toBe("real");
+
+    // Save fails AND reload fails -> mirror not cleared into undefined.
+    saveSettings.mockRejectedValueOnce("disk full");
+    getSettings.mockRejectedValueOnce("ipc down");
+    await expect(store.save()).rejects.toBe("disk full");
+    expect(store.active).toBe("backend-real");
   });
 });

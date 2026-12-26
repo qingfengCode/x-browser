@@ -15,9 +15,9 @@
 //! plan mode via [`expire_approval`], and its later submissions are refused
 //! instead of re-opening a dialog every 120s.
 
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::LazyLock;
-use parking_lot::Mutex;
 
 /// Per-task plan state, keyed by task id. `pending_exit` holds a submitted
 /// plan awaiting user approval; `active` stays true until approval lands.
@@ -69,11 +69,7 @@ pub fn enter(task_id: &str) -> Result<String, String> {
 }
 
 pub fn is_active(task_id: &str) -> bool {
-    STATE
-        .lock()
-        .get(task_id)
-        .map(|s| s.active)
-        .unwrap_or(false)
+    STATE.lock().get(task_id).map(|s| s.active).unwrap_or(false)
 }
 
 /// Validate and stage a submitted plan for user approval. The plan must be a
@@ -81,7 +77,9 @@ pub fn is_active(task_id: &str) -> bool {
 /// requirement — a headingless blob is a failed plan, not a submission).
 pub fn submit_exit(task_id: &str, plan: &str) -> Result<String, String> {
     let mut guard = STATE.lock();
-    let state = guard.get_mut(task_id).ok_or("exit_plan_mode: plan mode is not active — call enter_plan_mode first")?;
+    let state = guard
+        .get_mut(task_id)
+        .ok_or("exit_plan_mode: plan mode is not active — call enter_plan_mode first")?;
     if !state.active {
         return Err("exit_plan_mode: plan mode is not active — call enter_plan_mode first".into());
     }
@@ -94,7 +92,10 @@ pub fn submit_exit(task_id: &str, plan: &str) -> Result<String, String> {
     }
     let trimmed = plan.trim();
     if trimmed.is_empty() {
-        return Err("exit_plan_mode: `plan` must be a complete markdown plan, starting with a `#` heading".into());
+        return Err(
+            "exit_plan_mode: `plan` must be a complete markdown plan, starting with a `#` heading"
+                .into(),
+        );
     }
     if !trimmed.starts_with('#') {
         return Err("exit_plan_mode: the plan must start with a `#` markdown heading".into());
@@ -229,7 +230,10 @@ mod tests {
         submit_exit("p5", "# unattended plan").unwrap();
         let plan = force_exit("p5").unwrap();
         assert!(plan.starts_with("# unattended plan"));
-        assert!(!is_active("p5"), "timeout must not deadlock the run in plan mode");
+        assert!(
+            !is_active("p5"),
+            "timeout must not deadlock the run in plan mode"
+        );
         clear("p5");
     }
 

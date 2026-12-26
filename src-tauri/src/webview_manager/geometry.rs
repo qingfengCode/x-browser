@@ -1,11 +1,48 @@
-//! Tab placement: content-rect geometry and off-screen parking.
+//! Tab placement: content-rect geometry, off-screen parking, and the
+//! main-thread lifecycle state machine (H22).
+//!
+//! Single invariant for `active_id` and on-screen placement: every compound
+//! state transition ("validate target → write active_id / tabs / hidden / rect
+//! → place ALL live tabs") runs as ONE closure on the winit main thread while
+//! holding `transition`. Worker callers never snapshot geometry on a worker and
+//! never hold `transition`/`tabs`/`active_id` while blocking for the main thread.
 
 use super::*;
 
-/// Apply a logical position/size to a webview.
+/// Payload of `xbr://active-changed` for backend-emitted active transitions.
+/// `id` is `None` when there is no active tab; `rev` is monotonically increasing
+/// under `transition` so the frontend drops out-of-order deliveries.
+/// (Frontend also accepts legacy raw `string | null` events.)
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ActiveChangedPayload {
+    pub id: Option<String>,
+    pub rev: u64,
+}
+
+/// One post-transition notification, emitted ON the main thread AFTER the
+/// `transition` lock has been released (so no lock is held during `emit`, yet
+/// event order still matches main-thread transition order because the main
+/// thread runs closures sequentially).
+pub(crate) enum TransitionNotice {
+    /// Emit `xbr://tab-updated` (also refreshes window title + session debounce).
+    TabsUpdated,
+    /// Emit versioned `xbr://active-changed` `{ id, rev }`.
+    ActiveChanged { id: Option<String>, rev: u64 },
+}
+
+/// Apply one logical rect to a webview in a single `set_bounds` dispatch.
+/// Split `set_position` + `set_size` used to expose a half-moved/half-sized
+/// intermediate state and doubled the queued main-thread messages.
 pub(super) fn place(webview: &Webview, x: f64, y: f64, w: f64, h: f64) {
-    let _ = webview.set_position(LogicalPosition::new(x, y));
-    let _ = webview.set_size(LogicalSize::new(w, h));
+    let w = if w.is_finite() { w.max(1.0) } else { 1.0 };
+    let h = if h.is_finite() { h.max(1.0) } else { 1.0 };
+    let x = if x.is_finite() { x } else { OFFSCREEN_X };
+    let y = if y.is_finite() { y } else { 0.0 };
+    let bounds = tauri::Rect {
+        position: tauri::Position::Logical(LogicalPosition::new(x, y)),
+        size: tauri::Size::Logical(LogicalSize::new(w, h)),
+    };
+    let _ = webview.set_bounds(bounds);
 }
 
 /// The effective on-screen placement (x, y, w, h in logical px) of a tab's
@@ -34,37 +71,346 @@ pub(super) fn effective_rect(t: &Tab, rect: &ContentRect) -> (f64, f64, f64, f64
     }
 }
 
-/// Activate a tab by id — place it in the content rect, others off-screen.
-/// Free function form (pub(crate)) so both Tauri commands and the agent/MCP
-/// layers can call it with a borrowed WebviewManager.
-pub(crate) fn activate_tab_inner(state: &WebviewManager, id: &str) {
-    let rect = *state.content_rect.lock();
-    // While a modal overlay hides the content, NO tab is placed on-screen —
-    // otherwise a background activation (agent, window.open) would cover the
-    // overlay again. The overlay's close restores the active tab.
-    let content_hidden = *state.content_hidden.lock();
-    // Snapshot each webview's placement under the lock, then position them
-    // outside it: `set_position`/`set_size` dispatch to the main thread,
-    // which may be waiting on the tabs lock (bridge reports / sync commands).
-    // This also runs on worker threads (close_tab_inner), where holding the
-    // lock across the dispatch is a deadlock.
+/// Lightweight per-tab inputs to the pure placement planner.
+#[derive(Debug, Clone)]
+pub(crate) struct PlacementSpec {
+    pub id: String,
+    pub is_newtab: bool,
+    pub viewport: Option<(f64, f64)>,
+    pub fullscreen: bool,
+}
+
+/// Pure placement calculation for ALL `tabs` given an already-decided `active`
+/// id, `content_hidden` and `content_rect`. Returns `(tab_id, x, y, w, h)` in
+/// the same order as `tabs` — at most ONE tab is ever on-screen:
+/// - `content_hidden == true` → every tab off-screen (overlay stays uncovered);
+/// - `active` not among `tabs` or active tab `is_newtab` → every tab off-screen
+///   (a new-tab page paints in the chrome below tab webviews);
+/// - otherwise only the active non-newtab tab sits at its `effective` rect.
+pub(crate) fn placement_plan(
+    tabs: &[PlacementSpec],
+    active: Option<&str>,
+    content_hidden: bool,
+    rect: &ContentRect,
+) -> Vec<(String, f64, f64, f64, f64)> {
+    let rx = if rect.x.is_finite() { rect.x } else { 0.0 };
+    let ry = if rect.y.is_finite() { rect.y } else { 0.0 };
+    let rw = if rect.width.is_finite() {
+        rect.width.max(1.0)
+    } else {
+        1.0
+    };
+    let rh = if rect.height.is_finite() {
+        rect.height.max(1.0)
+    } else {
+        1.0
+    };
+    let on_screen_id = if content_hidden {
+        None
+    } else {
+        active.and_then(|id| {
+            tabs.iter()
+                .find(|t| t.id == id && !t.is_newtab)
+                .map(|t| t.id.as_str())
+        })
+    };
+    tabs.iter()
+        .map(|t| {
+            if Some(t.id.as_str()) == on_screen_id {
+                // Same letterbox math as `effective_rect` on `PlacementSpec`.
+                let (x, y, w, h) = match (t.viewport, t.fullscreen) {
+                    (Some((vw, vh)), false) if vw.is_finite() && vh.is_finite() => {
+                        let min_w = 200.0_f64.min(rw);
+                        let min_h = 150.0_f64.min(rh);
+                        let vw = vw.clamp(min_w, rw);
+                        let vh = vh.clamp(min_h, rh);
+                        (rx + (rw - vw) / 2.0, ry + (rh - vh) / 2.0, vw, vh)
+                    }
+                    _ => (rx, ry, rw, rh),
+                };
+                (t.id.clone(), x, y, w, h)
+            } else {
+                (t.id.clone(), OFFSCREEN_X, ry, rw, rh)
+            }
+        })
+        .collect()
+}
+
+/// Pure activation decision: `Some(target)` iff `target` still exists in
+/// `existing_ids` at execution time, else `None` (abort without touching
+/// `active_id` or pushing live tabs off-screen).
+pub(crate) fn commit_active_target(existing_ids: &[String], target: &str) -> Option<String> {
+    existing_ids
+        .iter()
+        .any(|id| id == target)
+        .then(|| target.to_string())
+}
+
+/// Pure active-id decision for closing `closed_id` (which occupied slot
+/// `closed_pos` before removal) leaving `remaining_ids` (in current order).
+/// Never returns an id that is absent from `remaining_ids`, and never returns
+/// the just-closed id.
+pub(crate) fn next_active_after_close(
+    current_active: Option<&str>,
+    closed_id: &str,
+    closed_pos: usize,
+    remaining_ids: &[String],
+) -> Option<String> {
+    if remaining_ids.is_empty() {
+        return None;
+    }
+    let keep =
+        current_active.filter(|cur| *cur != closed_id && remaining_ids.iter().any(|id| id == cur));
+    match keep {
+        Some(cur) => Some(cur.to_string()),
+        None => remaining_ids
+            .get(closed_pos)
+            .or_else(|| remaining_ids.last())
+            .cloned(),
+    }
+}
+
+/// Execute `body` on the main thread as ONE atomic transition under
+/// `transition`, then release `transition` and emit the resulting notices on
+/// the main thread before returning `body`'s value.
+fn run_body<T, F>(app: &AppHandle, state: &WebviewManager, f: F) -> T
+where
+    F: FnOnce(&mut TransitionState, &WebviewManager) -> (T, Vec<TransitionNotice>),
+{
+    let (out, notices) = {
+        let mut tr = state.transition.lock();
+        f(&mut tr, state)
+    };
+    // `transition` is dropped here: no lock is held while emitting.
+    for notice in notices {
+        match notice {
+            TransitionNotice::TabsUpdated => state.emit_tabs(app),
+            TransitionNotice::ActiveChanged { id, rev } => {
+                let _ = app.emit("xbr://active-changed", &ActiveChangedPayload { id, rev });
+            }
+        }
+    }
+    out
+}
+
+/// Run a compound tab state migration on the main thread and return its result.
+///
+/// - On the main thread: runs inline immediately.
+/// - On a worker thread: posts ONE closure via `run_on_main_thread` and waits on
+///   a channel (`recv_timeout`) — holding **no** `transition`, `tabs`,
+///   `active_id` or `content_*` locks while waiting, so main-thread callbacks
+///   that take those locks can never deadlock with us.
+pub(crate) fn run_on_main_transition<T, F>(state: &WebviewManager, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut TransitionState, &WebviewManager) -> (T, Vec<TransitionNotice>) + Send + 'static,
+{
+    let app = state
+        .app_handle()
+        .ok_or_else(|| "标签状态机尚未连接到应用句柄".to_string())?;
+    if state.is_main_thread() {
+        return Ok(run_body(&app, state, f));
+    }
+    let app2 = app.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<T>();
+    app.run_on_main_thread(move || {
+        let st = app2.state::<WebviewManager>();
+        let out = run_body(&app2, st.inner(), f);
+        let _ = tx.send(out);
+    })
+    .map_err(|e| format!("主线程状态迁移投递失败：{e}"))?;
+    rx.recv_timeout(std::time::Duration::from_secs(15))
+        .map_err(|_| "等待主线程状态迁移超时".to_string())
+}
+
+/// Apply placements for ALL live tabs from the CURRENT `active_id`,
+/// `content_hidden` and `content_rect` (must be called on the main thread with
+/// `transition` held). Each inner mutex is locked and released on its own (no
+/// nested inner guards), then `set_bounds` runs inline on the main thread.
+pub(super) fn apply_all_bounds_now(state: &WebviewManager) {
+    let raw_rect = *state.content_rect.lock();
+    let hidden = *state.content_hidden.lock();
+    let active = state.active_id.lock().clone();
     let placements: Vec<(Webview, f64, f64, f64, f64)> = {
         let tabs = state.tabs.lock();
-        tabs.iter()
-            .map(|t| {
-                if !content_hidden && t.id == id && !t.is_newtab {
-                    // Respect the per-tab viewport override (letterboxed).
-                    let (x, y, w, h) = effective_rect(t, &rect);
-                    (t.webview.clone(), x, y, w, h)
-                } else {
-                    let w = rect.width.max(1.0);
-                    let h = rect.height.max(1.0);
-                    (t.webview.clone(), OFFSCREEN_X, rect.y, w, h)
-                }
+        let specs: Vec<PlacementSpec> = tabs
+            .iter()
+            .map(|t| PlacementSpec {
+                id: t.id.clone(),
+                is_newtab: t.is_newtab,
+                viewport: t.viewports.active(),
+                fullscreen: t.fullscreen,
             })
+            .collect();
+        let plan = placement_plan(&specs, active.as_deref(), hidden, &raw_rect);
+        tabs.iter()
+            .zip(plan)
+            .map(|(t, (_, x, y, w, h))| (t.webview.clone(), x, y, w, h))
             .collect()
     };
     for (wv, x, y, w, h) in placements {
         place(&wv, x, y, w, h);
+    }
+}
+
+/// Shared activation implementation returning `Result<bool, String>` where
+/// `Ok(false)` means the tab id no longer exists (nothing changed).
+pub(crate) fn activate_tab_checked(state: &WebviewManager, id: &str) -> Result<bool, String> {
+    let target = id.to_string();
+    run_on_main_transition(state, move |tr, st| {
+        let ids: Vec<String> = st.tabs.lock().iter().map(|t| t.id.clone()).collect();
+        let Some(committed) = commit_active_target(&ids, &target) else {
+            // Ghost id (closed meanwhile or stale ref): NEVER push existing
+            // tabs off-screen and NEVER write a dangling `active_id`.
+            return (false, Vec::new());
+        };
+        let changed = {
+            let mut active = st.active_id.lock();
+            let changed = active.as_deref() != Some(committed.as_str());
+            *active = Some(committed.clone());
+            changed
+        };
+        if changed {
+            tr.active_rev = tr.active_rev.saturating_add(1);
+        }
+        apply_all_bounds_now(st);
+        let rev = tr.active_rev;
+        // Emit `tab-updated` first so `committed` is in the frontend's tab list
+        // before `active-changed` validates it. `emit_tabs` also calls
+        // `session_changed` so the saved session records the new active tab.
+        (
+            true,
+            vec![
+                TransitionNotice::TabsUpdated,
+                TransitionNotice::ActiveChanged {
+                    id: Some(committed),
+                    rev,
+                },
+            ],
+        )
+    })
+}
+
+/// Activate a tab by id — atomically on the main thread: validate `id` still
+/// exists, write `active_id`, place every tab, and emit `active-changed` +
+/// `tab-updated` (with `session_changed`) before returning `true`.
+///
+/// Signature is part of the internal contract shared with Tauri commands and
+/// the agent / MCP / script layers (which may ignore the return value).
+pub(crate) fn activate_tab_inner(state: &WebviewManager, id: &str) -> bool {
+    activate_tab_checked(state, id).unwrap_or(false)
+}
+
+/// Re-place all live tabs from current `active_id` / `content_hidden` /
+/// `content_rect` without changing `active_id` itself (viewport override,
+/// mobile letterbox, `navigate` leaving `newtab`, content rect change).
+pub(crate) fn refresh_placement(state: &WebviewManager) {
+    let _ = run_on_main_transition(state, |_tr, st| {
+        apply_all_bounds_now(st);
+        ((), Vec::new())
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(id: &str, newtab: bool) -> PlacementSpec {
+        PlacementSpec {
+            id: id.to_string(),
+            is_newtab: newtab,
+            viewport: None,
+            fullscreen: false,
+        }
+    }
+
+    fn rect() -> ContentRect {
+        ContentRect {
+            x: 200.0,
+            y: 100.0,
+            width: 1000.0,
+            height: 800.0,
+        }
+    }
+
+    #[test]
+    fn only_one_tab_is_on_screen_and_newtab_stays_offscreen() {
+        let tabs = vec![spec("a", false), spec("b", false), spec("nt", true)];
+        let p = placement_plan(&tabs, Some("b"), false, &rect());
+        assert_eq!(p.len(), 3);
+        let on_screen: Vec<_> = p.iter().filter(|(_, x, ..)| *x != OFFSCREEN_X).collect();
+        assert_eq!(on_screen.len(), 1);
+        assert_eq!(on_screen[0].0, "b");
+        assert_eq!((on_screen[0].1, on_screen[0].2), (200.0, 100.0));
+        // Active new-tab page: every webview is off-screen so the chrome's
+        // start page (painted underneath) is visible.
+        let p = placement_plan(&tabs, Some("nt"), false, &rect());
+        assert!(p.iter().all(|(_, x, ..)| *x == OFFSCREEN_X));
+    }
+
+    #[test]
+    fn content_hidden_parks_every_tab_even_with_an_active_page() {
+        let tabs = vec![spec("a", false), spec("b", false)];
+        let p = placement_plan(&tabs, Some("a"), true, &rect());
+        assert!(p.iter().all(|(_, x, ..)| *x == OFFSCREEN_X));
+    }
+
+    #[test]
+    fn missing_activation_target_is_rejected_and_never_pushes_tabs_offscreen() {
+        let ids = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(commit_active_target(&ids, "b"), Some("b".to_string()));
+        assert_eq!(commit_active_target(&ids, "gone"), None);
+        // The placement fallback for a missing active parks tabs (it does NOT
+        // show a random one), while commit_active_target prevents reaching it
+        // with a ghost activation in the first place.
+        let tabs = vec![spec("a", false), spec("b", false)];
+        let p = placement_plan(&tabs, Some("gone"), false, &rect());
+        assert!(p.iter().all(|(_, x, ..)| *x == OFFSCREEN_X));
+    }
+
+    #[test]
+    fn close_transition_picks_neighbor_and_never_leaves_dangling_active() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Active "b" (index 1) closed from [a, b, c] -> remaining [a, c], index 1 = c.
+        assert_eq!(
+            next_active_after_close(Some("b"), "b", 1, &ids(&["a", "c"])),
+            Some("c".to_string())
+        );
+        // Last tab closed from [a, b] -> falls back to last remaining ("a").
+        assert_eq!(
+            next_active_after_close(Some("b"), "b", 1, &ids(&["a"])),
+            Some("a".to_string())
+        );
+        // Background tab closed: current active is kept.
+        assert_eq!(
+            next_active_after_close(Some("c"), "a", 0, &ids(&["b", "c"])),
+            Some("c".to_string())
+        );
+        // Current active was already dangling: healed to a real remaining tab.
+        assert_eq!(
+            next_active_after_close(Some("ghost"), "a", 0, &ids(&["b", "c"])),
+            Some("b".to_string())
+        );
+    }
+
+    #[test]
+    fn viewport_override_is_letterboxed_and_fullscreen_overrides_it() {
+        let mut t = spec("a", false);
+        t.viewport = Some((400.0, 300.0));
+        let tabs = vec![t];
+        let p = placement_plan(&tabs, Some("a"), false, &rect());
+        // Centered in 1000x800 at (200, 100): x = 200 + (1000-400)/2 = 500, y = 350.
+        assert_eq!((p[0].1, p[0].2), (500.0, 350.0));
+        assert_eq!((p[0].3, p[0].4), (400.0, 300.0));
+        // Non-finite content rect cannot poison coordinates.
+        let bad = ContentRect {
+            x: f64::NAN,
+            y: f64::INFINITY,
+            width: f64::NAN,
+            height: -5.0,
+        };
+        let p = placement_plan(&tabs, Some("a"), false, &bad);
+        assert!(p[0].1.is_finite() && p[0].2.is_finite());
+        assert!(p[0].3 >= 1.0 && p[0].4 >= 1.0);
     }
 }

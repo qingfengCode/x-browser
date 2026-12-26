@@ -111,19 +111,46 @@ pub(crate) fn create_schema(conn: &Connection) -> Result<(), String> {
 /// old early-`?` left `init_conn` failing forever, breaking every
 /// history/jobs command until the file was hand-edited).
 fn migrate_from_store(app: &AppHandle, conn: &mut Connection) -> Result<(), String> {
-    // Serialize with every other JSON-store read-modify-write: these
-    // delete+save cycles used to bypass STORE_WRITE_LOCK, so a concurrent
-    // settings/bookmark save during the startup migration could be lost.
+    // Lock order: callers of `with_conn` hold `CONN`, and this takes
+    // `STORE_WRITE_LOCK` second (`CONN → STORE_WRITE_LOCK`). Nothing inside
+    // acquires `CONN` again; key removal goes through the locked atomic store
+    // transaction (which itself does not re-lock `STORE_WRITE_LOCK`).
     let _guard = super::STORE_WRITE_LOCK.lock();
     let Some(store) = open_store(app) else {
         return Ok(());
     };
     if let Some(v) = store.get(super::history::KEY) {
         if migration_done(conn, super::history::KEY)? {
-            // Marker committed but the key delete didn't land (crash between
-            // the two) — drop the leftover key instead of re-importing.
-            store.delete(super::history::KEY);
-            let _ = store.save();
+            // Marker committed, key still present. Either the key delete did
+            // not land after a crash, OR an older JSON-based build wrote NEW
+            // records during a downgrade. Never delete non-empty data blindly:
+            // merge it idempotently in a SQLite transaction and only delete
+            // the key AFTER that transaction commits.
+            match serde_json::from_value::<Vec<HistoryEntry>>(v.clone()) {
+                Ok(entries) => {
+                    if !entries.is_empty() {
+                        let n = merge_history(conn, &entries)?;
+                        log::info!("history leftover JSON merged into SQLite: {n} new row(s)");
+                    }
+                    crate::storage::update_store_atomically_locked(app, |map| {
+                        map.remove(super::history::KEY);
+                        Ok(())
+                    })?;
+                }
+                Err(e) => {
+                    super::backup_corrupt_value(
+                        &store,
+                        super::history::KEY,
+                        v,
+                        "history leftover (migration_done)",
+                    );
+                    log::warn!("history leftover key corrupt, backed up before delete: {e}");
+                    crate::storage::update_store_atomically_locked(app, |map| {
+                        map.remove(super::history::KEY);
+                        Ok(())
+                    })?;
+                }
+            }
         } else {
             let entries: Vec<HistoryEntry> = match serde_json::from_value(v.clone()) {
                 Ok(list) => list,
@@ -144,14 +171,39 @@ fn migrate_from_store(app: &AppHandle, conn: &mut Connection) -> Result<(), Stri
                 mark_migration(&tx, super::history::KEY)?;
                 tx.commit().map_err(|e| e.to_string())?;
             }
-            store.delete(super::history::KEY);
-            let _ = store.save();
+            crate::storage::update_store_atomically_locked(app, |map| {
+                map.remove(super::history::KEY);
+                Ok(())
+            })?;
         }
     }
     if let Some(v) = store.get(super::jobs::KEY) {
         if migration_done(conn, super::jobs::KEY)? {
-            store.delete(super::jobs::KEY);
-            let _ = store.save();
+            match serde_json::from_value::<Vec<Job>>(v.clone()) {
+                Ok(jobs) => {
+                    if !jobs.is_empty() {
+                        let n = merge_jobs(conn, &jobs)?;
+                        log::info!("jobs leftover JSON merged into SQLite: {n} new job(s)");
+                    }
+                    crate::storage::update_store_atomically_locked(app, |map| {
+                        map.remove(super::jobs::KEY);
+                        Ok(())
+                    })?;
+                }
+                Err(e) => {
+                    super::backup_corrupt_value(
+                        &store,
+                        super::jobs::KEY,
+                        v,
+                        "jobs leftover (migration_done)",
+                    );
+                    log::warn!("jobs leftover key corrupt, backed up before delete: {e}");
+                    crate::storage::update_store_atomically_locked(app, |map| {
+                        map.remove(super::jobs::KEY);
+                        Ok(())
+                    })?;
+                }
+            }
         } else {
             let jobs: Vec<Job> = match serde_json::from_value(v.clone()) {
                 Ok(list) => list,
@@ -167,8 +219,10 @@ fn migrate_from_store(app: &AppHandle, conn: &mut Connection) -> Result<(), Stri
                 mark_migration(&tx, super::jobs::KEY)?;
                 tx.commit().map_err(|e| e.to_string())?;
             }
-            store.delete(super::jobs::KEY);
-            let _ = store.save();
+            crate::storage::update_store_atomically_locked(app, |map| {
+                map.remove(super::jobs::KEY);
+                Ok(())
+            })?;
         }
     }
     Ok(())
@@ -202,14 +256,19 @@ fn mark_migration(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<(), Strin
 /// Record a visit: a same-URL re-report of the NEWEST entry refreshes its
 /// title in place (keeping the original visit time); anything else appends.
 /// Then trims to the newest `cap` entries.
+/// Insert + trim in ONE SQLite transaction (`with_conn` supplies `&mut
+/// Connection` and serializes callers under `CONN`): either both commit or
+/// neither does, so a failed trim can never leave a committed insert behind
+/// for the caller to duplicate on retry.
 pub(crate) fn add_history(
-    conn: &Connection,
+    conn: &mut Connection,
     url: &str,
     title: &str,
     visited_at: i64,
     cap: usize,
 ) -> Result<(), String> {
-    let refreshed = conn
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let refreshed = tx
         .execute(
             "UPDATE history SET title = ?1
              WHERE rowid = (SELECT rowid FROM history ORDER BY rowid DESC LIMIT 1)
@@ -218,13 +277,14 @@ pub(crate) fn add_history(
         )
         .map_err(|e| e.to_string())?;
     if refreshed == 0 {
-        conn.execute(
+        tx.execute(
             "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
             params![url, title, visited_at],
         )
         .map_err(|e| e.to_string())?;
     }
-    trim_history(conn, cap)
+    trim_history(&tx, cap)?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 /// Keep only the newest `cap` entries (by insertion order).
@@ -315,8 +375,9 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
 /// Insert-or-update by id. A NEW job gets seq = MAX(seq)+1 (list head); an
 /// EXISTING id keeps its seq, so a re-save never jumps position — mirroring
 /// the JSON list's upsert-in-place. Then trims to the newest `cap` jobs.
-pub(crate) fn save_job(conn: &Connection, job: &Job, cap: usize) -> Result<(), String> {
-    conn.execute(
+pub(crate) fn save_job(conn: &mut Connection, job: &Job, cap: usize) -> Result<(), String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute(
         "INSERT INTO jobs (id, seq, scene, task, status, summary, data, screenshots, started_at, finished_at)
          VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM jobs), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(id) DO UPDATE SET
@@ -337,7 +398,8 @@ pub(crate) fn save_job(conn: &Connection, job: &Job, cap: usize) -> Result<(), S
         ],
     )
     .map_err(|e| e.to_string())?;
-    trim_jobs(conn, cap)
+    trim_jobs(&tx, cap)?;
+    tx.commit().map_err(|e| e.to_string())
 }
 
 /// Keep only the newest `cap` jobs (by list position / seq).
@@ -431,6 +493,63 @@ pub(crate) fn import_jobs(conn: &Connection, jobs: &[Job]) -> Result<(), String>
     Ok(())
 }
 
+/// Merge leftover legacy history (newest-first JSON order) into SQLite inside
+/// ONE transaction when `migration_done` is already true. Deduplicates by
+/// `(url, visited_at)` so a retry after a crash-between-commit-and-delete never
+/// duplicates rows. Inserts oldest-first so newer legacy entries keep higher
+/// `rowid` (list order). Returns how many NEW rows were inserted; does not trim
+/// during migration so no row is discarded while recovering downgraded data.
+fn merge_history(conn: &mut Connection, entries: &[HistoryEntry]) -> Result<usize, String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut inserted = 0usize;
+    for e in entries.iter().rev() {
+        inserted += tx
+            .execute(
+                "INSERT INTO history (url, title, visited_at)
+                 SELECT ?1, ?2, ?3
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM history WHERE url = ?1 AND visited_at = ?3
+                 )",
+                params![e.url, e.title, e.visited_at],
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(inserted)
+}
+
+/// Merge leftover legacy jobs (newest-first JSON order) into SQLite inside ONE
+/// transaction. Uses `INSERT OR IGNORE` on primary key `id` (existing in-DB
+/// rows win, never overwritten by older JSON), assigning each new job the next
+/// `MAX(seq)+1` in oldest-first insertion order so new rows take the top of
+/// the list and `seq` UNIQUE is never violated. Returns count of inserted
+/// jobs; does not trim during migration.
+fn merge_jobs(conn: &mut Connection, jobs: &[Job]) -> Result<usize, String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut inserted = 0usize;
+    for j in jobs.iter().rev() {
+        inserted += tx
+            .execute(
+                "INSERT OR IGNORE INTO jobs (id, seq, scene, task, status, summary, data, screenshots, started_at, finished_at)
+                 VALUES (?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM jobs), ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    j.id,
+                    scene_str(&j.scene),
+                    j.task,
+                    status_str(&j.status),
+                    j.summary,
+                    serde_json::to_string(&j.data).unwrap_or_default(),
+                    serde_json::to_string(&j.screenshots).unwrap_or_default(),
+                    j.started_at,
+                    j.finished_at,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(inserted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -451,9 +570,9 @@ mod tests {
 
     #[test]
     fn history_appends_newest_first() {
-        let c = mem();
-        add_history(&c, "a", "A", 1, 1000).unwrap();
-        add_history(&c, "b", "B", 2, 1000).unwrap();
+        let mut c = mem();
+        add_history(&mut c, "a", "A", 1, 1000).unwrap();
+        add_history(&mut c, "b", "B", 2, 1000).unwrap();
         let l = list_history(&c, 10).unwrap();
         assert_eq!(
             l.iter().map(|e| e.url.as_str()).collect::<Vec<_>>(),
@@ -463,18 +582,18 @@ mod tests {
 
     #[test]
     fn history_same_url_refreshes_title_keeps_time_and_position() {
-        let c = mem();
-        add_history(&c, "a", "A1", 10, 1000).unwrap();
-        add_history(&c, "b", "B", 20, 1000).unwrap();
+        let mut c = mem();
+        add_history(&mut c, "a", "A1", 10, 1000).unwrap();
+        add_history(&mut c, "b", "B", 20, 1000).unwrap();
         // SPA re-report of the NEWEST entry: title refreshes, time stays 20.
-        add_history(&c, "b", "B2", 99, 1000).unwrap();
+        add_history(&mut c, "b", "B2", 99, 1000).unwrap();
         let l = list_history(&c, 10).unwrap();
         assert_eq!(l.len(), 2);
         assert_eq!((l[0].url.as_str(), l[0].title.as_str()), ("b", "B2"));
         assert_eq!(l[0].visited_at, 20);
         assert_eq!(l[1].url, "a");
         // Re-reporting an OLD (non-newest) url still appends, like the JSON list.
-        add_history(&c, "a", "A2", 30, 1000).unwrap();
+        add_history(&mut c, "a", "A2", 30, 1000).unwrap();
         let l = list_history(&c, 10).unwrap();
         assert_eq!(l[0].url, "a");
         assert_eq!(l[0].visited_at, 30);
@@ -482,9 +601,9 @@ mod tests {
 
     #[test]
     fn history_caps_to_newest() {
-        let c = mem();
+        let mut c = mem();
         for i in 0..12 {
-            add_history(&c, &format!("u{i}"), "t", i as i64, 5).unwrap();
+            add_history(&mut c, &format!("u{i}"), "t", i as i64, 5).unwrap();
         }
         let l = list_history(&c, 100).unwrap();
         assert_eq!(l.len(), 5);
@@ -494,9 +613,9 @@ mod tests {
 
     #[test]
     fn history_clear_and_limit() {
-        let c = mem();
+        let mut c = mem();
         for i in 0..10 {
-            add_history(&c, &format!("u{i}"), "t", i as i64, 1000).unwrap();
+            add_history(&mut c, &format!("u{i}"), "t", i as i64, 1000).unwrap();
         }
         assert_eq!(list_history(&c, 3).unwrap().len(), 3);
         clear_history(&c).unwrap();
@@ -519,9 +638,9 @@ mod tests {
 
     #[test]
     fn jobs_save_list_roundtrip_preserves_payload() {
-        let c = mem();
-        save_job(&c, &job("j1", JobScene::Test, 1), 200).unwrap();
-        save_job(&c, &job("j2", JobScene::Crawler, 2), 200).unwrap();
+        let mut c = mem();
+        save_job(&mut c, &job("j1", JobScene::Test, 1), 200).unwrap();
+        save_job(&mut c, &job("j2", JobScene::Crawler, 2), 200).unwrap();
         let l = list_jobs(&c, None).unwrap();
         assert_eq!(l.len(), 2);
         assert_eq!(l[0].id, "j2"); // newest first
@@ -533,14 +652,14 @@ mod tests {
 
     #[test]
     fn jobs_resave_keeps_position() {
-        let c = mem();
-        save_job(&c, &job("j1", JobScene::Test, 1), 200).unwrap();
-        save_job(&c, &job("j2", JobScene::Test, 2), 200).unwrap();
+        let mut c = mem();
+        save_job(&mut c, &job("j1", JobScene::Test, 1), 200).unwrap();
+        save_job(&mut c, &job("j2", JobScene::Test, 2), 200).unwrap();
         let updated = Job {
             summary: "updated".into(),
             ..job("j1", JobScene::Test, 99)
         };
-        save_job(&c, &updated, 200).unwrap();
+        save_job(&mut c, &updated, 200).unwrap();
         let l = list_jobs(&c, None).unwrap();
         assert_eq!(l[0].id, "j2"); // j1 kept its tail position
         assert_eq!(l[1].summary, "updated");
@@ -548,10 +667,10 @@ mod tests {
 
     #[test]
     fn jobs_scene_filter_get_delete_clear() {
-        let c = mem();
-        save_job(&c, &job("j1", JobScene::Test, 1), 200).unwrap();
-        save_job(&c, &job("j2", JobScene::Crawler, 2), 200).unwrap();
-        save_job(&c, &job("j3", JobScene::Test, 3), 200).unwrap();
+        let mut c = mem();
+        save_job(&mut c, &job("j1", JobScene::Test, 1), 200).unwrap();
+        save_job(&mut c, &job("j2", JobScene::Crawler, 2), 200).unwrap();
+        save_job(&mut c, &job("j3", JobScene::Test, 3), 200).unwrap();
 
         let tests = list_jobs(&c, Some(JobScene::Test)).unwrap();
         assert_eq!(
@@ -578,9 +697,9 @@ mod tests {
 
     #[test]
     fn jobs_cap_keeps_newest() {
-        let c = mem();
+        let mut c = mem();
         for i in 0..8 {
-            save_job(&c, &job(&format!("j{i}"), JobScene::Generic, i), 5).unwrap();
+            save_job(&mut c, &job(&format!("j{i}"), JobScene::Generic, i), 5).unwrap();
         }
         let l = list_jobs(&c, None).unwrap();
         assert_eq!(l.len(), 5);
@@ -609,5 +728,72 @@ mod tests {
             l.iter().map(|j| j.id.as_str()).collect::<Vec<_>>(),
             ["newest", "oldest"]
         );
+    }
+
+    #[test]
+    fn insert_and_trim_roll_back_together_when_trim_fails() {
+        let mut c = mem();
+        for i in 0..5 {
+            add_history(&mut c, &format!("u{i}"), "t", i, 1000).unwrap();
+        }
+        // Simulate a disk-full / constraint error during the trim step ONLY:
+        // INSERT succeeds inside the transaction, DELETE aborts it.
+        c.execute_batch(
+            "CREATE TRIGGER block_history_trim BEFORE DELETE ON history
+             BEGIN SELECT RAISE(ABORT, 'simulated trim failure'); END;",
+        )
+        .unwrap();
+        assert!(add_history(&mut c, "u-new", "new", 99, 3).is_err());
+        let after = list_history(&c, 100).unwrap();
+        assert_eq!(after.len(), 5, "insert must roll back when trim fails");
+        assert!(after.iter().all(|e| e.url != "u-new"));
+
+        // Same for save_job: upsert must not commit when trim_jobs fails.
+        save_job(&mut c, &job("j1", JobScene::Test, 1), 200).unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER block_jobs_trim BEFORE DELETE ON jobs
+             BEGIN SELECT RAISE(ABORT, 'simulated trim failure'); END;",
+        )
+        .unwrap();
+        assert!(save_job(&mut c, &job("j2", JobScene::Test, 2), 1).is_err());
+        let jobs = list_jobs(&c, None).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].id, "j1");
+    }
+
+    #[test]
+    fn leftover_json_merge_is_idempotent_preserves_existing_and_keeps_new_rows() {
+        let mut c = mem();
+        // Existing rows already in SQLite (e.g. written by new build earlier).
+        add_history(&mut c, "same", "in-db", 10, 1000).unwrap();
+        save_job(&mut c, &job("shared", JobScene::Agent, 10), 200).unwrap();
+
+        // Leftover JSON from downgrade period (newest-first): contains one
+        // duplicate of existing entry and two genuinely new entries.
+        let json_history = vec![entry("new2", 30), entry("same", 10), entry("new1", 20)];
+        let first = merge_history(&mut c, &json_history).unwrap();
+        assert_eq!(first, 2);
+        // Re-running merge (crash before key delete) must insert 0 rows.
+        assert_eq!(merge_history(&mut c, &json_history).unwrap(), 0);
+        let h = list_history(&c, 100).unwrap();
+        assert_eq!(h.len(), 3);
+        assert_eq!(h.iter().filter(|e| e.url == "same").count(), 1);
+        // Order check: newer entries above older ones.
+        assert_eq!(h[0].url, "new2");
+        assert!(h.iter().any(|e| e.url == "new1"));
+
+        // Jobs: conflicting id keeps DB version; new ids appended at list head.
+        let jobs_json = vec![job("downgrade-new", JobScene::Crawler, 30), {
+            let mut old = job("shared", JobScene::Test, 99);
+            old.summary = "stale-json-version".into();
+            old
+        }];
+        assert_eq!(merge_jobs(&mut c, &jobs_json).unwrap(), 1);
+        assert_eq!(merge_jobs(&mut c, &jobs_json).unwrap(), 0);
+        let j = list_jobs(&c, None).unwrap();
+        assert_eq!(j.len(), 2);
+        let shared = get_job(&c, "shared").unwrap().unwrap();
+        assert_eq!(shared.summary, "ok", "existing DB job must win");
+        assert_eq!(j[0].id, "downgrade-new");
     }
 }

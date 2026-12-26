@@ -37,6 +37,16 @@ jobs:
       # `cargo test` doesn't — drop in a placeholder.
       - run: New-Item -ItemType Directory -Force -Path dist | Out-Null; Set-Content dist/index.html "placeholder"
         shell: pwsh
+      # Guard the single HTTP/TLS stack invariant: linking both reqwest 0.12
+      # (native-tls/schannel) and 0.13 (rustls) doubled binary size and made
+      # proxy/timeout behaviour drift between subsystems.
+      - name: Verify single reqwest and TLS stack
+        shell: pwsh
+        run: |
+          $pkgs = @(cargo tree --manifest-path src-tauri/Cargo.toml --prefix none --no-dedupe --format '{p}' | Where-Object { $_ -like 'reqwest v*' } | Sort-Object -Unique)
+          if ($pkgs.Count -ne 1) { Write-Error "Expected exactly one reqwest version, got: $($pkgs -join ', ')"; exit 1 }
+          $legacyTls = @(cargo tree --manifest-path src-tauri/Cargo.toml --prefix none --no-dedupe --format '{p}' | Where-Object { $_ -like 'native-tls *' -or $_ -like 'hyper-tls *' })
+          if ($legacyTls.Count -ne 0) { Write-Error "Legacy native-tls stack must not be linked: $($legacyTls -join ', ')"; exit 1 }
       - run: cargo test --manifest-path src-tauri/Cargo.toml
 
   # Blocking hygiene: clippy with -D warnings — any lint fails CI. The stale
@@ -45,7 +55,7 @@ jobs:
   clippy:
     name: Clippy (-D warnings)
     runs-on: windows-latest
-    
+
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

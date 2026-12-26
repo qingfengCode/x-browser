@@ -128,27 +128,97 @@ fn session_file(app: &AppHandle) -> Option<PathBuf> {
     app.path().app_data_dir().ok().map(|dir| dir.join(FILE))
 }
 
-/// Serializes session read-modify-write and write transactions: the debounced
-/// writer, the startup-restore switch and the exit flush all build their
-/// snapshot (or read the existing file) AND rename it into place while holding
-/// this one lock. That makes write order match snapshot order (an older
-/// snapshot can never be renamed over a newer one), keeps `restore_enabled` and
-/// the on-disk `restore` key in step, and makes `flush_session` wait for any
-/// in-flight background write instead of walking past it.
+/// Serializes EVERY `session.json` transaction (debounced writer, startup
+/// read/preference merge, `set_session_restore`, and exit `flush_session`).
+/// All of them build their snapshot (inside the lock, from current state) AND
+/// write + rename while holding this ONE lock — so an older snapshot can never
+/// be renamed over a newer one, and `flush_session` blocks until an in-flight
+/// background write has actually finished renaming (never misses a write just
+/// because it left the timer).
+///
+/// Lock order: `WRITE_LOCK` → (`session_save` / `startup` / `tabs` / `active_id`).
+/// `session_save` is ONLY locked inside short critical sections with no file
+/// I/O and no blocking on another thread; `WRITE_LOCK` is never acquired while
+/// holding `session_save`, `startup`, `tabs` or `active_id`, and is never held
+/// across `.await` or `run_on_main_thread`.
 static WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-/// Write the session through a unique temp file and a rename: at any instant
-/// the file on disk is either the old session or the new one, and concurrent
-/// writers can never interleave into the same temp file. Caller must hold
-/// [`WRITE_LOCK`] (use [`write_session`] when not already holding it).
+/// Per-write sequence number combined with process id in temp filenames.
+static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Dirty/saved generation state for `session.json` plus the debounce-scheduled
+/// flag, all in ONE mutex so "check clean → clear scheduled" is atomic with
+/// respect to `session_changed` (no missed wakeup between those two steps).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SessionSaveState {
+    pub(crate) dirty_gen: u64,
+    pub(crate) saved_gen: u64,
+    pub(crate) debounce_scheduled: bool,
+}
+
+impl SessionSaveState {
+    /// Record a session mutation.
+    pub(crate) fn mark_dirty(&mut self) {
+        self.dirty_gen = self.dirty_gen.saturating_add(1);
+    }
+
+    /// Whether unsaved changes exist.
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty_gen != self.saved_gen
+    }
+
+    /// Mark generation `written_gen` (the dirty gen captured BEFORE taking the
+    /// snapshot) as persisted. A mutation that landed during the write bumped
+    /// `dirty_gen` above `written_gen`, so `is_dirty()` stays true and the newer
+    /// state is not considered saved.
+    pub(crate) fn mark_saved(&mut self, written_gen: u64) {
+        if written_gen > self.saved_gen {
+            self.saved_gen = written_gen;
+        }
+    }
+
+    /// Pure end-of-round decision for the debounce loop, executed under the
+    /// `session_save` lock. Returns `true` if the loop should keep running
+    /// (`debounce_scheduled` stays true), `false` to stop (and atomically sets
+    /// `debounce_scheduled = false`).
+    pub(crate) fn finish_debounce_round(
+        &mut self,
+        startup_pending: bool,
+        write_failed: bool,
+    ) -> bool {
+        if startup_pending {
+            // Never write a half-restored ledger; keep one scheduled loop so
+            // the complete post-restore state gets saved without needing a new
+            // user action to re-arm it.
+            self.debounce_scheduled = true;
+            return true;
+        }
+        if write_failed {
+            // Do NOT advance `saved_gen`: dirty stays dirty for `flush_session`
+            // and the next `session_changed`, but stop hammering a failing disk
+            // every 800ms until something changes.
+            self.debounce_scheduled = false;
+            return false;
+        }
+        if self.is_dirty() {
+            self.debounce_scheduled = true;
+            return true;
+        }
+        self.debounce_scheduled = false;
+        false
+    }
+}
+
+/// Write the session through a per-process/per-sequence unique temp file and a
+/// rename: at any instant the file on disk is either the old session or the new
+/// one, and concurrent writers can never interleave into the same temp file.
+/// Caller must hold [`WRITE_LOCK`] (use [`write_session`] when not holding it).
 fn write_session_file(path: &Path, session: &SavedSession) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension(format!(
-        "json.{}.tmp",
-        uuid::Uuid::new_v4().simple()
-    ));
+    let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
     let bytes = serde_json::to_vec(session).map_err(std::io::Error::other)?;
     if let Err(e) = std::fs::write(&tmp, bytes) {
         let _ = std::fs::remove_file(&tmp);
@@ -172,6 +242,7 @@ fn write_session(path: &Path, session: &SavedSession) -> std::io::Result<()> {
 /// Called once at startup, in place of opening the first tab: bring back the
 /// previous session, or open a start page when there is none to bring back.
 pub async fn restore_at_startup(app: &AppHandle, state: &WebviewManager) {
+    state.cache_app_handle(app);
     // Disk read + in-memory `restore_enabled` store under WRITE_LOCK (no await
     // inside, guard dropped before tab creation): a `set_session_restore`
     // arriving around startup cannot have its choice overwritten by a stale
@@ -201,6 +272,8 @@ pub async fn restore_at_startup(app: &AppHandle, state: &WebviewManager) {
             eprintln!("[x-browser] failed to open the first tab: {}", e);
         }
         *state.startup.lock() = Startup::Fresh;
+        // Startup is no longer Pending: persist the settled state now.
+        state.session_changed(app);
         return;
     };
     let mut opened = 0usize;
@@ -230,37 +303,38 @@ pub async fn restore_at_startup(app: &AppHandle, state: &WebviewManager) {
             eprintln!("[x-browser] failed to open the first tab: {}", e);
         }
         *state.startup.lock() = Startup::Fresh;
+        state.session_changed(app);
         return;
     }
     // If the saved active tab failed to create, no surviving tab was pressed
     // into `active_id` — every webview stayed parked OFFSCREEN and the window
-    // showed nothing. Fall back to the first tab that DID open.
-    let active_ok = state.active_id().is_some_and(|id| {
-        state.tabs.lock().iter().any(|t| t.id == id)
-    });
+    // showed nothing. Fall back to the first tab that DID open (through the
+    // atomic main-thread activation, which places and notifies together).
+    let active_ok = state
+        .active_id()
+        .is_some_and(|id| state.tabs.lock().iter().any(|t| t.id == id));
     if !active_ok {
         if let Some(first) = first_opened {
-            activate_tab_inner(state, &first);
-            *state.active_id.lock() = Some(first.clone());
-            let _ = app.emit("xbr://active-changed", &first);
+            state.set_active_id(first);
         }
     }
     // Not an event: the chrome asks (see `startup_info`), because it mounts
     // some time after this runs and an event fired now would reach nobody.
     *state.startup.lock() = Startup::Restored(opened);
+    // Restore is complete (`Startup::Pending` cleared): explicitly schedule a
+    // full session save so the persisted session reflects the restored tabs
+    // and chosen active tab (changes made during Pending are also flushed).
+    state.session_changed(app);
 }
 
-/// Write the session NOW, on the way out. The saves behind
-/// [`WebviewManager::session_changed`] wait for the tabs to settle, and a run
-/// that ends inside that delay takes its pending write with it: the tab
-/// closed (opened, switched to) right before the window went was not what the
-/// next start found — it came back, or the one just opened was gone. Also
-/// covers a debounce write already handed to `spawn_blocking`: background
-/// writers hold `WRITE_LOCK` from snapshot through rename and clear
-/// `session_save_scheduled` only after the rename lands, so acquiring
-/// `WRITE_LOCK` here waits for any in-flight write instead of missing it.
-/// Nothing to do when no write is pending. (Blocking, and on the main thread:
-/// the event loop is already over, and the write is a few kilobytes.)
+/// Write the session NOW, on the way out. Unlike the old boolean timer flag,
+/// `dirty_gen != saved_gen` tracks dirtiness INDEPENDENT of whether a debounce
+/// task is currently sleeping or executing, and acquiring `WRITE_LOCK` waits
+/// for ANY in-flight background `spawn_blocking` write to finish its rename.
+/// Under that same lock we then snapshot the latest live ledger and write if
+/// `dirty_gen != saved_gen` — and never when `Startup::Pending` (the complete
+/// file on disk must not be replaced by a half-restored ledger). (Blocking, on
+/// the main thread after the event loop is over.)
 pub fn flush_session(app: &AppHandle) {
     let state = app.state::<WebviewManager>();
     let _guard = WRITE_LOCK.lock();
@@ -270,16 +344,21 @@ pub fn flush_session(app: &AppHandle) {
     if !can_write_live_snapshot(*state.startup.lock()) {
         return;
     }
-    if !state
-        .session_save_scheduled
-        .load(std::sync::atomic::Ordering::SeqCst)
-    {
-        return;
-    }
-    if persist_live_locked(app, state.inner()).is_ok_and(|wrote| wrote) {
-        state
-            .session_save_scheduled
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+    let written_gen = {
+        let s = state.session_save.lock();
+        if !s.is_dirty() {
+            return;
+        }
+        s.dirty_gen
+    };
+    // Snapshot taken INSIDE WRITE_LOCK (never a stale pre-queued snapshot).
+    let snapshot = state.session_snapshot();
+    match persist_locked(app, snapshot) {
+        Ok(()) => {
+            let mut s = state.session_save.lock();
+            s.mark_saved(written_gen);
+        }
+        Err(e) => log::warn!("session: exit flush failed to save: {e}"),
     }
 }
 
@@ -334,14 +413,24 @@ pub fn startup_info(state: State<'_, WebviewManager>) -> StartupInfo {
 }
 
 impl WebviewManager {
-    /// The session changed: write it out once it settles. Every change of
-    /// the tab mirror comes through here, so what is on disk is never more
-    /// than [`SAVE_DELAY`] behind what is on screen.
+    /// The session changed: bump `dirty_gen` and ensure ONE debounce loop is
+    /// alive to write it once settled (`SAVE_DELAY`). Startup `Pending` never
+    /// writes; the scheduled loop stays alive and writes after startup finishes
+    /// (which also explicitly calls `session_changed`). `dirty_gen != saved_gen`
+    /// means a write in flight never hides unsaved data from `flush_session`.
     pub(crate) fn session_changed(&self, app: &AppHandle) {
-        if self
-            .session_save_scheduled
-            .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
+        self.cache_app_handle(app);
+        let spawn_loop = {
+            let mut s = self.session_save.lock();
+            s.mark_dirty();
+            if s.debounce_scheduled {
+                false
+            } else {
+                s.debounce_scheduled = true;
+                true
+            }
+        };
+        if !spawn_loop {
             return;
         }
         let app = app.clone();
@@ -352,46 +441,15 @@ impl WebviewManager {
                     return;
                 }
                 let app2 = app.clone();
-                // Snapshot + write + flag clear all happen under WRITE_LOCK in
-                // one blocking task: `flush_session` either runs before this
-                // (clears the flag, we skip) or waits for our rename to land.
-                // A change racing the write sets the flag again AFTER our
-                // critical section (via `session_changed`'s `swap(true)`), so
-                // it schedules one more write rather than being lost.
-                let retry = tauri::async_runtime::spawn_blocking(move || {
+                let cont = tauri::async_runtime::spawn_blocking(move || {
                     let Some(state) = app2.try_state::<WebviewManager>() else {
                         return false;
                     };
-                    let _guard = WRITE_LOCK.lock();
-                    if !state
-                        .session_save_scheduled
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                    {
-                        return false;
-                    }
-                    match persist_live_locked(&app2, state.inner()) {
-                        Ok(true) => {
-                            state.session_save_scheduled.store(
-                                false,
-                                std::sync::atomic::Ordering::SeqCst,
-                            );
-                            false
-                        }
-                        // Startup restore still opening tabs: keep the save
-                        // pending (flag stays true) and retry after restore.
-                        Ok(false) => true,
-                        Err(_) => {
-                            state.session_save_scheduled.store(
-                                false,
-                                std::sync::atomic::Ordering::SeqCst,
-                            );
-                            false
-                        }
-                    }
+                    debounce_write_round(&app2, state.inner())
                 })
                 .await
                 .unwrap_or(false);
-                if !retry {
+                if !cont {
                     return;
                 }
             }
@@ -457,14 +515,43 @@ fn persist_locked(app: &AppHandle, session: SavedSession) -> Result<(), AppError
     })
 }
 
-/// Snapshot the live tab ledger and persist it (`WRITE_LOCK` already held).
-/// Returns `Ok(false)` (no write) while startup restore is still `Pending`.
-fn persist_live_locked(app: &AppHandle, state: &WebviewManager) -> Result<bool, AppError> {
+/// One debounce write round. Returns `true` if the caller's loop should keep
+/// sleeping and retrying. Synchronous: runs inside `spawn_blocking` with NO
+/// caller locks held. Acquires `WRITE_LOCK` → `session_save` / `startup` /
+/// `tabs` → `active_id` in the documented order, never blocking on the main
+/// thread or awaiting.
+fn debounce_write_round(app: &AppHandle, state: &WebviewManager) -> bool {
     if !can_write_live_snapshot(*state.startup.lock()) {
-        return Ok(false);
+        // Startup incomplete: never touch disk, keep one scheduled loop alive.
+        let mut s = state.session_save.lock();
+        return s.finish_debounce_round(true, false);
     }
-    persist_locked(app, state.session_snapshot())?;
-    Ok(true)
+    // Re-check + snapshot + tmp write + rename ALL inside the one serial write
+    // lock: an older snapshot can never be renamed after a newer write, and
+    // `flush_session` blocks on `WRITE_LOCK` until our rename has landed.
+    let _wguard = WRITE_LOCK.lock();
+    // Re-check Pending and dirtiness AFTER acquiring WRITE_LOCK (flush_session
+    // or set_session_restore may have written while we waited for the lock).
+    let written_gen = {
+        let mut s = state.session_save.lock();
+        if !can_write_live_snapshot(*state.startup.lock()) {
+            return s.finish_debounce_round(true, false);
+        }
+        if !s.is_dirty() {
+            return s.finish_debounce_round(false, false);
+        }
+        s.dirty_gen
+    };
+    let result = persist_locked(app, state.session_snapshot());
+    drop(_wguard);
+    let mut s = state.session_save.lock();
+    match result {
+        Ok(()) => {
+            s.mark_saved(written_gen);
+            s.finish_debounce_round(false, false)
+        }
+        Err(_) => s.finish_debounce_round(false, true),
+    }
 }
 
 /// Whether the app opens the previous session's tabs at startup. Defaults to
@@ -494,37 +581,27 @@ pub async fn set_session_restore(
         let state = app2
             .try_state::<WebviewManager>()
             .ok_or_else(|| AppError::not_ready("浏览器状态尚未就绪"))?;
-        // Read previous + store new + write disk + (on error) roll back all in
-        // one WRITE_LOCK critical section: two rapid toggles cannot roll back
-        // each other's state, and no concurrent writer can slip between the
-        // snapshot and its rename.
+        // Disk write FIRST (latest live snapshot with `restore` stamped, or
+        // merged into the complete on-disk session while startup is Pending),
+        // and ONLY commit `restore_enabled` to memory AFTER the write lands.
+        // Failure leaves memory untouched — no rollback that could clobber a
+        // newer concurrent state is needed. All inside one WRITE_LOCK section.
         let _guard = WRITE_LOCK.lock();
-        let previous = state
-            .restore_enabled
-            .load(std::sync::atomic::Ordering::SeqCst);
-        state
-            .restore_enabled
-            .store(enabled, std::sync::atomic::Ordering::SeqCst);
-        let saved = if can_write_live_snapshot(*state.startup.lock()) {
-            persist_locked(&app2, state.session_snapshot())
+        let to_write = if can_write_live_snapshot(*state.startup.lock()) {
+            let mut snap = state.session_snapshot();
+            snap.restore = enabled;
+            snap
         } else {
             let existing = session_file(&app2)
                 .and_then(|p| std::fs::read(p).ok())
                 .and_then(|b| parse_session(&b));
-            persist_locked(&app2, with_restore_preference(existing, enabled))
+            with_restore_preference(existing, enabled)
         };
-        match saved {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                // The switch in the dialog flips back on the error; so does
-                // the setting the browser acts on, or the next launch would
-                // disagree with what was saved.
-                state
-                    .restore_enabled
-                    .store(previous, std::sync::atomic::Ordering::SeqCst);
-                Err(e)
-            }
-        }
+        persist_locked(&app2, to_write)?;
+        state
+            .restore_enabled
+            .store(enabled, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
     })
     .await
     .map_err(|e| AppError::from(format!("保存启动设置失败：{e}")))?
@@ -802,5 +879,56 @@ mod tests {
         // Every temp file was renamed or cleaned up; only session.json remains.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_saved_generations_cover_inflight_writes_and_exit_flush() {
+        let mut s = SessionSaveState::default();
+        assert!(!s.is_dirty());
+        // Dirty before debounce scheduled.
+        s.mark_dirty();
+        assert!(s.is_dirty());
+        s.debounce_scheduled = true;
+        let written_gen = s.dirty_gen;
+        // A mutation lands while the write is in flight: marking `written_gen`
+        // saved must NOT clear the newer dirty generation.
+        s.mark_dirty();
+        s.mark_saved(written_gen);
+        assert!(
+            s.is_dirty(),
+            "in-flight write must not swallow newer dirty_gen"
+        );
+        assert!(
+            s.finish_debounce_round(false, false),
+            "loop continues for newer dirty"
+        );
+        assert!(s.debounce_scheduled);
+        // Next round snapshots the newer generation: clean and stops atomically.
+        let written_gen = s.dirty_gen;
+        s.mark_saved(written_gen);
+        assert!(!s.is_dirty());
+        assert!(!s.finish_debounce_round(false, false));
+        assert!(!s.debounce_scheduled);
+        // With debounce_scheduled now false, a new change re-arms the loop
+        // (the old atomic-flag race where both sides cleared it is impossible).
+        s.mark_dirty();
+        assert!(s.is_dirty());
+        assert!(!s.debounce_scheduled);
+    }
+
+    #[test]
+    fn startup_pending_keeps_dirty_without_writing_and_write_error_keeps_dirty() {
+        let mut s = SessionSaveState::default();
+        s.mark_dirty();
+        s.debounce_scheduled = true;
+        // Startup::Pending: keeps scheduled and dirty, never advances saved_gen.
+        assert!(s.finish_debounce_round(true, false));
+        assert!(s.debounce_scheduled && s.is_dirty());
+        assert_eq!(s.saved_gen, 0);
+        // Disk write fails after startup: loop stops hammering disk, but
+        // `saved_gen` is NOT advanced so `flush_session` still sees dirty data.
+        assert!(!s.finish_debounce_round(false, true));
+        assert!(!s.debounce_scheduled);
+        assert!(s.is_dirty(), "failed write must stay dirty for exit flush");
     }
 }

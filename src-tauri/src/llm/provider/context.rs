@@ -2,8 +2,8 @@
 // content-hash cache) and trimming to the provider context window. Split out
 // of the former single-file provider.rs.
 
-use std::sync::LazyLock;
 use parking_lot::Mutex;
+use std::sync::LazyLock;
 
 use super::super::openai;
 use super::types::*;
@@ -30,9 +30,8 @@ const SUMMARY_CACHE_MAX: usize = 32;
 /// 300 s timeout, or a persistent 400/refusal) on EVERY agent round because
 /// `trim_request` summarizes a clone and the loop history stays over threshold.
 /// A bounded cooldown skips repeats for a while and then allows a retry.
-static SUMMARY_FAILURE_CACHE: LazyLock<
-    Mutex<std::collections::HashMap<u64, SummaryFailureEntry>>,
-> = LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+static SUMMARY_FAILURE_CACHE: LazyLock<Mutex<std::collections::HashMap<u64, SummaryFailureEntry>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 const SUMMARY_FAILURE_CACHE_MAX: usize = 64;
 /// Non-retryable summary failures (4xx non-429 refusals, parse/refusal,
 /// Interrupted, local precheck, empty output) cool down for 5 minutes.
@@ -61,7 +60,9 @@ fn summary_failure_cooldown(failure: &SummaryFailure) -> std::time::Duration {
         SummaryFailure::Llm(LlmError::Network(_)) => SUMMARY_TRANSIENT_COOLDOWN,
         SummaryFailure::Llm(LlmError::Api { status, body }) => {
             let lower = body.to_ascii_lowercase();
-            if matches!(*status, 408 | 429) || (500..600).contains(status) || lower.contains("rate limit")
+            if matches!(*status, 408 | 429)
+                || (500..600).contains(status)
+                || lower.contains("rate limit")
                 || lower.contains("overloaded")
             {
                 SUMMARY_TRANSIENT_COOLDOWN
@@ -79,9 +80,9 @@ fn summary_attempt_blocked(
     key: u64,
     now: std::time::Instant,
 ) -> bool {
-    failures.get(&key).is_some_and(|entry| {
-        now.saturating_duration_since(entry.failed_at) < entry.cooldown
-    })
+    failures
+        .get(&key)
+        .is_some_and(|entry| now.saturating_duration_since(entry.failed_at) < entry.cooldown)
 }
 
 fn record_summary_failure(
@@ -93,7 +94,13 @@ fn record_summary_failure(
     if failures.len() >= SUMMARY_FAILURE_CACHE_MAX && !failures.contains_key(&key) {
         failures.clear();
     }
-    failures.insert(key, SummaryFailureEntry { failed_at: now, cooldown });
+    failures.insert(
+        key,
+        SummaryFailureEntry {
+            failed_at: now,
+            cooldown,
+        },
+    );
 }
 
 fn summary_cache_key(
@@ -206,12 +213,30 @@ pub(super) async fn trim_request(
         tools_tokens,
     )
     .await;
+    let window = effective_context_length(provider.context_length) as usize;
+    // Reserve the output budget from the SAME `effective_output_cap` function
+    // the wire body uses (`max_tokens` / `max_completion_tokens`), at a balanced
+    // half-window reference input — never a decoupled 32k send vs window/4 reserve.
+    let planned_reserve = openai::effective_output_cap(provider, window / 2);
     let messages = trim_to_context(
         messages,
         provider.context_length,
         tools_tokens,
-        openai::max_output_tokens(provider),
+        planned_reserve,
     )?;
+    // Final hard local guard on the exact request about to be dispatched:
+    // `input + effective_output_cap + margin <= window`. `send()` re-checks the
+    // same invariant before putting bytes on the wire.
+    let final_input = tools_tokens + messages.iter().map(Message::est_tokens).sum::<usize>();
+    let wire_cap = openai::effective_output_cap(provider, final_input);
+    if wire_cap == 0
+        || final_input
+            .saturating_add(wire_cap as usize)
+            .saturating_add(openai::context_margin(window))
+            > window
+    {
+        return Err(context_overflow_error(final_input, window));
+    }
     Ok(ChatRequest {
         messages,
         tools: req.tools.clone(),
@@ -259,9 +284,7 @@ fn is_expendable(
     first_tool: Option<usize>,
     newest: Option<usize>,
 ) -> bool {
-    is_compressible(&messages[i])
-        && Some(i) != newest
-        && first_tool.is_none_or(|f| i >= f)
+    is_compressible(&messages[i]) && Some(i) != newest && first_tool.is_none_or(|f| i >= f)
 }
 
 /// Extract the visible text of a message (image parts are skipped — they can't
@@ -360,8 +383,12 @@ async fn summarize_text(
     // 400, and the caller then silently fell back to plain trimming — every
     // round, after a doomed HTTP round-trip (up to the 300s request timeout).
     let window = effective_context_length(provider.context_length) as usize;
-    let output = summary_output_cap(crate::llm::openai::max_output_tokens(provider), window);
+    let summary_want =
+        summary_output_cap(crate::llm::openai::max_output_tokens(provider), window) as u32;
     let prompt_tokens = super::types::est_text_tokens(&prompt);
+    // Compute the summary's output reserve through the SAME effective_output_cap
+    // function the wire body will use, so precheck and `max_tokens` cannot disagree.
+    let output = openai::effective_output_cap_with(provider, prompt_tokens, summary_want) as usize;
     if !summary_precheck_fits(prompt_tokens, output, window) {
         eprintln!(
             "[summarize_text] skipped: {} prompt tokens + {} summary output reserve exceed input budget of {}-token window",
@@ -382,7 +409,10 @@ async fn summarize_text(
     match resp {
         Ok(r) if !r.content.trim().is_empty() => Ok(r.content),
         Ok(r) => {
-            eprintln!("[summarize_text] failed: empty summary from {:?}", r.content);
+            eprintln!(
+                "[summarize_text] failed: empty summary from {:?}",
+                r.content
+            );
             Err(SummaryFailure::EmptyContent)
         }
         Err(e) => {
@@ -489,25 +519,32 @@ pub async fn summarize_to_context(
     out
 }
 
-/// Input token budget for one request: [`INPUT_BUDGET_PCT`] of the window
-/// minus the room reserved for the reply. The reserve is the provider's
-/// output cap, but it never takes more than a quarter of the window — a cap
-/// as large as (or larger than) a small context window would otherwise leave
-/// a budget too small to hold even the system prompt.
 /// A concise summary never needs the provider's full default output cap
 /// (32k by default): cap summary output at 4k and at most a quarter of the
-/// window, matching `input_budget`'s reserve ceiling.
+/// window; `summarize_text` then runs that through `openai::effective_output_cap_with`
+/// so it also respects prompt size + safety margin.
 fn summary_output_cap(resolved_max_output: u32, window: usize) -> usize {
     (resolved_max_output as usize).min(4096).min(window / 4)
 }
 
 fn summary_precheck_fits(prompt_tokens: usize, output: usize, window: usize) -> bool {
-    prompt_tokens.saturating_add(output) <= window.saturating_mul(INPUT_BUDGET_PCT) / 100
+    output > 0
+        && prompt_tokens
+            .saturating_add(output)
+            .saturating_add(openai::context_margin(window))
+            <= window.saturating_mul(INPUT_BUDGET_PCT) / 100
 }
 
+/// Input token budget for one request: [`INPUT_BUDGET_PCT`] of the window minus
+/// the room reserved for the reply. The reserve comes from `trim_request` via
+/// `openai::effective_output_cap` (the same rule used on the wire), and is
+/// additionally capped at half the window so even a huge configured output cap
+/// leaves input a workable budget. The remaining 15% headroom above this budget
+/// is estimation headroom; `effective_output_cap` separately subtracts its own
+/// context safety margin before `send` puts `max_tokens` on the wire.
 fn input_budget(context_length: u32, reserve_output: u32) -> usize {
     let window = effective_context_length(context_length) as usize;
-    let reserve = (reserve_output as usize).min(window / 4);
+    let reserve = (reserve_output as usize).min(window / 2);
     (window - reserve).saturating_mul(INPUT_BUDGET_PCT) / 100
 }
 
@@ -658,7 +695,10 @@ mod tests {
             text(Role::Assistant, "hello"),
         ];
         // 0 → 内置默认窗口 (500k)，小历史远低于预算 → 原样返回
-        assert_eq!(trim_to_context(messages.clone(), 0, 0, 0).unwrap(), messages);
+        assert_eq!(
+            trim_to_context(messages.clone(), 0, 0, 0).unwrap(),
+            messages
+        );
     }
 
     #[test]
@@ -669,7 +709,10 @@ mod tests {
             text(Role::Assistant, "a1"),
         ];
         // 总估算 ~10 tokens < 预算 200 → 原样返回
-        assert_eq!(trim_to_context(messages.clone(), 200, 0, 0).unwrap(), messages);
+        assert_eq!(
+            trim_to_context(messages.clone(), 200, 0, 0).unwrap(),
+            messages
+        );
     }
 
     #[test]
@@ -790,7 +833,10 @@ mod tests {
             text(Role::Assistant, &"y".repeat(40)),
             text(Role::User, &"z".repeat(40)),
         ];
-        assert_eq!(trim_to_context(messages.clone(), 52, 0, 0).unwrap().len(), 4);
+        assert_eq!(
+            trim_to_context(messages.clone(), 52, 0, 0).unwrap().len(),
+            4
+        );
         // 12 token 的工具定义把请求顶出预算（56 > 44）：两条较早的纯文本被挤掉，
         // system 与最新一条保留。
         let out = trim_to_context(messages.clone(), 52, 12, 0).unwrap();
@@ -810,10 +856,13 @@ mod tests {
             text(Role::User, &"z".repeat(40)),
         ];
         // 共 44；无预留时预算 52×85% = 44，恰好放下、不动。
-        assert_eq!(trim_to_context(messages.clone(), 52, 0, 0).unwrap(), messages);
-        // 预留 16 封顶在窗口的 1/4（13）→ 预算 (52-13)×85% = 33：
-        // 挤掉 x 后 33 ≤ 33，只丢这一条（y、z 保留）。
-        let out = trim_to_context(messages, 52, 0, 16).unwrap();
+        assert_eq!(
+            trim_to_context(messages.clone(), 52, 0, 0).unwrap(),
+            messages
+        );
+        // 预留 10（不再封顶在窗口 1/4）→ 预算 (52-10)×85% = 35：
+        // 挤掉 x 后 33 ≤ 35，只丢这一条（y、z 保留）。
+        let out = trim_to_context(messages, 52, 0, 10).unwrap();
         assert!(
             !out.contains(&text(Role::User, &"x".repeat(40))),
             "the reserve pushes the oldest turn out"
@@ -825,14 +874,74 @@ mod tests {
     }
 
     #[test]
-    fn output_reserve_is_capped_at_a_quarter_of_the_window() {
+    fn output_reserve_is_capped_at_half_of_the_window() {
         // No underflow, and a usable budget even when the output cap is as
         // large as (or larger than) the window.
-        assert_eq!(input_budget(8_192, 8_192), (8_192 - 2_048) * 85 / 100);
+        assert_eq!(input_budget(8_192, 8_192), (8_192 - 4_096) * 85 / 100);
         assert_eq!(input_budget(8_192, u32::MAX), input_budget(8_192, 8_192));
-        assert_eq!(input_budget(100, 5_000), (100 - 25) * 85 / 100);
+        assert_eq!(input_budget(100, 5_000), (100 - 50) * 85 / 100);
         // Default window + default output cap: the reserve is taken in full.
         assert_eq!(input_budget(0, 32_000), (500_000 - 32_000) * 85 / 100);
+    }
+
+    /// For 8k / 16k / 32k and large windows: after trimming to the budget
+    /// derived from `effective_output_cap`'s planned reserve, the actual wire
+    /// cap computed by `effective_output_cap` keeps `input + cap <= window`
+    /// (with the safety margin subtracted too).
+    #[test]
+    fn budget_and_wire_effective_cap_agree_within_window() {
+        for window in [8_192u32, 16_384, 32_768, 131_072, 500_000] {
+            let provider = crate::storage::ProviderConfig {
+                name: "cap".into(),
+                format: crate::storage::ApiFormat::Openai,
+                base_url: "http://127.0.0.1:1/v1".into(),
+                api_key: String::new(),
+                model: "m".into(),
+                max_rounds: 0,
+                max_output_tokens: 0,
+                context_length: window,
+                request_timeout: 0,
+                multimodal: false,
+                thinking: crate::storage::ThinkingMode::Auto,
+            };
+            let w = window as usize;
+            let planned = openai::effective_output_cap(&provider, w / 2);
+            assert!(
+                planned >= 1_024,
+                "window {window}: planned output cap {planned} usable"
+            );
+
+            // Simulate trim_request's budget over a synthetic oversize history.
+            let mut messages = vec![Message::system("sys")];
+            for _ in 0..40 {
+                messages.push(Message::user("word ".repeat(400)));
+            }
+            let trimmed = trim_to_context(messages, window, 0, planned).unwrap();
+            let input: usize = trimmed.iter().map(Message::est_tokens).sum();
+            let wire_cap = openai::effective_output_cap(&provider, input) as usize;
+            assert!(wire_cap > 0, "window {window}");
+            assert!(
+                input + wire_cap + openai::context_margin(w) <= w,
+                "window {window}: input {input} + cap {wire_cap} + margin must fit"
+            );
+            assert!(
+                input + wire_cap <= w,
+                "prompt + max_tokens <= context_length"
+            );
+
+            // Summary precheck cap also matches what the wire sends for it.
+            let s_want = summary_output_cap(32_000, w) as u32;
+            let s_out = openai::effective_output_cap_with(&provider, input, s_want) as usize;
+            if summary_precheck_fits(input, s_out, w) {
+                let mut sp = provider.clone();
+                sp.max_output_tokens = s_out as u32;
+                assert_eq!(
+                    openai::effective_output_cap(&sp, input) as usize,
+                    s_out,
+                    "summary precheck and wire max_tokens must be identical"
+                );
+            }
+        }
     }
 
     #[test]
@@ -850,10 +959,10 @@ mod tests {
     #[test]
     fn unreachable_budget_falls_back_to_the_legacy_mark() {
         let messages = vec![
-            text(Role::System, &"s".repeat(20_000)), // 5001
-            text(Role::User, &"a".repeat(4_000)),    // 1001
+            text(Role::System, &"s".repeat(20_000)),   // 5001
+            text(Role::User, &"a".repeat(4_000)),      // 1001
             text(Role::Assistant, &"b".repeat(4_000)), // 1001
-            text(Role::User, &"q".repeat(2_000)),    // 501
+            text(Role::User, &"q".repeat(2_000)),      // 501
         ];
         // 共 7504 > 预算 5222；两条历史都挤掉也还剩 5502 > 5222（够不着）→
         // 退回 85% 窗口（6963）：只挤掉 a，b 保留。
@@ -1052,8 +1161,8 @@ mod overflow_variant_tests {
 #[cfg(test)]
 mod summary_cooldown_tests {
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -1061,8 +1170,16 @@ mod summary_cooldown_tests {
         assert_eq!(summary_output_cap(32_000, 32_768), 4096);
         assert_eq!(summary_output_cap(2_048, 32_768), 2_048);
         assert_eq!(summary_output_cap(32_000, 8_000), 2_000);
-        assert!(summary_precheck_fits(20_000, summary_output_cap(32_000, 32_768), 32_768));
-        assert!(!summary_precheck_fits(30_000, summary_output_cap(32_000, 32_768), 32_768));
+        assert!(summary_precheck_fits(
+            20_000,
+            summary_output_cap(32_000, 32_768),
+            32_768
+        ));
+        assert!(!summary_precheck_fits(
+            30_000,
+            summary_output_cap(32_000, 32_768),
+            32_768
+        ));
     }
 
     #[test]
@@ -1089,8 +1206,14 @@ mod summary_cooldown_tests {
 
         // Non-retryable: 4xx non-429, Interrupted/refusal, Parse, local precheck, empty content.
         for failure in [
-            SummaryFailure::Llm(LlmError::Api { status: 400, body: "bad prompt".into() }),
-            SummaryFailure::Llm(LlmError::Api { status: 401, body: "unauthorized".into() }),
+            SummaryFailure::Llm(LlmError::Api {
+                status: 400,
+                body: "bad prompt".into(),
+            }),
+            SummaryFailure::Llm(LlmError::Api {
+                status: 401,
+                body: "unauthorized".into(),
+            }),
             SummaryFailure::Llm(LlmError::Interrupted("refusal or stalled summary".into())),
             SummaryFailure::Llm(LlmError::Parse("not json".into())),
             SummaryFailure::Llm(LlmError::ContextOverflow("too big".into())),
@@ -1113,14 +1236,22 @@ mod summary_cooldown_tests {
         record_summary_failure(&mut failures, key, t0, SUMMARY_FAILURE_COOLDOWN);
         // Repeated attempts inside cooldown are blocked without sleeping.
         assert!(summary_attempt_blocked(&failures, key, t0));
-        assert!(summary_attempt_blocked(&failures, key, t0 + Duration::from_secs(1)));
+        assert!(summary_attempt_blocked(
+            &failures,
+            key,
+            t0 + Duration::from_secs(1)
+        ));
         assert!(summary_attempt_blocked(
             &failures,
             key,
             t0 + Duration::from_secs(4 * 60 + 59)
         ));
         // A different prefix key is unaffected.
-        assert!(!summary_attempt_blocked(&failures, key + 1, t0 + Duration::from_secs(1)));
+        assert!(!summary_attempt_blocked(
+            &failures,
+            key + 1,
+            t0 + Duration::from_secs(1)
+        ));
         // Cooldown expiry allows the next retry.
         assert!(!summary_attempt_blocked(
             &failures,
@@ -1131,7 +1262,11 @@ mod summary_cooldown_tests {
         // A repeated failure on retry starts a fresh cooldown from that instant.
         let t1 = t0 + SUMMARY_FAILURE_COOLDOWN;
         record_summary_failure(&mut failures, key, t1, SUMMARY_TRANSIENT_COOLDOWN);
-        assert!(summary_attempt_blocked(&failures, key, t1 + Duration::from_secs(59)));
+        assert!(summary_attempt_blocked(
+            &failures,
+            key,
+            t1 + Duration::from_secs(59)
+        ));
         assert!(!summary_attempt_blocked(
             &failures,
             key,
@@ -1141,10 +1276,7 @@ mod summary_cooldown_tests {
 
     /// Loopback summarizer endpoint counting HTTP calls: returns 400 until
     /// `succeed` is set, then a valid non-streaming summary completion.
-    async fn counting_summary_server(
-        hits: Arc<AtomicUsize>,
-        succeed: Arc<AtomicBool>,
-    ) -> String {
+    async fn counting_summary_server(hits: Arc<AtomicUsize>, succeed: Arc<AtomicBool>) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1259,9 +1391,17 @@ mod summary_cooldown_tests {
             .expect("failure cooldown recorded")
             .cooldown = Duration::ZERO;
         trim_request(&provider, &req).await.unwrap();
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "expired cooldown retried HTTP");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "expired cooldown retried HTTP"
+        );
         trim_request(&provider, &req).await.unwrap();
-        assert_eq!(hits.load(Ordering::SeqCst), 2, "fresh failure re-cooled down");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "fresh failure re-cooled down"
+        );
 
         // After the provider recovers, expiry lets a retry succeed, clears the
         // failure entry, and caches the real summary (no more HTTP on reuse).
@@ -1278,9 +1418,9 @@ mod summary_cooldown_tests {
 
         let summarized = summarize_to_context(&provider, messages.clone(), 1000, 0).await;
         assert!(
-            summarized.iter().any(
-                |m| matches!(&m.content, Some(Content::Text(t)) if t.contains("摘要成功"))
-            ),
+            summarized
+                .iter()
+                .any(|m| matches!(&m.content, Some(Content::Text(t)) if t.contains("摘要成功"))),
             "recovered summary should be folded in: {summarized:?}"
         );
         assert_eq!(hits.load(Ordering::SeqCst), 3, "positive summary cached");

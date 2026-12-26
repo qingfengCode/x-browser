@@ -9,8 +9,8 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use super::provider::{
-    ChatRequest, ChatResponse, FunctionCall, LlmError, Message, StreamEvent, Tool, ToolCall, Usage,
-    assemble_stream_tool_calls, request_timeout_secs, SseFramer,
+    assemble_stream_tool_calls, est_tools_tokens, request_timeout_secs, ChatRequest, ChatResponse,
+    FunctionCall, LlmError, Message, SseFramer, StreamEvent, Tool, ToolCall, Usage,
 };
 use crate::storage::{ProviderConfig, ThinkingMode};
 
@@ -43,7 +43,13 @@ pub(super) fn max_output_tokens(provider: &ProviderConfig) -> u32 {
     } else {
         DEFAULT_MAX_TOKENS
     };
-    wanted.min(REFUSED_CAPS.lock().get(&cap_key(provider)).copied().unwrap_or(u32::MAX))
+    wanted.min(
+        REFUSED_CAPS
+            .lock()
+            .get(&cap_key(provider))
+            .copied()
+            .unwrap_or(u32::MAX),
+    )
 }
 
 fn cap_key(provider: &ProviderConfig) -> String {
@@ -62,12 +68,82 @@ fn cap_key(provider: &ProviderConfig) -> String {
     )
 }
 
-/// Whether a failed request is the provider refusing the OUTPUT CAP it was
-/// sent. Every provider words that differently, so this goes by the
-/// parameter's name plus a cue about its size. It must not match "Unsupported
-/// parameter: 'max_tokens'" (a reasoning model that wants
-/// `max_completion_tokens`): a lower cap wouldn't help there, and the
-/// provider would be stuck on it for the session.
+/// Minimum completion room (tokens) below which reducing `max_tokens` further
+/// cannot buy a useful reply: local `ContextOverflow` / input compaction must
+/// take over instead of squeezing output to a handful of tokens.
+pub(crate) const MIN_SQUEEZED_OUTPUT_TOKENS: u32 = 256;
+
+/// Maximum output-cap-lowering retries inside one `send` call. Each retry
+/// strictly lowers the cap, so the loop is bounded even against a hostile
+/// gateway that 400s every size.
+const MAX_OUTPUT_CAP_RETRIES: u32 = 6;
+
+/// Safety margin (tokens) kept between `prompt + max_tokens` and the context
+/// window to absorb chat-template tokens and token-estimate error.
+pub fn context_margin(window: usize) -> usize {
+    window / 20 // 5% of the window
+}
+
+/// Room (tokens) available for completion after subtracting `input_tokens` and
+/// the safety margin from `window`. Pure.
+pub(crate) fn output_room_in_window(input_tokens: usize, window: usize) -> usize {
+    window
+        .saturating_sub(input_tokens)
+        .saturating_sub(context_margin(window))
+}
+
+/// THE unique effective output-cap rule shared by the wire body
+/// (`max_tokens` / `max_completion_tokens`) and context budgeting / summary
+/// prechecks: `min(desired_cap, window - input_tokens - margin)`.
+///
+/// Invariant: whenever `input_tokens < window`, `input_tokens + cap <= window`
+/// holds strictly (in fact `input_tokens + cap + margin <= window`), on 8k /
+/// 16k / 32k and large windows alike. Pure in `(desired_cap, input_tokens, window)`.
+pub(crate) fn effective_output_cap_in_window(
+    desired_cap: u32,
+    input_tokens: usize,
+    window: usize,
+) -> u32 {
+    let room = output_room_in_window(input_tokens, window);
+    desired_cap.min(room.min(u32::MAX as usize) as u32)
+}
+
+/// Effective output cap for a request estimated to carry `input_tokens` input
+/// tokens (messages + tool definitions), respecting provider setting,
+/// session-refused caps and context window.
+pub fn effective_output_cap(provider: &ProviderConfig, input_tokens: usize) -> u32 {
+    effective_output_cap_with(provider, input_tokens, max_output_tokens(provider))
+}
+
+/// Same unique rule with an explicit `desired_cap` (used by the summarizer,
+/// which deliberately wants a smaller completion than the chat default).
+pub fn effective_output_cap_with(
+    provider: &ProviderConfig,
+    input_tokens: usize,
+    desired_cap: u32,
+) -> u32 {
+    let window = super::provider::effective_context_length(provider.context_length) as usize;
+    effective_output_cap_in_window(desired_cap, input_tokens, window)
+}
+
+/// Estimated total input tokens of a request body (messages + tool schemas).
+pub(crate) fn est_request_input_tokens(req: &ChatRequest) -> usize {
+    req.messages
+        .iter()
+        .map(Message::est_tokens)
+        .sum::<usize>()
+        .saturating_add(est_tools_tokens(&req.tools))
+}
+
+/// Whether a failed request is the provider refusing the OUTPUT CAP parameter
+/// itself (e.g. "valid range of max_tokens is [1, 8192]"). It must not match
+/// "Unsupported parameter: 'max_tokens'" (a reasoning model that wants
+/// `max_completion_tokens`): a lower cap wouldn't help there. Context-length
+/// refusals ("maximum context length … in the messages … in the completion",
+/// which usually never mention `max_tokens`) are handled by
+/// [`next_output_cap_for_context_overflow`] instead — lowering into the
+/// per-session `REFUSED_CAPS` map for one big-input request would otherwise
+/// cripple later small-input requests' output budget for the whole session.
 fn refuses_output_cap(status: u16, body: &str) -> bool {
     const SIZE_CUES: [&str; 11] = [
         "too large",
@@ -86,44 +162,214 @@ fn refuses_output_cap(status: u16, body: &str) -> bool {
         return false;
     }
     let lower = body.to_ascii_lowercase();
-    if (lower.contains("max_tokens") || lower.contains("max_completion_tokens"))
-        && SIZE_CUES.iter().any(|cue| lower.contains(cue))
-    {
-        return true;
+    if lower.contains("context length") || lower.contains("context window") {
+        // Context-window refusal, not a standalone output-parameter range refusal.
+        if !(lower.contains("max_tokens") || lower.contains("max_completion_tokens")) {
+            return false;
+        }
     }
-    // vLLM-style context-length refusal caused by an oversized default output
-    // cap: "maximum context length is 32768 ... requested 47000 tokens (15000
-    // in the messages, 32000 in the completion)". The body never mentions
-    // `max_tokens`, so the old check missed it and retries kept sending 32000.
-    // Only treat it as a cap refusal when the completion ask itself is large.
-    if let Some(pos) = lower.find("in the completion") {
-        let before = &lower[..pos];
-        let digits: String = before
-            .chars()
-            .rev()
-            .skip_while(|c| *c == ' ' || *c == ')')
-            .take_while(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .chars()
-            .rev()
-            .collect();
-        if let Ok(asked) = digits.parse::<u32>() {
-            if asked > SAFE_MAX_TOKENS {
-                return true;
+    (lower.contains("max_tokens") || lower.contains("max_completion_tokens"))
+        && SIZE_CUES.iter().any(|cue| lower.contains(cue))
+}
+
+/// Structured fields extracted from a provider's context-length 400 prose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct ContextOverflowInfo {
+    pub window: Option<usize>,
+    pub input_tokens: Option<usize>,
+    pub completion_tokens: Option<usize>,
+    pub requested_tokens: Option<usize>,
+}
+
+fn parse_uint_prefix(s: &str) -> Option<usize> {
+    let trimmed = s.trim_start();
+    let digits: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == ',')
+        .filter(|c| *c != ',')
+        .collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<usize>().ok()
+}
+
+fn number_after(lower: &str, markers: &[&str]) -> Option<usize> {
+    for m in markers {
+        if let Some(pos) = lower.find(m) {
+            if let Some(n) = parse_uint_prefix(&lower[pos + m.len()..]) {
+                return Some(n);
             }
         }
     }
-    false
+    None
 }
 
-/// The safe cap to fall back to: never more than a quarter of the configured
-/// context window (a fixed 8192 still overflows an 8k-window model).
-fn safe_cap_for(provider: &ProviderConfig) -> u32 {
-    if provider.context_length > 0 {
-        SAFE_MAX_TOKENS.min((provider.context_length / 4).max(256))
-    } else {
-        SAFE_MAX_TOKENS
+fn number_before(lower: &str, markers: &[&str]) -> Option<usize> {
+    for m in markers {
+        if let Some(pos) = lower.find(m) {
+            let before = lower[..pos].trim_end_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '(' | '[' | ':' | '=')
+            });
+            let rev: String = before
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit() || *c == ',')
+                .collect();
+            let digits: String = rev.chars().rev().filter(|c| *c != ',').collect();
+            if !digits.is_empty() {
+                if let Ok(n) = digits.parse::<usize>() {
+                    return Some(n);
+                }
+            }
+        }
     }
+    None
+}
+
+/// Parse OpenAI / vLLM context-length 400 prose such as:
+/// `"This model's maximum context length is 32768 tokens. However, you requested
+///  47000 tokens (15000 in the messages, 32000 in the completion)..."` (the body
+/// often never mentions `max_tokens`), plus `"… in the prompt …"` and
+/// `"prompt N + completion M"` phrasings. Returns `None` when the body is not a
+/// context-length overflow error or carries none of the numeric details. Pure.
+pub(crate) fn parse_context_overflow_info(body: &str) -> Option<ContextOverflowInfo> {
+    let lower = body.to_ascii_lowercase();
+    let is_overflow = lower.contains("context length")
+        || lower.contains("context window")
+        || lower.contains("maximum context")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("prompt is too long");
+    if !is_overflow {
+        return None;
+    }
+    let window = number_after(
+        &lower,
+        &[
+            "maximum context length is ",
+            "context length is ",
+            "maximum context length of ",
+            "context window of ",
+            "context window is ",
+        ],
+    );
+    let input_tokens = number_before(&lower, &["in the messages", "in the prompt"]).or_else(|| {
+        number_after(
+            &lower,
+            &["prompt tokens: ", "\"prompt_tokens\":", "prompt_tokens="],
+        )
+    });
+    let completion_tokens = number_before(&lower, &["in the completion"]).or_else(|| {
+        number_after(
+            &lower,
+            &[
+                "completion tokens: ",
+                "\"completion_tokens\":",
+                "completion_tokens=",
+            ],
+        )
+    });
+    let requested_tokens = number_after(&lower, &["you requested ", "resulted in ", "requested "]);
+    // Plain "prompt N" / "completion M" fallback when the parenthesized form
+    // is absent (avoid matching "maximum context length is N tokens" as prompt).
+    let input_tokens = input_tokens.or_else(|| {
+        let mut rest = lower.as_str();
+        while let Some(pos) = rest.find("prompt ") {
+            let after = &rest[pos + "prompt ".len()..];
+            if let Some(n) = parse_uint_prefix(after) {
+                // Must be followed by token wording / '+' / end of token run.
+                return Some(n);
+            }
+            rest = &rest[pos + "prompt ".len()..];
+        }
+        None
+    });
+    let completion_tokens = completion_tokens.or_else(|| {
+        let mut rest = lower.as_str();
+        while let Some(pos) = rest.find("completion ") {
+            let after = &rest[pos + "completion ".len()..];
+            if let Some(n) = parse_uint_prefix(after) {
+                return Some(n);
+            }
+            rest = &rest[pos + "completion ".len()..];
+        }
+        None
+    });
+    if window.is_none() && input_tokens.is_none() && requested_tokens.is_none() {
+        return None;
+    }
+    Some(ContextOverflowInfo {
+        window,
+        input_tokens,
+        completion_tokens,
+        requested_tokens,
+    })
+}
+
+/// For a context-length 400/422 refusal, compute the next output cap to retry
+/// with BEFORE touching user input history:
+/// `min(current_cap / 2, window - input - margin)` (server-reported `input`
+/// tokens are used when present because they are exact; window is bounded by
+/// the configured window). Returns `None` when input itself leaves too little
+/// room (< `MIN_SQUEEZED_OUTPUT_TOKENS`) — only then should the caller compact
+/// input (`force_compact`). Pure.
+pub(crate) fn next_output_cap_for_context_overflow(
+    status: u16,
+    body: &str,
+    provider_context_length: u32,
+    est_input_tokens: usize,
+    current_cap: u32,
+) -> Option<u32> {
+    if !matches!(status, 400 | 422) {
+        return None;
+    }
+    let info = parse_context_overflow_info(body)?;
+    next_cap_from_overflow_info(
+        &info,
+        provider_context_length,
+        est_input_tokens,
+        current_cap,
+    )
+}
+
+fn next_cap_from_overflow_info(
+    info: &ContextOverflowInfo,
+    provider_context_length: u32,
+    est_input_tokens: usize,
+    current_cap: u32,
+) -> Option<u32> {
+    let configured_window =
+        super::provider::effective_context_length(provider_context_length) as usize;
+    let window = match info.window {
+        Some(w) if w > 0 => w.min(configured_window),
+        _ => configured_window,
+    };
+    if window == 0 {
+        return None;
+    }
+    let input = info.input_tokens.unwrap_or(est_input_tokens);
+    let room = output_room_in_window(input, window);
+    if room < MIN_SQUEEZED_OUTPUT_TOKENS as usize {
+        return None;
+    }
+    let next = (current_cap / 2).min(room.min(u32::MAX as usize) as u32);
+    if next >= current_cap || next < MIN_SQUEEZED_OUTPUT_TOKENS {
+        return None;
+    }
+    log::debug!(
+        "context overflow cap retry: window={window} input={input} reported_completion={:?} reported_requested={:?} current_cap={current_cap} next_cap={next}",
+        info.completion_tokens, info.requested_tokens
+    );
+    Some(next)
+}
+
+/// The safe cap to fall back to on a parameter-size refusal: `SAFE_MAX_TOKENS`
+/// bounded by what actually fits the context window after this request's
+/// `input_tokens` and margin — never a blind 8192 that overflows an 8k window.
+fn safe_cap_for(provider: &ProviderConfig, input_tokens: usize) -> u32 {
+    let window = super::provider::effective_context_length(provider.context_length) as usize;
+    let room = output_room_in_window(input_tokens, window);
+    SAFE_MAX_TOKENS.min(room.min(SAFE_MAX_TOKENS as usize) as u32)
 }
 
 /// Bring a provider that just refused its output cap down to its safe cap.
@@ -131,9 +377,9 @@ fn safe_cap_for(provider: &ProviderConfig) -> u32 {
 /// requests both send 32000; after A learns 8192, B's `sent_cap` is still
 /// 32000, so B must also be allowed its one retry instead of reading the
 /// global map and giving up on a request it never resent.
-fn lower_output_cap(provider: &ProviderConfig, sent_cap: u32) -> bool {
-    let target = safe_cap_for(provider);
-    if sent_cap <= target {
+fn lower_output_cap(provider: &ProviderConfig, sent_cap: u32, input_tokens: usize) -> bool {
+    let target = safe_cap_for(provider, input_tokens);
+    if target == 0 || sent_cap <= target {
         return false;
     }
     let mut caps = REFUSED_CAPS.lock();
@@ -259,11 +505,7 @@ fn redact_userinfo(base: &str) -> String {
     let rest_after = &base[scheme_end + 3..];
     let auth_end = rest_after.find('/').unwrap_or(rest_after.len());
     match rest_after[..auth_end].rfind('@') {
-        Some(at) => format!(
-            "{}://***@{}",
-            &base[..scheme_end],
-            &rest_after[at + 1..]
-        ),
+        Some(at) => format!("{}://***@{}", &base[..scheme_end], &rest_after[at + 1..]),
         None => base.to_string(),
     }
 }
@@ -281,10 +523,7 @@ const ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
 const NON_STREAM_RESPONSE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// Read a response body up to `max` bytes, failing if the server sends more.
-async fn response_bytes_capped(
-    resp: reqwest::Response,
-    max: usize,
-) -> Result<Vec<u8>, LlmError> {
+async fn response_bytes_capped(resp: reqwest::Response, max: usize) -> Result<Vec<u8>, LlmError> {
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.next().await {
@@ -328,7 +567,10 @@ async fn error_body(mut resp: reqwest::Response) -> String {
 /// [`LlmError::InvalidRequest`], which the retry policy leaves alone.
 fn transport_error(e: reqwest::Error) -> LlmError {
     if e.is_builder() {
-        LlmError::InvalidRequest(format!("malformed request: {}", redact_urls(&error_chain(&e))))
+        LlmError::InvalidRequest(format!(
+            "malformed request: {}",
+            redact_urls(&error_chain(&e))
+        ))
     } else if e.is_connect() {
         // Never reached the provider (DNS / refused / reset during connect):
         // nothing was processed, so a retry cannot double-bill.
@@ -348,7 +590,13 @@ fn content_type(headers: &reqwest::header::HeaderMap) -> String {
     headers
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .map(|v| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .map(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
         .unwrap_or_default()
 }
 
@@ -407,7 +655,9 @@ fn scalar(value: &serde_json::Value) -> String {
 fn wrapped_error(body: &serde_json::Value) -> Option<String> {
     let obj = body.as_object()?;
     let error = obj.get("error").filter(|e| is_stream_error_value(e));
-    if error.is_none() && (obj.contains_key("choices") || obj.get("code").is_some_and(|c| scalar(c) == "0")) {
+    if error.is_none()
+        && (obj.contains_key("choices") || obj.get("code").is_some_and(|c| scalar(c) == "0"))
+    {
         return None;
     }
     // The message sits in the error object, or beside the code at the top.
@@ -447,7 +697,8 @@ enum BodyVerdict {
 }
 
 fn classify_body(body: &str) -> BodyVerdict {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim_start_matches('\u{feff}')) else {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body.trim_start_matches('\u{feff}'))
+    else {
         return BodyVerdict::Unusable;
     };
     if let Some(message) = wrapped_error(&value) {
@@ -463,7 +714,13 @@ fn classify_body(body: &str) -> BodyVerdict {
 /// request asked for (`expected`) nor a provider error. Quoted, because the
 /// body is the only thing that can tell an HTML block page from a JSON of
 /// an unexpected shape.
-fn unusable_body(expected: &str, status: u16, content_type: &str, body: &str, len: usize) -> String {
+fn unusable_body(
+    expected: &str,
+    status: u16,
+    content_type: &str,
+    body: &str,
+    len: usize,
+) -> String {
     let kind = if content_type.is_empty() {
         "未声明 Content-Type"
     } else {
@@ -473,7 +730,10 @@ fn unusable_body(expected: &str, status: u16, content_type: &str, body: &str, le
         return format!("模型服务返回了空响应（HTTP {status}，{kind}），期望的是「{expected}」");
     }
     let size = if len >= NON_STREAM_BODY_MAX_BYTES {
-        format!("超过 {} MB，仅显示开头部分", NON_STREAM_BODY_MAX_BYTES / (1024 * 1024))
+        format!(
+            "超过 {} MB，仅显示开头部分",
+            NON_STREAM_BODY_MAX_BYTES / (1024 * 1024)
+        )
     } else {
         format!("{len} 字节")
     };
@@ -568,7 +828,10 @@ fn completion_response(parsed: RespBody) -> Result<ChatResponse, LlmError> {
 /// `finish_reason` values that mean the reply ran into the output cap. Most
 /// servers say `length`; Anthropic-compatible ones say `max_tokens`.
 fn is_output_limit(reason: &str) -> bool {
-    matches!(reason.trim().to_ascii_lowercase().as_str(), "length" | "max_tokens")
+    matches!(
+        reason.trim().to_ascii_lowercase().as_str(),
+        "length" | "max_tokens"
+    )
 }
 
 /// `finish_reason` values that mean the provider gave up on the reply — a
@@ -578,7 +841,14 @@ fn is_output_limit(reason: &str) -> bool {
 fn is_failed_finish(reason: &str) -> bool {
     matches!(
         reason.trim().to_ascii_lowercase().as_str(),
-        "content_filter" | "sensitive" | "error" | "network_error" | "abort" | "refusal" | "recitation" | "safety"
+        "content_filter"
+            | "sensitive"
+            | "error"
+            | "network_error"
+            | "abort"
+            | "refusal"
+            | "recitation"
+            | "safety"
     )
 }
 
@@ -632,8 +902,8 @@ impl<'a> ReqBody<'a> {
         provider: &'a ProviderConfig,
         req: &'a ChatRequest,
         stream: bool,
+        cap: u32,
     ) -> (Self, u32) {
-        let cap = max_output_tokens(provider);
         // Thinking switch, sent in both vendor dialects (see field docs).
         // `Auto` sends nothing so strict endpoints keep working. Reasoning
         // models NEVER get the fields: strict OpenAI endpoints reject unknown
@@ -642,14 +912,8 @@ impl<'a> ReqBody<'a> {
         let (thinking, enable_thinking) = match provider.thinking {
             _ if is_openai_reasoning_model(&provider.model) => (None, None),
             ThinkingMode::Auto => (None, None),
-            ThinkingMode::On => (
-                Some(ThinkingParam { kind: "enabled" }),
-                Some(true),
-            ),
-            ThinkingMode::Off => (
-                Some(ThinkingParam { kind: "disabled" }),
-                Some(false),
-            ),
+            ThinkingMode::On => (Some(ThinkingParam { kind: "enabled" }), Some(true)),
+            ThinkingMode::Off => (Some(ThinkingParam { kind: "disabled" }), Some(false)),
         };
         if is_openai_reasoning_model(&provider.model) {
             (
@@ -789,38 +1053,55 @@ struct RespFunction {
 }
 
 /// Send one chat-completions request and hand back its (2xx) response. Any
-/// other status is the provider's error, as [`LlmError::Api`] — with one
-/// exception: a provider that refuses the OUTPUT CAP it was sent
-/// ([`refuses_output_cap`]) gets the same request again with
-/// [`SAFE_MAX_TOKENS`], and keeps that cap for the session
-/// ([`REFUSED_CAPS`]). The retry is `lower_output_cap`'s to allow, and it
-/// allows it once, so this cannot loop.
+/// other status is the provider's error, as [`LlmError::Api`] — after two kinds
+/// of bounded output-cap recovery tried locally first (never compacting input
+/// inside the HTTP layer):
+/// 1. Context-length 400/422 ("prompt N + completion M exceed window"): the
+///    output cap squeezed the window. Retry with
+///    `min(current/2, window - input - margin)` via a per-request override (not
+///    persisted into session `REFUSED_CAPS`), so history stays untouched.
+/// 2. Parameter-size refusal of `max_tokens` / `max_completion_tokens`
+///    ([`refuses_output_cap`]): fall back to `min(SAFE_MAX_TOKENS, window -
+///    input - margin)` and remember that cap for the session (`REFUSED_CAPS`).
 async fn send(
     provider: &ProviderConfig,
     req: &ChatRequest,
     stream: bool,
 ) -> Result<reqwest::Response, LlmError> {
+    crate::net::ensure_crypto_provider();
     let url = chat_completions_url(&provider.base_url)?;
-    // Streaming: a connect timeout plus a *read* (idle) timeout, not an
-    // overall one — long replies (long document summarization) can stream
-    // well past any fixed cap, but a stalled connection must not hang the
-    // agent loop forever (cancel can't interrupt an in-flight request).
-    // Non-streaming uses the pooled client (see net.rs) — the agent loops
-    // call this per step — with the total timeout on the request builder.
-    let streaming_client;
-    let client: &reqwest::Client = if stream {
-        streaming_client = stream_client(request_timeout_secs(provider, 300))?;
-        &streaming_client
-    } else {
-        crate::net::client()
-    };
+    // Both streaming and non-streaming clients come from the proxy-aware,
+    // bounded pool (`client_for_request`): `Manual`/`Off`/`System` and loopback
+    // rules all apply, proxy edits take effect on the next request, and
+    // `System` mode re-reads OS proxy settings after a short TTL. Streaming
+    // relies on the client's idle `read_timeout` (no overall request timeout),
+    // non-streaming adds the overall deadline on the request builder below.
+    let timeout = std::time::Duration::from_secs(request_timeout_secs(provider, 300));
+    let app = crate::net::current_app_handle();
+    let client = crate::net::client_for_request(app.as_ref(), url.as_str(), timeout);
+    let window = super::provider::effective_context_length(provider.context_length) as usize;
+    let input_tokens = est_request_input_tokens(req);
+    let mut override_cap: Option<u32> = None;
+    let mut cap_attempts: u32 = 0;
     loop {
-        let (body, sent_cap) = ReqBody::build_with_cap(provider, req, stream);
+        let desired = override_cap.unwrap_or_else(|| effective_output_cap(provider, input_tokens));
+        let avail = output_room_in_window(input_tokens, window);
+        // Local precheck on the SAME effective cap function's room: never send
+        // max_tokens=0 or squeeze output below a minimal useful floor.
+        let min_need =
+            (max_output_tokens(provider) as usize).min(MIN_SQUEEZED_OUTPUT_TOKENS as usize);
+        if avail < min_need {
+            return Err(LlmError::ContextOverflow(format!(
+                "input needs about {input_tokens} tokens of the {window}-token context window, \
+                 leaving {avail} tokens for the reply (minimum useful {min_need}); compact input \
+                 or use a model with a larger context window"
+            )));
+        }
+        let cap = desired.min(avail.min(u32::MAX as usize) as u32).max(1);
+        let (body, sent_cap) = ReqBody::build_with_cap(provider, req, stream, cap);
         let mut rb = client.post(url.clone()).json(&body);
         if !stream {
-            rb = rb.timeout(std::time::Duration::from_secs(request_timeout_secs(
-                provider, 300,
-            )));
+            rb = rb.timeout(timeout);
         }
         if !provider.api_key.is_empty() {
             rb = rb.bearer_auth(&provider.api_key);
@@ -831,8 +1112,28 @@ async fn send(
             return Ok(resp);
         }
         let text = error_body(resp).await;
-        if refuses_output_cap(status.as_u16(), &text) && lower_output_cap(provider, sent_cap) {
-            continue;
+        if cap_attempts < MAX_OUTPUT_CAP_RETRIES {
+            // Context-window squeeze by output reservation: lower output cap
+            // first (min(current/2, window - input - margin)); only when this
+            // returns None does input compaction make sense for the caller.
+            if let Some(next_cap) = next_output_cap_for_context_overflow(
+                status.as_u16(),
+                &text,
+                provider.context_length,
+                input_tokens,
+                sent_cap,
+            ) {
+                override_cap = Some(next_cap);
+                cap_attempts += 1;
+                continue;
+            }
+            if refuses_output_cap(status.as_u16(), &text)
+                && lower_output_cap(provider, sent_cap, input_tokens)
+            {
+                override_cap = None;
+                cap_attempts += 1;
+                continue;
+            }
         }
         return Err(LlmError::Api {
             status: status.as_u16(),
@@ -841,10 +1142,7 @@ async fn send(
     }
 }
 
-pub async fn chat(
-    provider: &ProviderConfig,
-    req: &ChatRequest,
-) -> Result<ChatResponse, LlmError> {
+pub async fn chat(provider: &ProviderConfig, req: &ChatRequest) -> Result<ChatResponse, LlmError> {
     let resp = send(provider, req, false).await?;
     let status = resp.status().as_u16();
     // The body is judged, not just decoded (see `BodyVerdict`): a bare
@@ -968,31 +1266,6 @@ struct StreamToolCallFunction {
     arguments: Option<String>,
 }
 
-/// Streaming clients keyed by their read (idle) timeout. A reqwest Client owns
-/// the connection pool, so building one per turn paid a fresh TCP+TLS
-/// handshake on every agent round (the non-streaming path already reuses
-/// `net::client()`). Keying by the timeout preserves the per-provider idle cap
-/// (a shared one could otherwise stall or cut off a different provider).
-static STREAM_CLIENTS: std::sync::OnceLock<
-    parking_lot::Mutex<std::collections::HashMap<u64, reqwest::Client>>,
-> = std::sync::OnceLock::new();
-
-fn stream_client(read_timeout_secs: u64) -> Result<reqwest::Client, LlmError> {
-    let cache = STREAM_CLIENTS
-        .get_or_init(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
-    let mut map = cache.lock();
-    if let Some(client) = map.get(&read_timeout_secs) {
-        return Ok(client.clone());
-    }
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .read_timeout(std::time::Duration::from_secs(read_timeout_secs))
-        .build()
-        .map_err(transport_error)?;
-    map.insert(read_timeout_secs, client.clone());
-    Ok(client)
-}
-
 /// Split one SSE frame into lines, honoring `\n`, `\r\n`, AND bare `\r` (the
 /// SSE spec allows all three; `str::lines()` does not split bare `\r`, which
 /// merged adjacent fields into one corrupted line).
@@ -1010,7 +1283,11 @@ fn split_sse_frame_lines(frame: &str) -> Vec<&str> {
             }
             b'\r' => {
                 lines.push(&frame[start..i]);
-                i += if bytes.get(i + 1) == Some(&b'\n') { 2 } else { 1 };
+                i += if bytes.get(i + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
                 start = i;
             }
             _ => i += 1,
@@ -1141,11 +1418,7 @@ pub async fn chat_stream(
                 // Checked here (not only in the Err arm): an error frame
                 // parses fine because every other StreamChunk field has a
                 // default, so the Err arm never runs for it.
-                if let Some(e) = parsed
-                    .error
-                    .as_ref()
-                    .filter(|e| is_stream_error_value(e))
-                {
+                if let Some(e) = parsed.error.as_ref().filter(|e| is_stream_error_value(e)) {
                     stream_error = Some(stream_error_message(e));
                     return DataHandle::Stop;
                 }
@@ -1529,8 +1802,13 @@ mod thinking_tests {
             multimodal: false,
             thinking,
         };
-        let req = ChatRequest { messages: vec![], tools: vec![], temperature: 0.7 };
-        serde_json::to_value(ReqBody::build_with_cap(&provider, &req, false).0).unwrap()
+        let req = ChatRequest {
+            messages: vec![],
+            tools: vec![],
+            temperature: 0.7,
+        };
+        let cap = effective_output_cap(&provider, est_request_input_tokens(&req));
+        serde_json::to_value(ReqBody::build_with_cap(&provider, &req, false, cap).0).unwrap()
     }
 
     #[test]
@@ -1633,7 +1911,10 @@ mod endpoint_tests {
             endpoint("  https://open.bigmodel.cn/api/paas/v4/ "),
             "https://open.bigmodel.cn/api/paas/v4/chat/completions"
         );
-        assert_eq!(endpoint("http://localhost:11434"), "http://localhost:11434/chat/completions");
+        assert_eq!(
+            endpoint("http://localhost:11434"),
+            "http://localhost:11434/chat/completions"
+        );
     }
 
     #[test]
@@ -1674,11 +1955,20 @@ mod endpoint_tests {
 
     #[test]
     fn unusable_base_is_a_non_retryable_request_error() {
-        for base in ["", "   ", "api.openai.com/v1", "ftp://api.openai.com/v1", "chat/completions"] {
+        for base in [
+            "",
+            "   ",
+            "api.openai.com/v1",
+            "ftp://api.openai.com/v1",
+            "chat/completions",
+        ] {
             let err = chat_completions_url(base).expect_err("must be rejected");
             // InvalidRequest is outside the retry policy (see retry.rs); the
             // message never echoes the URL, which may carry a key.
-            assert!(matches!(err, LlmError::InvalidRequest(_)), "{base:?} → {err:?}");
+            assert!(
+                matches!(err, LlmError::InvalidRequest(_)),
+                "{base:?} → {err:?}"
+            );
         }
     }
 
@@ -1718,8 +2008,7 @@ mod stream_error_tests {
 
     #[test]
     fn bare_string_error_is_captured() {
-        let c: StreamChunk =
-            serde_json::from_str(r#"{"error":"quota exhausted"}"#).unwrap();
+        let c: StreamChunk = serde_json::from_str(r#"{"error":"quota exhausted"}"#).unwrap();
         assert_eq!(
             stream_error_message(c.error.as_ref().unwrap()),
             "quota exhausted"
@@ -1761,8 +2050,7 @@ mod stream_error_tests {
         let text: StreamChunk = serde_json::from_str(r#"{"error":"boom"}"#).unwrap();
         assert!(is_stream_error_value(text.error.as_ref().unwrap()));
 
-        let object: StreamChunk =
-            serde_json::from_str(r#"{"error":{"message":"boom"}}"#).unwrap();
+        let object: StreamChunk = serde_json::from_str(r#"{"error":{"message":"boom"}}"#).unwrap();
         assert!(is_stream_error_value(object.error.as_ref().unwrap()));
     }
 }
@@ -1792,7 +2080,10 @@ mod body_verdict_tests {
             error(r#"{"error":{"code":"1301"}}"#),
             "unknown stream error (code 1301)"
         );
-        assert_eq!(error(r#"{"detail":"Not authenticated"}"#), "Not authenticated");
+        assert_eq!(
+            error(r#"{"detail":"Not authenticated"}"#),
+            "Not authenticated"
+        );
     }
 
     #[test]
@@ -1879,7 +2170,13 @@ mod body_verdict_tests {
         assert!(is_output_limit("length"));
         assert!(is_output_limit("MAX_TOKENS"));
         assert!(!is_output_limit("stop"));
-        for reason in ["content_filter", "Sensitive", "network_error", "error", "abort"] {
+        for reason in [
+            "content_filter",
+            "Sensitive",
+            "network_error",
+            "error",
+            "abort",
+        ] {
             assert!(is_failed_finish(reason), "{reason}");
         }
         // Wording this doesn't know stays an answer, not a failure.
@@ -1900,7 +2197,11 @@ mod wire_tests {
     /// response, then holding the connection until the client goes away
     /// (closing first can reset a socket that still holds unread request
     /// bytes — same as the fetch tests in `agent::tools::net`).
-    pub(super) async fn serve(status: &'static str, content_type: &'static str, body: &'static str) -> String {
+    pub(super) async fn serve(
+        status: &'static str,
+        content_type: &'static str,
+        body: &'static str,
+    ) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1955,9 +2256,13 @@ mod wire_tests {
     pub(super) async fn stream(base: &str, timeout: u32) -> (Result<(), LlmError>, Vec<String>) {
         let events = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
         let sink = events.clone();
-        let result = chat_stream(&provider(base, timeout), &request(), Arc::new(move |event| {
-            sink.lock().push(format!("{event:?}"));
-        }))
+        let result = chat_stream(
+            &provider(base, timeout),
+            &request(),
+            Arc::new(move |event| {
+                sink.lock().push(format!("{event:?}"));
+            }),
+        )
         .await;
         // Bind first: the guard temporary would otherwise outlive `events`.
         let emitted = events.lock().drain(..).collect();
@@ -2099,7 +2404,9 @@ mod wire_tests {
         .await;
         let (result, _) = stream(&base, 307).await;
         match result {
-            Err(LlmError::Parse(message)) => assert!(message.contains("message_start"), "{message}"),
+            Err(LlmError::Parse(message)) => {
+                assert!(message.contains("message_start"), "{message}")
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -2134,7 +2441,10 @@ mod wire_tests {
         .await;
         let (result, events) = stream(&base, 309).await;
         assert!(result.is_ok(), "{result:?}");
-        assert!(events.last().unwrap().contains("truncated: true"), "{events:?}");
+        assert!(
+            events.last().unwrap().contains("truncated: true"),
+            "{events:?}"
+        );
     }
 
     #[tokio::test]
@@ -2159,7 +2469,10 @@ mod wire_tests {
         )
         .await;
         assert_eq!(
-            chat(&provider(&base, 311), &request()).await.unwrap().content,
+            chat(&provider(&base, 311), &request())
+                .await
+                .unwrap()
+                .content,
             "ok"
         );
     }
@@ -2183,9 +2496,7 @@ mod wire_tests {
                 })
             )
         };
-        let delta = |content: &str| {
-            serde_json::json!({"content": content, "role": "assistant", "tool_calls": null, "reasoning_content": null})
-        };
+        let delta = |content: &str| serde_json::json!({"content": content, "role": "assistant", "tool_calls": null, "reasoning_content": null});
         let body: &'static str = Box::leak(
             [
                 frame(delta(""), serde_json::Value::Null),
@@ -2250,7 +2561,10 @@ mod wire_tests {
         assert!(events.is_empty(), "{events:?}");
         match result {
             Err(LlmError::Parse(message)) => {
-                assert!(message.starts_with("流式响应里有 2 帧对话数据无法解析："), "{message}");
+                assert!(
+                    message.starts_with("流式响应里有 2 帧对话数据无法解析："),
+                    "{message}"
+                );
                 assert!(message.contains("StreamDelta"), "{message}");
                 assert!(message.contains("帧内容：{"), "{message}");
             }
@@ -2268,7 +2582,10 @@ mod wire_tests {
         )
         .await;
         assert_eq!(
-            chat(&provider(&base, 315), &request()).await.unwrap().content,
+            chat(&provider(&base, 315), &request())
+                .await
+                .unwrap()
+                .content,
             "ok"
         );
     }
@@ -2289,7 +2606,9 @@ mod wire_tests {
                     // Content-Length announces.
                     let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
                     let head_end = loop {
-                        let Ok(n) = socket.read(&mut chunk).await else { break None };
+                        let Ok(n) = socket.read(&mut chunk).await else {
+                            break None;
+                        };
                         if n == 0 {
                             break None;
                         }
@@ -2343,7 +2662,10 @@ mod wire_tests {
     async fn a_refused_output_cap_is_lowered_once_and_remembered() {
         let (base, caps) = cap_server(8192).await;
         assert_eq!(
-            chat(&provider(&base, 316), &request()).await.unwrap().content,
+            chat(&provider(&base, 316), &request())
+                .await
+                .unwrap()
+                .content,
             "ok"
         );
         assert_eq!(*caps.lock(), vec![32_000, 8192], "refused, then lowered");
@@ -2354,7 +2676,10 @@ mod wire_tests {
         // …the streaming call too, and the context budget agrees.
         let (result, events) = stream(&base, 316).await;
         assert!(result.is_ok(), "{result:?}");
-        assert!(events.last().unwrap().contains(r#"full: "ok""#), "{events:?}");
+        assert!(
+            events.last().unwrap().contains(r#"full: "ok""#),
+            "{events:?}"
+        );
         assert_eq!(max_output_tokens(&provider(&base, 316)), SAFE_MAX_TOKENS);
 
         // Another model on the same endpoint starts over.
@@ -2375,7 +2700,11 @@ mod wire_tests {
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(*caps.lock(), vec![32_000, 8192], "one retry, then the error");
+        assert_eq!(
+            *caps.lock(),
+            vec![32_000, 8192],
+            "one retry, then the error"
+        );
 
         let (base, caps) = cap_server(0).await;
         let mut small = provider(&base, 318);
@@ -2390,8 +2719,8 @@ mod wire_tests {
 
 #[cfg(test)]
 mod null_field_tests {
-    use super::*;
     use super::wire_tests::{provider, request, serve, stream};
+    use super::*;
 
     /// The first frame of a reply that arrived as "(空回复)" — a gateway
     /// fronting vLLM, which writes the fields it has no value for as JSON
@@ -2435,11 +2764,13 @@ mod null_field_tests {
     fn every_field_with_a_default_takes_null_as_missing() {
         // A final frame that carries no delta at all, and a chunk whose
         // `choices` is null rather than absent.
-        let no_delta: StreamChunk =
-            serde_json::from_str(r#"{"choices":[{"delta":null,"finish_reason":"stop"}],"usage":null}"#)
-                .unwrap();
+        let no_delta: StreamChunk = serde_json::from_str(
+            r#"{"choices":[{"delta":null,"finish_reason":"stop"}],"usage":null}"#,
+        )
+        .unwrap();
         assert_eq!(no_delta.choices[0].finish_reason.as_deref(), Some("stop"));
-        let no_choices: StreamChunk = serde_json::from_str(r#"{"choices":null,"usage":{"completion_tokens":3}}"#).unwrap();
+        let no_choices: StreamChunk =
+            serde_json::from_str(r#"{"choices":null,"usage":{"completion_tokens":3}}"#).unwrap();
         assert!(no_choices.choices.is_empty());
         assert_eq!(no_choices.usage.unwrap().completion_tokens, Some(3));
         // Tool-call fragments: an index or an id that is null.
@@ -2468,7 +2799,8 @@ mod null_field_tests {
         let (result, events) = stream(&base, 321).await;
         assert!(result.is_ok(), "{result:?}");
         assert!(
-            events.iter().any(|e| e.contains("Done { full: \"你\"")) && events.iter().any(|e| e.contains("Delta { text: \"你\" }")),
+            events.iter().any(|e| e.contains("Done { full: \"你\""))
+                && events.iter().any(|e| e.contains("Delta { text: \"你\" }")),
             "{events:?}"
         );
     }
@@ -2482,10 +2814,16 @@ mod null_field_tests {
         )
         .await;
         let (result, events) = stream(&base, 322).await;
-        assert!(events.iter().any(|e| e.contains("Delta { text: \"半\" }")), "{events:?}");
+        assert!(
+            events.iter().any(|e| e.contains("Delta { text: \"半\" }")),
+            "{events:?}"
+        );
         match result {
             Err(LlmError::Interrupted(message)) => {
-                assert!(message.contains("DONE") || message.contains("finish_reason"), "{message}")
+                assert!(
+                    message.contains("DONE") || message.contains("finish_reason"),
+                    "{message}"
+                )
             }
             other => panic!("expected Interrupted, got {other:?}"),
         }
@@ -2505,7 +2843,9 @@ mod null_field_tests {
         .await;
         let (result, _) = stream(&base, 323).await;
         match result {
-            Err(LlmError::Interrupted(message)) => assert!(message.contains("拒绝回答"), "{message}"),
+            Err(LlmError::Interrupted(message)) => {
+                assert!(message.contains("拒绝回答"), "{message}")
+            }
             other => panic!("expected refusal error, got {other:?}"),
         }
 
@@ -2524,7 +2864,9 @@ mod null_field_tests {
         .await;
         let (result, _) = stream(&base, 324).await;
         match result {
-            Err(LlmError::Interrupted(message)) => assert!(message.contains("无法解析"), "{message}"),
+            Err(LlmError::Interrupted(message)) => {
+                assert!(message.contains("无法解析"), "{message}")
+            }
             other => panic!("expected parse-failure error, got {other:?}"),
         }
 
@@ -2537,7 +2879,9 @@ mod null_field_tests {
         )
         .await;
         match chat(&provider(&base, 325), &request()).await {
-            Err(LlmError::Interrupted(message)) => assert!(message.contains("拒绝回答"), "{message}"),
+            Err(LlmError::Interrupted(message)) => {
+                assert!(message.contains("拒绝回答"), "{message}")
+            }
             other => panic!("expected refusal error, got {other:?}"),
         }
     }
@@ -2553,12 +2897,27 @@ mod output_cap_tests {
     fn a_refused_output_cap_is_recognised_in_every_dialect() {
         for (status, body) in [
             // OpenAI
-            (400, r#"{"error":{"message":"max_tokens is too large: 32000. This model supports at most 16384 completion tokens, whereas you provided 32000.","type":"invalid_request_error"}}"#),
-            (400, r#"{"error":{"message":"Invalid 'max_completion_tokens': integer too large. Expected a value <= 16384.","type":"invalid_request_error"}}"#),
+            (
+                400,
+                r#"{"error":{"message":"max_tokens is too large: 32000. This model supports at most 16384 completion tokens, whereas you provided 32000.","type":"invalid_request_error"}}"#,
+            ),
+            (
+                400,
+                r#"{"error":{"message":"Invalid 'max_completion_tokens': integer too large. Expected a value <= 16384.","type":"invalid_request_error"}}"#,
+            ),
             // DeepSeek, Qwen — and a gateway that answers 422 instead
-            (400, r#"{"error":{"message":"Invalid max_tokens value, the valid range of max_tokens is [1, 8192] for deepseek-chat.","type":"invalid_request_error"}}"#),
-            (400, r#"{"code":"invalid_parameter","message":"Range of max_tokens should be [1, 8192]"}"#),
-            (422, r#"{"error":{"message":"max_tokens must be between 1 and 4096 for this model"}}"#),
+            (
+                400,
+                r#"{"error":{"message":"Invalid max_tokens value, the valid range of max_tokens is [1, 8192] for deepseek-chat.","type":"invalid_request_error"}}"#,
+            ),
+            (
+                400,
+                r#"{"code":"invalid_parameter","message":"Range of max_tokens should be [1, 8192]"}"#,
+            ),
+            (
+                422,
+                r#"{"error":{"message":"max_tokens must be between 1 and 4096 for this model"}}"#,
+            ),
         ] {
             assert!(refuses_output_cap(status, body), "{status} {body}");
         }
@@ -2578,7 +2937,10 @@ mod output_cap_tests {
             r#"{"error":{"message":"This model's maximum context length is 128000 tokens. However, you requested 132000 tokens (128000 in the messages, 4000 in the completion)."}}"#
         ));
         // The cap's name in a failure that is not a refusal of its size.
-        assert!(!refuses_output_cap(401, r#"{"error":{"message":"invalid api key (max_tokens=32000)"}}"#));
+        assert!(!refuses_output_cap(
+            401,
+            r#"{"error":{"message":"invalid api key (max_tokens=32000)"}}"#
+        ));
         assert!(!refuses_output_cap(
             500,
             r#"{"error":{"message":"max_tokens out of range while replaying the request"}}"#
@@ -2617,7 +2979,10 @@ mod redact_tests {
             redact_urls("for url (https://h.test/v1/chat?key=sk-1)"),
             "for url (https://h.test/v1/chat?<redacted>)"
         );
-        assert_eq!(redact_urls("https://h.test/p#tok=1"), "https://h.test/p?<redacted>");
+        assert_eq!(
+            redact_urls("https://h.test/p#tok=1"),
+            "https://h.test/p?<redacted>"
+        );
     }
 
     #[test]
@@ -2628,18 +2993,36 @@ mod redact_tests {
             "failed https://h.test/a,b?<redacted> and more"
         );
         // …and a comma / bracket INSIDE the URL used to leak what followed it.
-        assert_eq!(redact_urls("https://h.test/p?a=1,b=2"), "https://h.test/p?<redacted>");
-        assert_eq!(redact_urls("https://h.test/a}b?key=sk-1"), "https://h.test/a}b?<redacted>");
-        assert_eq!(redact_urls("https://h.test/a>b?key=sk-1"), "https://h.test/a>b?<redacted>");
+        assert_eq!(
+            redact_urls("https://h.test/p?a=1,b=2"),
+            "https://h.test/p?<redacted>"
+        );
+        assert_eq!(
+            redact_urls("https://h.test/a}b?key=sk-1"),
+            "https://h.test/a}b?<redacted>"
+        );
+        assert_eq!(
+            redact_urls("https://h.test/a>b?key=sk-1"),
+            "https://h.test/a>b?<redacted>"
+        );
     }
 
     #[test]
     fn query_free_urls_end_at_hugging_delimiters_and_hide_userinfo() {
-        assert_eq!(redact_urls("go to https://h.test/a, then"), "go to https://h.test/a, then");
+        assert_eq!(
+            redact_urls("go to https://h.test/a, then"),
+            "go to https://h.test/a, then"
+        );
         assert_eq!(redact_urls("[https://h.test/x]"), "[https://h.test/x]");
-        assert_eq!(redact_urls("<https://u:p@h.test/x>"), "<https://***@h.test/x>");
+        assert_eq!(
+            redact_urls("<https://u:p@h.test/x>"),
+            "<https://***@h.test/x>"
+        );
         assert_eq!(redact_urls("https://u:p@h.test/x"), "https://***@h.test/x");
-        assert_eq!(redact_urls("proxy http://admin:s3cret@10.0.0.1:8080/"), "proxy http://***@10.0.0.1:8080/");
+        assert_eq!(
+            redact_urls("proxy http://admin:s3cret@10.0.0.1:8080/"),
+            "proxy http://***@10.0.0.1:8080/"
+        );
         assert_eq!(redact_urls("httpsomething stays"), "httpsomething stays");
         assert_eq!(redact_urls("no url at all"), "no url at all");
     }
@@ -2649,8 +3032,8 @@ mod redact_tests {
 /// turn an already-good reply into a stream error.
 #[cfg(test)]
 mod sse_frame_regression_tests {
-    use super::*;
     use super::wire_tests::{serve, stream};
+    use super::*;
 
     /// Several complete JSON events packed as separate `data:` lines inside
     /// ONE blank-line-delimited SSE block (`data: {json1}\ndata: {json2}\n
@@ -2722,7 +3105,10 @@ mod sse_frame_regression_tests {
         )
         .await;
         let (result, _events) = stream(&base, 406).await;
-        assert!(result.is_err(), "broken multi-line schema event must fail stream, got {result:?}");
+        assert!(
+            result.is_err(),
+            "broken multi-line schema event must fail stream, got {result:?}"
+        );
     }
 
     #[tokio::test]
@@ -2739,7 +3125,10 @@ mod sse_frame_regression_tests {
         )
         .await;
         let (result, events) = stream(&base, 407).await;
-        assert!(result.is_ok(), "tool stream after clean finish_reason must succeed: {result:?} {events:?}");
+        assert!(
+            result.is_ok(),
+            "tool stream after clean finish_reason must succeed: {result:?} {events:?}"
+        );
     }
 
     /// Trailing `[keep-alive]` heartbeats and metadata frames after
@@ -2846,5 +3235,303 @@ mod sse_frame_regression_tests {
                 r#"Done { full: "ok", tool_calls: [], truncated: false, usage: Some(Usage { prompt_tokens: 12, completion_tokens: 34 }) }"#,
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod h17_budget_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn provider_for_window(context_length: u32, base_url: &str) -> ProviderConfig {
+        ProviderConfig {
+            name: "h17".into(),
+            format: crate::storage::ApiFormat::Openai,
+            base_url: base_url.to_string(),
+            api_key: String::new(),
+            model: "m".into(),
+            max_rounds: 0,
+            max_output_tokens: 0,
+            context_length,
+            request_timeout: 10,
+            multimodal: false,
+            thinking: ThinkingMode::Auto,
+        }
+    }
+
+    #[test]
+    fn effective_cap_fits_window_at_8k_16k_32k_and_large_windows() {
+        for window in [8_192usize, 16_384, 32_768, 128_000, 1_000_000] {
+            for desired in [1_000u32, 4_096, 8_192, 32_000, 128_000] {
+                for input in [
+                    0usize,
+                    50,
+                    1_000,
+                    window / 8,
+                    window / 4,
+                    window / 2,
+                    window * 3 / 4,
+                    window
+                        .saturating_sub(context_margin(window))
+                        .saturating_sub(1),
+                ] {
+                    let cap = effective_output_cap_in_window(desired, input, window);
+                    assert!(
+                        input + cap as usize <= window,
+                        "window={window} desired={desired} input={input} cap={cap} overflows"
+                    );
+                    assert!(
+                        input + cap as usize + context_margin(window) <= window,
+                        "safety margin must be preserved: window={window} input={input} cap={cap}"
+                    );
+                }
+            }
+            // Default 32k desired on 8k/16k/32k window must never go out as 32000.
+            let default_cap = effective_output_cap_in_window(DEFAULT_MAX_TOKENS, 200, window);
+            if window <= 32_768 {
+                assert!(default_cap < DEFAULT_MAX_TOKENS);
+            } else {
+                assert_eq!(default_cap, DEFAULT_MAX_TOKENS);
+            }
+        }
+        // Exact report example: 32k window (32768), 15000 prompt, 32000 desired.
+        let cap = effective_output_cap_in_window(32_000, 15_000, 32_768) as usize;
+        assert_eq!(cap, 32_768 - 15_000 - context_margin(32_768));
+        assert!(15_000 + cap < 32_768);
+    }
+
+    #[test]
+    fn vllm_400_without_max_tokens_literal_is_parsed_and_reduces_output_first() {
+        let body = r#"{"error":{"message":"This model's maximum context length is 32768 tokens. However, you requested 47000 tokens (15000 in the messages, 32000 in the completion). Please reduce the length of the messages or completion.","type":"invalid_request_error"}}"#;
+        assert!(
+            !refuses_output_cap(400, body),
+            "handled by window-aware cap retry, not REFUSED_CAPS"
+        );
+        let info = parse_context_overflow_info(body).expect("vLLM body parsed");
+        assert_eq!(info.window, Some(32_768));
+        assert_eq!(info.input_tokens, Some(15_000));
+        assert_eq!(info.completion_tokens, Some(32_000));
+        assert_eq!(info.requested_tokens, Some(47_000));
+
+        // min(current/2, window - input - margin) = min(16000, 16130) = 16000:
+        // 15000 + 16000 = 31000 < 32768 — fits WITHOUT compacting user history.
+        let next = next_output_cap_for_context_overflow(400, body, 32_768, 15_000, 32_000);
+        assert_eq!(next, Some(16_000));
+
+        // 8k window: min(4000, 8192 - 3000 - 409) = 4000.
+        let b8 = "This model's maximum context length is 8192 tokens. However, you requested 11000 tokens (3000 in the messages, 8000 in the completion).";
+        assert_eq!(
+            next_output_cap_for_context_overflow(400, b8, 8_192, 3_000, 8_000),
+            Some(4_000)
+        );
+
+        // True input overflow (input alone barely fits): returns None so caller
+        // knows input compaction is the right tool.
+        let b_full = "This model's maximum context length is 8192 tokens. However, you requested 40100 tokens (8100 in the messages, 32000 in the completion).";
+        assert_eq!(
+            next_output_cap_for_context_overflow(400, b_full, 8_192, 8_100, 32_000),
+            None
+        );
+        // Input already exceeding the window: None as well.
+        let b_over = "This model's maximum context length is 8192 tokens. However, you requested 93000 tokens (61000 in the messages, 32000 in the completion).";
+        assert_eq!(
+            next_output_cap_for_context_overflow(400, b_over, 8_192, 61_000, 32_000),
+            None
+        );
+
+        // Non-overflow status / non-context 400: None.
+        assert_eq!(
+            next_output_cap_for_context_overflow(401, b8, 8_192, 3_000, 8_000),
+            None
+        );
+        assert_eq!(
+            next_output_cap_for_context_overflow(
+                400,
+                "Invalid max_tokens value",
+                8_192,
+                3_000,
+                8_000
+            ),
+            None
+        );
+
+        // "prompt N + completion M" phrasing also yields input/completion numbers.
+        let alt = "This model's maximum context length is 16384 tokens. Error: prompt 12000 tokens + completion 8192 tokens exceeds limit.";
+        let alt_info = parse_context_overflow_info(alt).unwrap();
+        assert_eq!(alt_info.window, Some(16_384));
+        assert_eq!(alt_info.input_tokens, Some(12_000));
+        assert_eq!(alt_info.completion_tokens, Some(8_192));
+
+        // SAFE_MAX_TOKENS fallback is bounded by window - input - margin.
+        let p8 = provider_for_window(8_192, "http://127.0.0.1:1/v1");
+        assert_eq!(
+            safe_cap_for(&p8, 5_000) as usize,
+            8_192 - 5_000 - context_margin(8_192)
+        );
+        let p500k = provider_for_window(0, "http://127.0.0.1:1/v1");
+        assert_eq!(safe_cap_for(&p500k, 10) as usize, SAFE_MAX_TOKENS as usize);
+    }
+
+    /// Mock vLLM server: counts prompt tokens its own (deliberately stricter)
+    /// way (`strict_extra_tokens` added to local estimate), answers 400 with
+    /// vLLM's classic prose (NO `max_tokens` literal) whenever
+    /// `server_prompt + max_tokens > window`, else 200 completion `"ok"`.
+    async fn strict_vllm_server(
+        window: usize,
+        strict_extra_tokens: usize,
+        sent_caps: Arc<parking_lot::Mutex<Vec<u32>>>,
+        seen_messages: Arc<parking_lot::Mutex<Vec<serde_json::Value>>>,
+    ) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let sent_caps = sent_caps.clone();
+                let seen_messages = seen_messages.clone();
+                tokio::spawn(async move {
+                    let (mut buf, mut chunk) = (Vec::new(), [0u8; 4096]);
+                    let head_end = loop {
+                        let Ok(n) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(at) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..at]).to_ascii_lowercase();
+                            let len: usize = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse().ok())
+                                .unwrap_or(0);
+                            if buf.len() >= at + 4 + len {
+                                break at + 4;
+                            }
+                        }
+                    };
+                    let v: serde_json::Value = serde_json::from_slice(&buf[head_end..]).unwrap();
+                    let cap = v["max_tokens"].as_u64().unwrap_or(0) as usize;
+                    sent_caps.lock().push(cap as u32);
+                    seen_messages.lock().push(v["messages"].clone());
+                    let msgs = v["messages"].as_array().cloned().unwrap_or_default();
+                    let est: usize = msgs
+                        .iter()
+                        .filter_map(|m| m["content"].as_str())
+                        .map(super::super::provider::est_text_tokens)
+                        .sum::<usize>()
+                        + 4 * msgs.len();
+                    let server_input = est + strict_extra_tokens;
+                    let (status, body) = if server_input + cap > window {
+                        (
+                            "HTTP/1.1 400 Bad Request",
+                            format!(
+                                r#"{{"error":{{"message":"This model's maximum context length is {window} tokens. However, you requested {} tokens ({server_input} in the messages, {cap} in the completion). Please reduce the length of the messages or completion.","type":"invalid_request_error"}}}}"#,
+                                server_input + cap
+                            ),
+                        )
+                    } else {
+                        (
+                            "HTTP/1.1 200 OK",
+                            r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#
+                                .to_string(),
+                        )
+                    };
+                    let head = format!(
+                        "{status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(body.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn default_32k_cap_on_8k_window_is_already_effective_and_wire_fits() {
+        let sent_caps = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen_msgs = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        // Server counts 300 extra tokens vs our estimate (strict tokenizer).
+        let base = strict_vllm_server(8_192, 300, sent_caps.clone(), seen_msgs.clone()).await;
+        let provider = provider_for_window(8_192, &format!("{base}/v1"));
+        let req = ChatRequest {
+            messages: vec![Message::user("请介绍一下 Rust 的所有权机制。")],
+            tools: vec![],
+            temperature: 0.7,
+        };
+        let resp = chat(&provider, &req).await.expect("8k request succeeds");
+        assert_eq!(resp.content, "ok");
+        let caps = sent_caps.lock();
+        assert_eq!(
+            caps.len(),
+            1,
+            "effective cap prevented the 400 outright: {caps:?}"
+        );
+        assert!(
+            caps[0] < DEFAULT_MAX_TOKENS,
+            "never send blind 32000 on 8k: {caps:?}"
+        );
+        // Original prompt reached the server untouched.
+        assert_eq!(
+            seen_msgs.lock()[0],
+            serde_json::to_value(&req.messages).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn unexpected_vllm_400_recovers_by_lowering_max_tokens_without_compacting_history() {
+        let sent_caps = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen_msgs = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        // Server counts MUCH more input tokens than the client's estimate, so
+        // the first request still 400s with classic vLLM prose (no `max_tokens`).
+        let base = strict_vllm_server(32_768, 6_000, sent_caps.clone(), seen_msgs.clone()).await;
+        let provider = provider_for_window(32_768, &format!("{base}/v1"));
+        let req = ChatRequest {
+            messages: vec![
+                Message::system("你是浏览器助手。"),
+                Message::user("总结这段内容。".repeat(200)),
+            ],
+            tools: vec![],
+            temperature: 0.7,
+        };
+        let expected_first_input_client = est_request_input_tokens(&req);
+        let resp = chat(&provider, &req)
+            .await
+            .expect("recovers via cap reduction");
+        assert_eq!(resp.content, "ok");
+        let caps = sent_caps.lock();
+        assert!(
+            caps.len() >= 2,
+            "first refused, lowered cap retried: {caps:?}"
+        );
+        assert!(caps[1] < caps[0], "max_tokens reduced: {caps:?}");
+        // First wire cap must equal the unique effective cap formula for the client's input estimate.
+        let window = 32_768usize;
+        let expected_first_cap =
+            effective_output_cap_in_window(DEFAULT_MAX_TOKENS, expected_first_input_client, window);
+        assert_eq!(caps[0], expected_first_cap);
+        // Second cap must equal min(first/2, window - server_reported_input - margin).
+        let msgs = seen_msgs.lock()[0].as_array().unwrap().clone();
+        let est: usize = msgs
+            .iter()
+            .filter_map(|m| m["content"].as_str())
+            .map(super::super::provider::est_text_tokens)
+            .sum::<usize>()
+            + 4 * msgs.len();
+        let server_input = est + 6_000;
+        let expected_second =
+            (caps[0] as usize / 2).min(output_room_in_window(server_input, window));
+        assert_eq!(caps[1] as usize, expected_second);
+        for m in seen_msgs.lock().iter() {
+            assert_eq!(
+                *m,
+                serde_json::to_value(&req.messages).unwrap(),
+                "history NOT compacted"
+            );
+        }
     }
 }

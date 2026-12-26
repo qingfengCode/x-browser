@@ -17,14 +17,18 @@ pub(crate) static STORE_WRITE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex:
 /// the user's bookmarks/templates/procedures/notes. The raw payload stays
 /// recoverable under `<key>.corrupt`.
 pub(crate) fn backup_corrupt_value(
-    store: &tauri_plugin_store::Store<tauri::Wry>,
+    store: &AppStore,
     key: &str,
     raw: serde_json::Value,
     what: &str,
 ) {
     log::error!("{what}: stored value failed to parse; backing it up to {key}.corrupt");
-    store.set(format!("{key}.corrupt"), raw);
-    if let Err(e) = store.save() {
+    // Uses AppStore::update_map which only takes AppStore.io_lock (never
+    // STORE_WRITE_LOCK): safe whether or not the caller holds STORE_WRITE_LOCK.
+    if let Err(e) = store.update_map(|m| {
+        m.insert(format!("{key}.corrupt"), raw);
+        Ok(())
+    }) {
         log::error!("{what}: failed to persist the corruption backup: {e}");
     }
 }
@@ -79,7 +83,9 @@ pub mod history;
 pub mod jobs;
 pub mod procedures;
 pub mod site_knowledge;
+pub mod skill_library;
 pub mod sqlite;
+pub mod store;
 pub mod templates;
 
 pub use bookmarks::*;
@@ -88,6 +94,8 @@ pub use history::*;
 pub use jobs::*;
 pub use procedures::*;
 pub use site_knowledge::*;
+pub use skill_library::*;
+pub use store::AppStore;
 pub use templates::*;
 
 #[cfg(test)]

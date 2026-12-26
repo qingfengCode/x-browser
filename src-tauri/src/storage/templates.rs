@@ -1,10 +1,8 @@
 //! Task templates: saved natural-language tasks for reuse.
-//! Stored via the shared tauri-plugin-store (key "templates").
+//! Stored in the shared atomic JSON store (key "templates").
 
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
-
-use super::config::open_store;
 
 /// A saved task template.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,7 +20,7 @@ const KEY: &str = "templates";
 const CAP: usize = 100;
 
 /// Serializes load-modify-save updates to the store so concurrent save/delete
-/// calls can't overwrite each other (tauri-plugin-store has no locking).
+/// calls can't overwrite each other (serialized under STORE_WRITE_LOCK).
 use super::STORE_WRITE_LOCK;
 
 /// All templates; `Err` when the stored list is unreadable (it is backed up
@@ -32,10 +30,13 @@ fn load(app: &AppHandle) -> Result<Vec<TaskTemplate>, String> {
 }
 
 fn save(app: &AppHandle, items: &[TaskTemplate]) -> Result<(), String> {
-    let store = open_store(app).ok_or("store unavailable")?;
-    store.set(KEY, serde_json::to_value(items).map_err(|e| e.to_string())?);
-    store.save().map_err(|e| e.to_string())?;
-    Ok(())
+    let value = serde_json::to_value(items).map_err(|e| e.to_string())?;
+    // Callers hold STORE_WRITE_LOCK around the whole read-modify-write cycle;
+    // commit through the locked atomic store transaction (never raw store.save).
+    crate::storage::update_store_atomically_locked(app, |map| {
+        map.insert(KEY.to_string(), value);
+        Ok(())
+    })
 }
 
 /// Save a template (upsert by id). Refused while the stored list is
@@ -44,13 +45,19 @@ fn save(app: &AppHandle, items: &[TaskTemplate]) -> Result<(), String> {
 /// Async + spawn_blocking: each call rewrites the whole JSON store, which as a
 /// sync command ran on the MAIN thread (see `add_bookmark`).
 #[tauri::command]
-pub async fn save_template(app: AppHandle, template: TaskTemplate) -> Result<(), crate::error::AppError> {
+pub async fn save_template(
+    app: AppHandle,
+    template: TaskTemplate,
+) -> Result<(), crate::error::AppError> {
     tauri::async_runtime::spawn_blocking(move || save_template_sync(&app, template))
         .await
         .map_err(crate::error::AppError::from)?
 }
 
-fn save_template_sync(app: &AppHandle, template: TaskTemplate) -> Result<(), crate::error::AppError> {
+fn save_template_sync(
+    app: &AppHandle,
+    template: TaskTemplate,
+) -> Result<(), crate::error::AppError> {
     let _guard = STORE_WRITE_LOCK.lock();
     let mut items = load(app).map_err(crate::error::AppError::io)?;
     if let Some(pos) = items.iter().position(|t| t.id == template.id) {
@@ -67,13 +74,19 @@ fn save_template_sync(app: &AppHandle, template: TaskTemplate) -> Result<(), cra
 /// List templates, optionally filtered by scene. An unreadable list is
 /// reported rather than shown as "no templates".
 #[tauri::command]
-pub async fn list_templates(app: AppHandle, scene: Option<String>) -> Result<Vec<TaskTemplate>, crate::error::AppError> {
+pub async fn list_templates(
+    app: AppHandle,
+    scene: Option<String>,
+) -> Result<Vec<TaskTemplate>, crate::error::AppError> {
     tauri::async_runtime::spawn_blocking(move || list_templates_sync(&app, scene))
         .await
         .map_err(crate::error::AppError::from)?
 }
 
-fn list_templates_sync(app: &AppHandle, scene: Option<String>) -> Result<Vec<TaskTemplate>, crate::error::AppError> {
+fn list_templates_sync(
+    app: &AppHandle,
+    scene: Option<String>,
+) -> Result<Vec<TaskTemplate>, crate::error::AppError> {
     let templates = load(app).map_err(crate::error::AppError::io)?;
     Ok(templates
         .into_iter()

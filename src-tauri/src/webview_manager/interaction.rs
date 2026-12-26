@@ -18,11 +18,10 @@ pub async fn get_tab_state(
     id: String,
 ) -> Result<serde_json::Value, String> {
     let tab = state.tab_webview(&id)?;
-    // The JS expression ends in JSON.stringify, so WebView2 hands it back as a
-    // string-of-JSON — unwrap once so callers get the real object (see
-    // unwrap_json_string; same for every command below).
+    // Return native JS objects directly (no page-side JSON.stringify that a
+    // page could replace). unwrap_json_string still accepts legacy string results.
     Ok(unwrap_json_string(
-        eval_webview(&tab, "window.__xbr && window.__xbr.getState ? JSON.stringify(window.__xbr.getState()) : JSON.stringify({error:'bridge not ready'})").await?,
+        eval_webview(&tab, "window.__xbr && window.__xbr.getState ? window.__xbr.getState() : {error:'bridge not ready'}").await?,
     ))
 }
 
@@ -52,7 +51,7 @@ pub async fn fill_element(
     let tab = state.tab_webview(&id)?;
     let v = serde_json::to_string(&value).unwrap_or_else(|_| "''".into());
     Ok(unwrap_json_string(
-        eval_webview(&tab, &format!("JSON.stringify(window.__xbr.fill({}, {}))", eid, v)).await?,
+        eval_webview(&tab, &format!("window.__xbr.fill({}, {})", eid, v)).await?,
     ))
 }
 
@@ -66,7 +65,7 @@ pub async fn scroll_tab(
     let tab = state.tab_webview(&id)?;
     let d = serde_json::to_string(&direction).unwrap_or_else(|_| "\"down\"".into());
     Ok(unwrap_json_string(
-        eval_webview(&tab, &format!("JSON.stringify(window.__xbr.scroll({}))", d)).await?,
+        eval_webview(&tab, &format!("window.__xbr.scroll({})", d)).await?,
     ))
 }
 
@@ -80,7 +79,7 @@ pub async fn extract_tab(
     Ok(unwrap_json_string(
         eval_webview(
             &tab,
-            "JSON.stringify(window.__xbr && window.__xbr.extract ? window.__xbr.extract() : {error:'bridge not ready'})",
+            "window.__xbr && window.__xbr.extract ? window.__xbr.extract() : {error:'bridge not ready'}",
         )
         .await?,
     ))
@@ -102,7 +101,7 @@ pub async fn find_in_page(
         eval_webview(
             &tab,
             &format!(
-                "JSON.stringify(window.__xbr ? window.__xbr.findInPage({}, {}) : {{count:0,index:0}})",
+                "window.__xbr && window.__xbr.findInPage ? window.__xbr.findInPage({}, {}) : {{count:0,index:0}}",
                 q, fwd
             ),
         )
@@ -123,7 +122,7 @@ pub async fn find_next(
         eval_webview(
             &tab,
             &format!(
-                "JSON.stringify(window.__xbr ? window.__xbr.findNext({}) : {{count:0,index:0}})",
+                "window.__xbr && window.__xbr.findNext ? window.__xbr.findNext({}) : {{count:0,index:0}}",
                 fwd
             ),
         )
@@ -135,7 +134,11 @@ pub async fn find_next(
 #[tauri::command]
 pub async fn clear_find(state: State<'_, WebviewManager>, id: String) -> Result<(), String> {
     let tab = state.tab_webview(&id)?;
-    let _ = eval_webview(&tab, "window.__xbr && window.__xbr.clearFind && window.__xbr.clearFind()").await;
+    let _ = eval_webview(
+        &tab,
+        "window.__xbr && window.__xbr.clearFind && window.__xbr.clearFind()",
+    )
+    .await;
     Ok(())
 }
 
@@ -163,7 +166,7 @@ pub async fn extract_all(
     }
     let o = serde_json::to_string(&opts).unwrap_or_else(|_| "{}".into());
     Ok(unwrap_json_string(
-        eval_webview(&tab, &format!("JSON.stringify(window.__xbr.extractAll({}))", o)).await?,
+        eval_webview(&tab, &format!("window.__xbr.extractAll({})", o)).await?,
     ))
 }
 
@@ -177,7 +180,7 @@ pub async fn extract_structured(
     let tab = state.tab_webview(&id)?;
     let o = serde_json::to_string(&opts).unwrap_or_else(|_| "{}".into());
     Ok(unwrap_json_string(
-        eval_webview(&tab, &format!("JSON.stringify(window.__xbr.extractStructured({}))", o)).await?,
+        eval_webview(&tab, &format!("window.__xbr.extractStructured({})", o)).await?,
     ))
 }
 
@@ -194,7 +197,7 @@ pub async fn extract_table(
         None => "{}".into(),
     };
     Ok(unwrap_json_string(
-        eval_webview(&tab, &format!("JSON.stringify(window.__xbr.extractTable({}))", o)).await?,
+        eval_webview(&tab, &format!("window.__xbr.extractTable({})", o)).await?,
     ))
 }
 
@@ -211,7 +214,7 @@ pub async fn extract_links(
         None => "{}".into(),
     };
     Ok(unwrap_json_string(
-        eval_webview(&tab, &format!("JSON.stringify(window.__xbr.extractLinks({}))", o)).await?,
+        eval_webview(&tab, &format!("window.__xbr.extractLinks({})", o)).await?,
     ))
 }
 
@@ -304,8 +307,7 @@ pub(crate) async fn wait_for_text_cancellable(
     .await
 }
 
-static NEXT_NETWORK_IDLE_LEASE: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static NEXT_NETWORK_IDLE_LEASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Releases the bridge-side network-idle lease (and any temporary network
 /// wrappers it holds) on EVERY Rust exit path — normal return, error, cancel
@@ -347,7 +349,10 @@ pub(crate) async fn wait_for_network_idle_cancellable(
     let lease_id = guard.lease_id;
     let result = wait_poll_cancelled(
         &tab,
-        format!("window.__xbr.waitForNetworkIdle({}, {}, {})", to, quiet, lease_id),
+        format!(
+            "window.__xbr.waitForNetworkIdle({}, {}, {})",
+            to, quiet, lease_id
+        ),
         to,
         cancelled,
     )
@@ -379,7 +384,8 @@ pub async fn wait_for_selector(
         format!("window.__xbr.waitForSelector({}, {}, {})", sel, to, st),
         to,
     )
-    .await.map_err(crate::error::AppError::from)
+    .await
+    .map_err(crate::error::AppError::from)
 }
 
 /// Wait for the page to finish loading.
@@ -407,7 +413,9 @@ pub async fn wait_for_text(
     let tab = state.tab_webview(&id)?;
     let t = serde_json::to_string(&text).unwrap_or_else(|_| "''".into());
     let to = wait_timeout(timeout, 10000);
-    wait_poll(&tab, format!("window.__xbr.waitForText({}, {})", t, to), to).await.map_err(crate::error::AppError::from)
+    wait_poll(&tab, format!("window.__xbr.waitForText({}, {})", t, to), to)
+        .await
+        .map_err(crate::error::AppError::from)
 }
 
 /// Wait until network activity settles: no requests in flight and none
@@ -427,7 +435,10 @@ pub async fn wait_for_network_idle(
     let lease_id = guard.lease_id;
     let result = wait_poll(
         &tab,
-        format!("window.__xbr.waitForNetworkIdle({}, {}, {})", to, quiet, lease_id),
+        format!(
+            "window.__xbr.waitForNetworkIdle({}, {}, {})",
+            to, quiet, lease_id
+        ),
         to,
     )
     .await
@@ -457,7 +468,7 @@ pub async fn locate_element(
         eval_webview(
             &tab,
             &format!(
-                "JSON.stringify(window.__xbr.locateElement({}, {{by: {}, limit: {}}}))",
+                "window.__xbr.locateElement({}, {{by: {}, limit: {}}})",
                 q, b, l
             ),
         )
@@ -480,22 +491,30 @@ pub async fn select_option(
     let tab = state.tab_webview(&id)?;
     let eid = as_number_or_string(&element_id);
     // Preserve "not supplied" as JSON null: a blank string is a real option
-    // value (`<option value="">`) and used to be indistinguishable.
-    let v = match &value {
-        Some(s) => serde_json::to_string(s).unwrap_or_else(|_| "null".into()),
-        None => "null".into(),
-    };
-    let l = match &label {
-        Some(s) => serde_json::to_string(s).unwrap_or_else(|_| "null".into()),
-        None => "null".into(),
-    };
+    // value (`<option value="">`) and must stay distinct.
+    let (v, l) = select_arg_literals(&value, &label);
     Ok(unwrap_json_string(
         eval_webview(
             &tab,
-            &format!("JSON.stringify(window.__xbr.selectOption({}, {}, {}))", eid, v, l),
+            &format!("window.__xbr.selectOption({}, {}, {})", eid, v, l),
         )
         .await?,
     ))
+}
+
+/// Pure JS literal pair for `selectOption(value, label)`: `None` becomes
+/// `null` (not `""`, which is a genuine option value) and strings are escaped
+/// by Rust's serde_json (never by page-side JSON.stringify).
+pub(crate) fn select_arg_literals(
+    value: &Option<String>,
+    label: &Option<String>,
+) -> (String, String) {
+    let lit = |s: &Option<String>| {
+        s.as_ref()
+            .and_then(|s| serde_json::to_string(s).ok())
+            .unwrap_or_else(|| "null".into())
+    };
+    (lit(value), lit(label))
 }
 
 /// Dispatch a keydown/keyup for a named key (effect-probed: the result carries
@@ -522,7 +541,9 @@ pub async fn hover_element(
 ) -> Result<serde_json::Value, crate::error::AppError> {
     let tab = state.tab_webview(&id)?;
     let eid = as_number_or_string(&element_id);
-    hover_with_probe(&state, &tab, &id, &eid).await.map_err(crate::error::AppError::from)
+    hover_with_probe(&state, &tab, &id, &eid)
+        .await
+        .map_err(crate::error::AppError::from)
 }
 
 /// Double-click an indexed element (effect-probed; REAL OS double clicks as
@@ -535,7 +556,9 @@ pub async fn double_click_element(
 ) -> Result<serde_json::Value, crate::error::AppError> {
     let tab = state.tab_webview(&id)?;
     let eid = as_number_or_string(&element_id);
-    double_click_with_probe(&state, &tab, &id, &eid).await.map_err(crate::error::AppError::from)
+    double_click_with_probe(&state, &tab, &id, &eid)
+        .await
+        .map_err(crate::error::AppError::from)
 }
 
 /// Locate an element anywhere on the page, auto-scrolling to scan it (v9).
@@ -562,7 +585,8 @@ pub async fn find_element(
         ),
         to,
     )
-    .await.map_err(crate::error::AppError::from)
+    .await
+    .map_err(crate::error::AppError::from)
 }
 
 /// Detect and dismiss blocking overlays (cookie banners, consent walls…).
@@ -572,7 +596,9 @@ pub async fn dismiss_overlay(
     id: String,
 ) -> Result<serde_json::Value, crate::error::AppError> {
     let tab = state.tab_webview(&id)?;
-    eval_promise_poll(&tab, "window.__xbr.dismissOverlay()", 12000).await.map_err(crate::error::AppError::from)
+    eval_promise_poll(&tab, "window.__xbr.dismissOverlay()", 12000)
+        .await
+        .map_err(crate::error::AppError::from)
 }
 
 /// List ALL elements of one layout region (bypasses the global cap).
@@ -585,7 +611,7 @@ pub async fn zoom_region(
     let tab = state.tab_webview(&id)?;
     let r = serde_json::to_string(&region_id).unwrap_or_else(|_| "\"\"".into());
     Ok(unwrap_json_string(
-        eval_webview(&tab, &format!("JSON.stringify(window.__xbr.zoomRegion({}))", r)).await?,
+        eval_webview(&tab, &format!("window.__xbr.zoomRegion({})", r)).await?,
     ))
 }
 
@@ -599,11 +625,7 @@ pub async fn get_request_detail(
     let tab = state.tab_webview(&id)?;
     let r = serde_json::to_string(&request_id).unwrap_or_else(|_| "\"\"".into());
     Ok(unwrap_json_string(
-        eval_webview(
-            &tab,
-            &format!("JSON.stringify(window.__xbr.getRequestDetail({}))", r),
-        )
-        .await?,
+        eval_webview(&tab, &format!("window.__xbr.getRequestDetail({})", r)).await?,
     ))
 }
 
@@ -619,7 +641,9 @@ pub async fn search_page(
     // The submit flavour: a search form without page script is submitted
     // natively and the page leaves — that IS the outcome (see
     // `eval_promise_poll_submit`).
-    eval_promise_poll_submit(&tab, &format!("window.__xbr.intentSearch({})", q), 15000).await.map_err(crate::error::AppError::from)
+    eval_promise_poll_submit(&tab, &format!("window.__xbr.intentSearch({})", q), 15000)
+        .await
+        .map_err(crate::error::AppError::from)
 }
 
 /// Move keyboard focus to an indexed element without clicking it.
@@ -632,7 +656,7 @@ pub async fn focus_element(
     let tab = state.tab_webview(&id)?;
     let eid = as_number_or_string(&element_id);
     Ok(unwrap_json_string(
-        eval_webview(&tab, &format!("JSON.stringify(window.__xbr.focusElement({}))", eid)).await?,
+        eval_webview(&tab, &format!("window.__xbr.focusElement({})", eid)).await?,
     ))
 }
 
@@ -658,7 +682,7 @@ pub async fn get_console_messages(
         eval_webview(
             &tab,
             &format!(
-                "JSON.stringify(window.__xbr.getConsoleMessages({{level:{}, limit:{}}}))",
+                "window.__xbr.getConsoleMessages({{level:{}, limit:{}}})",
                 lv, lim
             ),
         )
@@ -687,7 +711,7 @@ pub(crate) fn network_filter(status: Option<u64>) -> String {
 /// "failed" filter the same way.
 pub(crate) fn network_requests_script(url: &str, status: Option<u64>, limit: u64) -> String {
     format!(
-        "JSON.stringify(window.__xbr.getNetworkRequests({{url:{}, {}limit:{}}}))",
+        "window.__xbr.getNetworkRequests({{url:{}, {}limit:{}}})",
         url,
         network_filter(status),
         limit
@@ -732,7 +756,7 @@ pub async fn get_aria_snapshot(
     Ok(unwrap_json_string(
         eval_webview(
             &tab,
-            &format!("JSON.stringify(window.__xbr.getAriaSnapshot({{maxNodes:{}}}))", n),
+            &format!("window.__xbr.getAriaSnapshot({{maxNodes:{}}})", n),
         )
         .await?,
     ))
@@ -746,7 +770,7 @@ pub async fn check_accessibility(
 ) -> Result<serde_json::Value, crate::error::AppError> {
     let tab = state.tab_webview(&id)?;
     Ok(unwrap_json_string(
-        eval_webview(&tab, "JSON.stringify(window.__xbr.checkAccessibility())").await?,
+        eval_webview(&tab, "window.__xbr.checkAccessibility()").await?,
     ))
 }
 
@@ -758,7 +782,7 @@ pub async fn get_dialogs(
 ) -> Result<serde_json::Value, crate::error::AppError> {
     let tab = state.tab_webview(&id)?;
     Ok(unwrap_json_string(
-        eval_webview(&tab, "JSON.stringify(window.__xbr.getDialogs())").await?,
+        eval_webview(&tab, "window.__xbr.getDialogs()").await?,
     ))
 }
 
@@ -777,7 +801,7 @@ pub async fn set_dialog_response(
     Ok(unwrap_json_string(
         eval_webview(
             &tab,
-            &format!("JSON.stringify(window.__xbr.setDialogResponse({}, {}))", t, v),
+            &format!("window.__xbr.setDialogResponse({}, {})", t, v),
         )
         .await?,
     ))
@@ -788,7 +812,10 @@ pub async fn set_dialog_response(
 /// while an external caller holds this switch on. The switch is deliberately
 /// NOT part of the run refcount (see `set_external_automation`).
 #[tauri::command]
-pub fn set_automation(state: State<'_, WebviewManager>, on: bool) -> Result<(), crate::error::AppError> {
+pub fn set_automation(
+    state: State<'_, WebviewManager>,
+    on: bool,
+) -> Result<(), crate::error::AppError> {
     state.set_external_automation(on);
     Ok(())
 }
@@ -803,9 +830,18 @@ mod tests {
         // wait must not hang for days. Ordinary timeouts pass through
         // untouched, and the default is the command's own.
         assert_eq!(wait_timeout(Some(u64::MAX), 8000), MAX_WAIT_TIMEOUT_MS);
-        assert_eq!(wait_timeout(Some(u32::MAX as u64), 8000), MAX_WAIT_TIMEOUT_MS);
-        assert_eq!(wait_timeout(Some(MAX_WAIT_TIMEOUT_MS + 1), 8000), MAX_WAIT_TIMEOUT_MS);
-        assert_eq!(wait_timeout(Some(MAX_WAIT_TIMEOUT_MS), 8000), MAX_WAIT_TIMEOUT_MS);
+        assert_eq!(
+            wait_timeout(Some(u32::MAX as u64), 8000),
+            MAX_WAIT_TIMEOUT_MS
+        );
+        assert_eq!(
+            wait_timeout(Some(MAX_WAIT_TIMEOUT_MS + 1), 8000),
+            MAX_WAIT_TIMEOUT_MS
+        );
+        assert_eq!(
+            wait_timeout(Some(MAX_WAIT_TIMEOUT_MS), 8000),
+            MAX_WAIT_TIMEOUT_MS
+        );
         assert_eq!(wait_timeout(Some(5000), 8000), 5000);
         assert_eq!(wait_timeout(None, 8000), 8000);
         assert_eq!(wait_timeout(None, 15000), 15000);
@@ -819,15 +855,34 @@ mod tests {
         let script = |status| network_requests_script("\"\"", status, 50);
         assert_eq!(
             script(Some(0)),
-            r#"JSON.stringify(window.__xbr.getNetworkRequests({url:"", failed: true, limit:50}))"#
+            r#"window.__xbr.getNetworkRequests({url:"", failed: true, limit:50})"#
         );
         assert_eq!(
             script(Some(404)),
-            r#"JSON.stringify(window.__xbr.getNetworkRequests({url:"", status: 404, limit:50}))"#
+            r#"window.__xbr.getNetworkRequests({url:"", status: 404, limit:50})"#
         );
         assert_eq!(
             script(None),
-            r#"JSON.stringify(window.__xbr.getNetworkRequests({url:"", limit:50}))"#
+            r#"window.__xbr.getNetworkRequests({url:"", limit:50})"#
+        );
+        for status in [Some(0), Some(404), None] {
+            assert!(
+                !script(status).contains("JSON.stringify"),
+                "native return, not page JSON.stringify"
+            );
+        }
+    }
+
+    #[test]
+    fn select_arg_literals_keep_null_apart_from_empty_string() {
+        assert_eq!(
+            select_arg_literals(&None, &None),
+            ("null".to_string(), "null".to_string())
+        );
+        assert_eq!(select_arg_literals(&Some(String::new()), &None).0, "\"\"");
+        assert_eq!(
+            select_arg_literals(&Some("a\"b".into()), &Some("Label".into())),
+            (r#""a\"b""#.to_string(), r#""Label""#.to_string())
         );
     }
 }

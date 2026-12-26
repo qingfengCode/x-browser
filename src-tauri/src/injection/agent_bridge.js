@@ -35,12 +35,55 @@
   // use through these snapshots.
   var NAT = {
     stringify: JSON.stringify,
+    encodeURIComponent: window.encodeURIComponent || encodeURIComponent,
+    Promise: window.Promise,
+    then: window.Promise && window.Promise.prototype && window.Promise.prototype.then,
+    resolve: window.Promise && window.Promise.resolve,
     getComputedStyle: window.getComputedStyle,
     Event: window.Event,
     KeyboardEvent: window.KeyboardEvent,
     MouseEvent: window.MouseEvent,
+    PointerEvent: window.PointerEvent,
+    DragEvent: window.DragEvent,
+    DataTransfer: window.DataTransfer,
+    File: window.File,
+    Uint8Array: window.Uint8Array,
     MutationObserver: window.MutationObserver,
+    atob: window.atob,
+    defineProperty: Object.defineProperty,
+    String: window.String,
+    Number: window.Number,
+    isFinite: Number.isFinite,
+    round: Math.round,
+    min: Math.min,
+    max: Math.max,
+    abs: Math.abs,
+    arrayFrom: Array.from,
+    arrayIsArray: Array.isArray,
+    arrPush: Array.prototype.push,
+    arrSplice: Array.prototype.splice,
+    arrIndexOf: Array.prototype.indexOf,
+    arrSlice: Array.prototype.slice,
+    arrConcat: Array.prototype.concat,
+    hasOwn: Object.prototype.hasOwnProperty,
+    matches: window.Element && window.Element.prototype && window.Element.prototype.matches,
+    getAttribute: window.Element && window.Element.prototype && window.Element.prototype.getAttribute,
+    hasAttribute: window.Element && window.Element.prototype && window.Element.prototype.hasAttribute,
+    freeze: Object.freeze,
   };
+  // Invoke a snapshotted native function without touching `.call` or `.apply`
+  // at call time: both Function.prototype properties can be replaced later by
+  // page script, whereas a bound `call` keeps its own [[Call]] target.
+  var nativeCall = Function.prototype.call.bind(Function.prototype.call);
+  function nativeIsFinite(v) {
+    return nativeCall(NAT.isFinite, undefined, v);
+  }
+  function strOf(v) {
+    return nativeCall(NAT.String, undefined, v);
+  }
+  function numOf(v) {
+    return nativeCall(NAT.Number, undefined, v);
+  }
   // Snapshot the native `value` descriptors too: getOwnPropertyDescriptor at
   // CALL time returns whatever the page left on the prototype by then.
   var VALUE_DESCS = {};
@@ -67,42 +110,83 @@
   // scripts, which let a hostile page desync the engine's real-click danger
   // gate (elementInfoAt uses pageXOffset) from to_screen's coordinate math.
   var NAT_METRICS = (function () {
-    var out = { scrollLeft: null, scrollTop: null, dpr: null };
-    try {
-      var sl = Object.getOwnPropertyDescriptor(Element.prototype, "scrollLeft");
-      var st = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop");
-      if (sl && sl.get) out.scrollLeft = sl.get;
-      if (st && st.get) out.scrollTop = st.get;
-    } catch (e) {}
-    try {
-      var d = Object.getOwnPropertyDescriptor(Window.prototype, "devicePixelRatio");
-      if (!d) d = Object.getOwnPropertyDescriptor(window, "devicePixelRatio");
-      if (d && d.get) out.dpr = d.get;
-    } catch (e) {}
+    var out = { scrollX: null, scrollY: null, dpr: null };
+    function getterOf(name, alias) {
+      var d = null;
+      try {
+        if (typeof Window !== "undefined" && Window.prototype) {
+          d = Object.getOwnPropertyDescriptor(Window.prototype, name);
+          if (!d && alias) d = Object.getOwnPropertyDescriptor(Window.prototype, alias);
+        }
+        // WebKit/jsdom put these accessors on the window instance itself;
+        // Chromium puts them on Window.prototype. Snapshot whichever getter
+        // exists NOW so a later window.scrollX = ... or defineProperty cannot
+        // substitute a data property or a fake getter.
+        if (!d) d = Object.getOwnPropertyDescriptor(window, name);
+        if (!d && alias) d = Object.getOwnPropertyDescriptor(window, alias);
+        if (d && typeof d.get === "function") return d.get;
+      } catch (e) {}
+      return null;
+    }
+    out.scrollX = getterOf("scrollX", "pageXOffset");
+    out.scrollY = getterOf("scrollY", "pageYOffset");
+    out.dpr = getterOf("devicePixelRatio", null);
     return out;
   })();
 
-  function viewportMetrics() {
-    var se = document.scrollingElement || document.documentElement || document.body;
+  function rawWindowScroll() {
     var sx = 0;
     var sy = 0;
+    try {
+      if (NAT_METRICS.scrollX) sx = numOf(nativeCall(NAT_METRICS.scrollX, window)) || 0;
+    } catch (e) {}
+    try {
+      if (NAT_METRICS.scrollY) sy = numOf(nativeCall(NAT_METRICS.scrollY, window)) || 0;
+    } catch (e) {}
+    if (!nativeIsFinite(sx)) sx = 0;
+    if (!nativeIsFinite(sy)) sy = 0;
+    return { sx: sx, sy: sy };
+  }
+
+  function viewportMetrics() {
+    var scroll = rawWindowScroll();
     var dpr = 1;
     try {
-      if (NAT_METRICS.scrollLeft) sx = NAT_METRICS.scrollLeft.call(se) || 0;
-      else sx = window.pageXOffset || 0;
-      if (NAT_METRICS.scrollTop) sy = NAT_METRICS.scrollTop.call(se) || 0;
-      else sy = window.pageYOffset || 0;
+      if (NAT_METRICS.dpr) dpr = numOf(nativeCall(NAT_METRICS.dpr, window));
     } catch (e) {}
-    try {
-      if (NAT_METRICS.dpr) dpr = NAT_METRICS.dpr.call(window);
-    } catch (e) {}
-    if (!(dpr > 0) || !isFinite(dpr)) dpr = 1;
-    dpr = Math.min(16, Math.max(0.1, dpr));
-    return { sx: Math.round(sx), sy: Math.round(sy), dpr: dpr };
+    if (!(dpr > 0) || !nativeIsFinite(dpr)) dpr = 1;
+    dpr = nativeCall(NAT.min, Math, dpr, 8);
+    dpr = nativeCall(NAT.max, Math, dpr, 0.25);
+    return {
+      sx: nativeCall(NAT.round, Math, scroll.sx),
+      sy: nativeCall(NAT.round, Math, scroll.sy),
+      dpr: dpr,
+    };
   }
 
   function viewportMetricsJson() {
-    return NAT.stringify(viewportMetrics());
+    return nativeCall(NAT.stringify, JSON, viewportMetrics());
+  }
+
+  // Native JSON.stringify entry for outer engine wrappers and other Rust
+  // callers that genuinely need JSON text. A function own property on the
+  // frozen __xbr export, backed by the init-time snapshot.
+  function bridgeJson(value) {
+    return nativeCall(NAT.stringify, undefined, value);
+  }
+
+  function errText(e) {
+    try {
+      if (typeof e === "string") return e;
+      if (e && typeof e.message === "string") return e.message;
+      if (e && e.message !== undefined && e.message !== null) return strOf(e.message);
+      if (e === null || e === undefined) return strOf(e);
+      var text = nativeCall(NAT.stringify, undefined, e);
+      if (typeof text === "string") return text;
+      return strOf(e);
+    } catch (err) {
+      return "script error";
+    }
   }
 
   var DATA_ATTR = "data-xb-id";
@@ -275,9 +359,10 @@
       // `allowEarly` is the one deliberate exception — the stuck-document
       // fallbacks (see `reportMeta` / `scheduleEarlyMetaReport`).
       if (document.readyState !== "complete" && !allowEarly) return false;
-      var data = encodeURIComponent(NAT.stringify(payload));
+      var data = nativeCall(NAT.encodeURIComponent, undefined, nativeCall(NAT.stringify, undefined, payload));
+      var encLabel = nativeCall(NAT.encodeURIComponent, undefined, label());
       var url =
-        "xbr-internal://" + kind + "?l=" + encodeURIComponent(label()) + "&d=" + data;
+        "xbr-internal://" + kind + "?l=" + encLabel + "&d=" + data;
       window.location.href = url;
       return true;
     } catch (e) {
@@ -492,18 +577,92 @@
 
   // --- helpers --------------------------------------------------------------
 
+  function attrValue(el, name) {
+    if (!el) return null;
+    try {
+      if (NAT.getAttribute) return nativeCall(NAT.getAttribute, el, name);
+      return el.getAttribute ? el.getAttribute(name) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function styleHidden(st) {
+    if (!st) return true;
+    if (st.display === "none" || st.visibility === "hidden") return true;
+    var op = st.opacity;
+    return op !== "" && op !== undefined && op !== null && numOf(op) === 0;
+  }
+
+  function isDisabled(el) {
+    if (!el || el.nodeType !== 1) return false;
+    var cssChecked = false;
+    try {
+      if (NAT.matches) {
+        cssChecked = true;
+        if (nativeCall(NAT.matches, el, ":disabled")) return true;
+      }
+    } catch (e) {}
+    if (attrValue(el, "aria-disabled") === "true") return true;
+    var tag = el.tagName;
+    if (tag === "OPTION") {
+      var op = el.parentElement;
+      if (op && op.tagName === "OPTGROUP" && (op.disabled || attrValue(op, "disabled") !== null)) {
+        return true;
+      }
+    }
+    if (!cssChecked) {
+      // Fallback when :disabled matching is unavailable: walk fieldset /
+      // optgroup ancestors explicitly.
+      var p = el.parentElement;
+      while (p) {
+        if ((p.tagName === "OPTGROUP" || p.tagName === "FIELDSET") &&
+            (p.disabled || attrValue(p, "disabled") !== null)) {
+          return true;
+        }
+        p = p.parentElement;
+      }
+    }
+    return false;
+  }
+
+  function isContentEditableEl(el) {
+    if (!el) return false;
+    if (el.isContentEditable === true) return true;
+    var ce = attrValue(el, "contenteditable");
+    if (ce === null || ce === "false") return false;
+    ce = strOf(ce).toLowerCase();
+    return ce === "" || ce === "true" || ce === "plaintext-only";
+  }
+
+  function ceTextOf(el) {
+    var t = el && el.textContent != null ? strOf(el.textContent) : "";
+    if (!t && el && typeof el.innerText === "string") t = el.innerText;
+    return t.replace(/\r\n/g, "\n");
+  }
+
+  var TEXT_INPUT_TYPES = {
+    text: true, search: true, url: true, tel: true, email: true,
+    password: true, number: true,
+  };
+
+  function isTextInputControl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (isContentEditableEl(el)) return true;
+    var tag = el.tagName;
+    if (tag === "TEXTAREA") return true;
+    if (tag !== "INPUT") return false;
+    var t = strOf(el.type || attrValue(el, "type") || "text").toLowerCase();
+    return nativeCall(NAT.hasOwn, TEXT_INPUT_TYPES, t) && TEXT_INPUT_TYPES[t] === true;
+  }
+
   function visible(el) {
     if (!el || !el.isConnected) return false;
     var rs = el.getBoundingClientRect();
     if (rs.width === 0 || rs.height === 0) return false;
     var w = el.ownerDocument.defaultView;
-    var style = NAT.getComputedStyle.call(w, el);
-    if (
-      style.display === "none" ||
-      style.visibility === "hidden" ||
-      style.opacity === "0"
-    )
-      return false;
+    var style = nativeCall(NAT.getComputedStyle, w, el);
+    if (styleHidden(style)) return false;
     // Hidden containers hide their children too (the element's own computed
     // style doesn't reveal an ancestor's display:none / visibility:hidden —
     // nor an ancestor's opacity:0, which fades whole subtrees out while
@@ -512,24 +671,30 @@
     // control was indexed, a synthetic click reached it, and the real-input
     // fallback landed on whatever was behind it.
     var p = el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
-    while (p && p !== el.ownerDocument.documentElement) {
-      var ps = NAT.getComputedStyle.call(w, p);
-      if (
-        ps.display === "none" ||
-        ps.visibility === "hidden" ||
-        ps.opacity === "0"
-      )
-        return false;
+    while (p) {
+      var pw = p.ownerDocument && p.ownerDocument.defaultView ? p.ownerDocument.defaultView : w;
+      var ps = nativeCall(NAT.getComputedStyle, pw, p);
+      if (styleHidden(ps)) return false;
+      if (p === el.ownerDocument.documentElement) break;
       p = p.parentElement || (p.getRootNode && p.getRootNode().host) || null;
     }
     // Inside a same-origin iframe the element's own frame-local rect can look
-    // fine while the iframe itself is display:none or off-screen — check the
-    // frame chain too.
+    // fine while the iframe itself (or an ancestor of that iframe in the outer
+    // document) is display:none / visibility:hidden / opacity:0 or zero-sized.
     var fr = w.frameElement;
     while (fr) {
       var frs = fr.getBoundingClientRect();
       if (frs.width === 0 || frs.height === 0) return false;
-      fr = fr.ownerDocument.defaultView.frameElement;
+      var fw = fr.ownerDocument.defaultView;
+      if (styleHidden(nativeCall(NAT.getComputedStyle, fw, fr))) return false;
+      var fp = fr.parentElement;
+      while (fp) {
+        var fps = nativeCall(NAT.getComputedStyle, fw, fp);
+        if (styleHidden(fps)) return false;
+        if (fp === fr.ownerDocument.documentElement) break;
+        fp = fp.parentElement || (fp.getRootNode && fp.getRootNode().host) || null;
+      }
+      fr = fw.frameElement;
     }
     return true;
   }
@@ -617,7 +782,7 @@
     for (var i = 0; i < nodes.length; i++) {
       var el = nodes[i];
       if (budget.used >= budget.max) break;
-      if (el.hasAttribute("disabled") || el.getAttribute("aria-hidden") === "true")
+      if (isDisabled(el) || attrValue(el, "aria-hidden") === "true")
         continue;
       var isFileInput = el.tagName === "INPUT" && el.type === "file";
       // Hidden file inputs stay actionable (the upload tool targets them).
@@ -706,41 +871,26 @@
     return 0;
   }
 
-  // Element box in TOP-DOCUMENT page coordinates. getBoundingClientRect()
-  // ALREADY reflects every scroll — window, nested overflow containers, and
-  // each frame's internal scroll (it is viewport-relative, after all layout).
-  // The correct conversion is therefore: viewport box + THIS frame's window
-  // scroll, then for same-origin iframes add the frame element's viewport
-  // box and each ancestor frame's window scroll, up to the top document.
-  //
-  // (A previous version ALSO added every ancestor container's scrollLeft/Top
-  // on top of the rect — double-counting, since the rect already includes it.
-  // An inner pane scrolled 500px shifted every reported y by +500 and the
-  // human-mode real click landed 500px below the target. pageRectOf is also
-  // invariant under container scrolling, so scrollIntoView could not mask it.)
+  // Element box in TOP-DOCUMENT page coordinates: its cumulative TOP-viewport
+  // rectangle plus ONLY the top window's native scroll offsets. Inner frame
+  // rects are already relative to their own (already-scrolled) viewports —
+  // adding inner window.scrollY on top double-counted inner frame scrolling
+  // and made mouse_click(x, y) land one inner-scroll below the target.
   function pageRectOf(el) {
-    var r = el.getBoundingClientRect();
-    var left = r.left;
-    var top = r.top;
-    var w = el.ownerDocument.defaultView;
-    left += w.scrollX || 0;
-    top += w.scrollY || 0;
-    var fr = w.frameElement;
-    while (fr) {
-      var ir = fr.getBoundingClientRect();
-      left += ir.left;
-      top += ir.top;
-      var w2 = fr.ownerDocument.defaultView;
-      left += w2.scrollX || 0;
-      top += w2.scrollY || 0;
-      fr = w2.frameElement;
-    }
-    return { left: left, top: top, width: r.width, height: r.height };
+    var vr = viewportRectOf(el);
+    var m = viewportMetrics();
+    return {
+      left: vr.left + m.sx,
+      top: vr.top + m.sy,
+      width: vr.width,
+      height: vr.height,
+    };
   }
 
-  // Element box in TOP-viewport coordinates (screenshot grounding). Unlike
-  // pageRectOf no scroll offsets are involved — screenshots show exactly the
-  // visible viewport, so frame boxes just stack on top of each other.
+  // Element box in TOP-viewport coordinates (screenshot grounding and page
+  // coordinates before the top scroll). Stack each frame element's viewport
+  // box (plus its inner border clientLeft/clientTop, where the child document
+  // viewport begins) — NEVER add inner window scroll offsets.
   function viewportRectOf(el) {
     var r = el.getBoundingClientRect();
     var left = r.left;
@@ -748,8 +898,8 @@
     var fr = el.ownerDocument.defaultView.frameElement;
     while (fr) {
       var ir = fr.getBoundingClientRect();
-      left += ir.left;
-      top += ir.top;
+      left += ir.left + (fr.clientLeft || 0);
+      top += ir.top + (fr.clientTop || 0);
       fr = fr.ownerDocument.defaultView.frameElement;
     }
     return { left: left, top: top, width: r.width, height: r.height };
@@ -821,29 +971,60 @@
       collectActionable(document.documentElement, [], "", { used: 0, max: 240 })
     );
     var nextSeen = {};
-    var used = {}; // signature -> ids consumed this round, in DOM order
-    for (var i = 0; i < els.length; i++) {
-      var el = els[i];
-      var sig = sigOf(el);
-      var pr = pageRectOf(el);
-      var prev = lastSeen[sig] || [];
-      var id = null;
-      for (var j = 0; j < prev.length; j++) {
-        var rec = prev[j];
-        if (rec.used) continue;
-        if (Math.abs(rec.px - pr.left) <= 32 && Math.abs(rec.py - pr.top) <= 32) {
-          id = rec.id;
-          rec.used = true;
+    var ids = [];
+    var sigs = [];
+    var prs = [];
+    var counts = {}; // signature -> count in THIS round
+    var i, j, el, sig, pr;
+    for (i = 0; i < els.length; i++) {
+      el = els[i];
+      sig = sigOf(el);
+      sigs.push(sig);
+      prs.push(pageRectOf(el));
+      ids.push(null);
+      counts[sig] = nativeCall(NAT.hasOwn, counts, sig) ? counts[sig] + 1 : 1;
+    }
+    // Pass 1: exact node identity — an element keeps its id across DOM reorder
+    // (swapping two identical-label buttons never swaps their ids onto each
+    // other's nodes).
+    for (i = 0; i < els.length; i++) {
+      var prev1 = lastSeen[sigs[i]] || [];
+      for (j = 0; j < prev1.length; j++) {
+        var rec1 = prev1[j];
+        if (!rec1.used && rec1.el === els[i]) {
+          ids[i] = rec1.id;
+          rec1.used = true;
           break;
         }
       }
+    }
+    // Pass 2: position tolerance fallback ONLY when the signature is unique
+    // in BOTH the previous round and the current round (e.g. a framework
+    // replaced the single node's DOM element). Multiple same-signature
+    // candidates NEVER match each other by 32px proximity.
+    for (i = 0; i < els.length; i++) {
+      if (ids[i] !== null || counts[sigs[i]] !== 1) continue;
+      var prev2 = lastSeen[sigs[i]] || [];
+      if (prev2.length !== 1) continue;
+      var rec2 = prev2[0];
+      if (rec2.used) continue;
+      if (Math.abs(rec2.px - prs[i].left) <= 32 && Math.abs(rec2.py - prs[i].top) <= 32) {
+        ids[i] = rec2.id;
+        rec2.used = true;
+      }
+    }
+    for (i = 0; i < els.length; i++) {
+      el = els[i];
+      sig = sigs[i];
+      pr = prs[i];
+      var id = ids[i];
       if (id === null) {
         idCounter++;
-        id = String(idCounter);
+        id = strOf(idCounter);
       }
       el.setAttribute(DATA_ATTR, id);
       idMap.set(id, el);
-      (nextSeen[sig] = nextSeen[sig] || []).push({ id: id, px: pr.left, py: pr.top, used: false });
+      (nextSeen[sig] = nextSeen[sig] || []).push({ id: id, el: el, px: pr.left, py: pr.top, used: false });
     }
     lastSeen = nextSeen;
     return { indexed: els.length };
@@ -1030,8 +1211,7 @@
         if (lab) item.label = lab;
       }
       // Interaction state so the model doesn't try to click/fill dead controls.
-      if (el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true")
-        item.disabled = true;
+      if (isDisabled(el)) item.disabled = true;
       if (el.getAttribute("aria-expanded") !== null)
         item.ariaExpanded = el.getAttribute("aria-expanded");
       // Current form state so the model knows what's typed/checked already.
@@ -1062,9 +1242,9 @@
       // Scroll offsets + device pixel ratio: human-like (real mouse/keyboard)
       // mode converts these page coordinates to screen coordinates. Screenshot
       // pixels = CSS px × dpr (annotations are drawn at dpr scale).
-      scrollX: Math.round(window.scrollX || 0),
-      scrollY: Math.round(window.scrollY || 0),
-      dpr: window.devicePixelRatio || 1,
+      scrollX: viewportMetrics().sx,
+      scrollY: viewportMetrics().sy,
+      dpr: viewportMetrics().dpr,
       // Responsive context (desktop vs mobile layout detection).
       viewport: { w: window.innerWidth, h: window.innerHeight },
       elements: items,
@@ -1180,7 +1360,7 @@
     if (!el) return ["", "", false];
     var link = el.closest ? el.closest("a[href]") : null;
     var label = [
-      el.innerText,
+      el.innerText || el.textContent,
       el.getAttribute("aria-label"),
       el.getAttribute("title"),
       inputButtonLabel(el),
@@ -1288,8 +1468,9 @@
       // scrollX) let a page make this gate judge point A while the real click
       // landed on B.
       var m = viewportMetrics();
-      var vx = Number(x) - m.sx;
-      var vy = Number(y) - m.sy;
+      var vx = numOf(x) - m.sx;
+      var vy = numOf(y) - m.sy;
+      if (!nativeIsFinite(vx) || !nativeIsFinite(vy)) return ["", "", false];
       el = elementFromPointDeep(document, vx, vy, 0);
       if (!el) return ["", "", false];
       if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
@@ -1303,7 +1484,7 @@
     }
     var link = el.closest ? el.closest("a[href]") : null;
     var label = [
-      el.innerText,
+      el.innerText || el.textContent,
       el.getAttribute("aria-label"),
       el.getAttribute("title"),
       inputButtonLabel(el),
@@ -1333,7 +1514,7 @@
     var total = 0;
     if (by === "selector") {
       var matched = [];
-      try { matched = Array.from(document.querySelectorAll(q)); } catch (e) { matched = []; }
+      try { matched = nativeCall(NAT.arrayFrom, undefined, document.querySelectorAll(q)); } catch (e) { matched = []; }
       total = matched.length;
       for (var i = 0; i < matched.length && out.length < limit; i++) {
         var m = matched[i];
@@ -1342,13 +1523,15 @@
           if (cid === null && el === m) cid = eid;
         });
         // A selector hit can sit outside the global index cap (never indexed)
-        // — mint an id so the candidate is actionable instead of id:null (the
-        // same trick findElement uses), and report the same shape as the
-        // text/role branches below.
+        // — mint an id so the candidate is reported instead of id:null, while
+        // explicitly marking disabled/actionable so selector lookup never
+        // launders a dead control as ready to act on.
         if (cid === null) cid = ensureId(m);
         var c = { id: cid, tag: m.tagName.toLowerCase(), role: roleOf(m), name: nameOf(m), text: textOf(m) };
         var tp = m.getAttribute && m.getAttribute("type");
         if (tp) c.type = tp;
+        c.disabled = isDisabled(m);
+        c.actionable = !c.disabled;
         out.push(c);
       }
       return { count: total, truncated: total > limit, candidates: out, query: q, by: by };
@@ -1373,6 +1556,8 @@
       if (out.length < limit) {
         var c = { id: id, tag: tag, role: role, name: nameOf(el), text: textOf(el) };
         if (type) c.type = type;
+        c.disabled = isDisabled(el);
+        c.actionable = !c.disabled;
         out.push(c);
       }
     });
@@ -1391,7 +1576,7 @@
     opts = opts || {};
     var by = String(opts.by || "text").toLowerCase();
     var timeout = Math.min(opts.timeout == null ? 10000 : Math.max(0, Number(opts.timeout) || 0), 120000);
-    return new Promise(function (resolve) {
+    return new NAT.Promise(function (resolve) {
       var start = Date.now();
       var wrappedToTop = false;
       var startY = window.scrollY || window.pageYOffset || 0;
@@ -1510,7 +1695,7 @@
     } catch (e) { nodes = []; }
     for (var i = 0; i < nodes.length && btns.length < 8; i++) {
       var el = nodes[i];
-      if (el.hasAttribute("disabled")) continue;
+      if (isDisabled(el)) continue;
       if (!visible(el)) continue;
       var aria = (el.getAttribute("aria-label") || "").trim();
       var text = (el.innerText || el.value || "").trim();
@@ -1528,16 +1713,32 @@
   }
 
   function dismissOverlay() {
-    return new Promise(function (resolve) {
+    return new NAT.Promise(function (resolve) {
       var clicked = [];
       var okCount = 0;
       var triedBtns = new Set();
       var started = Date.now();
-      function finish(extra) {
+      var initialOverlays = overlayCandidates();
+      var initialCount = initialOverlays.length;
+      var result = function (extra) {
         var remaining = overlayCandidates().length;
-        var out = { dismissed: okCount > 0 && remaining === 0, clicked: clicked, remaining: remaining };
+        // True ONLY when at least one close click really succeeded AND the
+        // visible blocking overlays actually decreased (or disappeared).
+        var reduced = okCount > 0 && initialCount > 0 && remaining < initialCount;
+        var out = {
+          dismissed: reduced,
+          ok: reduced,
+          clicked: clicked,
+          remaining: remaining,
+          initialCount: initialCount,
+          cleared: remaining === 0,
+        };
+        if (!reduced && initialCount === 0) out.hint = "no visible blocking overlay found";
         if (extra) for (var k in extra) out[k] = extra[k];
-        resolve(out);
+        return out;
+      };
+      function finish(extra) {
+        resolve(result(extra));
       }
       function attempt() {
         // Hard stops: too many attempts or time budget exhausted.
@@ -1547,7 +1748,7 @@
         }
         var overlays = overlayCandidates();
         if (!overlays.length) {
-          resolve({ dismissed: okCount > 0, clicked: clicked, remaining: 0 });
+          resolve(result(null));
           return;
         }
         // Try an UNTRIED close/accept control, topmost overlay first: clicking
@@ -1568,7 +1769,7 @@
         triedBtns.add(b);
         var desc = (b.getAttribute("aria-label") || b.innerText || b.value || "").trim().slice(0, 40);
         var r = clickEl(b, b.getAttribute(DATA_ATTR) || "");
-        var ok = !!r.ok;
+        var ok = !!(r && r.ok === true);
         if (ok) okCount++;
         clicked.push({ label: desc, ok: ok });
         // Give the overlay time to animate out, then re-check.
@@ -1647,7 +1848,7 @@
   // with the same self-heal logic the individual actions use. Saves 4-8
   // turns per intent and removes a whole class of element-guessing mistakes.
   function intentSearch(query) {
-    return new Promise(function (resolve) {
+    return new NAT.Promise(function (resolve) {
       var q = String(query == null ? "" : query);
       if (!q.trim()) {
         resolve({ ok: false, error: "empty query" });
@@ -1670,7 +1871,7 @@
         var nodes;
         try { nodes = document.querySelectorAll(sels[i]); } catch (e) { continue; }
         for (var j = 0; j < nodes.length; j++) {
-          if (visible(nodes[j]) && !nodes[j].hasAttribute("disabled")) { box = nodes[j]; break; }
+          if (visible(nodes[j]) && !isDisabled(nodes[j])) { box = nodes[j]; break; }
         }
       }
       if (!box) {
@@ -1690,12 +1891,19 @@
         var key = pressKey("enter");
         submitPlainForm(box, key, urlBefore);
         // Wait for results: settle on network idle, bounded.
-        waitForNetworkIdle(8000, 700).then(function (w) {
+        nativeCall(NAT.then, waitForNetworkIdle(8000, 700), function (w) {
           resolve({
             ok: true,
             box: label,
             url: location.href,
             networkIdle: !!(w && w.idle),
+          });
+        }, function () {
+          resolve({
+            ok: true,
+            box: label,
+            url: location.href,
+            networkIdle: false,
           });
         });
       }, 150);
@@ -2151,7 +2359,7 @@
   // Pre-click sanity: disabled controls and elements covered by an overlay.
   // Returns {ok:true} or {ok:false, error}.
   function checkInteractable(el, id) {
-    if (el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true") {
+    if (isDisabled(el)) {
       return { ok: false, error: "element " + id + " is disabled" };
     }
     var top = topAtCenter(el);
@@ -2196,10 +2404,11 @@
       view: el.ownerDocument.defaultView,
     };
     if (type.indexOf("pointer") === 0) {
+      if (!NAT.PointerEvent) return;
       opts.pointerId = 1;
       opts.isPrimary = true;
       opts.pointerType = "mouse";
-      try { el.dispatchEvent(new PointerEvent(type, opts)); } catch (e) {}
+      try { el.dispatchEvent(new NAT.PointerEvent(type, opts)); } catch (e) {}
     } else {
       try { el.dispatchEvent(new NAT.MouseEvent(type, opts)); } catch (e) {}
     }
@@ -2282,33 +2491,73 @@
   // tool result, so the model sees whether the action observably took effect
   // (and, for fill, whether a framework rolled the value back).
   function actionProbe(kind, id, value) {
-    var el = id != null && id !== "" ? idMap.get(String(id)) : null;
+    var el = id != null && id !== "" ? idMap.get(strOf(id)) : null;
+    var urlChanged = location.href !== lastActionUrl;
+    var targetGone = id != null && id !== "" && (!el || !el.isConnected);
     var out = {
-      urlChanged: location.href !== lastActionUrl,
-      targetGone: id != null && id !== "" && (!el || !el.isConnected),
+      urlChanged: urlChanged,
+      targetGone: targetGone,
       focused: id != null && id !== "" && isElementFocused(el),
     };
     if (kind === "fill" && el) {
-      var isCE = !!el.isContentEditable;
+      var isCE = isContentEditableEl(el);
       if (isCE || el.value !== undefined) {
-        var curVal = isCE ? (el.textContent || "") : el.value;
-        out.valueMatched = curVal === value;
-        if (!isPassword(el)) {
-          var v = curVal || "";
-          if (v.length > 60) v = v.slice(0, 57) + "...";
-          out.valueNow = v;
+        var curVal = isCE ? ceTextOf(el) : strOf(el.value);
+        var expected = value == null ? "" : strOf(value);
+        out.valueMatched = curVal === expected;
+        // Always refresh valueNow on every probe: a rich-text framework
+        // (ProseMirror/Lexical) rolling the DOM back asynchronously must not
+        // leave the model reading the t=0 value from fill().
+        if (!isPassword(el)) out.valueNow = short(curVal);
+      }
+    }
+    if (kind === "type" && el) {
+      // Insert semantics: the value `typeText` should have produced for THIS
+      // action (recorded when it ran), not the typed text on its own.
+      var ceTyping = isContentEditableEl(el);
+      if ((ceTyping || el.value !== undefined) && lastTypeAction && lastTypeAction.id === strOf(id)) {
+        var typedNow = ceTyping ? ceTextOf(el) : strOf(el.value);
+        if (lastTypeAction.expected !== null) {
+          out.valueMatched = typedNow === lastTypeAction.expected;
         }
+        if (!isPassword(el)) out.valueNow = short(typedNow);
       }
     }
     if (kind === "select" && el && el.tagName === "SELECT") {
       var selOpt = el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
       out.selectedIndex = el.selectedIndex;
       out.selected = selOpt ? selOpt.value : el.value;
-      // Re-check against the requested option value at probe time: catches
+      // Re-check against the option/value selected at action time: catches
       // frameworks rolling the selection back asynchronously after change.
-      if (lastSelectAction && lastSelectAction.id === String(id)) {
-        out.selectedMatched = !!selOpt && selOpt.value === lastSelectAction.value;
+      if (lastSelectAction && lastSelectAction.id === strOf(id)) {
+        // Same rule as `selectOption`: the option node itself, or the option
+        // now carrying the requested value after a list re-render.
+        out.selectedMatched = !!selOpt && (selOpt === lastSelectAction.opt ||
+          strOf(selOpt.value) === strOf(lastSelectAction.value));
+        out.valueMatched = !!selOpt && strOf(selOpt.value) === strOf(lastSelectAction.value);
       }
+    }
+    if (kind === "drag") {
+      var domChanged = actionDomMutations > 0 || (!!changeObs && domVersion !== lastActionDom);
+      var stateChanged = false;
+      if (el) {
+        stateChanged =
+          (lastActionState.checked !== undefined && el.checked !== lastActionState.checked) ||
+          (lastActionState.value !== undefined && el.value !== lastActionState.value) ||
+          (lastActionState.expanded !== null && el.hasAttribute("aria-expanded") &&
+            attrValue(el, "aria-expanded") !== lastActionState.expanded);
+      }
+      var posChanged = false;
+      if (el && lastDragRect) {
+        var vrNow = viewportRectOf(el);
+        posChanged = Math.abs(vrNow.left - lastDragRect.left) > 1 ||
+          Math.abs(vrNow.top - lastDragRect.top) > 1;
+      }
+      out.positionChanged = posChanged;
+      out.domChanged = domChanged;
+      out.stateChanged = stateChanged;
+      out.tracked = actionProbeTracked || !!changeObs;
+      out.verified = urlChanged || targetGone || domChanged || stateChanged || posChanged;
     }
     if (kind === "scroll") {
       out.scrollY = (document.scrollingElement || document.documentElement).scrollTop;
@@ -2334,60 +2583,65 @@
     };
   }
 
+  function nonTextFillError(el, id, action) {
+    var t = el.tagName === "INPUT" ? strOf(el.type || "text").toLowerCase() : "";
+    if (t === "checkbox" || t === "radio") {
+      return { ok: false, error: "element " + id + " is a " + t + " — use click to toggle it instead of " + action };
+    }
+    if (t === "file") {
+      return { ok: false, error: "element " + id + " is a file input — use upload_file to put a file in it" };
+    }
+    return {
+      ok: false,
+      error: "element " + id + " is not a text input (input[type=" + (t || "non-text") + "] is not text-editable) — " + action + " only accepts text-like input, textarea or contenteditable",
+    };
+  }
+
   function fill(id, value) {
     var el = byId(id);
     if (!el) return notFound(id);
-    if ((el.matches && el.matches(":disabled")) || el.getAttribute("aria-disabled") === "true") {
+    if (isDisabled(el)) {
       return { ok: false, error: "element " + id + " is disabled" };
     }
     if (el.readOnly) {
       return { ok: false, error: "element " + id + " is read-only" };
     }
-    // A file input's value can only be set to "" by script (anything else
-    // throws InvalidStateError, which the setter below swallows) — and it is
-    // deliberately kept in the index so the model can see it. Say so instead
-    // of silently reporting a value that never changed.
-    if (el.tagName === "INPUT" && el.type === "file") {
-      return { ok: false, error: "element " + id + " is a file input — use upload_file to put a file in it" };
-    }
-    if (el.tagName === "INPUT" && (el.type === "checkbox" || el.type === "radio")) {
-      return { ok: false, error: "element " + id + " is a " + el.type + " — use click to toggle it instead of fill" };
-    }
+    if (!isTextInputControl(el)) return nonTextFillError(el, id, "fill");
     lastActionUrl = location.href;
     el.focus();
     // contenteditable regions hold text in textContent, not .value.
-    if (el.isContentEditable) {
-      var ceText = String(value == null ? "" : value);
+    if (isContentEditableEl(el)) {
+      var ceText = value == null ? "" : strOf(value);
       el.textContent = ceText;
       el.dispatchEvent(new NAT.Event("input", { bubbles: true }));
       el.dispatchEvent(new NAT.Event("change", { bubbles: true }));
-      return {
-        ok: true,
-        valueMatched: (el.textContent || "") === ceText,
-        valueNow: short(el.textContent),
-      };
+      var ceNow = ceTextOf(el);
+      var outCe = { ok: true, valueMatched: ceNow === ceText };
+      if (!isPassword(el)) outCe.valueNow = short(ceNow);
+      return outCe;
     }
     var tag = el.tagName.toLowerCase();
-    if (tag === "input" || tag === "textarea" || tag === "select") {
+    if (tag === "input" || tag === "textarea") {
       // Use the NATIVE prototype setter (snapshotted at injection — a
       // redefined prototype setter would run page code) so React controlled
       // inputs treat this as a real user change — a direct `el.value = ...`
       // is rolled back by React's value tracker on the next render.
       var desc = VALUE_DESCS[tag] || null;
+      var expected = value == null ? "" : strOf(value);
       if (desc && desc.set) {
-        desc.set.call(el, value);
+        nativeCall(desc.set, el, expected);
       } else {
-        el.value = value;
+        el.value = expected;
       }
       el.dispatchEvent(new NAT.Event("input", { bubbles: true }));
       el.dispatchEvent(new NAT.Event("change", { bubbles: true }));
       // Immediate read-back: the engine merges it into the tool result; the
       // 300ms actionProbe re-checks for framework rollbacks.
-      var filled = { ok: true, valueMatched: el.value === value };
+      var filled = { ok: true, valueMatched: strOf(el.value) === expected };
       if (!isPassword(el)) filled.valueNow = short(el.value);
       return filled;
     }
-    return { ok: false, error: "element " + id + " is not a text input" };
+    return nonTextFillError(el, id, "fill");
   }
 
   // Per-character typing: fires keydown/keypress/input/keyup per char and
@@ -2398,32 +2652,37 @@
   function typeText(id, value) {
     var el = byId(id);
     if (!el) return notFound(id);
-    if ((el.matches && el.matches(":disabled")) || el.getAttribute("aria-disabled") === "true") {
+    if (isDisabled(el)) {
       return { ok: false, error: "element " + id + " is disabled" };
     }
     if (el.readOnly) {
       return { ok: false, error: "element " + id + " is read-only" };
     }
-    if (!el.isContentEditable) {
-      var tag = el.tagName.toLowerCase();
-      if (tag !== "input" && tag !== "textarea") {
-        return { ok: false, error: "element " + id + " is not a text input" };
-      }
-      // A file input's value can only be set to "" by script (setting anything
-      // else throws InvalidStateError) — and it is deliberately kept in the
-      // index so the model can see it. Answer with an actionable message
-      // instead of letting the native setter throw out of the eval.
-      if (el.type === "file") {
-        return { ok: false, error: "element " + id + " is a file input — use upload_file to put a file in it" };
-      }
-    }
+    if (!isTextInputControl(el)) return nonTextFillError(el, id, "type");
+    var isCE = isContentEditableEl(el);
     lastActionUrl = location.href;
     el.focus();
-    var text = String(value == null ? "" : value);
+    var text = value == null ? "" : strOf(value);
     // Native value setter snapshotted at injection (see VALUE_DESCS).
-    var desc = el.isContentEditable
-      ? null
-      : VALUE_DESCS[el.tagName.toLowerCase()] || null;
+    var desc = isCE ? null : VALUE_DESCS[el.tagName.toLowerCase()] || null;
+
+    // `type` INSERTS at the caret — it never clears the field — so the
+    // read-back checks the value the insertion should produce. Comparing the
+    // final value with the typed text alone matched only an empty field and
+    // reported every pre-filled one as "not written".
+    var expected = null;
+    if (isCE) {
+      var ceBefore = ceTextOf(el);
+      var ceOff = ceCaretOffsets(el);
+      expected = ceOff
+        ? ceBefore.slice(0, ceOff[0]) + text + ceBefore.slice(ceOff[1])
+        : ceBefore + text;
+    } else {
+      var s0 = strOf(el.value);
+      var pos0 = el.selectionStart != null ? el.selectionStart : s0.length;
+      var end0 = el.selectionEnd != null ? el.selectionEnd : s0.length;
+      expected = s0.slice(0, pos0) + text + s0.slice(end0);
+    }
 
     function key(type, ch) {
       // keyCode/key mapping is approximate; sites listening for specific
@@ -2442,8 +2701,8 @@
       }
     }
     function insertChar(ch) {
-      if (el.isContentEditable) {
-        var n = document.createTextNode(ch);
+      if (isCE) {
+        var n = el.ownerDocument.createTextNode(ch);
         var sel = el.ownerDocument.getSelection();
         if (sel && sel.rangeCount && el.contains(sel.anchorNode)) {
           var range = sel.getRangeAt(0);
@@ -2457,11 +2716,11 @@
           el.appendChild(n);
         }
       } else {
-        var s = el.value;
+        var s = strOf(el.value);
         var pos = el.selectionStart != null ? el.selectionStart : s.length;
         var end = el.selectionEnd != null ? el.selectionEnd : s.length;
         var next = s.slice(0, pos) + ch + s.slice(end);
-        if (desc && desc.set) desc.set.call(el, next);
+        if (desc && desc.set) nativeCall(desc.set, el, next);
         else el.value = next;
         var np = pos + ch.length;
         try { el.setSelectionRange(np, np); } catch (e) {}
@@ -2471,7 +2730,7 @@
     // Iterate CODE POINTS, not UTF-16 code units: `text[i]` split an emoji /
     // non-BMP character into two lone surrogates, so the field ended up with
     // mojibake and `valueMatched` reported a rollback that never happened.
-    var chars = Array.from(text);
+    var chars = nativeCall(NAT.arrayFrom, undefined, text);
     for (var i = 0; i < chars.length; i++) {
       var ch = chars[i];
       // Respect the page's own filters: a cancelled keydown/keypress means the
@@ -2487,7 +2746,7 @@
         } catch (e) {
           return {
             ok: false,
-            error: "无法写入该元素（" + (e && e.message ? e.message : e) + "）；文件输入框请改用 upload_file",
+            error: "无法写入该元素（" + errText(e) + "）",
           };
         }
         el.dispatchEvent(new NAT.Event("input", { bubbles: true }));
@@ -2495,10 +2754,33 @@
       key("keyup", ch);
     }
     el.dispatchEvent(new NAT.Event("change", { bubbles: true }));
-    var now = el.isContentEditable ? el.textContent : el.value;
-    var typed = { ok: true, valueMatched: now === text };
+    var now = isCE ? ceTextOf(el) : strOf(el.value);
+    // The follow-up probe (`actionProbe("type", …)`) re-checks this same value.
+    lastTypeAction = { id: strOf(id), expected: expected };
+    var typed = { ok: true };
+    if (expected !== null) typed.valueMatched = now === expected;
     if (!isPassword(el)) typed.valueNow = short(now);
     return typed;
+  }
+
+  // Text offsets of the caret inside a contenteditable element as
+  // `[anchor, focus]` in ascending order, or null when the selection is not
+  // inside `el` (an insertion then appends, see `typeText`).
+  function ceCaretOffsets(el) {
+    var doc = el.ownerDocument;
+    var sel = doc.getSelection();
+    if (!sel || !sel.rangeCount || !el.contains(sel.anchorNode)) return null;
+    try {
+      var r = doc.createRange();
+      r.selectNodeContents(el);
+      r.setEnd(sel.anchorNode, sel.anchorOffset);
+      var a = r.toString().length;
+      r.setEnd(sel.focusNode, sel.focusOffset);
+      var f = r.toString().length;
+      return a <= f ? [a, f] : [f, a];
+    } catch (e) {
+      return null;
+    }
   }
 
   function short(s) {
@@ -2776,7 +3058,7 @@
   function waitForSelector(selector, timeout, state) {
     timeout = timeout == null ? 8000 : Math.max(0, Number(timeout) || 0);
     state = state || "visible";
-    return new Promise(function (resolve) {
+    return new NAT.Promise(function (resolve) {
       function satisfied() {
         var el = null;
         try { el = document.querySelector(selector); } catch (e) {}
@@ -2815,7 +3097,7 @@
   // while resources were still streaming and JS was still mutating the page.
   function waitForLoad(timeout) {
     timeout = timeout == null ? 15000 : Math.max(0, Number(timeout) || 0);
-    return new Promise(function (resolve) {
+    return new NAT.Promise(function (resolve) {
       var timeoutId = null;
       var settleId = null;
       var done = false;
@@ -2852,7 +3134,7 @@
   function waitForUrl(substring, timeout) {
     timeout = timeout == null ? 10000 : Math.max(0, Number(timeout) || 0);
     var start = Date.now();
-    return new Promise(function (resolve) {
+    return new NAT.Promise(function (resolve) {
       (function poll() {
         if (!substring || location.href.indexOf(substring) !== -1) {
           resolve({ matched: true, url: location.href });
@@ -2873,7 +3155,7 @@
     timeout = timeout == null ? 10000 : Math.max(0, Number(timeout) || 0);
     var needle = String(text || "").toLowerCase();
     var start = Date.now();
-    return new Promise(function (resolve) {
+    return new NAT.Promise(function (resolve) {
       (function poll() {
         var bodyText = (document.body && document.body.innerText ? document.body.innerText : "");
         if (!needle || bodyText.toLowerCase().indexOf(needle) !== -1) {
@@ -2909,7 +3191,7 @@
       if (!networkInstalled) installNetworkCapture();
     } catch (e) {
       networkIdleLeases = Math.max(0, networkIdleLeases - 1);
-      return Promise.resolve({
+      return nativeCall(NAT.resolve, NAT.Promise, {
         idle: false,
         pending: 0,
         sinceLast: 0,
@@ -2917,7 +3199,7 @@
         error: "could not install network tracking: " + ((e && e.message) || e),
       });
     }
-    return new Promise(function (resolve) {
+    return new NAT.Promise(function (resolve) {
       var finished = false;
       function done(out) {
         if (finished) return;
@@ -2976,60 +3258,97 @@
   // Select an <option> in a <select> — by value first, else by visible label
   // text (labels often differ from values, e.g. "United States" vs "us").
   var lastSelectAction = null;
+  // `{ id, expected }` of the last `typeText`: `actionProbe("type")` re-reads
+  // the element against the value that insertion should have produced.
+  var lastTypeAction = null;
 
   function selectOption(id, value, label) {
     var el = byId(id);
     if (!el) return notFound(id);
-    if (el.tagName.toLowerCase() !== "select") {
-      return { ok: false, error: "element " + id + " is not a <select>" };
+    if (el.tagName !== "SELECT") {
+      return { ok: false, selectedMatched: false, error: "element " + id + " is not a <select>" };
     }
-    if ((el.matches && el.matches(":disabled")) || el.getAttribute("aria-disabled") === "true") {
-      return { ok: false, error: "element " + id + " is disabled" };
+    if (isDisabled(el)) {
+      return { ok: false, selectedMatched: false, error: "element " + id + " is disabled" };
     }
     lastActionUrl = location.href;
     var opts = el.options;
     function optionDisabled(o) {
-      if (o.disabled) return true;
+      if (isDisabled(o) || o.disabled) return true;
       var parent = o.parentElement;
-      return !!(parent && parent.tagName === "OPTGROUP" && parent.disabled);
+      return !!(parent && parent.tagName === "OPTGROUP" &&
+        (parent.disabled || attrValue(parent, "disabled") !== null));
     }
+    // `null`/`undefined` = not supplied; `""` is a REAL option value.
     var hasValue = value !== null && value !== undefined;
+    var hasLabel = label !== null && label !== undefined;
     var target = null;
+    var disabledMatch = false;
+    var i;
     if (hasValue) {
-      for (var i = 0; i < opts.length; i++) {
-        if (!optionDisabled(opts[i]) && String(opts[i].value) === String(value)) {
-          target = opts[i];
-          break;
+      var vs = strOf(value);
+      for (i = 0; i < opts.length; i++) {
+        if (strOf(opts[i].value) === vs) {
+          if (optionDisabled(opts[i])) disabledMatch = true;
+          else { target = opts[i]; break; }
         }
       }
     }
-    if (!target && label) {
-      var lw = String(label).toLowerCase();
-      for (var i = 0; i < opts.length; i++) {
-        if (!optionDisabled(opts[i]) && opts[i].text.trim().toLowerCase() === lw) {
-          target = opts[i];
-          break;
+    if (!target && hasLabel) {
+      var lw = strOf(label).trim().toLowerCase();
+      for (i = 0; i < opts.length; i++) {
+        if (strOf(opts[i].text).trim().toLowerCase() === lw) {
+          if (optionDisabled(opts[i])) disabledMatch = true;
+          else { target = opts[i]; break; }
         }
       }
     }
     if (!target) {
+      var baseMsg = disabledMatch
+        ? "matching option is disabled (or inside a disabled <optgroup>)"
+        : "no option matching value '" + (hasValue ? strOf(value) : "") + "'" +
+          (hasLabel ? " or label '" + strOf(label) + "'" : "");
       return {
         ok: false,
-        error: "no option matching value '" + (hasValue ? value : "") + "'" +
-          (label ? " or label '" + label + "'" : ""),
+        selectedMatched: false,
+        valueMatched: false,
+        error: baseMsg,
       };
     }
-    el.value = target.value;
-    el.dispatchEvent(new NAT.Event("change", { bubbles: true }));
+    try {
+      var sdesc = VALUE_DESCS.select;
+      if (sdesc && sdesc.set) nativeCall(sdesc.set, el, strOf(target.value));
+      else el.value = target.value;
+      // Native value setter picks the first option with that value; make the
+      // exact target option selected too (duplicate values stay exact).
+      target.selected = true;
+      el.dispatchEvent(new NAT.Event("input", { bubbles: true }));
+      el.dispatchEvent(new NAT.Event("change", { bubbles: true }));
+    } catch (e) {
+      return { ok: false, selectedMatched: false, valueMatched: false, error: "failed to select option: " + errText(e) };
+    }
+    // Read back the REAL DOM selection AFTER input/change handlers ran — never
+    // echo target.value as if it necessarily survived.
     var current = el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
-    lastSelectAction = { id: String(id), value: target.value };
-    return {
-      ok: true,
+    var valueMatched = !!current && strOf(el.value) === strOf(target.value);
+    // The selection stuck when the very same option is selected — or, if a
+    // change handler re-rendered the option list, when the freshly built option
+    // carrying the requested value is (same value, new DOM node). A handler
+    // that moved the selection to ANOTHER value fails both.
+    var selectedMatched = current === target || valueMatched;
+    lastSelectAction = { id: strOf(id), value: strOf(target.value), opt: target };
+    var out = {
+      ok: selectedMatched,
       selected: current ? current.value : el.value,
-      text: current ? current.text.trim().slice(0, 80) : "",
+      text: current ? strOf(current.text).trim().slice(0, 80) : "",
       selectedIndex: el.selectedIndex,
-      selectedMatched: !!current && current.value === target.value,
+      selectedMatched: selectedMatched,
+      valueMatched: valueMatched,
     };
+    if (!selectedMatched) {
+      out.error = "selection was changed by page handlers (selected a different option)";
+    }
+    return out;
   }
 
   var KEYCODES = {
@@ -3231,9 +3550,9 @@
     var cx = r.left + r.width / 2;
     var cy = r.top + r.height / 2;
     var common = { bubbles: true, cancelable: true, clientX: cx, clientY: cy };
-    try { el.dispatchEvent(new PointerEvent("pointerover", common)); } catch (e) {}
-    try { el.dispatchEvent(new PointerEvent("pointerenter", common)); } catch (e) {}
-    try { el.dispatchEvent(new PointerEvent("pointermove", common)); } catch (e) {}
+    try { el.dispatchEvent(new NAT.PointerEvent("pointerover", common)); } catch (e) {}
+    try { el.dispatchEvent(new NAT.PointerEvent("pointerenter", common)); } catch (e) {}
+    try { el.dispatchEvent(new NAT.PointerEvent("pointermove", common)); } catch (e) {}
     el.dispatchEvent(new NAT.MouseEvent("mouseover", common));
     el.dispatchEvent(new NAT.MouseEvent("mouseenter", common));
     el.dispatchEvent(new NAT.MouseEvent("mousemove", common));
@@ -3265,35 +3584,39 @@
     if (el.tagName.toLowerCase() !== "input" || el.type !== "file") {
       return { ok: false, error: "element " + id + " is not a file input" };
     }
-    if ((el.matches && el.matches(":disabled")) || el.disabled) {
+    if (isDisabled(el)) {
       return { ok: false, error: "file input is disabled" };
     }
     var bytes;
     try {
-      var bin = atob(base64);
-      bytes = new Uint8Array(bin.length);
+      var bin = nativeCall(NAT.atob, window, strOf(base64 || ""));
+      bytes = new NAT.Uint8Array(bin.length);
       for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     } catch (e) {
       return { ok: false, error: "bad base64 payload" };
     }
-    var file = new File([bytes], name || "upload.bin", { type: mime || "" });
-    var dt = new DataTransfer();
-    dt.items.add(file);
+    var dt;
+    var file = null;
+    try {
+      file = new NAT.File([bytes], name || "upload.bin", { type: mime || "" });
+      var DTCtor = NAT.DataTransfer || window.DataTransfer;
+      dt = new DTCtor();
+      dt.items.add(file);
+    } catch (e) {
+      return { ok: false, error: "cannot construct file selection: " + errText(e) };
+    }
     try {
       el.files = dt.files;
     } catch (e) {
-      return { ok: false, error: "cannot set files on input: " + (e && e.message ? e.message : e) };
+      return { ok: false, error: "cannot set files on input: " + errText(e) };
     }
     if (!el.files || !el.files.length) {
       return { ok: false, error: "file input did not accept the file (files list is empty)" };
     }
-    var accepted = el.files[0];
-    var acceptedName = accepted.name;
-    var acceptedSize = accepted.size;
     el.dispatchEvent(new NAT.Event("input", { bubbles: true }));
     el.dispatchEvent(new NAT.Event("change", { bubbles: true }));
-    // Re-read AFTER events: page validation on input/change may reject and
-    // clear the selection (`input.value = ""`); never report ok:true count:0.
+    // Re-read AFTER events: page validation on input/change may reject, clear,
+    // or swap the selection; never report the just-constructed File metadata.
     var filesNow = el.files;
     if (!el.isConnected || !filesNow || !filesNow.length) {
       return {
@@ -3304,68 +3627,185 @@
         count: filesNow ? filesNow.length : 0,
       };
     }
-    var nowFirst = filesNow[0];
+    var kept = null;
+    for (var j = 0; j < filesNow.length; j++) {
+      var f = filesNow[j];
+      if (f && strOf(f.name) === strOf(file.name) && numOf(f.size) === numOf(file.size)) {
+        kept = f;
+        break;
+      }
+    }
+    if (!kept) {
+      return {
+        ok: false,
+        error: "page replaced the uploaded file with a different selection on change",
+        count: filesNow.length,
+        name: filesNow[0] ? strOf(filesNow[0].name) : "",
+      };
+    }
     return {
       ok: true,
-      name: nowFirst.name || acceptedName,
-      size: nowFirst.size,
+      name: strOf(kept.name),
+      size: kept.size,
       count: filesNow.length,
+      filesMatched: true,
     };
   }
 
-  // Drag an indexed element onto another: HTML5 DnD events plus a pointer-event
-  // fallback (sliders, canvas drag, custom handlers).
+  var lastDragRect = null;
+
+  function makeDataTransfer() {
+    if (NAT.DataTransfer) {
+      try { return new NAT.DataTransfer(); } catch (e) {}
+    }
+    // Minimal DataTransfer-compatible bag for engines without a public
+    // DataTransfer constructor (e.g. jsdom).
+    var store = {};
+    return {
+      dropEffect: "none",
+      effectAllowed: "all",
+      types: [],
+      items: { add: function () {}, length: 0 },
+      files: [],
+      setData: function (k, v) { store[strOf(k)] = strOf(v); },
+      getData: function (k) { return store[strOf(k)] || ""; },
+      clearData: function (k) {
+        if (k === undefined) store = {};
+        else delete store[strOf(k)];
+      },
+    };
+  }
+
+  function makeDragEvent(type, opts) {
+    if (NAT.DragEvent) return new NAT.DragEvent(type, opts);
+    var ev = new NAT.MouseEvent(type, opts);
+    try {
+      nativeCall(NAT.defineProperty, undefined, ev, "dataTransfer", {
+        value: opts.dataTransfer, configurable: true,
+      });
+    } catch (e) {}
+    return ev;
+  }
+
+  // Convert a TOP-viewport coordinate to `doc`'s local viewport coordinate.
+  function localPointInDoc(doc, topX, topY) {
+    var lx = topX;
+    var ly = topY;
+    var win = doc && doc.defaultView;
+    var guard = 0;
+    while (win && win.frameElement && guard++ < 16) {
+      var fr = win.frameElement;
+      var r = fr.getBoundingClientRect();
+      lx -= r.left + (fr.clientLeft || 0);
+      ly -= r.top + (fr.clientTop || 0);
+      win = fr.ownerDocument && fr.ownerDocument.defaultView;
+    }
+    return { x: lx, y: ly };
+  }
+
+  // Choose ONE drag path by target wiring — never run BOTH HTML5 DnD and
+  // pointer/mouse sequences (components wired for both would move twice).
+  // Top-viewport coordinates are converted into each target document's local
+  // coordinate system before elementFromPoint / clientX dispatch.
   function drag(fromId, toId) {
     var from = byId(fromId);
     var to = byId(toId);
     if (!from) return notFound(fromId);
     if (!to) return notFound(toId);
-    lastActionUrl = location.href;
-    var r1 = from.getBoundingClientRect();
-    var r2 = to.getBoundingClientRect();
-    var x1 = r1.left + r1.width / 2;
-    var y1 = r1.top + r1.height / 2;
-    var x2 = r2.left + r2.width / 2;
-    var y2 = r2.top + r2.height / 2;
+    if (isDisabled(from) || isDisabled(to)) {
+      return { ok: false, verified: false, error: "drag source or destination is disabled" };
+    }
+    var vr1 = viewportRectOf(from);
+    var vr2 = viewportRectOf(to);
+    if (!vr1.width || !vr1.height || !vr2.width || !vr2.height) {
+      return { ok: false, verified: false, error: "drag source or destination has zero size" };
+    }
+    captureActionBaseline(from);
+    lastDragRect = { left: vr1.left, top: vr1.top, width: vr1.width, height: vr1.height };
 
-    // HTML5 drag & drop path.
+    var immediateVerified = function () {
+      if (location.href !== lastActionUrl || !from.isConnected) return true;
+      var now = viewportRectOf(from);
+      return Math.abs(now.left - lastDragRect.left) > 1 || Math.abs(now.top - lastDragRect.top) > 1;
+    };
+
+    function runPointer() {
+      var x1 = vr1.left + vr1.width / 2;
+      var y1 = vr1.top + vr1.height / 2;
+      var x2 = vr2.left + vr2.width / 2;
+      var y2 = vr2.top + vr2.height / 2;
+      var dispatched = 0;
+      try {
+        var pOpts = function (doc, tx, ty, buttons) {
+          var lp = localPointInDoc(doc, tx, ty);
+          return {
+            bubbles: true, cancelable: true, clientX: lp.x, clientY: lp.y,
+            pointerId: 1, isPrimary: true, button: 0, buttons: buttons,
+            pointerType: "mouse", view: doc.defaultView,
+          };
+        };
+        var fromDoc = from.ownerDocument;
+        var toDoc = to.ownerDocument;
+        if (NAT.PointerEvent) {
+          dispatched++; from.dispatchEvent(new NAT.PointerEvent("pointerdown", pOpts(fromDoc, x1, y1, 1)));
+        }
+        dispatched++; from.dispatchEvent(new NAT.MouseEvent("mousedown", pOpts(fromDoc, x1, y1, 1)));
+        for (var i = 1; i <= 5; i++) {
+          var x = x1 + ((x2 - x1) * i) / 5;
+          var y = y1 + ((y2 - y1) * i) / 5;
+          var over = null;
+          try { over = elementFromPointDeep(document, x, y, 0); } catch (e) { over = null; }
+          over = over || to;
+          var overDoc = over.ownerDocument || toDoc;
+          if (NAT.PointerEvent) {
+            dispatched++; over.dispatchEvent(new NAT.PointerEvent("pointermove", pOpts(overDoc, x, y, 1)));
+          }
+          dispatched++; over.dispatchEvent(new NAT.MouseEvent("mousemove", pOpts(overDoc, x, y, 1)));
+        }
+        if (NAT.PointerEvent) {
+          dispatched++; to.dispatchEvent(new NAT.PointerEvent("pointerup", pOpts(toDoc, x2, y2, 0)));
+        }
+        dispatched++; to.dispatchEvent(new NAT.MouseEvent("mouseup", pOpts(toDoc, x2, y2, 0)));
+        return { ok: true, path: "pointer", dispatched: dispatched, verified: immediateVerified() };
+      } catch (e) {
+        return {
+          ok: false, path: "pointer", dispatched: dispatched, verified: false,
+          error: "pointer drag sequence failed: " + errText(e),
+        };
+      }
+    }
+
+    var html5Wired = from.draggable === true || attrValue(from, "draggable") === "true" ||
+      typeof from.ondragstart === "function";
+    if (!html5Wired) return runPointer();
+
+    var dispatchedH = 0;
     try {
-      var dt = new DataTransfer();
-      var dOpts = function (x, y) {
+      var dt = makeDataTransfer();
+      var dOpts = function (doc, tx, ty) {
+        var lp = localPointInDoc(doc, tx, ty);
         return {
           bubbles: true, cancelable: true, dataTransfer: dt,
-          clientX: x, clientY: y,
+          clientX: lp.x, clientY: lp.y, view: doc.defaultView,
         };
       };
-      from.dispatchEvent(new DragEvent("dragstart", dOpts(x1, y1)));
-      to.dispatchEvent(new DragEvent("dragenter", dOpts(x2, y2)));
-      to.dispatchEvent(new DragEvent("dragover", dOpts(x2, y2)));
-      to.dispatchEvent(new DragEvent("drop", dOpts(x2, y2)));
-      from.dispatchEvent(new DragEvent("dragend", dOpts(x2, y2)));
-    } catch (e) { /* fall through to the pointer path */ }
-
-    // Pointer-event path.
-    try {
-      var pOpts = function (x, y) {
-        return {
-          bubbles: true, cancelable: true, clientX: x, clientY: y,
-          pointerId: 1, isPrimary: true, button: 0, buttons: 1,
-          pointerType: "mouse",
-        };
+      var fromDocH = from.ownerDocument;
+      var toDocH = to.ownerDocument;
+      dispatchedH++; from.dispatchEvent(makeDragEvent("dragstart", dOpts(fromDocH, vr1.left + vr1.width / 2, vr1.top + vr1.height / 2)));
+      dispatchedH++; to.dispatchEvent(makeDragEvent("dragenter", dOpts(toDocH, vr2.left + vr2.width / 2, vr2.top + vr2.height / 2)));
+      dispatchedH++; to.dispatchEvent(makeDragEvent("dragover", dOpts(toDocH, vr2.left + vr2.width / 2, vr2.top + vr2.height / 2)));
+      dispatchedH++; to.dispatchEvent(makeDragEvent("drop", dOpts(toDocH, vr2.left + vr2.width / 2, vr2.top + vr2.height / 2)));
+      dispatchedH++; from.dispatchEvent(makeDragEvent("dragend", dOpts(fromDocH, vr2.left + vr2.width / 2, vr2.top + vr2.height / 2)));
+      return { ok: true, path: "html5-dnd", dispatched: dispatchedH, verified: immediateVerified() };
+    } catch (e) {
+      // If construction threw BEFORE any event dispatched, no DnD listener
+      // observed anything — a single pointer fallback cannot double-execute.
+      if (dispatchedH === 0) return runPointer();
+      return {
+        ok: false, path: "html5-dnd", dispatched: dispatchedH, verified: false,
+        error: "HTML5 drag sequence failed after events were dispatched (not retried via pointer): " + errText(e),
       };
-      from.dispatchEvent(new PointerEvent("pointerdown", pOpts(x1, y1)));
-      from.dispatchEvent(new NAT.MouseEvent("mousedown", pOpts(x1, y1)));
-      for (var i = 1; i <= 5; i++) {
-        var x = x1 + ((x2 - x1) * i) / 5;
-        var y = y1 + ((y2 - y1) * i) / 5;
-        var over = document.elementFromPoint(x, y) || to;
-        over.dispatchEvent(new PointerEvent("pointermove", pOpts(x, y)));
-        document.dispatchEvent(new NAT.MouseEvent("mousemove", pOpts(x, y)));
-      }
-      to.dispatchEvent(new PointerEvent("pointerup", pOpts(x2, y2)));
-      to.dispatchEvent(new NAT.MouseEvent("mouseup", pOpts(x2, y2)));
-    } catch (e) { /* best-effort */ }
-    return { ok: true };
+    }
   }
 
   // --- linkage mode (Page ↔ AI) ----------------------------------------------
@@ -3455,8 +3895,9 @@
       if (!text || text.length < 2) { hideBubble(); return; }
       var range = sel.getRangeAt(0);
       var rect = range.getBoundingClientRect();
-      var sx = window.scrollX || 0;
-      var sy = window.scrollY || 0;
+      var sc = rawWindowScroll();
+      var sx = sc.sx;
+      var sy = sc.sy;
       // Position bubble above the selection, centered horizontally
       var bx = rect.left + sx + rect.width / 2 - 40;
       var by = rect.top + sy - 42;
@@ -3596,12 +4037,12 @@
   // first — a page fetching a huge file during automation peaked at the full
   // response size in page memory just to keep 32k of it.
   function readBodyCapped(resp, cap) {
-    return new Promise(function (resolve) {
+    return new NAT.Promise(function (resolve) {
       var body = resp.body;
       if (!body || typeof body.getReader !== "function" || typeof TextDecoder === "undefined") {
-        resp.text().then(function (t) {
+        nativeCall(NAT.then, resp.text(), function (t) {
           resolve(t.length > cap ? t.slice(0, cap) + "…(truncated)" : t);
-        }).catch(function () { resolve(""); });
+        }, function () { resolve(""); });
         return;
       }
       var reader = body.getReader();
@@ -3614,7 +4055,7 @@
         resolve(capped ? out + "…(truncated)" : out);
       }
       (function pump() {
-        reader.read().then(function (r) {
+        nativeCall(NAT.then, reader.read(), function (r) {
           if (r.done) { finish(); return; }
           out += decoder.decode(r.value, { stream: true });
           if (out.length > cap) {
@@ -3624,7 +4065,7 @@
             return;
           }
           pump();
-        }).catch(function () { finish(); });
+        }, function () { finish(); });
       })();
     });
   }
@@ -3640,15 +4081,17 @@
       var clone = resp.clone();
       var reading = readBodyCapped(clone, BODY_CAP);
       pendingBodies++;
-      reading.then(function (t) {
-        entry.respBody = t;
-        entry.respType = ct.split(";")[0];
-      }).catch(function () {}).then(function () {
+      function finishBody() {
         if (gen !== networkCaptureGen) return;
         pendingBodies = Math.max(0, pendingBodies - 1);
         lastNetworkTime = Date.now();
         maybeRestoreNetworkCapture();
-      });
+      }
+      var settled = nativeCall(NAT.then, reading, function (t) {
+        entry.respBody = t;
+        entry.respType = ct.split(";")[0];
+      }, function () {});
+      nativeCall(NAT.then, settled, finishBody, finishBody);
     } catch (e) {}
   }
 
@@ -3743,7 +4186,7 @@
         }
         throw e;
       }
-      return p.then(
+      var chained = nativeCall(NAT.then, p,
         function (resp) {
           if (gen === networkCaptureGen) {
             pendingRequests = Math.max(0, pendingRequests - 1);
@@ -3770,13 +4213,17 @@
               rid: "n" + (++netCounter),
               type: "fetch", method: method, url: url,
               status: 0, ok: false, failed: true,
-              error: String((err && err.message) || err),
+              error: strOf((err && err.message) || err),
               duration: Math.round(performance.now() - start), time: Date.now(),
             });
           }
           throw err;
         }
-      ).then(function (r) { maybeRestoreNetworkCapture(); return r; }, function (e) { maybeRestoreNetworkCapture(); throw e; });
+      );
+      return nativeCall(NAT.then, chained,
+        function (r) { maybeRestoreNetworkCapture(); return r; },
+        function (e) { maybeRestoreNetworkCapture(); throw e; }
+      );
     };
     // XHR: same status capture via loadend.
     var openImpl = XMLHttpRequest.prototype.open;
@@ -4310,7 +4757,7 @@
         opts.pointerId = 1;
         opts.isPrimary = true;
         opts.pointerType = "mouse";
-        try { el.dispatchEvent(new PointerEvent(type, opts)); } catch (e) {}
+        try { el.dispatchEvent(new NAT.PointerEvent(type, opts)); } catch (e) {}
       } else {
         try { el.dispatchEvent(new NAT.MouseEvent(type, opts)); } catch (e) {}
       }
@@ -4344,7 +4791,7 @@
     if (!el) return notFound(id);
     lastActionUrl = location.href;
     scrollIntoViewDeep(el);
-    if ((el.matches && el.matches(":disabled")) || el.getAttribute("aria-disabled") === "true") {
+    if (isDisabled(el)) {
       return { ok: false, error: "element " + id + " is disabled" };
     }
     try { el.focus({ preventScroll: true }); } catch (e) {
@@ -4380,12 +4827,12 @@
     Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
 
   function setSlot(name, value) {
-    var key = String(name);
-    // Slots are created with the initial null sentinel by promise_poll_setup;
+    var key = strOf(name);
+    // Slots are created with the initial null sentinel by armSlot;
     // a later write must find the key still present. Otherwise a promise that
     // resolves AFTER the engine cleared the slot on timeout/cancel would
     // resurrect it and leak an unread entry for the document's lifetime.
-    if (!Object.prototype.hasOwnProperty.call(slots, key)) {
+    if (!nativeCall(NAT.hasOwn, slots, key)) {
       if (value !== null) return;
       slots[key] = null;
       return;
@@ -4394,11 +4841,71 @@
   }
 
   function getSlot(name) {
-    return slots[String(name)];
+    return slots[strOf(name)];
   }
 
   function clearSlot(name) {
-    delete slots[String(name)];
+    delete slots[strOf(name)];
+  }
+
+  // Marker ring for eval_webview / eval_user_code. Lives ONLY in this closure:
+  // window.__xbrEvalRan (if a page writes to it) is never read, and ring
+  // operations use init-time snapshots of Array methods via nativeCall so
+  // patched Array.prototype.{push,splice,indexOf,concat,slice} or a replaced
+  // global Array/Array.isArray cannot forge "already ran" or hide a ran script.
+  var evalMarkers = [];
+  var EVAL_MARKER_CAP = 64;
+
+  function markEval(marker) {
+    var key = strOf(marker);
+    nativeCall(NAT.arrPush, evalMarkers, key);
+    if (evalMarkers.length > EVAL_MARKER_CAP) {
+      nativeCall(NAT.arrSplice, evalMarkers, 0, evalMarkers.length - EVAL_MARKER_CAP);
+    }
+    return true;
+  }
+
+  function hasEvalMarker(marker) {
+    return nativeCall(NAT.arrIndexOf, evalMarkers, strOf(marker)) !== -1;
+  }
+
+  // Arm an async wait/action slot and settle it into the closure store.
+  // `promiseOrFactory` may be a zero-arg factory (preferred: Rust passes
+  // `function(){ return (promiseExpr); }` so even a synchronous throw lands in
+  // the slot as an error) or an already-created promise/thenable. Attachment
+  // uses ONLY the snapshotted Promise.prototype.then via nativeCall — never
+  // global `Promise` lexical lookup, never `promise.then`, never `.catch`:
+  // overriding window.Promise, Promise.prototype.then, or the promise
+  // instance's own `then` property cannot forge the outcome.
+  function armSlot(name, promiseOrFactory) {
+    var key = strOf(name);
+    setSlot(key, null);
+    function settle(value) {
+      setSlot(key, { _xbrDone: true, value: value });
+    }
+    function reject(error) {
+      setSlot(key, { _xbrDone: true, value: { error: errText(error) } });
+    }
+    var p;
+    try {
+      p = typeof promiseOrFactory === "function" ? promiseOrFactory() : promiseOrFactory;
+    } catch (e) {
+      reject(e);
+      return docId;
+    }
+    try {
+      nativeCall(NAT.then, p, settle, reject);
+    } catch (notNativePromise) {
+      // Non-native thenable / plain value: normalize with the native Promise
+      // constructor snapshot first, then attach through native then again.
+      try {
+        var normalized = nativeCall(NAT.resolve, NAT.Promise, p);
+        nativeCall(NAT.then, normalized, settle, reject);
+      } catch (e) {
+        reject(e);
+      }
+    }
+    return docId;
   }
 
   // --- install --------------------------------------------------------------
@@ -4410,6 +4917,11 @@
     docId: docId,
     viewportMetrics: viewportMetrics,
     viewportMetricsJson: viewportMetricsJson,
+    json: bridgeJson,
+    errText: errText,
+    markEval: markEval,
+    hasEvalMarker: hasEvalMarker,
+    armSlot: armSlot,
     setSlot: setSlot,
     getSlot: getSlot,
     clearSlot: clearSlot,
@@ -4490,7 +5002,7 @@
   // engine's own implementation. (A page can still lie through DOM APIs, but
   // it can no longer impersonate the bridge itself.)
   try {
-    Object.freeze(xbrBridge);
+    nativeCall(NAT.freeze, undefined, xbrBridge);
   } catch (e) {}
   try {
     Object.defineProperty(window, "__xbr", {

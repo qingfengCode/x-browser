@@ -69,6 +69,18 @@ export const listTabs = () => invoke<TabInfo[]>("list_tabs");
 
 export const activeTab = () => invoke<string | null>("active_tab");
 
+/** Atomic tab list + active id + revisions read under one backend lock
+ *  (`list_tabs_snapshot`; `list_tabs` and `active_tab` stay unchanged). */
+export interface TabsStateSnapshot {
+  rev: number;
+  activeRev: number;
+  tabs: TabInfo[];
+  activeId: string | null;
+}
+
+export const listTabsSnapshot = () =>
+  invoke<TabsStateSnapshot>("list_tabs_snapshot");
+
 // --- Backend events ---------------------------------------------------------
 
 /** A tab-mirror snapshot: `rev` is monotonic per app run (see the backend's
@@ -78,14 +90,24 @@ export interface TabsSnapshot {
   tabs: TabInfo[];
 }
 
+/** Versioned `active-changed` payload emitted by the backend's lifecycle state
+ *  machine. `rev` increases monotonically with `active_id` commits. */
+export interface ActiveChangedPayload {
+  id: string | null;
+  rev: number;
+}
+
+/** `onActiveChanged` also accepts legacy raw `string | null` payloads. */
+export type ActiveChangedEvent = ActiveChangedPayload | string | null;
+
 /** Subscribe to the full tab list whenever it changes. */
 export function onTabsUpdated(cb: (p: TabsSnapshot) => void): Promise<UnlistenFn> {
   return listen<TabsSnapshot>("xbr://tab-updated", (e) => cb(e.payload));
 }
 
-/** Subscribe to active-tab changes. */
-export function onActiveChanged(cb: (id: string | null) => void): Promise<UnlistenFn> {
-  return listen<string | null>("xbr://active-changed", (e) => cb(e.payload));
+/** Subscribe to active-tab changes (versioned `{ id, rev }` or legacy string). */
+export function onActiveChanged(cb: (p: ActiveChangedEvent) => void): Promise<UnlistenFn> {
+  return listen<ActiveChangedEvent>("xbr://active-changed", (e) => cb(e.payload));
 }
 
 /** A browser shortcut pressed while a PAGE had the keyboard focus. The

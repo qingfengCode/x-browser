@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises, mount } from "@vue/test-utils";
 
 const {
@@ -38,6 +38,126 @@ import ScriptPanel, {
   normalizeNewScriptPath,
   canCreateScript,
 } from "./ScriptPanel.vue";
+
+interface VmLike {
+  runInNewContext(
+    code: string,
+    sandbox: Record<string, unknown>,
+    options?: { timeout?: number }
+  ): unknown;
+}
+
+let vm: VmLike;
+beforeAll(async () => {
+  const specifier: string = "node:vm";
+  vm = (await import(specifier)) as VmLike;
+});
+
+type WorkerMsgCb = (ev: { data: unknown }) => void;
+
+const blobPromiseByUrl = new Map<string, Promise<string>>();
+
+/** Executes the Blob ES module source in a separate Node vm realm (no DOM/Tauri). */
+class PanelTestWorker {
+  static instances: PanelTestWorker[] = [];
+  private messageHandler: ((ev: MessageEvent) => void) | null = null;
+  lastHandler: ((ev: MessageEvent) => void) | null = null;
+  get onmessage(): ((ev: MessageEvent) => void) | null {
+    return this.messageHandler;
+  }
+  set onmessage(fn: ((ev: MessageEvent) => void) | null) {
+    this.messageHandler = fn;
+    if (fn) this.lastHandler = fn;
+  }
+  onerror: ((ev: ErrorEvent) => void) | null = null;
+  onmessageerror: ((ev: MessageEvent) => void) | null = null;
+  terminated = false;
+  readonly url: string;
+  readonly options: WorkerOptions;
+  readonly received: unknown[] = [];
+  readonly terminate = vi.fn(() => {
+    this.terminated = true;
+    this.listeners.clear();
+    for (const id of this.timers) clearTimeout(id);
+    this.timers.clear();
+  });
+  readonly ready: Promise<void>;
+  private listeners = new Set<WorkerMsgCb>();
+  private timers = new Set<ReturnType<typeof setTimeout>>();
+
+  constructor(url: string | URL, options?: WorkerOptions) {
+    this.url = String(url);
+    this.options = options ?? { type: "module" };
+    PanelTestWorker.instances.push(this);
+    const sourcePromise = blobPromiseByUrl.get(this.url) ?? Promise.resolve("");
+    this.ready = sourcePromise.then((src) => {
+      if (!this.terminated) this.runSource(src);
+    });
+  }
+
+  private runSource(source: string) {
+    const sandbox: Record<string, unknown> = {
+      postMessage: (msg: unknown) => {
+        if (this.terminated) return;
+        queueMicrotask(() => {
+          if (!this.terminated) this.onmessage?.({ data: msg } as MessageEvent);
+        });
+      },
+      addEventListener: (type: string, cb: WorkerMsgCb) => {
+        if (type === "message") this.listeners.add(cb);
+      },
+      setTimeout: (cb: () => void, ms?: number) => {
+        const id = setTimeout(() => {
+          this.timers.delete(id);
+          if (!this.terminated) cb();
+        }, ms);
+        this.timers.add(id);
+        return id;
+      },
+      clearTimeout: (id: ReturnType<typeof setTimeout>) => {
+        clearTimeout(id);
+        this.timers.delete(id);
+      },
+      console: { log: () => {}, info: () => {}, warn: () => {}, error: () => {} },
+    };
+    try {
+      vm.runInNewContext(source, sandbox, { timeout: 2_000 });
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      queueMicrotask(() => {
+        if (!this.terminated) this.onerror?.({ message } as ErrorEvent);
+      });
+    }
+  }
+
+  postMessage(message: unknown) {
+    if (this.terminated) return;
+    this.received.push(message);
+    queueMicrotask(() => {
+      if (this.terminated) return;
+      for (const cb of Array.from(this.listeners)) cb({ data: message });
+    });
+  }
+}
+
+let blobSeq = 0;
+const origCreateDesc = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
+const origRevokeDesc = Object.getOwnPropertyDescriptor(URL, "revokeObjectURL");
+
+function installWorkerEnvironment() {
+  PanelTestWorker.instances = [];
+  blobPromiseByUrl.clear();
+  vi.stubGlobal("Worker", PanelTestWorker);
+  const createUrl = vi.fn((blob: Blob) => {
+    const url = `blob:panel-${++blobSeq}`;
+    blobPromiseByUrl.set(url, blob.text());
+    return url;
+  });
+  const revokeUrl = vi.fn();
+  Object.defineProperty(URL, "createObjectURL", { value: createUrl, configurable: true, writable: true });
+  Object.defineProperty(URL, "revokeObjectURL", { value: revokeUrl, configurable: true, writable: true });
+  return { createUrl, revokeUrl };
+}
 
 const entries = [
   { path: "task.js", name: "task.js", isDir: false, size: 10 },
@@ -106,8 +226,11 @@ describe("canCreateScript", () => {
 });
 
 describe("ScriptPanel component guards and run lifecycle", () => {
+  let urlHooks: { createUrl: ReturnType<typeof vi.fn>; revokeUrl: ReturnType<typeof vi.fn> };
+
   beforeEach(() => {
     vi.clearAllMocks();
+    urlHooks = installWorkerEnvironment();
     getWorkspaceDir.mockResolvedValue("D:/scripts");
     workspaceList.mockResolvedValue([...entries]);
     workspaceWrite.mockResolvedValue(undefined);
@@ -116,6 +239,12 @@ describe("ScriptPanel component guards and run lifecycle", () => {
     scriptAction.mockResolvedValue({ active: "t1", tabs: [] });
     cancelScriptRun.mockResolvedValue(undefined);
     finishScriptRun.mockResolvedValue(undefined);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    if (origCreateDesc) Object.defineProperty(URL, "createObjectURL", origCreateDesc);
+    if (origRevokeDesc) Object.defineProperty(URL, "revokeObjectURL", origRevokeDesc);
   });
 
   async function mountPanel() {
@@ -180,7 +309,7 @@ describe("ScriptPanel component guards and run lifecycle", () => {
     wrapper.unmount();
   });
 
-  it("passes matching runId to scriptAction/finishScriptRun and blocks detached xbr after finish", async () => {
+  it("runs scripts in a Worker with matching runId on scriptAction/finishScriptRun and ignores late messages after finish", async () => {
     const wrapper = await mountPanel();
     await wrapper
       .find("textarea.editor")
@@ -188,31 +317,39 @@ describe("ScriptPanel component guards and run lifecycle", () => {
     await wrapper.find("button.btn.run").trigger("click");
     await flushPromises();
 
+    await vi.waitFor(() => expect(finishScriptRun).toHaveBeenCalledTimes(1));
     expect(scriptAction).toHaveBeenCalledTimes(1);
     const params = scriptAction.mock.calls[0][1] as { runId: string };
     expect(params.runId).toMatch(/^run-/);
-    expect(finishScriptRun).toHaveBeenCalledTimes(1);
     expect(finishScriptRun).toHaveBeenCalledWith(params.runId);
     expect(cancelScriptRun).not.toHaveBeenCalled();
 
-    // A detached reference to the finished run's xbr rejects locally without IPC.
-    const saved = (globalThis as Record<string, unknown>).__savedXbr as {
-      listTabs: () => Promise<unknown>;
-    };
-    await expect(saved.listTabs()).rejects.toThrow("脚本已停止");
+    // Script ran in Worker realm, not chrome globalThis; its Worker was terminated.
+    expect(PanelTestWorker.instances).toHaveLength(1);
+    const worker = PanelTestWorker.instances[0];
+    expect(worker.options).toEqual({ type: "module" });
+    expect(worker.terminate).toHaveBeenCalledTimes(1);
+    expect(urlHooks.revokeUrl).toHaveBeenCalledWith(worker.url);
+    expect((globalThis as Record<string, unknown>).__savedXbr).toBeUndefined();
+
+    // Late detached RPC envelope arriving after finish is ignored by host session.
+    worker.lastHandler?.({
+      data: {
+        type: "xbr-rpc",
+        runId: params.runId,
+        id: 1,
+        method: "listTabs",
+        args: [],
+      },
+    } as MessageEvent);
+    await flushPromises();
     expect(scriptAction).toHaveBeenCalledTimes(1);
-    delete (globalThis as Record<string, unknown>).__savedXbr;
+    expect(wrapper.text()).toContain("✓ 脚本执行完成");
     wrapper.unmount();
   });
 
-  it("stop calls cancelScriptRun with the active runId before finishScriptRun and re-enables Run", async () => {
-    let release!: (v: unknown) => void;
-    scriptAction.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          release = resolve;
-        })
-    );
+  it("stop immediately terminates Worker and calls cancelScriptRun before finishScriptRun without waiting for hung IPC", async () => {
+    scriptAction.mockImplementationOnce(() => new Promise(() => {}));
     const order: string[] = [];
     cancelScriptRun.mockImplementation(async () => {
       order.push("cancel");
@@ -224,22 +361,41 @@ describe("ScriptPanel component guards and run lifecycle", () => {
     const wrapper = await mountPanel();
     await wrapper.find("textarea.editor").setValue("await xbr.listTabs();");
     await wrapper.find("button.btn.run").trigger("click");
-    await flushPromises();
+    await vi.waitFor(() => expect(scriptAction).toHaveBeenCalledTimes(1));
+    await wrapper.vm.$nextTick();
 
-    expect(scriptAction).toHaveBeenCalledTimes(1);
     const runId = (scriptAction.mock.calls[0][1] as { runId: string }).runId;
+    const worker = PanelTestWorker.instances[0];
 
     await wrapper.find("button.btn.stop").trigger("click");
+    expect(worker.terminate).toHaveBeenCalledTimes(1);
     expect(cancelScriptRun).toHaveBeenCalledWith(runId);
-    expect(finishScriptRun).not.toHaveBeenCalled();
+    expect(urlHooks.revokeUrl).toHaveBeenCalledWith(worker.url);
 
-    release({ active: "t1", tabs: [] });
-    await flushPromises();
-
+    // finishScriptRun runs right after cancelScriptRun — never blocked on the
+    // still-pending scriptAction promise.
+    await vi.waitFor(() => expect(finishScriptRun).toHaveBeenCalledWith(runId));
     expect(order).toEqual(["cancel", "finish"]);
-    expect(finishScriptRun).toHaveBeenCalledWith(runId);
-    expect(wrapper.find("button.btn.run").attributes("disabled")).toBeUndefined();
+    await vi.waitFor(() =>
+      expect(wrapper.find("button.btn.run").attributes("disabled")).toBeUndefined()
+    );
     expect(wrapper.find("button.btn.stop").attributes("disabled")).toBeDefined();
+    expect(finishScriptRun).toHaveBeenCalledTimes(1);
     wrapper.unmount();
+  });
+
+  it("unmounting the panel terminates an active Worker and cancels its backend run", async () => {
+    scriptAction.mockImplementationOnce(() => new Promise(() => {}));
+    const wrapper = await mountPanel();
+    await wrapper.find("textarea.editor").setValue("await xbr.listTabs();");
+    await wrapper.find("button.btn.run").trigger("click");
+    await vi.waitFor(() => expect(scriptAction).toHaveBeenCalledTimes(1));
+    const runId = (scriptAction.mock.calls[0][1] as { runId: string }).runId;
+    const worker = PanelTestWorker.instances[0];
+
+    wrapper.unmount();
+    expect(worker.terminate).toHaveBeenCalledTimes(1);
+    expect(cancelScriptRun).toHaveBeenCalledWith(runId);
+    await vi.waitFor(() => expect(finishScriptRun).toHaveBeenCalledWith(runId));
   });
 });

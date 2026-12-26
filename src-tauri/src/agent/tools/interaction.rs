@@ -47,7 +47,7 @@ pub(crate) async fn perform_upload_file(
     let mime = mime_for_name(name);
     let wv = state.tab_webview(tab_id)?;
     let expr = format!(
-        "JSON.stringify(window.__xbr.uploadFile({}, {}, {}, {}))",
+        "window.__xbr.uploadFile({}, {}, {}, {})",
         eid_safe(eid),
         serde_json::to_string(name).unwrap_or_else(|_| "\"upload.bin\"".into()),
         serde_json::to_string(&b64).unwrap_or_else(|_| "\"\"".into()),
@@ -81,7 +81,10 @@ fn format_upload_result(
             .unwrap_or_else(|| r.to_string());
         return Err(format!("upload {} failed: {}", path, detail));
     }
-    let name = r.get("name").and_then(|v| v.as_str()).unwrap_or(fallback_name);
+    let name = r
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or(fallback_name);
     let size = r
         .get("size")
         .and_then(|v| v.as_u64())
@@ -91,6 +94,41 @@ fn format_upload_result(
         "upload {}: ok（name={}，size={} bytes，count={}）",
         path, name, size, count
     ))
+}
+
+/// Single JSON encoding of a native evaluate value: round-tripping through
+/// `serde_json::from_str` yields the exact original value (never double-encoded).
+pub(crate) fn serialize_evaluate_value(value: &serde_json::Value) -> Result<String, String> {
+    serde_json::to_string(value).map_err(|e| format!("evaluate 结果序列化失败: {}", e))
+}
+
+/// Turn a bridge action result into an Agent tool `Err` on explicit refusals or
+/// verification mismatches (`valueMatched:false` / `selectedMatched:false`),
+/// while leaving `drag`'s `verified:false` to `fmt_action` (an unverified visual
+/// outcome is reported transparently, not disguised or auto-retried).
+pub(crate) fn ensure_action_success(label: &str, r: &serde_json::Value) -> Result<(), String> {
+    ensure_action_allowed(label, r)?;
+    let value_bad = r.get("valueMatched").and_then(|v| v.as_bool()) == Some(false);
+    let selected_bad = r.get("selectedMatched").and_then(|v| v.as_bool()) == Some(false);
+    if value_bad || selected_bad {
+        Err(format!("{}: {}", label, fmt_action(r)))
+    } else {
+        Ok(())
+    }
+}
+
+/// The refusal half of [`ensure_action_success`]: only an explicit `ok:false`
+/// is an `Err`. For an INSERT-style action (`type` sends keystrokes into
+/// whatever the field holds, and masked / auto-formatting inputs legitimately
+/// filter them) a read-back that differs from the request stays in the `Ok`
+/// text for the model to judge — failing there reported every pre-filled
+/// field as a failure although the text had been typed.
+pub(crate) fn ensure_action_allowed(label: &str, r: &serde_json::Value) -> Result<(), String> {
+    if r.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        Err(format!("{}: {}", label, fmt_action(r)))
+    } else {
+        Ok(())
+    }
 }
 
 /// Pure chord normalizer matching `agent::input::press_key`'s modifier-prefix
@@ -154,9 +192,15 @@ fn key_press_is_blocked(key: &str) -> bool {
 /// `true` when absent. When `tracked == false` we say DOM tracking is
 /// unavailable instead of falsely claiming "URL 与 DOM 均未变".
 fn press_key_reaction_text(key: &str, r: &serde_json::Value) -> String {
-    let url_changed = r.get("urlChanged").and_then(|v| v.as_bool()).unwrap_or(false);
+    let url_changed = r
+        .get("urlChanged")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let tracked = r.get("tracked").and_then(|v| v.as_bool()).unwrap_or(true);
-    let dom_changed = r.get("domChanged").and_then(|v| v.as_bool()).unwrap_or(false);
+    let dom_changed = r
+        .get("domChanged")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let reacted = url_changed || (tracked && dom_changed);
     if reacted {
         format!("pressed {}（页面已响应）", key)
@@ -179,7 +223,16 @@ pub(super) async fn run(
     tc: &ToolCall,
     args: &serde_json::Value,
 ) -> Result<String, String> {
-    let ToolCtx { app, state, controller, task_id, step, tc_index, cfg, .. } = ctx;
+    let ToolCtx {
+        app,
+        state,
+        controller,
+        task_id,
+        step,
+        tc_index,
+        cfg,
+        ..
+    } = ctx;
     let (step, tc_index) = (*step, *tc_index);
     let arg = |k: &str| arg(args, k);
 
@@ -206,7 +259,10 @@ pub(super) async fn run(
             )
             .await
             {
-                TargetGate::Proceed { unverified, confirmed } => (unverified, confirmed),
+                TargetGate::Proceed {
+                    unverified,
+                    confirmed,
+                } => (unverified, confirmed),
                 TargetGate::Refuse(msg) => return Ok(msg),
             };
             if !confirmed {
@@ -217,7 +273,8 @@ pub(super) async fn run(
             let wv = state.tab_webview(tab_id)?;
             // click + 300ms effect probe (urlChanged/targetGone/focused) + real
             // input fallback when the synthetic click has no observable effect.
-            let r = crate::webview_manager::click_with_probe(state, &wv, tab_id, &eid_safe(&eid)).await?;
+            let r = crate::webview_manager::click_with_probe(state, &wv, tab_id, &eid_safe(&eid))
+                .await?;
             let mut out = format!("click {}: {}", eid, fmt_action(&r));
             if unverified {
                 out.push_str(" (target unverified: element is not in the current index — prefer a fresh get_state())");
@@ -230,9 +287,18 @@ pub(super) async fn run(
             let wv = state.tab_webview(tab_id)?;
             let v = serde_json::to_string(&value).unwrap_or_else(|_| "''".into());
             flash_highlight(state, tab_id, &[&eid]).await;
-            let r = crate::webview_manager::unwrap_json_string(crate::webview_manager::eval_webview(&wv, &format!("JSON.stringify(window.__xbr.fill({}, {}))", eid_safe(&eid), v)).await?);
+            let r = crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(
+                    &wv,
+                    &format!("window.__xbr.fill({}, {})", eid_safe(&eid), v),
+                )
+                .await?,
+            );
             let r = with_probe(&wv, "fill", &eid, &value, r).await;
             clear_highlight(state, tab_id).await;
+            if let Err(e) = ensure_action_success(&format!("fill {}", eid), &r) {
+                return Err(refresh_on_stale(state, tab_id, e).await);
+            }
             Ok(refresh_on_stale(state, tab_id, format!("fill {}: {}", eid, fmt_action(&r))).await)
         }
         "type" => {
@@ -243,16 +309,37 @@ pub(super) async fn run(
             let wv = state.tab_webview(tab_id)?;
             let v = serde_json::to_string(&value).unwrap_or_else(|_| "''".into());
             flash_highlight(state, tab_id, &[&eid]).await;
-            let r = crate::webview_manager::unwrap_json_string(crate::webview_manager::eval_webview(&wv, &format!("JSON.stringify(window.__xbr.typeText({}, {}))", eid_safe(&eid), v)).await?);
-            let r = with_probe(&wv, "fill", &eid, &value, r).await;
+            let r = crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(
+                    &wv,
+                    &format!("window.__xbr.typeText({}, {})", eid_safe(&eid), v),
+                )
+                .await?,
+            );
+            let r = with_probe(&wv, "type", &eid, &value, r).await;
             clear_highlight(state, tab_id).await;
-            Ok(refresh_on_stale(state, tab_id, format!("type {}: {}", eid, fmt_action(&r))).await)
+            if let Err(e) = ensure_action_allowed(&format!("type {}", eid), &r) {
+                return Err(refresh_on_stale(state, tab_id, e).await);
+            }
+            let mut out = format!("type {}: {}", eid, fmt_action(&r));
+            if r.get("valueMatched").and_then(|v| v.as_bool()) == Some(false) {
+                out.push_str(
+                    "（文本已逐字发送；读回值与预期不一致，页面可能过滤或格式化了按键。以 valueNow 为准，不要原样重试）",
+                );
+            }
+            Ok(refresh_on_stale(state, tab_id, out).await)
         }
         "scroll" => {
             let dir = arg("direction");
             let dir_js = serde_json::to_string(&dir).unwrap_or_else(|_| "\"down\"".into());
             let wv = state.tab_webview(tab_id)?;
-            let r = crate::webview_manager::unwrap_json_string(crate::webview_manager::eval_webview(&wv, &format!("JSON.stringify(window.__xbr.scroll({}))", dir_js)).await?);
+            let r = crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(
+                    &wv,
+                    &format!("window.__xbr.scroll({})", dir_js),
+                )
+                .await?,
+            );
             let r = with_probe(&wv, "scroll", "", "", r).await;
             Ok(format!("scroll {}: {}", dir, fmt_action(&r)))
         }
@@ -260,13 +347,37 @@ pub(super) async fn run(
             let eid = arg("element_id");
             // Schema says number — accept floats too. as_i64() is None for a
             // JSON float, which silently turned dy:300.0 into a no-op scroll.
-            let dy = args.get("dy").and_then(|v| v.as_f64()).map(|f| f.round() as i64).unwrap_or(0);
-            let dx = args.get("dx").and_then(|v| v.as_f64()).map(|f| f.round() as i64).unwrap_or(0);
+            let dy = args
+                .get("dy")
+                .and_then(|v| v.as_f64())
+                .map(|f| f.round() as i64)
+                .unwrap_or(0);
+            let dx = args
+                .get("dx")
+                .and_then(|v| v.as_f64())
+                .map(|f| f.round() as i64)
+                .unwrap_or(0);
             let wv = state.tab_webview(tab_id)?;
             flash_highlight(state, tab_id, &[&eid]).await;
-            let r = crate::webview_manager::unwrap_json_string(crate::webview_manager::eval_webview(&wv, &format!("JSON.stringify(window.__xbr.scrollElement({}, {}, {}))", eid_safe(&eid), dy, dx)).await?);
+            let r = crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(
+                    &wv,
+                    &format!(
+                        "window.__xbr.scrollElement({}, {}, {})",
+                        eid_safe(&eid),
+                        dy,
+                        dx
+                    ),
+                )
+                .await?,
+            );
             clear_highlight(state, tab_id).await;
-            Ok(refresh_on_stale(state, tab_id, format!("scroll_element {}: {}", eid, compact(&r))).await)
+            Ok(refresh_on_stale(
+                state,
+                tab_id,
+                format!("scroll_element {}: {}", eid, compact(&r)),
+            )
+            .await)
         }
         "select_option" => {
             let eid = arg("element_id");
@@ -293,11 +404,28 @@ pub(super) async fn run(
                 None => "null".into(),
             };
             flash_highlight(state, tab_id, &[&eid]).await;
-            let r = crate::webview_manager::unwrap_json_string(crate::webview_manager::eval_webview(&wv, &format!("JSON.stringify(window.__xbr.selectOption({}, {}, {}))", eid_safe(&eid), v, l)).await?);
+            let r = crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(
+                    &wv,
+                    &format!(
+                        "window.__xbr.selectOption({}, {}, {})",
+                        eid_safe(&eid),
+                        v,
+                        l
+                    ),
+                )
+                .await?,
+            );
             let value_for_probe = value.clone().unwrap_or_default();
             let r = with_probe(&wv, "select", &eid, &value_for_probe, r).await;
             clear_highlight(state, tab_id).await;
-            Ok(refresh_on_stale(state, tab_id, format!("select {}: {}", eid, fmt_action(&r))).await)
+            if let Err(e) = ensure_action_success(&format!("select {}", eid), &r) {
+                return Err(refresh_on_stale(state, tab_id, e).await);
+            }
+            Ok(
+                refresh_on_stale(state, tab_id, format!("select {}: {}", eid, fmt_action(&r)))
+                    .await,
+            )
         }
         "press_key" => {
             let key = arg("key");
@@ -323,7 +451,8 @@ pub(super) async fn run(
             // Synthetic hover + effect probe (revealed/expandedChanged) with an
             // OS-level real mouse-move escalation (CSS :hover needs a real
             // pointer, which synthetic events can structurally never trigger).
-            let r = crate::webview_manager::hover_with_probe(state, &wv, tab_id, &eid_safe(&eid)).await?;
+            let r = crate::webview_manager::hover_with_probe(state, &wv, tab_id, &eid_safe(&eid))
+                .await?;
             clear_highlight(state, tab_id).await;
             let mut out = format!("hover {}: {}", eid, fmt_action(&r));
             if r.get("revealed").and_then(|v| v.as_bool()) == Some(true) {
@@ -361,17 +490,37 @@ pub(super) async fn run(
             }
             // Full dblclick sequence + native defaults; escalates to REAL OS
             // double clicks when the synthetic pass shows no effect.
-            let r = crate::webview_manager::double_click_with_probe(state, &wv, tab_id, &eid_safe(&eid)).await?;
+            let r = crate::webview_manager::double_click_with_probe(
+                state,
+                &wv,
+                tab_id,
+                &eid_safe(&eid),
+            )
+            .await?;
             clear_highlight(state, tab_id).await;
-            Ok(refresh_on_stale(state, tab_id, format!("double_click {}: {}", eid, fmt_action(&r))).await)
+            Ok(refresh_on_stale(
+                state,
+                tab_id,
+                format!("double_click {}: {}", eid, fmt_action(&r)),
+            )
+            .await)
         }
         "focus_element" => {
             let eid = arg("element_id");
             let wv = state.tab_webview(tab_id)?;
             flash_highlight(state, tab_id, &[&eid]).await;
-            let r = crate::webview_manager::unwrap_json_string(crate::webview_manager::eval_webview(&wv, &format!("JSON.stringify(window.__xbr.focusElement({}))", eid_safe(&eid))).await?);
+            let r = crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(
+                    &wv,
+                    &format!("window.__xbr.focusElement({})", eid_safe(&eid)),
+                )
+                .await?,
+            );
             let r = with_probe(&wv, "focus", &eid, "", r).await;
             clear_highlight(state, tab_id).await;
+            if let Err(e) = ensure_action_success(&format!("focus {}", eid), &r) {
+                return Err(refresh_on_stale(state, tab_id, e).await);
+            }
             Ok(refresh_on_stale(state, tab_id, format!("focus {}: {}", eid, fmt_action(&r))).await)
         }
         "drag" => {
@@ -403,10 +552,28 @@ pub(super) async fn run(
                 }
                 TargetGate::Refuse(msg) => return Ok(msg),
             }
-            let r = crate::webview_manager::unwrap_json_string(crate::webview_manager::eval_webview(&wv, &format!("JSON.stringify(window.__xbr.drag({}, {}))", eid_safe(&from_id), eid_safe(&to_id))).await?);
+            let r = crate::webview_manager::unwrap_json_string(
+                crate::webview_manager::eval_webview(
+                    &wv,
+                    &format!(
+                        "window.__xbr.drag({}, {})",
+                        eid_safe(&from_id),
+                        eid_safe(&to_id)
+                    ),
+                )
+                .await?,
+            );
             let r = with_probe(&wv, "drag", &from_id, "", r).await;
             clear_highlight(state, tab_id).await;
-            Ok(refresh_on_stale(state, tab_id, format!("drag {} → {}: {}", from_id, to_id, fmt_action(&r))).await)
+            if let Err(e) = ensure_action_success(&format!("drag {} → {}", from_id, to_id), &r) {
+                return Err(refresh_on_stale(state, tab_id, e).await);
+            }
+            Ok(refresh_on_stale(
+                state,
+                tab_id,
+                format!("drag {} → {}: {}", from_id, to_id, fmt_action(&r)),
+            )
+            .await)
         }
         "upload_file" => {
             let eid = arg("element_id");
@@ -470,18 +637,21 @@ pub(super) async fn run(
                 // cloning that copies the reference, not the handle.
                 let app2 = (*app).clone();
                 let name2 = cred.clone();
-                tauri::async_runtime::spawn_blocking(move || crate::credentials::is_listed(&app2, &name2))
-                    .await
-                    .unwrap_or(None)
+                tauri::async_runtime::spawn_blocking(move || {
+                    crate::credentials::is_listed(&app2, &name2)
+                })
+                .await
+                .unwrap_or(None)
             };
             if listed == Some(false) {
                 return Err(crate::credentials::not_found(&cred));
             }
-            let page_host = match crate::webview_manager::eval_webview(&wv, "location.hostname").await {
-                Ok(serde_json::Value::String(h)) => h,
-                Ok(other) => other.to_string().trim_matches('"').to_string(),
-                Err(e) => return Err(format!("fill_secret: cannot read the page host: {}", e)),
-            };
+            let page_host =
+                match crate::webview_manager::eval_webview(&wv, "location.hostname").await {
+                    Ok(serde_json::Value::String(h)) => h,
+                    Ok(other) => other.to_string().trim_matches('"').to_string(),
+                    Err(e) => return Err(format!("fill_secret: cannot read the page host: {}", e)),
+                };
             // Record the full origin (scheme + host + port) at check time: the
             // confirmation dialog can stay open for up to 120s, during which
             // the tab can navigate away. Filling after "Allow" must verify the
@@ -489,7 +659,7 @@ pub(super) async fn run(
             let page_origin = crate::webview_manager::unwrap_json_string(
                 crate::webview_manager::eval_webview(
                     &wv,
-                    "JSON.stringify({origin: location.origin, protocol: location.protocol})",
+                    "({origin: location.origin, protocol: location.protocol})",
                 )
                 .await
                 .unwrap_or(serde_json::Value::Null),
@@ -512,7 +682,11 @@ pub(super) async fn run(
                 return Ok(format!(
                     "fill_secret refused: the current page is not served over HTTPS (origin: {}). \
                      Refusing to write a vault secret into a non-encrypted page.",
-                    if page_origin.is_empty() { page_host.as_str() } else { page_origin.as_str() }
+                    if page_origin.is_empty() {
+                        page_host.as_str()
+                    } else {
+                        page_origin.as_str()
+                    }
                 ));
             }
             // A credential named `<host>:<name>` (github.com:login) is bound to
@@ -551,7 +725,8 @@ pub(super) async fn run(
                 reason: if cred_host.is_some() {
                     "将系统凭据写入当前页面".into()
                 } else {
-                    "将系统凭据写入当前页面（该凭据名未绑定站点，任何页面都能请求填入，请核对站点）".into()
+                    "将系统凭据写入当前页面（该凭据名未绑定站点，任何页面都能请求填入，请核对站点）"
+                        .into()
                 },
                 dangerous: true,
             }
@@ -578,27 +753,27 @@ pub(super) async fn run(
             // navigated during the 120s confirmation window, the secret must
             // never reach the new document.
             let s = serde_json::to_string(&secret).unwrap_or_else(|_| "\"\"".into());
-            let origin_lit =
-                serde_json::to_string(&page_origin).unwrap_or_else(|_| "\"\"".into());
+            let origin_lit = serde_json::to_string(&page_origin).unwrap_or_else(|_| "\"\"".into());
             let host_lit = serde_json::to_string(&page_host).unwrap_or_else(|_| "\"\"".into());
             let r = crate::webview_manager::unwrap_json_string(
                 crate::webview_manager::eval_webview(
                     &wv,
                     &format!(
-                        "JSON.stringify((function(){{if(location.origin !== {origin_lit} || location.hostname !== {host_lit}){{return {{ok:false, error:'page_changed_after_confirm'}}}}; return window.__xbr.fill({}, {})}})())",
+                        "(function(){{if(location.origin !== {origin_lit} || location.hostname !== {host_lit}){{return {{ok:false, error:'page_changed_after_confirm'}}}}; return window.__xbr.fill({}, {})}})()",
                         eid_safe(&eid), s
                     ),
                 )
                 .await?,
             );
-            if r.get("error").and_then(|v| v.as_str())
-                == Some("page_changed_after_confirm")
-            {
+            if r.get("error").and_then(|v| v.as_str()) == Some("page_changed_after_confirm") {
                 return Ok("fill_secret refused: the page changed after you confirmed (origin no longer matches). Action skipped.".into());
             }
             // Capture the fill's own valueMatched BEFORE the probe merges in
             // (the probe can't re-verify a secret — its value param is empty).
-            let matched = r.get("valueMatched").and_then(|v| v.as_bool()).unwrap_or(false);
+            let matched = r
+                .get("valueMatched")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let r = with_probe(&wv, "fill", &eid, "", r).await;
             // Mask everything: the model learns only whether it worked.
             let ok = r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -670,17 +845,14 @@ pub(super) async fn run(
         "evaluate" => {
             let expr = arg("expression");
             let wv = state.tab_webview(tab_id)?;
-            // Arbitrary JS execution is the most powerful tool in the set —
-            // the generic gate confirms it under blanket-confirmation scenes
-            // like every other page-changing action (it previously bypassed
-            // the contract entirely).
-            // eval() (not a parenthesized expression) so multi-statement scripts
-            // and expression sequences work.
-            let js = format!("JSON.stringify((function(){{try{{return eval({})}}catch(e){{return {{error:e.message}}}}}})())", serde_json::to_string(&expr).unwrap_or_else(|_| "\"\"".into()));
-            let r = crate::webview_manager::unwrap_json_string(
-                crate::webview_manager::eval_webview(&wv, &js).await?,
-            );
-            Ok(super::util::truncate_json(&serde_json::to_string(&r).unwrap_or_default(), 6000))
+            // Host-injected native execution (eval_user_code): exempt from page
+            // CSP eval bans, never calls page window.eval, and returns the
+            // native value (Err on throw/syntax/unserializable). Single
+            // expressions return their value; statement bodies support
+            // explicit `return` (persist cross-call state on `window.x`).
+            let value = crate::webview_manager::eval_user_code(&wv, &expr).await?;
+            let encoded = serialize_evaluate_value(&value)?;
+            Ok(super::util::truncate_json(&encoded, 6000))
         }
         // --- human-like operation (real mouse/keyboard at page coords) ---------
         "mouse_move" | "mouse_click" | "mouse_wheel" | "mouse_drag" => {
@@ -696,7 +868,8 @@ pub(super) async fn run(
                 "mouse_move" => {
                     let x = args.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let y = args.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                    let (sx, sy) = crate::agent::input::page_to_screen(state, &wv, tab_id, x, y).await?;
+                    let (sx, sy) =
+                        crate::agent::input::page_to_screen(state, &wv, tab_id, x, y).await?;
                     let wv2 = wv.clone();
                     crate::agent::input::blocking_input(move || {
                         crate::agent::input::ensure_foreground(&wv2)?;
@@ -728,7 +901,8 @@ pub(super) async fn run(
                     {
                         return Ok(msg);
                     }
-                    let (sx, sy) = crate::agent::input::page_to_screen(state, &wv, tab_id, x, y).await?;
+                    let (sx, sy) =
+                        crate::agent::input::page_to_screen(state, &wv, tab_id, x, y).await?;
                     let wv2 = wv.clone();
                     crate::agent::input::blocking_input(move || {
                         crate::agent::input::ensure_foreground(&wv2)?;
@@ -741,8 +915,13 @@ pub(super) async fn run(
                     let x = args.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let y = args.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     // as_i64() is None for JSON floats → dy:120.0 became 0.
-                    let dy = args.get("dy").and_then(|v| v.as_f64()).map(|f| f.round() as i32).unwrap_or(0);
-                    let (sx, sy) = crate::agent::input::page_to_screen(state, &wv, tab_id, x, y).await?;
+                    let dy = args
+                        .get("dy")
+                        .and_then(|v| v.as_f64())
+                        .map(|f| f.round() as i32)
+                        .unwrap_or(0);
+                    let (sx, sy) =
+                        crate::agent::input::page_to_screen(state, &wv, tab_id, x, y).await?;
                     let wv2 = wv.clone();
                     crate::agent::input::blocking_input(move || {
                         crate::agent::input::ensure_foreground(&wv2)?;
@@ -758,7 +937,11 @@ pub(super) async fn run(
                     let y2 = args.get("y2").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     // as_i64() is None for JSON floats → steps:10.0 degraded to
                     // a press-and-release "drag".
-                    let steps = args.get("steps").and_then(|v| v.as_f64()).map(|f| f.round() as i32).unwrap_or(10);
+                    let steps = args
+                        .get("steps")
+                        .and_then(|v| v.as_f64())
+                        .map(|f| f.round() as i32)
+                        .unwrap_or(10);
                     // Both ends of a drag can be a dangerous control (drag a
                     // "删除" item onto a drop zone) — gate each.
                     for at in [(x1, y1), (x2, y2)] {
@@ -779,8 +962,10 @@ pub(super) async fn run(
                             return Ok(msg);
                         }
                     }
-                    let (s1x, s1y) = crate::agent::input::page_to_screen(state, &wv, tab_id, x1, y1).await?;
-                    let (s2x, s2y) = crate::agent::input::page_to_screen(state, &wv, tab_id, x2, y2).await?;
+                    let (s1x, s1y) =
+                        crate::agent::input::page_to_screen(state, &wv, tab_id, x1, y1).await?;
+                    let (s2x, s2y) =
+                        crate::agent::input::page_to_screen(state, &wv, tab_id, x2, y2).await?;
                     // Own abort token for THIS sequence: a timeout or a stop
                     // aborts exactly this drag, never a concurrent run's input.
                     let seq = crate::agent::input::InputSeq::new();
@@ -943,7 +1128,10 @@ fn host_matches(page_host: &str, cred_host: &str) -> bool {
 /// github.com. A name without such a prefix (`github:login`, a free-form name)
 /// makes no claim about a site, so there is nothing to check it against.
 fn site_scope(cred: &str) -> Option<&str> {
-    cred.split(':').next().filter(|h| h.contains('.')).map(str::trim)
+    cred.split(':')
+        .next()
+        .filter(|h| h.contains('.'))
+        .map(str::trim)
 }
 
 /// Refuse REAL OS input unless the named tab is the active one.
@@ -971,8 +1159,9 @@ fn require_active_tab(
 #[cfg(test)]
 mod tests {
     use super::{
-        format_upload_result, host_matches, key_press_is_blocked, normalize_key_chord,
-        press_key_reaction_text, site_scope,
+        ensure_action_allowed, ensure_action_success, format_upload_result, host_matches,
+        key_press_is_blocked, normalize_key_chord, press_key_reaction_text,
+        serialize_evaluate_value, site_scope,
     };
 
     #[test]
@@ -1000,6 +1189,94 @@ mod tests {
         let sparse = serde_json::json!({ "ok": true });
         let s = format_upload_result("p.bin", &sparse, "p.bin", 42).unwrap();
         assert!(s.contains("p.bin") && s.contains("42"), "{s}");
+    }
+
+    #[test]
+    fn evaluate_result_is_encoded_once_and_not_double_json() {
+        for value in [
+            serde_json::json!({"ok": true, "items": [1, 2, 3], "text": "hi"}),
+            serde_json::json!("plain string"),
+            serde_json::json!(42),
+            serde_json::Value::Null,
+        ] {
+            let encoded = serialize_evaluate_value(&value).unwrap();
+            let round: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(
+                round, value,
+                "round-trip exact value, never a string-of-JSON"
+            );
+        }
+        // In particular an object must NOT serialize to a JSON string literal.
+        let obj = serialize_evaluate_value(&serde_json::json!({"a": 1})).unwrap();
+        assert_eq!(obj, "{\"a\":1}");
+    }
+
+    #[test]
+    fn action_allowed_helper_fails_only_on_refusal_so_filtered_keystrokes_are_not_a_failure() {
+        // `type` inserts at the caret: a read-back that differs from the typed
+        // text (a masked / auto-formatting input) is information for the
+        // model, not an error that invites a duplicate retry.
+        assert!(ensure_action_allowed(
+            "type",
+            &serde_json::json!({ "ok": true, "valueMatched": false, "valueNow": "ab" })
+        )
+        .is_ok());
+        assert!(ensure_action_allowed("type", &serde_json::json!({ "ok": true })).is_ok());
+        let refused = ensure_action_allowed(
+            "type",
+            &serde_json::json!({ "ok": false, "error": "element 3 is read-only" }),
+        )
+        .unwrap_err();
+        assert!(refused.contains("read-only"), "{refused}");
+    }
+
+    #[test]
+    fn action_success_helper_rejects_refusals_and_mismatches_not_unverified_drag() {
+        assert!(ensure_action_success(
+            "fill",
+            &serde_json::json!({"ok": true, "valueMatched": true})
+        )
+        .is_ok());
+        let disabled = ensure_action_success(
+            "fill",
+            &serde_json::json!({
+                "ok": false, "error": "element 1 is a checkbox — use click to toggle it"
+            }),
+        )
+        .unwrap_err();
+        assert!(disabled.contains("use click"), "{disabled}");
+
+        let rollback = ensure_action_success(
+            "fill",
+            &serde_json::json!({
+                "ok": true, "valueMatched": false, "valueNow": "old"
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            rollback.contains("未完全生效") && !rollback.starts_with("fill 1: ok"),
+            "{rollback}"
+        );
+
+        let sel = ensure_action_success(
+            "select",
+            &serde_json::json!({
+                "ok": true, "selectedMatched": false, "selected": "a", "selectedIndex": 0
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            sel.contains("选中值被页面改回") && sel.contains("selectedIndex=0"),
+            "{sel}"
+        );
+
+        // drag with verified:false is reported by fmt_action, not hard-failed
+        // (canvas/visual drags often have no DOM mutation to observe).
+        assert!(ensure_action_success(
+            "drag",
+            &serde_json::json!({"ok": true, "path": "pointer", "verified": false})
+        )
+        .is_ok());
     }
 
     #[test]
@@ -1049,7 +1326,10 @@ mod tests {
             "alt+tab",
             "shift+esc",
         ] {
-            assert!(!key_press_is_blocked(allowed), "{allowed} must NOT be blocked");
+            assert!(
+                !key_press_is_blocked(allowed),
+                "{allowed} must NOT be blocked"
+            );
         }
 
         // Normalizer sanity.
@@ -1057,20 +1337,28 @@ mod tests {
             normalize_key_chord(" Shift + Control + W "),
             (vec!["ctrl", "shift"], "w".to_string())
         );
-        assert_eq!(normalize_key_chord("cmd+r"), (vec!["meta"], "r".to_string()));
+        assert_eq!(
+            normalize_key_chord("cmd+r"),
+            (vec!["meta"], "r".to_string())
+        );
     }
 
     #[test]
     fn press_key_reaction_respects_tracked_flag() {
         // tracked=true + domChanged -> reacted.
-        let ok_dom = serde_json::json!({ "urlChanged": false, "domChanged": true, "tracked": true });
+        let ok_dom =
+            serde_json::json!({ "urlChanged": false, "domChanged": true, "tracked": true });
         assert!(press_key_reaction_text("a", &ok_dom).contains("已响应"));
 
         // tracked=false + domChanged -> NOT reacted via DOM, and says tracking unavailable.
-        let untracked = serde_json::json!({ "urlChanged": false, "domChanged": true, "tracked": false });
+        let untracked =
+            serde_json::json!({ "urlChanged": false, "domChanged": true, "tracked": false });
         let t = press_key_reaction_text("a", &untracked);
         assert!(t.contains("DOM 变化追踪不可用"), "{t}");
-        assert!(!t.contains("URL 与 DOM 均未变"), "must not claim DOM unchanged: {t}");
+        assert!(
+            !t.contains("URL 与 DOM 均未变"),
+            "must not claim DOM unchanged: {t}"
+        );
 
         // tracked=false even without domChanged still avoids claiming DOM unchanged.
         let untracked2 = serde_json::json!({ "urlChanged": false, "tracked": false });
@@ -1083,7 +1371,8 @@ mod tests {
         assert!(press_key_reaction_text("a", &absent_dom).contains("已响应"));
 
         // URL changed always counts as reacted even when DOM untracked.
-        let url_only = serde_json::json!({ "urlChanged": true, "domChanged": false, "tracked": false });
+        let url_only =
+            serde_json::json!({ "urlChanged": true, "domChanged": false, "tracked": false });
         assert!(press_key_reaction_text("a", &url_only).contains("已响应"));
     }
 

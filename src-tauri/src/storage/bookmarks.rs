@@ -1,9 +1,7 @@
-//! Bookmarks. A simple flat list persisted via tauri-plugin-store.
+//! Bookmarks. A simple flat list in the shared atomic JSON store.
 
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
-
-use super::config::open_store;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,7 +17,7 @@ pub struct Bookmark {
 const KEY: &str = "bookmarks";
 
 /// Serializes load-modify-save updates to the store so concurrent add/remove
-/// calls can't overwrite each other (tauri-plugin-store has no locking).
+/// calls can't overwrite each other (serialized under STORE_WRITE_LOCK).
 use super::STORE_WRITE_LOCK;
 
 /// All bookmarks; `Err` when the stored list is unreadable (it is backed up
@@ -29,10 +27,13 @@ fn load(app: &AppHandle) -> Result<Vec<Bookmark>, String> {
 }
 
 fn save(app: &AppHandle, items: &[Bookmark]) -> Result<(), String> {
-    let store = open_store(app).ok_or("store unavailable")?;
-    store.set(KEY, serde_json::to_value(items).map_err(|e| e.to_string())?);
-    store.save().map_err(|e| e.to_string())?;
-    Ok(())
+    let value = serde_json::to_value(items).map_err(|e| e.to_string())?;
+    // Callers hold STORE_WRITE_LOCK around the whole read-modify-write cycle;
+    // commit through the locked atomic store transaction (never raw store.save).
+    crate::storage::update_store_atomically_locked(app, |map| {
+        map.insert(KEY.to_string(), value);
+        Ok(())
+    })
 }
 
 /// Add a bookmark (no-op if the url already exists). Refused while the stored
@@ -44,13 +45,21 @@ fn save(app: &AppHandle, items: &[Bookmark]) -> Result<(), String> {
 /// antivirus-scanned disk froze the UI (the same reason `save_settings` was
 /// migrated).
 #[tauri::command]
-pub async fn add_bookmark(app: AppHandle, url: String, title: String) -> Result<(), crate::error::AppError> {
+pub async fn add_bookmark(
+    app: AppHandle,
+    url: String,
+    title: String,
+) -> Result<(), crate::error::AppError> {
     tauri::async_runtime::spawn_blocking(move || add_bookmark_sync(&app, url, title))
         .await
         .map_err(crate::error::AppError::from)?
 }
 
-fn add_bookmark_sync(app: &AppHandle, url: String, title: String) -> Result<(), crate::error::AppError> {
+fn add_bookmark_sync(
+    app: &AppHandle,
+    url: String,
+    title: String,
+) -> Result<(), crate::error::AppError> {
     let _guard = STORE_WRITE_LOCK.lock();
     let mut items = load(app).map_err(crate::error::AppError::io)?;
     if items.iter().any(|b| b.url == url) {
@@ -146,7 +155,10 @@ fn apply_edit(
             return Err("这个网址已经在书签里了".into());
         }
     }
-    let mark = items.iter_mut().find(|b| b.url == url).expect("checked above");
+    let mark = items
+        .iter_mut()
+        .find(|b| b.url == url)
+        .expect("checked above");
     if let Some(new_url) = new_url {
         mark.url = new_url.trim().to_string();
     }
@@ -193,8 +205,16 @@ mod tests {
 
     fn marks() -> Vec<Bookmark> {
         vec![
-            Bookmark { url: "https://a.example/".into(), title: "A".into(), added_at: 1 },
-            Bookmark { url: "https://b.example/".into(), title: "B".into(), added_at: 2 },
+            Bookmark {
+                url: "https://a.example/".into(),
+                title: "A".into(),
+                added_at: 1,
+            },
+            Bookmark {
+                url: "https://b.example/".into(),
+                title: "B".into(),
+                added_at: 2,
+            },
         ]
     }
 
@@ -202,8 +222,13 @@ mod tests {
     #[test]
     fn an_edit_renames_and_moves_a_bookmark_in_place() {
         let mut items = marks();
-        apply_edit(&mut items, "https://b.example/", Some("  首页  "), Some(" https://new.example/x "))
-            .unwrap();
+        apply_edit(
+            &mut items,
+            "https://b.example/",
+            Some("  首页  "),
+            Some(" https://new.example/x "),
+        )
+        .unwrap();
         assert_eq!(items[1].url, "https://new.example/x");
         assert_eq!(items[1].title, "首页");
         assert_eq!(items[1].added_at, 2);
@@ -211,7 +236,13 @@ mod tests {
         apply_edit(&mut items, "https://new.example/x", None, None).unwrap();
         assert_eq!(items[1].title, "首页");
         // A name is capped.
-        apply_edit(&mut items, "https://new.example/x", Some(&"名".repeat(300)), None).unwrap();
+        apply_edit(
+            &mut items,
+            "https://new.example/x",
+            Some(&"名".repeat(300)),
+            None,
+        )
+        .unwrap();
         assert_eq!(items[1].title.chars().count(), MAX_TITLE);
     }
 
@@ -233,10 +264,22 @@ mod tests {
                 "{why}: {bad}"
             );
         }
-        assert!(apply_edit(&mut items, "https://a.example/", None, Some("https://b.example/")).is_err());
+        assert!(apply_edit(
+            &mut items,
+            "https://a.example/",
+            None,
+            Some("https://b.example/")
+        )
+        .is_err());
         assert_eq!(items, before, "a refused edit changes nothing");
         // Keeping the address it already has is not a clash with itself.
-        apply_edit(&mut items, "https://a.example/", None, Some("https://a.example/")).unwrap();
+        apply_edit(
+            &mut items,
+            "https://a.example/",
+            None,
+            Some("https://a.example/"),
+        )
+        .unwrap();
         assert_eq!(items, before);
     }
 }

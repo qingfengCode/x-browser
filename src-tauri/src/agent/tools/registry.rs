@@ -181,7 +181,7 @@ fn build_registry() -> Vec<ToolSpec> {
           json!({ "type":"object","properties":{
             "query":{ "type":"string","description":"Search text, role/tag name, or CSS selector depending on `by`." },
             "by":{ "type":"string","enum":["text","role","selector"],"description":"Match mode, default text." },
-            "timeout":{ "type":"number","description":"ms to keep scanning, default 10000 (max 120000)." }
+            "timeout":{ "type":"number","description":format!("ms to keep scanning, default 10000 (max {}).", super::observe::FIND_ELEMENT_MAX_TIMEOUT_MS) }
           },"required":["query"] })),
         s("zoom_region", Group::Observe, Confirm::ReadOnly,
           &[Scene::Generic, Scene::Agent, Scene::Test, Scene::Crawler], true, true, Some("zoom_region"),
@@ -223,14 +223,14 @@ fn build_registry() -> Vec<ToolSpec> {
           } })),
         s("download", Group::Net, Confirm::Custom,
           &[Scene::Generic, Scene::Agent], false, false, Some("download"),
-          "Download a URL to the local downloads folder (streaming, carries the current tab's cookies so authenticated downloads work). Returns the saved path and byte count. Use for files, exports, PDFs — then report the path to the user. list_downloads() shows what's been saved.",
+          "Download an http(s) URL to the system Downloads/X-Browser folder (your OS Downloads directory under a X-Browser subfolder, not AppData; streaming to a temporary .part file that is renamed on completion). Carries the current tab's cookies so authenticated downloads work (asks for confirmation first). Returns the full saved path and byte count. list_downloads() lists this same folder.",
           json!({ "type":"object","properties":{
             "url":{ "type":"string","description":"Full URL to download." },
             "filename":{ "type":"string","description":"Target file name (defaults to the URL's last segment)." }
           },"required":["url"] })),
         s("list_downloads", Group::Net, Confirm::ReadOnly,
           &[Scene::Generic, Scene::Agent], true, true, Some("list_downloads"),
-          "List files in the local downloads folder (name, size, modified time), most recent first (up to 60).",
+          "List completed files in the system Downloads/X-Browser folder (the same folder download() writes to; partial .part downloads are excluded), most recent first (up to 60).",
           json!({ "type":"object","properties":{} })),
         s("remember_site", Group::Files, Confirm::ReadOnly,
           &[Scene::Generic, Scene::Agent, Scene::Test], false, false, None,
@@ -394,8 +394,8 @@ fn build_registry() -> Vec<ToolSpec> {
         // --- escape hatch ---
         s("evaluate", Group::Interaction, Confirm::Scene,
           &[Scene::Generic, Scene::Agent], false, false, Some("evaluate"),
-          "Execute arbitrary JavaScript on the page and return the result as JSON. Use as an escape hatch when other tools can't accomplish the task (e.g. reading computed styles, calling page APIs).",
-          json!({ "type":"object","properties":{ "expression":{ "type":"string","description":"A JavaScript expression that evaluates to a JSON-serializable value." } },"required":["expression"] })),
+          "Execute JavaScript in the page and return the result as JSON (host-injected, so page CSP blocks neither it nor page APIs — use as an escape hatch when other tools can't accomplish the task, e.g. reading computed styles or calling page APIs). Pass a single expression, or statements with an explicit `return` to return a value; `var` does not persist between calls (use `window.x` for cross-call state).",
+          json!({ "type":"object","properties":{ "expression":{ "type":"string","description":"A JavaScript expression returning a JSON-serializable value, or statements with an explicit `return`." } },"required":["expression"] })),
         // --- HTTP (curl mode) ---
         s("curl", Group::Net, Confirm::Custom,
           &[], false, false, None,
@@ -613,9 +613,9 @@ pub(crate) fn group_of(name: &str) -> Option<Group> {
     by_name(name).map(|s| s.group)
 }
 
-/// Confirmation policy. External MCP tools (`mcp_<server>_<tool>`) are gated
-/// like the other `Custom` tools — they are unknown code with unknown side
-/// effects (send mail, delete a file…), so a blanket 手动/白名单 policy must
+/// Confirmation policy. External MCP tools (`mcp_<server>_<hash>_<tool>_<hash>`)
+/// are gated like the other `Custom` tools — they are unknown code with unknown
+/// side effects (send mail, delete a file…), so a blanket 手动/白名单 policy must
 /// reach them too; the dispatch's MCP branch runs the dialog. Unknown names
 /// that are neither cataloged nor MCP (chat's intercepted `update_plan`, a
 /// typo the whitelist check refuses first) stay read-only.
@@ -1370,22 +1370,61 @@ mod tests {
     #[test]
     fn mcp_mutating_classification() {
         for name in [
-            "navigate", "click_element", "fill_element", "scroll", "select_option",
-            "press_key", "hover_element", "new_tab", "switch_tab", "close_tab",
-            "evaluate", "dismiss_overlay", "search_page", "go_back", "go_forward",
-            "set_zoom", "resize_viewport", "double_click", "focus_element", "type_text",
-            "key_press", "clear_site_data", "run_agent_task", "set_dialog_response",
-            "download", "upload_file",
+            "navigate",
+            "click_element",
+            "fill_element",
+            "scroll",
+            "select_option",
+            "press_key",
+            "hover_element",
+            "new_tab",
+            "switch_tab",
+            "close_tab",
+            "evaluate",
+            "dismiss_overlay",
+            "search_page",
+            "go_back",
+            "go_forward",
+            "set_zoom",
+            "resize_viewport",
+            "double_click",
+            "focus_element",
+            "type_text",
+            "key_press",
+            "clear_site_data",
+            "run_agent_task",
+            "set_dialog_response",
+            "download",
+            "upload_file",
         ] {
             assert!(mcp_is_mutating(name), "`{name}` must be MCP-mutating");
         }
         for name in [
-            "get_page_state", "extract_text", "extract_all", "extract_structured",
-            "extract_table", "extract_links", "wait", "wait_for_load", "wait_for_selector",
-            "wait_for_text", "wait_for_network_idle", "locate_element", "find_element",
-            "zoom_region", "get_request_detail", "screenshot", "list_tabs", "find_in_page",
-            "get_console_messages", "get_network_requests", "get_aria_snapshot",
-            "check_accessibility", "get_dialogs", "set_automation", "list_downloads",
+            "get_page_state",
+            "extract_text",
+            "extract_all",
+            "extract_structured",
+            "extract_table",
+            "extract_links",
+            "wait",
+            "wait_for_load",
+            "wait_for_selector",
+            "wait_for_text",
+            "wait_for_network_idle",
+            "locate_element",
+            "find_element",
+            "zoom_region",
+            "get_request_detail",
+            "screenshot",
+            "list_tabs",
+            "find_in_page",
+            "get_console_messages",
+            "get_network_requests",
+            "get_aria_snapshot",
+            "check_accessibility",
+            "get_dialogs",
+            "set_automation",
+            "list_downloads",
             "load_skill",
         ] {
             assert!(!mcp_is_mutating(name), "`{name}` must be MCP-read-only");
@@ -1442,7 +1481,22 @@ mod tests {
         let zoom = desc("set_zoom");
         assert!(zoom.contains("range 0.25–5.0"), "{zoom}");
         let scan = param("find_element", "timeout");
-        assert!(scan.contains("default 10000 (max 120000)"), "{scan}");
+        let max_scan = crate::agent::tools::observe::FIND_ELEMENT_MAX_TIMEOUT_MS;
+        assert!(
+            scan.contains(&format!("default 10000 (max {max_scan})")),
+            "{scan}"
+        );
+        // Pin the bridge clamp to the same shared constant instead of asserting
+        // a hand-copied string while the JS silently caps at another number.
+        let bridge = include_str!("../../injection/agent_bridge.js");
+        let find_fn = bridge
+            .split_once("function findElement(")
+            .and_then(|(_, rest)| rest.get(..2500))
+            .expect("bridge findElement implementation");
+        assert!(
+            find_fn.contains(&max_scan.to_string()),
+            "bridge findElement timeout clamp must match {max_scan}"
+        );
         let source = desc("page_source");
         assert!(source.contains("truncated to 50k chars"), "{source}");
         assert!(source.contains("bounded to ~20s"), "{source}");
@@ -1462,6 +1516,9 @@ mod tests {
         assert!(remember.contains("NEVER store secrets"), "{remember}");
         assert!(desc("assert").contains("UNVERIFIED"), "{}", desc("assert"));
         let close = param("close_tab", "tab_id");
-        assert!(close.contains("omit or empty to close the current tab"), "{close}");
+        assert!(
+            close.contains("omit or empty to close the current tab"),
+            "{close}"
+        );
     }
 }

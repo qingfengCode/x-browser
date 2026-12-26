@@ -287,6 +287,113 @@ pub(crate) fn human_path(x1: i32, y1: i32, x2: i32, y2: i32, steps: i32) -> Vec<
     pts
 }
 
+// --- coordinate hardening (pure, cross-platform unit-testable) --------------
+
+pub(crate) const MIN_PAGE_DPR: f64 = 0.25;
+pub(crate) const MAX_PAGE_DPR: f64 = 8.0;
+
+/// Validate bridge-native `devicePixelRatio` against the engine's window
+/// `scale_factor()` and the tab's mirrored zoom factor. Never trust a page's
+/// `window.devicePixelRatio` override (`1e308`, `0.001`, etc.) to scale input.
+pub(crate) fn validate_metrics_dpr(
+    page_dpr: f64,
+    scale_factor: f64,
+    tab_zoom: Option<f64>,
+) -> Result<f64, String> {
+    if !page_dpr.is_finite() || !(MIN_PAGE_DPR..=MAX_PAGE_DPR).contains(&page_dpr) {
+        return Err(format!(
+            "页面 devicePixelRatio 异常（{}），已拒绝真实输入坐标换算",
+            page_dpr
+        ));
+    }
+    if !scale_factor.is_finite() || !(0.25..=8.0).contains(&scale_factor) {
+        return Err(format!(
+            "窗口 scale_factor 异常（{}），已拒绝真实输入",
+            scale_factor
+        ));
+    }
+    let zoom_ratio = page_dpr / scale_factor;
+    if !zoom_ratio.is_finite() || !(0.25..=5.0).contains(&zoom_ratio) {
+        return Err("页面缩放比例超出合理范围，已拒绝真实输入".to_string());
+    }
+    if let Some(z) = tab_zoom.filter(|z| z.is_finite() && *z > 0.0) {
+        let rel = zoom_ratio / z;
+        // Allow small transient lag while WebView2 dispatches ZoomFactorChanged,
+        // but refuse a desynced scale (e.g. spoofed dpr that disagrees with zoom).
+        if !(0.75..=1.34).contains(&rel) {
+            return Err(format!(
+                "页面 DPR（{}）与引擎 scale_factor×zoom（{}）不一致，已拒绝真实输入",
+                page_dpr,
+                scale_factor * z
+            ));
+        }
+    }
+    Ok(page_dpr)
+}
+
+/// Strict viewport test with EDGE_SLOP = 0: negative coordinates and points on
+/// or beyond the right/bottom edge are ALL outside (never onto browser chrome).
+pub(crate) fn viewport_contains_point(vx: f64, vy: f64, viewport_w: f64, viewport_h: f64) -> bool {
+    vx.is_finite()
+        && vy.is_finite()
+        && viewport_w.is_finite()
+        && viewport_h.is_finite()
+        && viewport_w > 0.0
+        && viewport_h > 0.0
+        && vx >= 0.0
+        && vy >= 0.0
+        && vx < viewport_w
+        && vy < viewport_h
+}
+
+fn checked_rounded_i64(v: f64) -> Result<i64, String> {
+    if !v.is_finite() || v.abs() > i32::MAX as f64 {
+        return Err("屏幕坐标换算溢出（坐标值超出安全范围）".to_string());
+    }
+    Ok(v.round() as i64)
+}
+
+/// Compute `origin + rect_offset + content_offset` in rounded physical pixels
+/// using i64 `checked_add` and `i32::try_from` (never `as i32` wrap-around or a
+/// saturating debug/release discrepancy).
+pub(crate) fn checked_screen_coord(
+    origin: i32,
+    rect_offset: f64,
+    content_offset: f64,
+) -> Result<i32, String> {
+    let a = checked_rounded_i64(rect_offset)?;
+    let b = checked_rounded_i64(content_offset)?;
+    let sum = (origin as i64)
+        .checked_add(a)
+        .and_then(|s| s.checked_add(b))
+        .ok_or_else(|| "屏幕坐标 i64 checked_add 溢出".to_string())?;
+    i32::try_from(sum).map_err(|_| "屏幕坐标超出 i32 范围".to_string())
+}
+
+/// Cross-check that a computed screen point falls inside the target page
+/// webview's physical placement rect (inclusive right/bottom by 1px for rounding;
+/// independent of window foreground state). Final click-time WindowFromPoint is strict.
+pub(crate) fn screen_point_in_physical_rect(
+    px: i32,
+    py: i32,
+    origin: (i32, i32),
+    rect_phys: (f64, f64, f64, f64),
+) -> Result<bool, String> {
+    let left = (origin.0 as i64)
+        .checked_add(checked_rounded_i64(rect_phys.0)?)
+        .ok_or_else(|| "左边界 checked_add 溢出".to_string())?;
+    let top = (origin.1 as i64)
+        .checked_add(checked_rounded_i64(rect_phys.1)?)
+        .ok_or_else(|| "上边界 checked_add 溢出".to_string())?;
+    let right = left
+        .checked_add(checked_rounded_i64(rect_phys.2)?)
+        .ok_or_else(|| "右边界 checked_add 溢出".to_string())?;
+    let bottom = top
+        .checked_add(checked_rounded_i64(rect_phys.3)?)
+        .ok_or_else(|| "下边界 checked_add 溢出".to_string())?;
+    Ok((px as i64) >= left && (px as i64) <= right && (py as i64) >= top && (py as i64) <= bottom)
+}
+
 /// Non-Windows fallbacks: every entry point returns a clear error so the rest
 /// of the agent compiles unchanged on other platforms.
 #[cfg(not(windows))]
@@ -348,7 +455,11 @@ mod stubs {
 #[cfg(windows)]
 mod windows_impl {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
     use std::time::Duration;
+    use tauri::Manager;
+    use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
     use windows_sys::Win32::Foundation::{GlobalFree, HWND, POINT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::System::DataExchange::{
@@ -366,12 +477,254 @@ mod windows_impl {
         VK_MENU, VK_SHIFT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, SetCursorPos, SetForegroundWindow,
+        GetAncestor, GetForegroundWindow, GetGUIThreadInfo, IsChild, IsWindow, SetCursorPos,
+        SetForegroundWindow, WindowFromPoint, GA_ROOT, GUITHREADINFO,
     };
 
     /// Small delay between physical input events so Windows processes each.
     fn pause(ms: u64) {
         std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    // --- target focus / foreground watch (H11) -------------------------------
+
+    #[derive(Clone)]
+    struct InputWatch {
+        wv: Webview,
+        tab_id: String,
+        main_hwnd: usize,
+        host_hwnd: usize,
+    }
+
+    thread_local! {
+        static INPUT_WATCH: std::cell::RefCell<Option<InputWatch>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Clears the thread-local watch on entry and exit so blocking-pool thread
+    /// reuse can NEVER inherit a previous sequence's target window/tab.
+    pub(super) struct WatchScope;
+    impl WatchScope {
+        pub(super) fn new() -> Self {
+            INPUT_WATCH.with(|w| *w.borrow_mut() = None);
+            Self
+        }
+    }
+    impl Drop for WatchScope {
+        fn drop(&mut self) {
+            INPUT_WATCH.with(|w| *w.borrow_mut() = None);
+        }
+    }
+
+    fn current_watch() -> Option<InputWatch> {
+        INPUT_WATCH.with(|w| w.borrow().clone())
+    }
+
+    static HOST_HWND_CACHE: LazyLock<parking_lot::Mutex<HashMap<String, usize>>> =
+        LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+    fn target_tab_id(state: &WebviewManager, wv: &Webview) -> Result<String, String> {
+        let label = wv.label();
+        if let Some(id) = label.strip_prefix("tab-") {
+            return Ok(id.to_string());
+        }
+        let active = state
+            .active_id()
+            .ok_or_else(|| "当前没有活动标签页".to_string())?;
+        let active_label = state
+            .tab_webview(&active)
+            .map_err(|e| e.to_string())?
+            .label()
+            .to_string();
+        if active_label == label {
+            Ok(active)
+        } else {
+            Err(format!("真实输入目标不是受管标签页 webview（{label}）"))
+        }
+    }
+
+    fn page_host_hwnd(wv: &Webview, main_hwnd: HWND) -> Result<usize, String> {
+        let key = wv.label().to_string();
+        if let Some(h) = HOST_HWND_CACHE.lock().get(&key).copied() {
+            let hwnd = h as HWND;
+            if unsafe { IsWindow(hwnd) } != 0
+                && (unsafe { IsChild(main_hwnd, hwnd) } != 0
+                    || unsafe { GetAncestor(hwnd, GA_ROOT) } == main_hwnd)
+            {
+                return Ok(h);
+            }
+            HOST_HWND_CACHE.lock().remove(&key);
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<Result<usize, String>>();
+        wv.with_webview(move |platform| {
+            let controller = platform.controller();
+            let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+            let res = unsafe {
+                controller.ParentWindow(&mut raw as *mut *mut core::ffi::c_void as *mut _)
+            };
+            let out = match res {
+                Ok(()) => {
+                    let _ = unsafe {
+                        controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC)
+                    };
+                    Ok(raw as usize)
+                }
+                Err(e) => Err(format!("WebView2 ParentWindow 查询失败: {}", e)),
+            };
+            let _ = tx.send(out);
+        })
+        .map_err(|e| format!("派发 WebView2 HWND 查询失败: {}", e))?;
+        let host = rx
+            .recv_timeout(Duration::from_millis(2000))
+            .map_err(|_| "查询目标页面 WebView 容器 HWND 超时".to_string())??;
+        if host == 0 || unsafe { IsWindow(host as HWND) } == 0 {
+            return Err("目标页面 WebView 容器 HWND 无效".to_string());
+        }
+        if unsafe { IsChild(main_hwnd, host as HWND) } == 0
+            && unsafe { GetAncestor(host as HWND, GA_ROOT) } != main_hwnd
+        {
+            return Err("页面 WebView 容器 HWND 不属于主窗口".to_string());
+        }
+        HOST_HWND_CACHE.lock().insert(key, host);
+        Ok(host)
+    }
+
+    fn focus_belongs_to_host(host: HWND) -> bool {
+        unsafe {
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            if GetGUIThreadInfo(0, &mut info) == 0 || info.hwndFocus.is_null() {
+                return false;
+            }
+            info.hwndFocus == host || IsChild(host, info.hwndFocus) != 0
+        }
+    }
+
+    fn real_input_state_check(watch: &InputWatch) -> Result<(), String> {
+        let state = watch
+            .wv
+            .app_handle()
+            .try_state::<WebviewManager>()
+            .ok_or_else(|| "WebviewManager 状态不可用，拒绝真实输入".to_string())?;
+        if let Some(why) = crate::webview_manager::real_input_blocker(&state, &watch.tab_id) {
+            return Err(why);
+        }
+        Ok(())
+    }
+
+    fn verify_screen_point(
+        main_hwnd: HWND,
+        host: HWND,
+        x: i32,
+        y: i32,
+        strict_page_target: bool,
+    ) -> Result<(), String> {
+        let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+        if hit.is_null() {
+            return Err(format!(
+                "WindowFromPoint({x}, {y}) 未找到窗口，拒绝发送真实输入"
+            ));
+        }
+        if unsafe { GetAncestor(hit, GA_ROOT) } != main_hwnd {
+            return Err(format!(
+                "屏幕落点 ({x}, {y}) 不在浏览器主窗口内（可能被其它应用窗口遮挡），已拒绝真实输入"
+            ));
+        }
+        if strict_page_target && hit != host && unsafe { IsChild(host, hit) } == 0 {
+            return Err(format!(
+                "屏幕落点 ({x}, {y}) 不属于目标页面 WebView（可能落在地址栏/chrome/遮挡弹层上），已拒绝真实输入"
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_watch(
+        watch: &InputWatch,
+        point: Option<(i32, i32)>,
+        strict_page_target: bool,
+    ) -> Result<(), String> {
+        real_input_state_check(watch)?;
+        let main_hwnd = watch.main_hwnd as HWND;
+        if unsafe { GetForegroundWindow() } != main_hwnd {
+            return Err(
+                "输入期间浏览器前台窗口发生变化（用户切到其他窗口），已中止后续真实输入"
+                    .to_string(),
+            );
+        }
+        if !focus_belongs_to_host(watch.host_hwnd as HWND) {
+            return Err(
+                "输入期间键盘焦点离开目标页面 WebView（切到地址栏/其它控件/窗口），已中止真实输入"
+                    .to_string(),
+            );
+        }
+        if let Some((x, y)) = point {
+            verify_screen_point(main_hwnd, watch.host_hwnd as HWND, x, y, strict_page_target)?;
+        }
+        Ok(())
+    }
+
+    fn verify_current_watch(
+        point: Option<(i32, i32)>,
+        strict_page_target: bool,
+    ) -> Result<(), String> {
+        match current_watch() {
+            Some(w) => verify_watch(&w, point, strict_page_target),
+            None => Ok(()),
+        }
+    }
+
+    fn prepare_and_focus_watch(wv: &Webview) -> Result<InputWatch, String> {
+        let state = wv
+            .app_handle()
+            .try_state::<WebviewManager>()
+            .ok_or_else(|| "WebviewManager 状态不可用，拒绝真实输入".to_string())?;
+        let tab_id = target_tab_id(&state, wv)?;
+        if let Some(why) = crate::webview_manager::real_input_blocker(&state, &tab_id) {
+            return Err(why);
+        }
+        let main_hwnd = wv.window().hwnd().map_err(|e| e.to_string())?.0 as HWND;
+        let mut foreground = false;
+        for _ in 0..2 {
+            unsafe {
+                let _ = SetForegroundWindow(main_hwnd);
+            };
+            pause(50);
+            if unsafe { GetForegroundWindow() } == main_hwnd {
+                foreground = true;
+                break;
+            }
+        }
+        if !foreground || unsafe { GetForegroundWindow() } != main_hwnd {
+            return Err(format!(
+                "无法将浏览器窗口切换到前台 (hwnd {:?}) — 已中止输入，避免误操作其他应用",
+                main_hwnd
+            ));
+        }
+        let host = page_host_hwnd(wv, main_hwnd)?;
+        wv.set_focus()
+            .map_err(|e| format!("目标页面 set_focus 失败: {}", e))?;
+        let watch = InputWatch {
+            wv: wv.clone(),
+            tab_id,
+            main_hwnd: main_hwnd as usize,
+            host_hwnd: host,
+        };
+        for attempt in 0..25 {
+            real_input_state_check(&watch)?;
+            if unsafe { GetForegroundWindow() } != main_hwnd {
+                return Err("焦点准备期间浏览器失去前台地位，已中止真实输入".to_string());
+            }
+            if focus_belongs_to_host(host as HWND) {
+                return Ok(watch);
+            }
+            if attempt == 6 {
+                let _ = wv.set_focus();
+            }
+            pause(20);
+        }
+        Err("无法确认键盘焦点落在目标页面 WebView（而非 chrome 地址栏/侧边栏）".to_string())
     }
 
     /// Convert page coordinates (CSS px from the element list) to physical
@@ -417,79 +770,55 @@ mod windows_impl {
         y: f64,
         subtract_scroll: bool,
     ) -> Result<(i32, i32), String> {
-        // The page point is about to become a REAL click/drag target. While a
-        // chrome-rendered overlay (settings / library / about) hides the
-        // content, every page webview is parked off-screen and that screen
-        // point is one of the overlay's own buttons — refuse before any
-        // coordinate is produced, not just before the event is sent.
-        if let Some(why) = crate::webview_manager::content_hidden_blocker(state) {
+        // Refuse while chrome overlays hide content OR the target tab is not
+        // the active tab (re-checked again inside the input blocking closure).
+        if let Some(why) = crate::webview_manager::real_input_blocker(state, tab_id) {
             return Err(why);
         }
-        // Bridge-snapshotted native getters (page scripts can replace
-        // window.scrollX / redefine devicePixelRatio to desync the danger gate
-        // from the coordinate math).
-        let metrics = eval_webview(wv, "window.__xbr.viewportMetricsJson()").await?;
-        // eval results that are JSON.stringify'd strings come back double-encoded
-        // (the JS string itself is JSON-encoded); unwrap one layer.
-        let m = match metrics {
-            serde_json::Value::String(s) => {
-                serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::Value::Null)
-            }
-            other => other,
+        // Native value return from the bridge's frozen viewportMetrics()
+        // (init-time Window native scrollX/Y + devicePixelRatio getters), no
+        // page-side JSON.stringify and no window.scrollX data property lookup.
+        let metrics = eval_webview(wv, "window.__xbr.viewportMetrics()").await?;
+        let m = match unwrap_json_string_compat(metrics) {
+            serde_json::Value::Object(o) => o,
+            _ => return Err("metrics parse failed".to_string()),
         };
-        let m = m
-            .as_object()
-            .ok_or_else(|| "metrics parse failed".to_string())?;
-        let sx = if subtract_scroll {
-            m.get("sx").and_then(|v| v.as_i64()).unwrap_or(0) as f64
+        let raw_sx = m.get("sx").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let raw_sy = m.get("sy").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let (sx, sy) = if subtract_scroll {
+            (raw_sx, raw_sy)
         } else {
-            0.0
+            (0.0, 0.0)
         };
-        let sy = if subtract_scroll {
-            m.get("sy").and_then(|v| v.as_i64()).unwrap_or(0) as f64
-        } else {
-            0.0
-        };
-        // PAGE dpr = window scale factor × page zoom. Page CSS px render at
-        // this ratio; window-logical offsets (the webview rect) scale by the
-        // scale factor ONLY — mixing the two (the old single-dpr form) made
-        // every click drift by rect.x·sf·(zoom−1) whenever zoom ≠ 1.
-        let page_dpr = m
+        let raw_dpr = m
             .get("dpr")
             .and_then(|v| v.as_f64())
-            .filter(|d| d.is_finite() && *d > 0.0)
-            .unwrap_or(1.0)
-            .clamp(0.1, 16.0);
-        let sf = wv.window().scale_factor().unwrap_or(1.0).clamp(0.1, 16.0);
+            .ok_or_else(|| "bridge viewportMetrics 缺少有效 dpr".to_string())?;
+        let sf = wv.window().scale_factor().map_err(|e| e.to_string())?;
+        let tab_zoom = state
+            .list_info()
+            .into_iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.zoom);
+        let page_dpr = validate_metrics_dpr(raw_dpr, sf, tab_zoom)?;
+        if !sx.is_finite() || !sy.is_finite() {
+            return Err("页面滚动偏移无效".to_string());
+        }
 
         // The webview's effective position inside the window client area
-        // (logical px) — the content rect, or the letterboxed viewport when a
-        // resize_viewport override is active.
+        // (logical px). Window-logical offsets scale by scale_factor ONLY;
+        // CSS page content scales by page_dpr / scale_factor.
         let rect = state
             .webview_rect(tab_id)
             .unwrap_or_else(|_| state.content_rect());
-
-        // Keep real OS input inside the page viewport. Page-reported
-        // coordinates are untrusted (a compromised page can spoof
-        // elementCenter/getBoundingClientRect), and page coordinates of an
-        // element below the fold would otherwise land on whatever sits at
-        // that screen point — another app, the browser chrome, the taskbar.
-        // CSS px per window-logical px is the page zoom (page_dpr / sf).
-        let zoom = (page_dpr / sf).max(0.01);
+        let zoom = page_dpr / sf;
         let viewport_w = rect.width / zoom;
         let viewport_h = rect.height / zoom;
         let vx = x - sx;
         let vy = y - sy;
-        // No tolerance: allowing a negative vx let a slightly-out-of-view
-        // coordinate pass while the real click landed outside the checked box.
-        const EDGE_SLOP: f64 = 0.0;
-        if !vx.is_finite()
-            || !vy.is_finite()
-            || vx < -EDGE_SLOP
-            || vy < -EDGE_SLOP
-            || vx > viewport_w + EDGE_SLOP
-            || vy > viewport_h + EDGE_SLOP
-        {
+        // EDGE_SLOP = 0 and strict `<`: no negative tolerance and no edge pixel
+        // on or beyond the webview boundary can pass.
+        if !viewport_contains_point(vx, vy, viewport_w, viewport_h) {
             return Err(format!(
                 "页面坐标 ({:.0}, {:.0}) 不在可视区域内（视口 {:.0}×{:.0}）。请先滚动到目标元素，再重试真实输入操作。",
                 x, y, viewport_w, viewport_h
@@ -500,68 +829,48 @@ mod windows_impl {
         let hwnd = window.hwnd().map_err(|e| e.to_string())?;
         let hwnd = hwnd.0 as HWND;
         let mut origin = POINT { x: 0, y: 0 };
-        unsafe {
-            let _ = ClientToScreen(hwnd, &mut origin);
+        if unsafe { ClientToScreen(hwnd, &mut origin) } == 0 {
+            return Err("ClientToScreen 失败，无法确定目标窗口客户区原点".to_string());
         }
-        let sx_phys = (origin.x as f64 + (rect.x * sf + (x - sx) * page_dpr).round())
-            .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
-        let sy_phys = (origin.y as f64 + (rect.y * sf + (y - sy) * page_dpr).round())
-            .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+        let sx_phys = checked_screen_coord(origin.x, rect.x * sf, vx * page_dpr)?;
+        let sy_phys = checked_screen_coord(origin.y, rect.y * sf, vy * page_dpr)?;
+        // Cross-check the computed physical point lies inside the target page
+        // webview's screen placement rect (not chrome's address bar or another
+        // window's area). Final click-time WindowFromPoint + IsChild checks then
+        // confirm actual window ownership at send time.
+        if !screen_point_in_physical_rect(
+            sx_phys,
+            sy_phys,
+            (origin.x, origin.y),
+            (rect.x * sf, rect.y * sf, rect.width * sf, rect.height * sf),
+        )? {
+            return Err("换算后的屏幕落点超出目标页面 WebView 矩形".to_string());
+        }
         Ok((sx_phys, sy_phys))
     }
 
-    /// Bring the tab's window to the foreground so real input lands in it.
-    ///
-    /// `SetForegroundWindow` can be refused by the OS (background process,
-    /// foreground-lock timeout) — if we sent input anyway it would hit
-    /// whatever app IS foregrounded, so verify the switch actually happened
-    /// (retry once) and abort with an error otherwise.
-    ///
-    /// Every real-input path passes through here before its first event —
-    /// keystrokes included, which never go through `to_screen`. That makes it
-    /// the one gate for the chrome's modal overlays too: while one is open
-    /// (`set_content_hidden(true)`) the page webviews are off-screen and the
-    /// overlay's own buttons sit where the page used to be.
-    pub(crate) fn ensure_foreground(wv: &Webview) -> Result<(), String> {
-        {
-            use tauri::Manager;
-            if let Some(why) = wv
-                .app_handle()
-                .try_state::<WebviewManager>()
-                .and_then(|state| crate::webview_manager::content_hidden_blocker(&state))
-            {
-                return Err(why);
-            }
-        }
-        let hwnd = wv.window().hwnd().map_err(|e| e.to_string())?.0 as HWND;
-        for _ in 0..2 {
-            unsafe {
-                let _ = SetForegroundWindow(hwnd);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-            let fg = unsafe { GetForegroundWindow() };
-            if fg == hwnd {
-                // The top-level window being foreground is not enough: the
-                // keyboard focus may still sit in the chrome (address bar /
-                // sidebar), which is a separate WebView. Hand focus to the
-                // target page webview or SendInput types into the address bar.
-                if let Err(e) = wv.set_focus() {
-                    return Err(format!("无法将键盘焦点交给目标页面: {e}"));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-                return Ok(());
-            }
-        }
-        Err(format!(
-            "无法将浏览器窗口切换到前台 (hwnd {:?}) — 已中止输入，避免误操作其他应用",
-            hwnd
-        ))
+    fn unwrap_json_string_compat(v: serde_json::Value) -> serde_json::Value {
+        crate::webview_manager::unwrap_json_string(v)
     }
 
-    /// Move the real system cursor to absolute screen coordinates.
+    /// Bring the tab's window to the foreground AND hand keyboard focus to the
+    /// target PAGE WebView (not chrome's address bar / sidebar WebView). Verifies
+    /// active_id, content_hidden, GetForegroundWindow and GetGUIThreadInfo focus
+    /// ownership, and installs a thread-local InputWatch for this blocking
+    /// sequence's subsequent input primitives. Runs synchronously inside the
+    /// SAME blocking closure as the input it precedes.
+    pub(crate) fn ensure_foreground(wv: &Webview) -> Result<(), String> {
+        let watch = prepare_and_focus_watch(wv)?;
+        INPUT_WATCH.with(|slot| *slot.borrow_mut() = Some(watch));
+        Ok(())
+    }
+
+    /// Move the real system cursor to absolute screen coordinates. Requires
+    /// the landing point to belong to the target page WebView (WindowFromPoint
+    /// + IsChild, never chrome or another app).
     pub(crate) fn mouse_move_to(x: i32, y: i32) -> Result<(), String> {
-        let ok = unsafe { SetCursorPos(x, y) };
-        if ok == 0 {
+        verify_current_watch(Some((x, y)), true)?;
+        if unsafe { SetCursorPos(x, y) } == 0 {
             let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
             return Err(format!(
                 "SetCursorPos({},{}) failed: win32 error {}",
@@ -569,79 +878,115 @@ mod windows_impl {
             ));
         }
         pause(20);
-        Ok(())
+        verify_current_watch(Some((x, y)), true)
     }
 
-    /// Click at screen coordinates with the real cursor. The landing point is
-    /// jittered a pixel or two (humans never hit the exact center twice).
     pub(crate) fn mouse_click_at(x: i32, y: i32, button: &str) -> Result<(), String> {
         let (jx, jy) = human_jitter(2);
-        mouse_move_to(x + jx, y + jy)?;
-        click_here(button)
+        let tx = x.saturating_add(jx);
+        let ty = y.saturating_add(jy);
+        mouse_move_to(tx, ty)?;
+        click_here(tx, ty, button)
     }
 
-    /// Click at screen coordinates WITHOUT jitter — the OS double-click
-    /// hit-test window is a small square around the FIRST click (SM_CXDOUBLECLK
-    /// / SM_CYDOUBLECLK, typically 4px), so two independently jittered clicks
-    /// can land far enough apart that Windows reports two single clicks.
     pub(crate) fn mouse_click_at_fixed(x: i32, y: i32, button: &str) -> Result<(), String> {
         mouse_move_to(x, y)?;
-        click_here(button)
+        click_here(x, y, button)
     }
 
-    /// The press/release half of a click at the cursor's current position.
-    fn click_here(button: &str) -> Result<(), String> {
+    /// Press/release at (x, y): re-verifies foreground + active tab + focus +
+    /// WindowFromPoint ownership IMMEDIATELY before mouse-down (in this same
+    /// blocking closure). Once down is sent, up is ALWAYS sent (never gated on
+    /// focus, so a click-triggered focus change cannot stick a button down).
+    fn click_here(x: i32, y: i32, button: &str) -> Result<(), String> {
         let (down, up) = match button {
             "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
             "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
             _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
         };
+        verify_current_watch(Some((x, y)), true)?;
         send_mouse(down, 0)?;
         pause(40);
-        send_mouse(up, 0)?;
-        Ok(())
+        send_mouse(up, 0)
     }
 
-    /// Scroll the wheel at screen coordinates; `dy` is in notches (positive
-    /// scrolls up, matching the agent tool's convention).
     pub(crate) fn mouse_wheel_at(x: i32, y: i32, dy: i32) -> Result<(), String> {
         mouse_move_to(x, y)?;
+        verify_current_watch(Some((x, y)), true)?;
         let delta = dy.saturating_mul(120);
-        send_mouse(MOUSEEVENTF_WHEEL, delta as u32)?;
-        Ok(())
+        send_mouse(MOUSEEVENTF_WHEEL, delta as u32)
     }
 
-    /// Real drag: press the left button at (x1, y1), travel a curved (Bezier,
-    /// eased, jittered) path to (x2, y2), release. Used for sliders,
-    /// drag-and-drop, and canvas drawing.
+    /// RAII holder for a physically held left mouse button during a drag.
+    /// Any `?` return (focus/foreground/tab/content_hidden mismatch, cancel,
+    /// SetCursorPos failure) releases the button in Drop, which never checks
+    /// the input guard so the release itself is never suppressed.
+    #[derive(Default)]
+    struct HeldMouseButton {
+        down: bool,
+    }
+    impl HeldMouseButton {
+        fn press(&mut self) -> Result<(), String> {
+            send_mouse(MOUSEEVENTF_LEFTDOWN, 0)?;
+            self.down = true;
+            Ok(())
+        }
+        fn release(&mut self) -> Result<(), String> {
+            if !self.down {
+                return Ok(());
+            }
+            let r = send_mouse(MOUSEEVENTF_LEFTUP, 0);
+            if r.is_ok() {
+                self.down = false;
+            }
+            r
+        }
+    }
+    impl Drop for HeldMouseButton {
+        fn drop(&mut self) {
+            if self.down {
+                let _ = send_mouse(MOUSEEVENTF_LEFTUP, 0);
+                self.down = false;
+            }
+        }
+    }
+
     pub(crate) fn mouse_drag(x1: i32, y1: i32, x2: i32, y2: i32, steps: i32) -> Result<(), String> {
         let steps = steps.clamp(2, 50);
-        // Approach the start on a curved path like a hand would.
+        // Both endpoints must start inside the target page WebView.
+        verify_current_watch(Some((x1, y1)), true)?;
+        verify_current_watch(Some((x2, y2)), true)?;
         for (px, py) in human_path(x1 + 24, y1 - 18, x1, y1, steps / 2) {
             if input_aborted() {
                 return Err("拖拽已中止（超时/取消）".into());
             }
+            verify_current_watch(Some((px, py)), false)?;
             if unsafe { SetCursorPos(px, py) } == 0 {
-                let _ = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+                return Err(format!("SetCursorPos({px}, {py}) 失败，已中止拖拽"));
             }
             pause(8);
         }
         pause(30);
-        send_mouse(MOUSEEVENTF_LEFTDOWN, 0)?;
+        verify_current_watch(Some((x1, y1)), true)?;
+        let mut button = HeldMouseButton::default();
+        button.press()?;
         for (px, py) in human_path(x1, y1, x2, y2, steps) {
             if input_aborted() {
-                // Never leave the physical left button stuck down.
-                let _ = send_mouse(MOUSEEVENTF_LEFTUP, 0);
-                return Err("拖拽已中止（超时/取消）".into());
+                return Err("拖拽已中止（超时/取消），已释放鼠标键".into());
             }
+            // Per-step foreground / active tab / content_hidden / target focus
+            // and main-window landing verification. Mismatch drops `button`
+            // and releases LEFTUP before returning Err.
+            verify_current_watch(Some((px, py)), false)?;
             if unsafe { SetCursorPos(px, py) } == 0 {
-                let _ = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+                return Err(format!(
+                    "拖拽移动 SetCursorPos({px}, {py}) 失败，已中止并释放鼠标键"
+                ));
             }
             pause(human_type_delay(10).max(4));
         }
         pause(50);
-        send_mouse(MOUSEEVENTF_LEFTUP, 0)?;
-        Ok(())
+        button.release()
     }
 
     fn send_mouse(flags: u32, mouse_data: u32) -> Result<(), String> {
@@ -661,25 +1006,20 @@ mod windows_impl {
         send_inputs(&[input])
     }
 
-    /// Type a string on the real keyboard. ASCII chars go through VK codes
-    /// (with Shift for capitals/punctuation); chars the VK table can't express
-    /// (CJK, emoji) fall back to clipboard paste (Ctrl+V). Consecutive
-    /// non-VK chars are batched into ONE paste instead of one per char —
-    /// pasting per character made long Chinese sentences painfully slow.
-    ///
-    /// The paste path overwrites the clipboard, so the user's content is
-    /// snapshotted and put back afterwards (`paste_text`); every key the
-    /// sequence holds down is released again even when a keystroke fails
-    /// mid-way (`HeldMods`).
+    /// Type a string on the real keyboard. Re-verifies target focus, active
+    /// tab, content_hidden and foreground per character AND before each key
+    /// down via HeldMods; CJK/non-VK runs flush as small batches (<=16 chars)
+    /// through paste_text (which also re-verifies before Ctrl+V). HeldMods
+    /// releases all held keys on any error without re-checking the guard.
     pub(crate) fn type_text(text: &str) -> Result<(), String> {
+        const PASTE_BATCH_CHARS: usize = 16;
+        verify_current_watch(None, false)?;
         let mut paste_buf = String::new();
         for ch in text.chars() {
             if input_aborted() {
                 return Err("输入已中止（超时/取消），后续字符未键入".into());
             }
-            // VkKeyScanW takes a UTF-16 code unit — casting a non-BMP char
-            // truncates it to a completely different BMP character, which the
-            // layout can sometimes type (wrong character, no paste fallback).
+            verify_current_watch(None, false)?;
             let scanned = if (ch as u32) <= 0xFFFF {
                 unsafe { VkKeyScanW(ch as u16) }
             } else {
@@ -687,19 +1027,15 @@ mod windows_impl {
             };
             if scanned == -1 {
                 paste_buf.push(ch);
+                if paste_buf.chars().count() >= PASTE_BATCH_CHARS {
+                    flush_paste_buf(&mut paste_buf)?;
+                }
             } else {
                 flush_paste_buf(&mut paste_buf)?;
                 let vk = (scanned & 0xFF) as u16;
-                // VkKeyScanW's high byte packs the modifiers: 1=Shift,
-                // 2=Ctrl, 4=Alt, 0x80=dead-key. AltGr (right Alt) is reported
-                // as Ctrl+Alt (6) — treating ANY nonzero modifier as Shift
-                // (the old form) typed "q" for "@" on German layouts, etc.
                 let mods = (scanned >> 8) & 0xFF;
                 let needs_shift = mods & 1 != 0;
-                let needs_ctrl_alt = mods & 6 == 6; // AltGr
-                                                    // Humanized typing: occasional typo on simple letters —
-                                                    // wrong (neighbor) key, short pause, backspace, correction —
-                                                    // then continue. Behaviorally indistinguishable from a person.
+                let needs_ctrl_alt = mods & 6 == 6;
                 let mut held = HeldMods::default();
                 if human_should_typo() && ch.is_ascii_alphabetic() && !needs_shift {
                     let typo_vk = human_typo_char_for(ch).to_ascii_uppercase() as u16;
@@ -707,13 +1043,11 @@ mod windows_impl {
                     pause(human_type_delay(45));
                     held.release_last()?;
                     pause(human_type_delay(180).max(90));
-                    held.press(0x08)?; // VK_BACK
+                    held.press(0x08)?;
                     pause(human_type_delay(35));
                     held.release_last()?;
                     pause(human_type_delay(120).max(60));
                 }
-                // Modifier order: Ctrl+Alt (AltGr) first, then Shift, then the
-                // key; released in reverse.
                 if needs_ctrl_alt {
                     held.press(VK_CONTROL)?;
                     pause(human_type_delay(10));
@@ -729,13 +1063,10 @@ mod windows_impl {
                 held.release_last()?;
                 pause(human_type_delay(10).max(4));
                 held.release_all()?;
-                // Inter-key hesitation: the dominant human signal (bursty,
-                // long-tailed) — skipped entirely when humanize=off.
                 pause(human_type_delay(60).clamp(4, 600));
             }
         }
-        flush_paste_buf(&mut paste_buf)?;
-        Ok(())
+        flush_paste_buf(&mut paste_buf)
     }
 
     /// Paste any accumulated clipboard-typed characters as one Ctrl+V.
@@ -751,6 +1082,7 @@ mod windows_impl {
     /// Press a key or modifier COMBO on the real keyboard. Accepts single keys
     /// ("Enter", "a") and combos ("ctrl+shift+i", "alt+f4", "ctrl+a", "ctrl++").
     pub(crate) fn press_key(key: &str) -> Result<(), String> {
+        verify_current_watch(None, false)?;
         // Strip leading modifiers instead of splitting on '+': the plus key
         // itself is written "+" or "ctrl++", and the old split turned those
         // into an empty main key ("empty key" / "only modifiers"). '-' stays a
@@ -888,6 +1220,9 @@ mod windows_impl {
     impl HeldMods {
         /// Press `vk` (down event) and remember it as held.
         fn press(&mut self, vk: u16) -> Result<(), String> {
+            // Guard key-DOWN only; releases (release_last / Drop) call key_event
+            // directly and are NEVER blocked by focus/foreground checks.
+            verify_current_watch(None, false)?;
             key_event(vk, false)?;
             self.vks.push(vk);
             Ok(())
@@ -1124,6 +1459,7 @@ mod windows_impl {
     /// (`RestoreQueue`) and deferred past the keystroke
     /// (`CLIPBOARD_RESTORE_DELAY_MS`).
     fn paste_text(text: &str) -> Result<(), String> {
+        verify_current_watch(None, false)?;
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let (ticket, ours_seq) = unsafe {
             if OpenClipboard(std::ptr::null_mut()) == 0 {
@@ -1453,28 +1789,6 @@ mod windows_impl {
 // worker (MCP server, other commands, timers). These wrappers move the
 // blocking work to the spawn_blocking pool.
 
-/// Async wrapper for [`type_text`] (see module note above). The caller that
-/// wants timeout-abort uses [`type_text_with`] and keeps the twin
-/// [`InputSeq`]; this convenience wrapper owns a private sequence.
-pub(crate) async fn type_text_async(text: String) -> Result<(), String> {
-    type_text_with(InputSeq::new(), text).await
-}
-
-/// [`type_text_async`] with a caller-held abort token: on `with_timeout`
-/// expiry the caller aborts exactly THIS sequence (see [`InputSeq`]).
-pub(crate) async fn type_text_with(seq: InputSeq, text: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || run_with_seq(&seq, || type_text(&text)))
-        .await
-        .map_err(|e| format!("输入任务失败: {}", e))?
-}
-
-/// Async wrapper for [`press_key`] (see module note above).
-pub(crate) async fn press_key_async(key: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || press_key(&key))
-        .await
-        .map_err(|e| format!("输入任务失败: {}", e))?
-}
-
 /// Run one blocking real-input step on the blocking pool.
 ///
 /// The Win32 helpers sleep between events (`pause`, plus `ensure_foreground`'s
@@ -1484,9 +1798,13 @@ pub(crate) async fn press_key_async(key: String) -> Result<(), String> {
 pub(crate) async fn blocking_input<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    tauri::async_runtime::spawn_blocking(f)
-        .await
-        .map_err(|e| format!("输入任务失败: {}", e))?
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        let _watch_scope = windows_impl::WatchScope::new();
+        f()
+    })
+    .await
+    .map_err(|e| format!("输入任务失败: {}", e))?
 }
 
 /// The three real-input wrappers below run [`ensure_foreground`] INSIDE the same
@@ -1500,6 +1818,8 @@ pub(crate) async fn blocking_input<T: Send + 'static>(
 /// it atomically inside one closure.
 pub(crate) async fn press_key_with_foreground(wv: Webview, key: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        let _watch_scope = windows_impl::WatchScope::new();
         ensure_foreground(&wv)?;
         press_key(&key)
     })
@@ -1513,6 +1833,8 @@ pub(crate) async fn type_text_with_foreground(
     text: String,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        let _watch_scope = windows_impl::WatchScope::new();
         ensure_foreground(&wv)?;
         run_with_seq(&seq, || type_text(&text))
     })
@@ -1530,6 +1852,8 @@ pub(crate) async fn mouse_drag_with_foreground(
     steps: i32,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(windows)]
+        let _watch_scope = windows_impl::WatchScope::new();
         ensure_foreground(&wv)?;
         run_with_seq(&seq, || mouse_drag(x1, y1, x2, y2, steps))
     })
@@ -1564,5 +1888,62 @@ mod seq_tests {
         });
         assert!(b_unaffected, "A's abort must not leak into B's section");
         assert!(!input_aborted(), "cleared after the sequence ends");
+    }
+}
+
+#[cfg(test)]
+mod coord_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn dpr_cross_check_rejects_spoofed_and_mismatched_values() {
+        assert_eq!(validate_metrics_dpr(2.0, 2.0, Some(1.0)).unwrap(), 2.0);
+        assert!(validate_metrics_dpr(3.0, 1.5, Some(2.0)).is_ok());
+        for bad in [0.0, 0.1, 0.24, 8.01, 16.0, 1e308, f64::NAN, f64::INFINITY] {
+            assert!(
+                validate_metrics_dpr(bad, 1.0, Some(1.0)).is_err(),
+                "dpr {} must fail",
+                bad
+            );
+        }
+        // Native dpr disagrees with engine scale_factor / zoom mirror.
+        assert!(validate_metrics_dpr(1.0, 2.0, Some(1.0)).is_err());
+        assert!(validate_metrics_dpr(4.0, 1.0, Some(1.0)).is_err());
+        assert!(validate_metrics_dpr(2.0, 0.0, None).is_err());
+    }
+
+    #[test]
+    fn viewport_bounds_have_zero_edge_slop_and_strict_upper_bound() {
+        assert!(viewport_contains_point(0.0, 0.0, 100.0, 100.0));
+        assert!(viewport_contains_point(99.999, 99.999, 100.0, 100.0));
+        assert!(!viewport_contains_point(-0.0001, 50.0, 100.0, 100.0));
+        assert!(!viewport_contains_point(50.0, -0.0001, 100.0, 100.0));
+        assert!(!viewport_contains_point(100.0, 50.0, 100.0, 100.0));
+        assert!(!viewport_contains_point(50.0, 100.0, 100.0, 100.0));
+        assert!(!viewport_contains_point(f64::NAN, 1.0, 100.0, 100.0));
+        assert!(!viewport_contains_point(1.0, f64::INFINITY, 100.0, 100.0));
+    }
+
+    #[test]
+    fn screen_coordinate_math_uses_checked_i64_addition() {
+        assert_eq!(checked_screen_coord(100, 20.0, 30.0).unwrap(), 150);
+        assert_eq!(checked_screen_coord(100, -20.0, -30.0).unwrap(), 50);
+        assert!(checked_screen_coord(i32::MAX - 5, 100.0, 0.0).is_err());
+        assert!(checked_screen_coord(i32::MIN + 5, -100.0, 0.0).is_err());
+        assert!(checked_screen_coord(0, 1e100, 0.0).is_err());
+        assert!(checked_screen_coord(0, f64::INFINITY, 0.0).is_err());
+        assert!(checked_screen_coord(0, 1e308, 1e308).is_err());
+    }
+
+    #[test]
+    fn physical_rect_cross_check_rejects_points_outside_webview() {
+        let r = (10.0, 20.0, 200.0, 100.0);
+        assert!(screen_point_in_physical_rect(110, 70, (100, 50), r).unwrap());
+        assert!(!screen_point_in_physical_rect(109, 70, (100, 50), r).unwrap());
+        assert!(!screen_point_in_physical_rect(311, 70, (100, 50), r).unwrap());
+        assert!(
+            screen_point_in_physical_rect(0, 0, (i32::MAX - 2, 0), (1e30, 0.0, 10.0, 10.0))
+                .is_err()
+        );
     }
 }

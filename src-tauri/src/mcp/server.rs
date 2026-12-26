@@ -73,8 +73,7 @@ pub fn effective_tool_names(exposed: &[String]) -> Vec<String> {
     if exposed.is_empty() {
         return all.iter().map(|s| s.to_string()).collect();
     }
-    let set: std::collections::HashSet<&str> =
-        exposed.iter().map(|s| s.as_str()).collect();
+    let set: std::collections::HashSet<&str> = exposed.iter().map(|s| s.as_str()).collect();
     all.iter()
         .filter(|n| set.contains(**n))
         .map(|s| s.to_string())
@@ -247,6 +246,13 @@ async fn auth_middleware(
         // if the stored token is somehow empty anyway, deny rather than serve
         // an unauthenticated remote browser-control endpoint (its tools can
         // execute arbitrary JS / send OS-level keys).
+        // Security audit records ONLY the source IP and fixed reason — never
+        // the Authorization header, token or request body.
+        super::audit::record_auth_failure(
+            &app,
+            super::audit::SecurityEventKind::AuthFailed,
+            &client,
+        );
         return (
             StatusCode::UNAUTHORIZED,
             "unauthorized: server has no token configured",
@@ -264,6 +270,11 @@ async fn auth_middleware(
         next.run(req).await
     } else {
         if locked {
+            super::audit::record_auth_failure(
+                &app,
+                super::audit::SecurityEventKind::RateLimited,
+                &client,
+            );
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 "too many failed authentication attempts — retry later",
@@ -275,10 +286,17 @@ async fn auth_middleware(
             if map.len() > AUTH_FAILURE_TRACK_MAX {
                 map.clear();
             }
-            let entry = map.entry(client).or_insert((0, std::time::Instant::now()));
+            let entry = map
+                .entry(client.clone())
+                .or_insert((0, std::time::Instant::now()));
             entry.0 = entry.0.saturating_add(1);
             entry.1 = std::time::Instant::now();
         }
+        super::audit::record_auth_failure(
+            &app,
+            super::audit::SecurityEventKind::AuthFailed,
+            &client,
+        );
         (
             StatusCode::UNAUTHORIZED,
             "unauthorized: missing or invalid bearer token",
@@ -330,7 +348,10 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
     // Strip the brackets `normalize_mcp_server` adds around IPv6 literals so
     // both raw ("::1", "0:0:0:0:0:0:0:1") and stored ("[::1]", "[0:0:0:0:0:0:0:1]")
     // spellings are judged by their parsed address, not string equality.
-    let bare = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(h);
+    let bare = h
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(h);
     match bare.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
         Ok(std::net::IpAddr::V6(v6)) => {
@@ -338,6 +359,33 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Build the axum `/mcp` router with Bearer `auth_middleware` (shared by the
+/// production listener and the real HTTP transport tests, so tests exercise
+/// the exact production router without constructing a window or EventLoop).
+fn mcp_router(app: AppHandle) -> axum::Router {
+    // rmcp 默认只放行 loopback Host（防 DNS rebinding），局域网 IP 的
+    // 请求会 403 "Host header is not allowed"。本服务监听局域网并凭
+    // Bearer Token 认证（auth_middleware），以 Token 作为唯一凭证，
+    // 关闭 Host 过滤。
+    let config = StreamableHttpServerConfig::default().disable_allowed_hosts();
+    // rmcp 默认 5 分钟无 JSON-RPC 消息即关闭会话（挂着的长连接不算活动），
+    // 客户端若不按规范在 404 后重新 initialize，之后每次调用都会持续报
+    // "Session not found"。本地桌面场景下两次工具调用间空闲超过 5 分钟
+    // 很常见，因此放宽到 24 小时（而不是永久）：客户端崩溃/不发 DELETE
+    // 就重连时，僵尸会话最终会被回收，而不是无上限累积 task 与 map 项。
+    let mut session_manager = LocalSessionManager::default();
+    session_manager.session_config.keep_alive = Some(std::time::Duration::from_secs(24 * 60 * 60));
+    let factory_app = app.clone();
+    let service = StreamableHttpService::new(
+        move || Ok(BrowserMcp::new(factory_app.clone())),
+        session_manager.into(),
+        config,
+    );
+    axum::Router::new()
+        .nest_service("/mcp", service)
+        .layer(axum::middleware::from_fn_with_state(app, auth_middleware))
 }
 
 /// Bind the listener and serve the MCP endpoint on the given port. Stores the
@@ -354,39 +402,28 @@ async fn start_server(app: AppHandle, cfg: McpServerSettings) -> Result<McpServe
             bind
         );
     }
+    if let Some(state) = app.try_state::<McpServerState>() {
+        // Not running yet: never leave a stale `alive = true` behind if bind fails.
+        state
+            .alive
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .map_err(|e| format!("无法监听 {}: {}", bind, e))?;
     log::info!("MCP server listening on {}/mcp", bind);
 
     // Mark alive before spawning; the task clears the flag when it exits.
-    let alive = app.state::<McpServerState>().alive.clone();
+    let alive = app
+        .try_state::<McpServerState>()
+        .map(|s| s.alive.clone())
+        .unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
     alive.store(true, std::sync::atomic::Ordering::SeqCst);
 
     let app2 = app.clone();
+    let task_alive = alive.clone();
     let handle = tauri::async_runtime::spawn(async move {
-        let app3 = app2.clone();
-        // rmcp 默认只放行 loopback Host（防 DNS rebinding），局域网 IP 的
-        // 请求会 403 "Host header is not allowed"。本服务监听局域网并凭
-        // Bearer Token 认证（auth_middleware），以 Token 作为唯一凭证，
-        // 关闭 Host 过滤。
-        let config = StreamableHttpServerConfig::default().disable_allowed_hosts();
-        // rmcp 默认 5 分钟无 JSON-RPC 消息即关闭会话（挂着的长连接不算活动），
-        // 客户端若不按规范在 404 后重新 initialize，之后每次调用都会持续报
-        // "Session not found"。本地桌面场景下两次工具调用间空闲超过 5 分钟
-        // 很常见，因此放宽到 24 小时（而不是永久）：客户端崩溃/不发 DELETE
-        // 就重连时，僵尸会话最终会被回收，而不是无上限累积 task 与 map 项。
-        let mut session_manager = LocalSessionManager::default();
-        session_manager.session_config.keep_alive =
-            Some(std::time::Duration::from_secs(24 * 60 * 60));
-        let service = StreamableHttpService::new(
-            move || Ok(BrowserMcp::new(app3.clone())),
-            session_manager.into(),
-            config,
-        );
-        let router = axum::Router::new()
-            .nest_service("/mcp", service)
-            .layer(axum::middleware::from_fn_with_state(app2, auth_middleware));
+        let router = mcp_router(app2);
         if let Err(e) = axum::serve(
             listener,
             router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -396,12 +433,14 @@ async fn start_server(app: AppHandle, cfg: McpServerSettings) -> Result<McpServe
             log::error!("MCP server error: {}", e);
             *LAST_START_ERROR.lock() = Some(format!("MCP server error: {}", e));
         }
-        alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        task_alive.store(false, std::sync::atomic::Ordering::SeqCst);
     });
-    app.state::<McpServerState>()
-        .handle
-        .lock()
-        .replace(handle);
+    if let Some(state) = app.try_state::<McpServerState>() {
+        let old = state.handle.lock().replace(handle);
+        if let Some(old) = old {
+            old.abort();
+        }
+    }
     Ok(McpServerStatus::from_cfg(&cfg, true, None))
 }
 
@@ -431,7 +470,9 @@ pub fn get_mcp_server_status(app: AppHandle) -> McpServerStatus {
 /// Whether two configs differ in a way that needs the listener restarted.
 /// `exec_mode`, the per-call approve list and the audit-log settings are read
 /// from settings on every request, so they are not compared; `exposed_tools`
-/// is snapshotted per connection, so it is.
+/// is snapshotted per connection, and `exposed_skills` selection changes
+/// restart too because rmcp 3.1 `notifications/prompts/list_changed` requires
+/// client opt-in subscription — reconnecting refreshes `prompts/list`.
 fn needs_restart(before: &McpServerSettings, after: &McpServerSettings) -> bool {
     before.enabled != after.enabled
         || before.host != after.host
@@ -442,6 +483,12 @@ fn needs_restart(before: &McpServerSettings, after: &McpServerSettings) -> bool 
         // used to be a no-op for every already-connected client until it
         // reconnected by itself. Restarting the listener drops those sessions.
         || before.exposed_tools != after.exposed_tools
+        // Compare only the deduplicated prompt-id selection signature, not the
+        // `content` snapshots: skill body text is read live on every request
+        // (`prompts/get` / `load_skill`), while changing which skills are
+        // exposed needs a reconnect to refresh `prompts/list` reliably.
+        || super::skills::selection_key(&before.exposed_skills)
+            != super::skills::selection_key(&after.exposed_skills)
 }
 
 /// Apply the persisted MCP settings when the listener-relevant part changed
@@ -459,19 +506,17 @@ pub async fn apply_if_changed(
         .try_state::<SettingsState>()
         .map(|s| s.0.lock().mcp_server.clone())
         .unwrap_or_default();
-    if !needs_restart(&before, &after) {
+    if !needs_restart(&before, &after) && after.enabled == running_flag(&app) {
         // Runtime-read settings (exec mode / whitelist / audit) still take
-        // effect immediately without touching the listener.
-        crate::mcp::audit::sync_settings(&app);
+        // effect immediately without touching a healthy matching listener.
+        crate::mcp::sync_settings(&app);
         return Ok(());
     }
     log::info!("MCP server settings changed via the global save — applying");
-    // Pass the pre-save snapshot explicitly: `apply_mcp_server` reads the
-    // current SettingsState as its "before", which save_settings_inner has
-    // ALREADY updated to `after` — making needs_restart() always false and
-    // silently skipping the restart (port changes never rebound; revoked
-    // exposed_tools stayed usable by already-connected sessions).
-    apply_mcp_server_with_before(app, after, false, Some(before))
+    // `save_settings_inner` has ALREADY persisted `after`; pass `before` and
+    // skip re-persisting here. If the runtime switch fails, `save_settings`
+    // runs the single owning compensation (rollback disk/mirror + re-apply).
+    apply_mcp_server_inner(app, after, false, Some(before), production_persist())
         .await
         .map(|_| ())
 }
@@ -496,12 +541,87 @@ pub async fn apply_mcp_server(
 /// Shared implementation of [`apply_mcp_server`]. `before_override` is supplied
 /// by [`apply_if_changed`], where the settings store has already been updated
 /// by the bulk save and re-reading it would lose the pre-save snapshot.
+fn running_flag(app: &AppHandle) -> bool {
+    app.try_state::<McpServerState>()
+        .map(|s| s.alive.load(std::sync::atomic::Ordering::SeqCst))
+        .unwrap_or(false)
+}
+
+/// Injected persistence for transactional tests. Production passes
+/// `set_mcp_server_settings`; tests pass an in-memory closure so unit tests
+/// NEVER touch the OS keyring's shared `mcp-server:local` account.
+type PersistMcpFn =
+    std::sync::Arc<dyn Fn(&AppHandle, McpServerSettings) -> Result<(), String> + Send + Sync>;
+
+fn production_persist() -> PersistMcpFn {
+    std::sync::Arc::new(crate::storage::set_mcp_server_settings)
+}
+
+async fn persist_mcp_with(
+    app: &AppHandle,
+    cfg: McpServerSettings,
+    persist: &PersistMcpFn,
+) -> Result<(), crate::error::AppError> {
+    let app2 = app.clone();
+    let persist2 = persist.clone();
+    tauri::async_runtime::spawn_blocking(move || persist2(&app2, cfg))
+        .await
+        .map_err(crate::error::AppError::from)?
+        .map_err(crate::error::AppError::from)
+}
+
+/// Stop any current listener handle and await task teardown so its socket is
+/// released before a rebind. Lock on the handle mutex is dropped before await.
+async fn stop_listener(app: &AppHandle) {
+    let old = {
+        let state = app.state::<McpServerState>();
+        let mut guard = state.handle.lock();
+        guard.take()
+    };
+    if let Some(h) = old {
+        h.abort();
+        let _ = h.await;
+    }
+    if let Some(state) = app.try_state::<McpServerState>() {
+        state
+            .alive
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 async fn apply_mcp_server_with_before(
     app: AppHandle,
     settings: McpServerSettings,
     regenerate_token: bool,
     before_override: Option<McpServerSettings>,
 ) -> Result<McpServerStatus, crate::error::AppError> {
+    apply_mcp_server_inner(
+        app,
+        settings,
+        regenerate_token,
+        before_override,
+        production_persist(),
+    )
+    .await
+}
+
+/// Transactional runtime apply:
+/// - `before_override == None` (direct `apply_mcp_server` command): this call
+///   owns persistence. If switching the listener fails, BOTH the persisted
+///   config (`persist` with `before`) and the previous runtime (`before`) are
+///   restored before returning `Err` — so an error means "not applied".
+/// - `before_override == Some` (`apply_if_changed` after `save_settings`):
+///   settings are ALREADY persisted; never write them a second time. On
+///   failure leave `alive=false` and return `Err` so `save_settings` runs its
+///   single compensation rollback (disk/mirror + `apply_if_changed` old).
+async fn apply_mcp_server_inner(
+    app: AppHandle,
+    settings: McpServerSettings,
+    regenerate_token: bool,
+    before_override: Option<McpServerSettings>,
+    persist: PersistMcpFn,
+) -> Result<McpServerStatus, crate::error::AppError> {
+    let direct_command = before_override.is_none();
     let before = before_override.unwrap_or_else(|| {
         app.try_state::<SettingsState>()
             .map(|s| s.0.lock().mcp_server.clone())
@@ -511,127 +631,469 @@ async fn apply_mcp_server_with_before(
     if settings.enabled && (regenerate_token || settings.api_key.is_empty()) {
         settings.api_key = generate_token();
     }
-    // set_mcp_server_settings flushes the whole settings JSON to disk. This
-    // command is async (worker thread) — keep the blocking write off the
-    // tokio workers the same way the sync-command paths do (slow disk /
-    // antivirus scans otherwise stall every task sharing that worker).
-    {
-        let app2 = app.clone();
-        let s2 = settings.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            crate::storage::set_mcp_server_settings(&app2, s2)
-        })
-        .await
-        .map_err(crate::error::AppError::from)??;
+
+    if direct_command {
+        persist_mcp_with(&app, settings.clone(), &persist).await?;
     }
-    // Use the normalized, persisted config from here on (sentinel resolution,
-    // host bracketing, audit max clamping).
+    // Use the persisted/normalized config from SettingsState where available
+    // (production setter updates it; test persist closure updates it too).
     let after = app
         .try_state::<SettingsState>()
         .map(|s| s.0.lock().mcp_server.clone())
         .unwrap_or(settings);
-    crate::mcp::audit::sync_settings(&app);
-    let running = app
-        .try_state::<McpServerState>()
-        .map(|s| s.alive.load(std::sync::atomic::Ordering::SeqCst))
-        .unwrap_or(false);
+    crate::mcp::sync_settings(&app);
+    let running = running_flag(&app);
     if !needs_restart(&before, &after) && after.enabled == running {
-        // Only runtime-read settings changed (exec mode, whitelist, audit log).
-        // The listener reads them per request, so keep existing client
-        // sessions alive instead of dropping/re-binding the port.
         *LAST_START_ERROR.lock() = None;
         return Ok(McpServerStatus::from_cfg(&after, running, None));
     }
-    // Stop any running server first. abort() is async — await the handle so
-    // the old listener's socket is actually released before we rebind it
-    // (otherwise the same port errors with "address already in use").
-    let old = app.state::<McpServerState>().handle.lock().take();
-    if let Some(h) = old {
-        h.abort();
-        let _ = h.await;
-        // abort() drops the future, so the task's own exit-clear never runs —
-        // clear the flag here explicitly.
-        app.state::<McpServerState>()
-            .alive
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-    }
+
+    stop_listener(&app).await;
     if !after.enabled {
         log::info!("MCP server stopped (disabled by settings)");
         *LAST_START_ERROR.lock() = None;
         return Ok(McpServerStatus::from_cfg(&after, false, None));
     }
-    let res = start_server(app, after).await;
-    if let Err(ref e) = res {
-        *LAST_START_ERROR.lock() = Some(e.clone());
-    } else {
-        *LAST_START_ERROR.lock() = None;
+
+    match start_server(app.clone(), after).await {
+        Ok(status) => {
+            *LAST_START_ERROR.lock() = None;
+            Ok(status)
+        }
+        Err(e) => {
+            *LAST_START_ERROR.lock() = Some(e.clone());
+            if !direct_command {
+                // Bulk save owns disk/mirror + runtime rollback.
+                return Err(crate::error::AppError::from(e));
+            }
+            // Direct command owns rollback of what it persisted and stopped.
+            let mut notes = Vec::new();
+            let cfg_rb = persist_mcp_with(&app, before.clone(), &persist).await;
+            if let Err(re) = &cfg_rb {
+                notes.push(format!("配置回滚失败: {}", re));
+            }
+            crate::mcp::sync_settings(&app);
+            if before.enabled {
+                if let Err(re) = start_server(app.clone(), before.clone()).await {
+                    notes.push(format!("原监听器恢复失败: {}", re));
+                }
+            }
+            if notes.is_empty() {
+                Err(crate::error::AppError::from(format!(
+                    "{}（已自动回滚到应用前的配置与原监听器，本次修改未生效）",
+                    e
+                )))
+            } else {
+                Err(crate::error::AppError::io(format!(
+                    "MCP 应用失败: {e}；且补偿未完全成功: {}（请检查状态并重新加载设置）",
+                    notes.join("；")
+                )))
+            }
+        }
     }
-    res.map_err(crate::error::AppError::from)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::audit;
+    use crate::storage::config::{normalize_mcp_server, McpExposedSkill};
+    use futures_util::stream::{self, StreamExt};
+    use rmcp::model::CallToolRequestParams;
     use rmcp::transport::streamable_http_client::{
         StreamableHttpClientTransport, StreamableHttpClientTransportConfig,
         StreamableHttpClientWorker,
     };
     use rmcp::{serve_client, ClientHandler};
+    use std::time::Duration;
 
     #[derive(Clone, Default)]
     struct TestClientHandler;
     impl ClientHandler for TestClientHandler {}
 
-    /// End-to-end: start the real HTTP server on a mock app, connect with the
-    /// same rmcp client stack the agent uses, and require a non-empty
-    /// `tools/list`.
-    #[cfg_attr(
-        windows,
-        ignore = "tauri::Builder::build() initializes a tao EventLoop, which Windows only \
-                  allows on the process main thread — unreachable under the cargo test harness"
-    )]
-    #[tokio::test]
-    async fn http_server_serves_tools_to_client() {
-        let port = {
-            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            l.local_addr().unwrap().port()
-        };
+    fn skill(id: &str, content: &str) -> McpExposedSkill {
+        McpExposedSkill {
+            id: id.into(),
+            name: format!("Skill {id}"),
+            description: String::new(),
+            content: content.into(),
+        }
+    }
+
+    fn random_token() -> String {
+        format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        )
+    }
+
+    /// Build a real `AppHandle<Wry>` on a non-main test thread without
+    /// creating any window / WebView2 and without touching the real app's
+    /// app-data directory.
+    ///
+    /// Why this works on Windows CI: tao panics when an EventLoop is built off
+    /// the main thread UNLESS `EventLoopBuilderExtWindows::with_any_thread(true)`
+    /// is set. `tauri::Builder::any_thread()` makes tauri-runtime-wry call its
+    /// `new_any_thread` constructor, which passes `with_any_thread(true)` on
+    /// Windows. `Builder::build` does not run the event loop or call `setup`
+    /// (and we clear `app.windows` too), so zero WebView2 windows are created.
+    fn build_test_app(mcp_cfg: McpServerSettings) -> tauri::App {
+        let mut mcp_cfg = mcp_cfg;
+        mcp_cfg.audit_log_persist = false; // never write user app-data files in tests
         let state = SettingsState::new();
-        state.0.lock().mcp_server.api_key = "test-token".into();
-        let app = tauri::Builder::default()
+        state.0.lock().mcp_server = mcp_cfg;
+
+        let mut context = tauri::generate_context!();
+        context.config_mut().app.windows.clear();
+        context.config_mut().identifier =
+            format!("com.xbrowser.mcp-test.{}", uuid::Uuid::new_v4().simple());
+
+        let builder = tauri::Builder::<tauri::Wry>::default();
+        #[cfg(any(windows, target_os = "linux"))]
+        let builder = builder.any_thread();
+
+        builder
             .manage(state)
             .manage(McpServerState::new())
-            .build(tauri::generate_context!())
-            .expect("build app");
+            .manage(audit::McpAuditLog::new())
+            .manage(crate::webview_manager::WebviewManager::new())
+            .build(context)
+            .expect("build test app")
+    }
+
+    /// End-to-end over a REAL HTTP socket (`axum::serve` on `127.0.0.1:0` with
+    /// graceful shutdown) using the production `/mcp` router + Bearer
+    /// `auth_middleware` + rmcp Streamable HTTP client:
+    /// - correct token: initialize handshake, `tools/list`, `tools/call`
+    ///   (`list_tabs`), and tool audit rows recorded;
+    /// - wrong token: rmcp initialize rejected, raw HTTP 401 then 429 after
+    ///   backoff kicks in, 500-request brute-force burst all rejected with
+    ///   401/429 and never executes any tool;
+    /// - security audit: `<auth>` and `<rate_limit>` summaries are present,
+    ///   rate-limited/aggregated (never flooding the 5000 ring), and never
+    ///   contain the token or `Authorization` header;
+    /// - valid token still authenticates while that source IP is locked out;
+    /// - server shuts down gracefully and releases its socket.
+    ///
+    /// Not ignored on Windows (no window / WebView2 is built, so tao's main-
+    /// thread restriction is handled via `Builder::any_thread()`).
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "tao EventLoop requires the process main thread on macOS"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn http_server_serves_tools_to_client() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        AUTH_FAILURES.lock().clear();
+        let token = random_token();
+        let wrong_token = format!("bad-{}", uuid::Uuid::new_v4().simple());
+
         let cfg = McpServerSettings {
             enabled: true,
             host: "127.0.0.1".into(),
-            port,
-            api_key: "test-token".into(),
+            port: 16699,
+            api_key: token.clone(),
+            audit_log_persist: false,
+            audit_log_max_entries: 5000,
+            exposed_skills: vec![skill("demo-skill", "Demo instructions body")],
             ..Default::default()
         };
-        start_server(app.handle().clone(), cfg.clone())
-            .await
-            .expect("server should start");
+        let app = build_test_app(cfg);
+        let app_handle = app.handle().clone();
 
-        let mut config =
-            StreamableHttpClientTransportConfig::with_uri(format!("http://127.0.0.1:{}/mcp", port));
-        config = config.auth_header(cfg.api_key.clone());
-        let http = reqwest_mcp::Client::builder()
+        // OS-assigned ephemeral port (no bind-then-drop TOCTOU race).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/mcp");
+
+        let router = mcp_router(app_handle.clone());
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        });
+
+        // 1. Correct Bearer token: rmcp auth_header expects the BARE token
+        // (rmcp's reqwest transport calls `.bearer_auth(value)` which prepends
+        // "Bearer " itself — passing "Bearer ..." produced "Bearer Bearer ...").
+        let good_cfg =
+            StreamableHttpClientTransportConfig::with_uri(url.clone()).auth_header(token.clone());
+        crate::net::ensure_crypto_provider();
+        let http_client = reqwest::Client::builder()
             .no_proxy()
             .build()
             .expect("build http client");
-        let transport = StreamableHttpClientTransport::<reqwest_mcp::Client>::spawn(
-            StreamableHttpClientWorker::<reqwest_mcp::Client>::new(http, config),
-        );
+        let transport =
+            StreamableHttpClientTransport::<reqwest::Client>::spawn(StreamableHttpClientWorker::<
+                reqwest::Client,
+            >::new(
+                http_client.clone(),
+                good_cfg,
+            ));
         let running = serve_client(TestClientHandler, transport)
             .await
-            .expect("client handshake should succeed");
+            .expect("correct token must pass initialize handshake");
+
+        let info = running.peer_info().expect("server info after initialize");
+        assert!(
+            info.capabilities.tools.is_some(),
+            "tools capability declared"
+        );
+
         let tools = running
             .list_all_tools()
             .await
             .expect("tools/list should succeed");
         assert!(tools.len() >= 40, "expected 40+ tools, got {}", tools.len());
+        assert!(tools.iter().any(|t| t.name == "list_tabs"));
+        assert!(tools.iter().any(|t| t.name == "load_skill"));
+
+        let tabs_res = running
+            .call_tool(CallToolRequestParams::new("list_tabs"))
+            .await
+            .expect("tools/call list_tabs should reach handler");
+        assert_ne!(tabs_res.is_error, Some(true), "{tabs_res:?}");
+        let tabs_json = serde_json::to_string(&tabs_res).unwrap();
+        assert!(tabs_json.contains("tabs"), "{tabs_json}");
+
+        // Tool audit rows were recorded in memory; valid calls logged no auth failure.
+        let entries = audit::snapshot(&app_handle);
+        assert!(!entries.iter().any(|e| e.tool == "<auth>"));
+        let tool_calls_before = entries.iter().filter(|e| e.tool == "list_tabs").count();
+        assert!(tool_calls_before >= 1, "list_tabs call audited");
+
+        // 2. Wrong token: rmcp initialize fails and never calls tools.
+        let bad_transport_config = StreamableHttpClientTransportConfig::with_uri(url.clone())
+            .auth_header(wrong_token.clone());
+        let bad_http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build bad http client");
+        let bad_transport =
+            StreamableHttpClientTransport::<reqwest::Client>::spawn(StreamableHttpClientWorker::<
+                reqwest::Client,
+            >::new(
+                bad_http,
+                bad_transport_config,
+            ));
+        let bad_init = serve_client(TestClientHandler, bad_transport).await;
+        assert!(bad_init.is_err(), "wrong token must fail initialize");
+
+        // 3. Raw HTTP wrong-token POSTs: observe 401 first, then 429 once the
+        // per-IP failure backoff locks out (within <= 20 sequential tries).
+        let raw_http = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("raw http client");
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        });
+        let mut saw_401 = false;
+        let mut saw_429 = false;
+        for _ in 0..20 {
+            let resp = raw_http
+                .post(&url)
+                .header("Authorization", format!("Bearer {wrong_token}"))
+                .json(&body)
+                .send()
+                .await
+                .expect("send unauthorized request");
+            let status = resp.status().as_u16();
+            assert!(status == 401 || status == 429, "unexpected status {status}");
+            if status == 401 {
+                saw_401 = true;
+            } else {
+                saw_429 = true;
+                break;
+            }
+        }
+        assert!(saw_401, "wrong token returns 401 before lockout");
+        assert!(saw_429, "repeated wrong tokens trigger 429 lockout");
+
+        // Also: missing Authorization header is 401 (note: IP may currently be
+        // locked out from the loop above, in which case missing/invalid token
+        // returns 429 until backoff expires — so only assert 401/429 here).
+        let no_header = raw_http.post(&url).json(&body).send().await.unwrap();
+        assert!(matches!(no_header.status().as_u16(), 401 | 429));
+
+        // 4. High-frequency brute-force burst from this source IP: every
+        // request rejected, none reaches call_tool, and security audit
+        // aggregation keeps the ring small and free of secrets.
+        let statuses: Vec<u16> = stream::iter(0..500)
+            .map(|_| {
+                let raw_http = raw_http.clone();
+                let url = url.clone();
+                let wrong_token = wrong_token.clone();
+                let body = body.clone();
+                async move {
+                    raw_http
+                        .post(&url)
+                        .header("Authorization", format!("Bearer {wrong_token}"))
+                        .json(&body)
+                        .send()
+                        .await
+                        .map(|r| r.status().as_u16())
+                        .unwrap_or(0)
+                }
+            })
+            .buffer_unordered(32)
+            .collect()
+            .await;
+        assert_eq!(statuses.len(), 500);
+        for s in statuses {
+            assert!(s == 401 || s == 429, "burst request got {s}");
+        }
+
+        let entries = audit::snapshot(&app_handle);
+        assert_eq!(
+            entries.iter().filter(|e| e.tool == "list_tabs").count(),
+            tool_calls_before,
+            "rejected requests must never invoke tools"
+        );
+        assert!(
+            entries.iter().any(|e| {
+                e.tool == "<auth>" && !e.ok && e.error.as_deref() == Some("authentication failed")
+            }),
+            "401 auth failure present in audit"
+        );
+        assert!(
+            entries.iter().any(|e| {
+                e.tool == "<rate_limit>" && !e.ok && e.error.as_deref() == Some("rate limited")
+            }),
+            "429 rate-limit summary present in audit"
+        );
+        let security_rows = entries
+            .iter()
+            .filter(|e| e.tool == "<auth>" || e.tool == "<rate_limit>")
+            .count();
+        assert!(
+            security_rows <= 12 && entries.len() < 100,
+            "auth flood must be aggregated, got {security_rows} security rows / {} total",
+            entries.len()
+        );
+        let serialized = serde_json::to_string(&entries).unwrap();
+        assert!(!serialized.contains(&wrong_token), "leaked wrong token");
+        assert!(!serialized.contains(&token), "leaked real token");
+        assert!(!serialized.contains("Authorization"), "leaked header name");
+        assert!(!serialized.contains("Bearer"), "leaked auth scheme string");
+
+        // 5. Correct token is NEVER locked out by unrelated failed attempts
+        // on the shared loopback address.
+        let good_cfg2 =
+            StreamableHttpClientTransportConfig::with_uri(url.clone()).auth_header(token.clone());
+        let transport2 =
+            StreamableHttpClientTransport::<reqwest::Client>::spawn(StreamableHttpClientWorker::<
+                reqwest::Client,
+            >::new(
+                http_client, good_cfg2
+            ));
+        let mut running2 = serve_client(TestClientHandler, transport2)
+            .await
+            .expect("correct token still authenticates while IP lockout active");
+        let tools2 = running2.list_all_tools().await.expect("second tools/list");
+        assert_eq!(tools2.len(), tools.len());
+        let _ = tokio::time::timeout(Duration::from_secs(2), running2.close()).await;
+
+        // 6. Clean teardown: close MCP client sessions and gracefully stop
+        // the axum server so no port/task is left hanging.
+        let mut running = running;
+        let _ = tokio::time::timeout(Duration::from_secs(2), running.close()).await;
+        let _ = shutdown_tx.send(());
+        if tokio::time::timeout(Duration::from_secs(3), &mut server_task)
+            .await
+            .is_err()
+        {
+            server_task.abort();
+            let _ = server_task.await;
+        }
+        assert!(
+            tokio::net::TcpStream::connect(addr).await.is_err(),
+            "listener socket released after shutdown"
+        );
+        audit::flush_blocking(&app_handle);
+        drop(app);
+        AUTH_FAILURES.lock().clear();
+    }
+
+    /// `start_server` / status consistency: failed bind never sets running,
+    /// and a running server reports `running = true` until its task stops.
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "tao EventLoop requires the process main thread on macOS"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_server_bind_failure_and_lifecycle_keep_running_flag_accurate() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_port = occupied.local_addr().unwrap().port();
+
+        let cfg = McpServerSettings {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            port: busy_port,
+            api_key: random_token(),
+            ..Default::default()
+        };
+        let app = build_test_app(cfg.clone());
+        let handle = app.handle().clone();
+
+        // `SettingsState` mirrors what spawn/apply reads from the store.
+        handle.state::<SettingsState>().0.lock().mcp_server = cfg.clone();
+
+        let res = start_server(handle.clone(), cfg.clone()).await;
+        assert!(res.is_err(), "binding an occupied port must fail");
+        let st = get_mcp_server_status(handle.clone());
+        assert!(!st.running, "failed bind must not report running");
+        assert!(
+            handle.state::<McpServerState>().handle.lock().is_none(),
+            "failed bind must not install a server handle"
+        );
+
+        // Now free the port and start for real (retry a fresh OS port if a
+        // background process grabbed this one in the tiny gap).
+        drop(occupied);
+        let mut started = None;
+        for attempt in 0..3 {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+            let mut c = cfg.clone();
+            c.port = port;
+            match start_server(handle.clone(), c).await {
+                Ok(s) => {
+                    started = Some(s);
+                    break;
+                }
+                Err(_) if attempt < 2 => continue,
+                Err(e) => panic!("bind free port failed: {e}"),
+            }
+        }
+        assert!(started.is_some());
+        assert!(get_mcp_server_status(handle.clone()).running);
+
+        // Stop exactly like apply_mcp_server does and verify status flips.
+        let old_task = { handle.state::<McpServerState>().handle.lock().take() };
+        if let Some(h) = old_task {
+            h.abort();
+            let _ = h.await;
+        }
+        handle
+            .state::<McpServerState>()
+            .alive
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(!get_mcp_server_status(handle).running);
+        drop(app);
     }
 
     /// The status mirrors what `tools/list` actually advertises: file transfer
@@ -654,7 +1116,10 @@ mod tests {
         assert!(!st.local_mode);
         for name in ["upload_file", "download", "list_downloads"] {
             assert!(!st.tools.iter().any(|t| t == name), "{name} must be hidden");
-            assert!(st.all_tools.iter().any(|t| t == name), "{name} stays in catalog");
+            assert!(
+                st.all_tools.iter().any(|t| t == name),
+                "{name} stays in catalog"
+            );
         }
     }
 
@@ -670,6 +1135,56 @@ mod tests {
         // Listener-relevant changes still restart.
         changed.exposed_tools = vec!["navigate".into()];
         assert!(needs_restart(&base, &changed));
+    }
+
+    /// `exposed_skills` selection changes restart so clients reconnect and
+    /// refresh `prompts/list` (rmcp 3.1 list_changed needs opt-in subscription),
+    /// while editing only the skill `content` snapshots stays live and does not
+    /// restart the listener.
+    #[test]
+    fn exposed_skills_selection_restarts_but_content_edits_do_not() {
+        let base = McpServerSettings {
+            exposed_skills: vec![skill("alpha", "body v1"), skill("beta", "body v1")],
+            ..Default::default()
+        };
+        assert!(!needs_restart(&base, &base));
+
+        // Content-only snapshot update: prompts/get & load_skill read live.
+        let mut content_only = base.clone();
+        content_only.exposed_skills[0].content = "body v2 (updated)".into();
+        content_only.exposed_skills[1].content = "totally new body".into();
+        assert!(!needs_restart(&base, &content_only));
+
+        // Selection set changes: restart listener.
+        let mut add_skill = base.clone();
+        add_skill.exposed_skills.push(skill("gamma", "g"));
+        assert!(needs_restart(&base, &add_skill));
+
+        let mut remove_skill = base.clone();
+        remove_skill.exposed_skills.pop();
+        assert!(needs_restart(&base, &remove_skill));
+
+        let mut rename_id = base.clone();
+        rename_id.exposed_skills[0].id = "alpha-renamed".into();
+        assert!(needs_restart(&base, &rename_id));
+
+        // Duplicating an existing id does not change the deduped selection key.
+        let mut duplicate = base.clone();
+        let dup = base.exposed_skills[0].clone();
+        duplicate.exposed_skills.push(dup);
+        assert!(!needs_restart(&base, &duplicate));
+    }
+
+    fn normalized_cfg(host: &str) -> McpServerSettings {
+        let mut cfg = McpServerSettings {
+            enabled: true,
+            host: host.to_string(),
+            port: 16699,
+            api_key: "t".repeat(crate::storage::MIN_MCP_TOKEN_LEN),
+            ..Default::default()
+        };
+        normalize_mcp_server(&mut cfg).expect("normalize host");
+        cfg
     }
 
     /// File transfer tools are gated on "local mode": only loopback bind
@@ -689,7 +1204,101 @@ mod tests {
             assert!(is_loopback_host(host), "{host} must count as local mode");
         }
         for host in ["0.0.0.0", "192.168.1.20", "10.0.0.5", "example.com", ""] {
-            assert!(!is_loopback_host(host), "{host} must NOT count as local mode");
+            assert!(
+                !is_loopback_host(host),
+                "{host} must NOT count as local mode"
+            );
+        }
+    }
+
+    /// Cross-layer check through production `normalize_mcp_server`: the value
+    /// actually stored in `SettingsState` / `cfg.host` (trimmed, IPv6 bracketed)
+    /// must still be judged loopback — and tricky lookalikes must NOT become
+    /// loopback just because of string substrings.
+    #[test]
+    fn local_mode_after_normalize_is_loopback_only() {
+        for raw in [
+            "127.0.0.1",
+            "  127.0.0.1  ",
+            "localhost",
+            "LOCALHOST",
+            "  LocalHost\t",
+            "::1",
+            "  ::1  ",
+            "[::1]",
+            " [::1] ",
+            "0:0:0:0:0:0:0:1",
+            " ::ffff:127.0.0.1 ",
+        ] {
+            let cfg = normalized_cfg(raw);
+            assert!(
+                is_loopback_host(&cfg.host),
+                "normalized host {:?} (from {raw:?}) must be loopback",
+                cfg.host
+            );
+            let st = McpServerStatus::from_cfg(&cfg, true, None);
+            assert!(st.local_mode, "{raw} normalized {} local_mode", cfg.host);
+            assert!(st.tools.iter().any(|t| t == "upload_file"));
+        }
+
+        // Explicit check on IPv6 bracket normalization + URL formatting.
+        assert_eq!(normalized_cfg("::1").host, "[::1]");
+        assert_eq!(normalized_cfg(" ::1 ").host, "[::1]");
+        assert_eq!(mcp_url("[::1]", 16699), "http://[::1]:16699/mcp");
+
+        // 0.0.0.0 / unspecified / LAN are valid explicit non-loopback binds
+        // (allowed with token by product policy) but NEVER local mode.
+        for raw in [
+            "0.0.0.0",
+            " 0.0.0.0 ",
+            "::",
+            "[::]",
+            "0:0:0:0:0:0:0:0",
+            "192.168.1.20",
+            "10.0.0.5",
+            // String lookalikes that contain "::1" or "localhost" as substring
+            // but are NOT loopback:
+            "localhost.evil.com",
+            "127.0.0.1.evil.com",
+        ] {
+            let cfg = normalized_cfg(raw);
+            assert!(
+                !is_loopback_host(&cfg.host),
+                "normalized host {:?} (from {raw:?}) must NOT be loopback",
+                cfg.host
+            );
+            let st = McpServerStatus::from_cfg(&cfg, true, None);
+            assert!(!st.local_mode, "{raw} must not enable local_mode");
+            for name in ["upload_file", "download", "list_downloads"] {
+                assert!(
+                    !st.tools.iter().any(|t| t == name),
+                    "{name} hidden for {raw}"
+                );
+            }
+        }
+
+        // Invalid hosts are rejected by normalize itself.
+        // Unbracketed IPv6+port lookalike "::1:16699" is invalid host syntax
+        // and is rejected outright by normalize_mcp_server.
+        for bad in [
+            "",
+            "   ",
+            "[::1",
+            "[not-ipv6]",
+            "fe80::1%eth0:bad",
+            "::1:16699",
+        ] {
+            let mut cfg = McpServerSettings {
+                enabled: true,
+                host: bad.to_string(),
+                port: 16699,
+                api_key: "t".repeat(crate::storage::MIN_MCP_TOKEN_LEN),
+                ..Default::default()
+            };
+            assert!(
+                normalize_mcp_server(&mut cfg).is_err(),
+                "{bad:?} must fail normalize_mcp_server"
+            );
         }
     }
 
@@ -700,7 +1309,11 @@ mod tests {
     fn auth_backoff_is_free_then_doubles_and_caps() {
         use std::time::Duration;
         for n in 0..AUTH_FREE_ATTEMPTS {
-            assert_eq!(auth_backoff(n), Duration::ZERO, "{n} failures must not lock out");
+            assert_eq!(
+                auth_backoff(n),
+                Duration::ZERO,
+                "{n} failures must not lock out"
+            );
         }
         assert_eq!(auth_backoff(AUTH_FREE_ATTEMPTS), Duration::from_secs(1));
         assert_eq!(auth_backoff(AUTH_FREE_ATTEMPTS + 1), Duration::from_secs(2));
@@ -712,7 +1325,160 @@ mod tests {
         assert_eq!(auth_backoff(u32::MAX), cap);
         // Never shrinks as failures accumulate.
         for n in AUTH_FREE_ATTEMPTS..AUTH_FREE_ATTEMPTS + 12 {
-            assert!(auth_backoff(n + 1) >= auth_backoff(n), "backoff must not shrink at {n}");
+            assert!(
+                auth_backoff(n + 1) >= auth_backoff(n),
+                "backoff must not shrink at {n}"
+            );
         }
+    }
+
+    fn test_mcp_cfg(port: u16, enabled: bool) -> McpServerSettings {
+        McpServerSettings {
+            enabled,
+            host: "127.0.0.1".into(),
+            port,
+            api_key: "test-local-token-0123456789abcdef".into(),
+            audit_log_persist: false,
+            ..Default::default()
+        }
+    }
+
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_apply_rolls_back_persisted_config_and_listener_on_bind_failure() {
+        let before = test_mcp_cfg(free_port(), true);
+        let mut after = before.clone();
+        after.port = free_port();
+        while after.port == before.port {
+            after.port = free_port();
+        }
+
+        let app = build_test_app(before.clone());
+        let handle = app.handle().clone();
+        start_server(handle.clone(), before.clone())
+            .await
+            .expect("initial listener");
+        assert!(running_flag(&handle));
+
+        // Occupy target port for the whole attempt so bind MUST fail.
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        after.port = occupied.local_addr().unwrap().port();
+
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_for_persist = calls.clone();
+        let persist: PersistMcpFn = std::sync::Arc::new(move |app, cfg| {
+            calls_for_persist.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let st = app.state::<SettingsState>();
+            st.0.lock().mcp_server = cfg;
+            Ok(())
+        });
+
+        let err = apply_mcp_server_inner(handle.clone(), after, false, None, persist)
+            .await
+            .expect_err("busy target port must fail apply");
+        assert!(err.to_string().contains("已自动回滚"), "error: {err}");
+        // persist called twice: attempted `after` and rollback `before`.
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let now_cfg = handle.state::<SettingsState>().0.lock().mcp_server.clone();
+        assert_eq!(now_cfg.port, before.port);
+        assert_eq!(now_cfg.api_key, before.api_key);
+        assert!(now_cfg.enabled);
+        assert!(running_flag(&handle), "previous listener restored");
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", before.port))
+            .await
+            .is_ok());
+
+        stop_listener(&handle).await;
+        drop(app);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_apply_from_disabled_rolls_back_to_disabled_on_bind_failure() {
+        let before = test_mcp_cfg(free_port(), false);
+        assert!(!before.enabled);
+        let app = build_test_app(before.clone());
+        let handle = app.handle().clone();
+
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut requested = before.clone();
+        requested.enabled = true;
+        requested.port = occupied.local_addr().unwrap().port();
+
+        let persist: PersistMcpFn = std::sync::Arc::new(|app, cfg| {
+            app.state::<SettingsState>().0.lock().mcp_server = cfg;
+            Ok(())
+        });
+        assert!(
+            apply_mcp_server_inner(handle.clone(), requested, false, None, persist)
+                .await
+                .is_err()
+        );
+        let now_cfg = handle.state::<SettingsState>().0.lock().mcp_server.clone();
+        assert!(!now_cfg.enabled, "config rolled back to disabled");
+        assert_eq!(now_cfg.port, before.port);
+        assert!(!running_flag(&handle), "server remains stopped");
+        drop(app);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn apply_if_changed_never_persists_again_and_bulk_owner_handles_rollback() {
+        let before = test_mcp_cfg(free_port(), false);
+        let mut after = before.clone();
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        after.enabled = true;
+        after.port = occupied.local_addr().unwrap().port();
+        let app = build_test_app(after.clone());
+        let handle = app.handle().clone();
+
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c2 = calls.clone();
+        let persist: PersistMcpFn = std::sync::Arc::new(move |_, _| {
+            c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(apply_mcp_server_inner(
+            handle.clone(),
+            after.clone(),
+            false,
+            Some(before.clone()),
+            persist.clone(),
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "already persisted"
+        );
+        assert!(!running_flag(&handle));
+
+        // Live-only field changes with healthy matching listener: exercise the
+        // REAL production apply_if_changed early-return path (it performs no
+        // persistence/keyring write on this branch).
+        let mut running_before = before.clone();
+        running_before.enabled = true;
+        running_before.port = free_port();
+        handle.state::<SettingsState>().0.lock().mcp_server = running_before.clone();
+        start_server(handle.clone(), running_before.clone())
+            .await
+            .unwrap();
+        let mut exec_only = running_before.clone();
+        exec_only.exec_mode = crate::agent::exec_mode::ExecutionMode::Manual;
+        handle.state::<SettingsState>().0.lock().mcp_server = exec_only.clone();
+        apply_if_changed(handle.clone(), running_before.clone())
+            .await
+            .unwrap();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(running_flag(&handle), "healthy listener kept alive");
+
+        stop_listener(&handle).await;
+        drop(app);
     }
 }

@@ -265,7 +265,11 @@ pub async fn analyze(
         temperature: 0.3,
     };
     match super::chat(&app, &req).await {
-        Ok(resp) => Ok(with_truncation_hint(resp.content, resp.truncated, wants_json)),
+        Ok(resp) => Ok(with_truncation_hint(
+            resp.content,
+            resp.truncated,
+            wants_json,
+        )),
         Err(e) => Err(crate::error::AppError::from(e)),
     }
 }
@@ -341,10 +345,7 @@ pub async fn test_provider(
 /// Switch the active model provider without rewriting the whole settings
 /// snapshot (see [`crate::storage::set_active_provider`]).
 #[tauri::command]
-pub async fn set_active_provider(
-    app: AppHandle,
-    id: String,
-) -> Result<(), crate::error::AppError> {
+pub async fn set_active_provider(app: AppHandle, id: String) -> Result<(), crate::error::AppError> {
     tauri::async_runtime::spawn_blocking(move || crate::storage::set_active_provider(&app, id))
         .await
         .map_err(crate::error::AppError::from)??;

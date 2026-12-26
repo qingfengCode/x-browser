@@ -9,7 +9,8 @@ use super::eval_webview;
 
 /// The page-state probe. Until the injected bridge is up it reports a stub
 /// instead of throwing (a missing `window.__xbr` would serialize as `null`).
-const GET_STATE_JS: &str = "window.__xbr && window.__xbr.getState ? JSON.stringify(window.__xbr.getState()) : JSON.stringify({error:'bridge not ready'})";
+const GET_STATE_JS: &str =
+    "window.__xbr && window.__xbr.getState ? window.__xbr.getState() : {error:'bridge not ready'}";
 /// The `error` the probe reports while the page bridge isn't there.
 const BRIDGE_NOT_READY: &str = "bridge not ready";
 /// How long [`get_state`] keeps polling a bridge that isn't ready. The init

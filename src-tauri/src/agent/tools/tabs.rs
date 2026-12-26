@@ -2,7 +2,7 @@
 //! rebind the run's working tab (`current_tab` / `agent_tabs`) — the dispatch
 //! hands them the mutable references.
 
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 
 use super::events::AgentConfirmEvent;
 use super::util::{arg, confirm_wait, nav_confirm_reason, ConfirmOutcome};
@@ -29,12 +29,9 @@ pub(crate) fn explicit_tab_ref(raw: &str) -> Option<&str> {
 /// the old "give it a beat" behavior instead of failing the tool.
 async fn wait_history_nav(state: &crate::webview_manager::WebviewManager, tab_id: &str) {
     if let Ok(wv) = state.tab_webview(tab_id) {
-        let _ = crate::webview_manager::eval_promise_poll(
-            &wv,
-            "window.__xbr.waitForLoad(5000)",
-            5000,
-        )
-        .await;
+        let _ =
+            crate::webview_manager::eval_promise_poll(&wv, "window.__xbr.waitForLoad(5000)", 5000)
+                .await;
     }
     // Small grace for late JS after load (same as navigate's).
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -47,7 +44,16 @@ pub(super) async fn run(
     args: &serde_json::Value,
     agent_tabs: &mut std::collections::HashSet<String>,
 ) -> Result<String, String> {
-    let ToolCtx { app, state, controller, task_id, step, tc_index, cfg, .. } = ctx;
+    let ToolCtx {
+        app,
+        state,
+        controller,
+        task_id,
+        step,
+        tc_index,
+        cfg,
+        ..
+    } = ctx;
     // Collapse the double references from the ctx destructure: app.clone()
     // must yield an owned AppHandle, and step/tc_index feed typed fn params.
     let app = *app;
@@ -58,7 +64,10 @@ pub(super) async fn run(
     match tc.function.name.as_str() {
         "navigate" => {
             let input = arg("input");
-            let target = crate::webview_manager::resolve_input(&input, &crate::storage::search_template(app));
+            let target = crate::webview_manager::resolve_input(
+                &input,
+                &crate::storage::search_template(app),
+            );
             // Safety: navigating to payment/transfer/destructive endpoints asks
             // for confirmation, just like a dangerous click — and so does a
             // `file:` target: a page loaded from disk lets every later extract /
@@ -171,14 +180,29 @@ pub(super) async fn run(
                     // Switching tabs redirects the run onto a page the user
                     // may be actively using — honor the confirmation contract.
                     if cfg.gate_required("switch_tab") {
-                        if let Err(msg) = super::util::maybe_confirm(app, controller, task_id, tab_id, step, tc_index, "switch_tab", &format!("切换到标签页 {}", real), "场景/执行模式要求所有操作需确认").await {
+                        if let Err(msg) = super::util::maybe_confirm(
+                            app,
+                            controller,
+                            task_id,
+                            tab_id,
+                            step,
+                            tc_index,
+                            "switch_tab",
+                            &format!("切换到标签页 {}", real),
+                            "场景/执行模式要求所有操作需确认",
+                        )
+                        .await
+                        {
                             return Ok(msg);
                         }
                     }
-                    crate::webview_manager::activate_tab_inner(&wvm, &real);
-                    wvm.set_active_id(real.clone());
-                    wvm.session_changed(app);
-                    let _ = app.emit("xbr://active-changed", &real);
+                    // activate_tab_inner is the single atomic state-machine
+                    // commit: it verifies the tab still exists, updates
+                    // active_id, places all webviews on the main thread and
+                    // emits the versioned active-changed / session update.
+                    if !crate::webview_manager::activate_tab_inner(&wvm, &real) {
+                        return Ok(format!("error: tab {} closed before activation", real));
+                    }
                     // Rebind the loop's working tab so subsequent get_state/
                     // click/etc. target the tab we just switched to. Record it
                     // as an agent-owned tab too: follow_active_tab only follows
@@ -215,7 +239,26 @@ pub(super) async fn run(
                 None
             };
             if let Some(reason) = reason {
-                if let Err(msg) = super::util::maybe_confirm(app, controller, task_id, tab_id, step, tc_index, "new_tab", &format!("打开新标签页 {}", if url_val.is_empty() { "(空白)" } else { &url_val }), reason).await {
+                if let Err(msg) = super::util::maybe_confirm(
+                    app,
+                    controller,
+                    task_id,
+                    tab_id,
+                    step,
+                    tc_index,
+                    "new_tab",
+                    &format!(
+                        "打开新标签页 {}",
+                        if url_val.is_empty() {
+                            "(空白)"
+                        } else {
+                            &url_val
+                        }
+                    ),
+                    reason,
+                )
+                .await
+                {
                     return Ok(msg);
                 }
             }
@@ -224,7 +267,11 @@ pub(super) async fn run(
             match crate::webview_manager::create_tab_inner(
                 app,
                 &wvm,
-                if url_val.is_empty() { None } else { Some(url_val.clone()) },
+                if url_val.is_empty() {
+                    None
+                } else {
+                    Some(url_val.clone())
+                },
                 Some(true),
             ) {
                 Ok(res) => {
@@ -265,7 +312,19 @@ pub(super) async fn run(
                 None
             };
             if let Some(reason) = reason {
-                if let Err(msg) = super::util::maybe_confirm(app, controller, task_id, tab_id, step, tc_index, "close_tab", &format!("关闭标签页 {}", real), reason).await {
+                if let Err(msg) = super::util::maybe_confirm(
+                    app,
+                    controller,
+                    task_id,
+                    tab_id,
+                    step,
+                    tc_index,
+                    "close_tab",
+                    &format!("关闭标签页 {}", real),
+                    reason,
+                )
+                .await
+                {
                     return Ok(msg);
                 }
             }
@@ -296,7 +355,11 @@ pub(super) async fn run(
                 let lines: Vec<String> = tabs
                     .iter()
                     .map(|t| {
-                        let name = if t.title.is_empty() { t.url.clone() } else { t.title.clone() };
+                        let name = if t.title.is_empty() {
+                            t.url.clone()
+                        } else {
+                            t.title.clone()
+                        };
                         // Include the URL so the model can pick a tab by target
                         // site and switch_tab by URL prefix.
                         format!("{} | {} | {}", t.id, name, t.url)

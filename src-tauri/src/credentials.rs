@@ -32,6 +32,23 @@ fn entry(name: &str) -> Result<Entry, String> {
     Entry::new(SERVICE, name).map_err(|e| format!("open credential store: {}", e))
 }
 
+/// Separate keyring service for application-level secrets (LLM provider API
+/// keys, external MCP bearer tokens, the local MCP server token). Kept apart
+/// from the website-password service and its `credential_names` index so those
+/// secrets neither mix into the password picker nor get orphaned by it.
+const APP_SECRET_SERVICE: &str = "x-browser-secrets";
+
+/// Open a keyring entry in the app-secret namespace by stable account name
+/// (`provider:<id>`, `mcp-client:<id>`, `mcp-server:local`). Purely additive:
+/// the website-credential vault above is untouched.
+pub(crate) fn app_secret_entry(account: &str) -> Result<Entry, String> {
+    let account = account.trim();
+    if account.is_empty() || account.chars().any(|c| c.is_control()) {
+        return Err("secret account name is empty or contains control characters".into());
+    }
+    Entry::new(APP_SECRET_SERVICE, account).map_err(|e| format!("open secret store: {e}"))
+}
+
 /// The stored index of credential names. `Err` when the stored value failed
 /// to parse: the raw value has been backed up to `credential_names.corrupt`
 /// and nothing may be written over it. It used to read as an empty list, and
@@ -52,11 +69,17 @@ fn write_refusal(stored: Option<&serde_json::Value>) -> Result<(), String> {
 }
 
 fn save_index(app: &AppHandle, names: &[String]) -> Result<(), String> {
-    let store = crate::storage::open_store(app).ok_or("store unavailable")?;
-    write_refusal(store.get(INDEX_KEY).as_ref())
-        .map_err(|reason| crate::storage::unreadable_data_message(INDEX_KEY, &reason))?;
-    store.set(INDEX_KEY, serde_json::to_value(names).map_err(|e| e.to_string())?);
-    store.save().map_err(|e| e.to_string())
+    // Both callers (save_credential_sync / delete_credential_sync) already
+    // hold STORE_WRITE_LOCK — use the non-relocking `_locked` variant so the
+    // refusal check + index write + disk commit happen as ONE atomic store
+    // transaction (a failed write never leaves INDEX_KEY dirty in cache).
+    let value = serde_json::to_value(names).map_err(|e| e.to_string())?;
+    crate::storage::update_store_atomically_locked(app, |map| {
+        write_refusal(map.get(INDEX_KEY))
+            .map_err(|reason| crate::storage::unreadable_data_message(INDEX_KEY, &reason))?;
+        map.insert(INDEX_KEY.to_string(), value);
+        Ok(())
+    })
 }
 
 /// Store (create or update) a credential. Returns the stored name.

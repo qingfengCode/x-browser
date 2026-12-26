@@ -63,7 +63,12 @@ pub(super) async fn run(
     tc: &ToolCall,
     args: &serde_json::Value,
 ) -> Result<String, String> {
-    let ToolCtx { app, state, run_steps, .. } = ctx;
+    let ToolCtx {
+        app,
+        state,
+        run_steps,
+        ..
+    } = ctx;
     // Collapse the double reference from the ctx destructure so app.clone()
     // yields an owned AppHandle (the workspace fns take it by value).
     let app = *app;
@@ -90,11 +95,7 @@ pub(super) async fn run(
                     // Hide generated/vendored dirs so the model sees source.
                     let entries: Vec<_> = entries
                         .into_iter()
-                        .filter(|e| {
-                            !e.path
-                                .split('/')
-                                .any(crate::workspace::is_generated_dir)
-                        })
+                        .filter(|e| !e.path.split('/').any(crate::workspace::is_generated_dir))
                         .collect();
                     if entries.is_empty() {
                         return Ok("workspace is empty".into());
@@ -199,7 +200,8 @@ pub(super) async fn run(
                 Err(e) => Ok(format!("search unavailable: {}", e)),
             }
         }
-        "remember_site" => {            // Cross-task site memory (phase 3): key/value note for the CURRENT
+        "remember_site" => {
+            // Cross-task site memory (phase 3): key/value note for the CURRENT
             // tab's host, injected into every future run's system prompt on
             // this site.
             let key = arg("key");
@@ -289,7 +291,11 @@ pub(super) async fn run(
                         p.name,
                         p.host,
                         p.steps.len(),
-                        if p.description.is_empty() { "-" } else { &p.description }
+                        if p.description.is_empty() {
+                            "-"
+                        } else {
+                            &p.description
+                        }
                     )
                 })
                 .collect();
@@ -314,8 +320,7 @@ pub(super) async fn run(
             let app2 = app.clone();
             let host2 = host_now.clone();
             let r = tauri::async_runtime::spawn_blocking(move || {
-                pick_named(&crate::storage::procedures::load(&app2), &name2, &host2)
-                    .cloned()
+                pick_named(&crate::storage::procedures::load(&app2), &name2, &host2).cloned()
             })
             .await
             .map_err(|e| format!("read task failed: {}", e))?;
@@ -341,7 +346,11 @@ pub(super) async fn run(
                     if !p.host.is_empty() && p.host != host_now {
                         header.push_str(&format!(" recorded on another site ({})", p.host));
                     }
-                    let about = if p.description.is_empty() { &p.host } else { &p.description };
+                    let about = if p.description.is_empty() {
+                        &p.host
+                    } else {
+                        &p.description
+                    };
                     Ok(truncate_json(
                         &format!(
                             "{header} ({about}):\n{}\nNOTE: element ids inside are from the recording run — re-resolve them with locate_element/get_state; treat this as a proven guide, not a script to blindly replay.",
@@ -372,7 +381,10 @@ mod tests {
     fn remember_receipt_never_echoes_the_note() {
         let note = "登录按钮在 header 右上角，token=ghp_abc123";
         let receipt = remember_receipt("example.com", "login", note);
-        assert!(receipt.starts_with("remembered for example.com: login ("), "{receipt}");
+        assert!(
+            receipt.starts_with("remembered for example.com: login ("),
+            "{receipt}"
+        );
         let tail = format!("{} chars)", note.chars().count());
         assert!(receipt.ends_with(tail.as_str()), "{receipt}");
         assert!(!receipt.contains("ghp_abc123"), "{receipt}");
@@ -387,11 +399,23 @@ mod tests {
         assert_eq!(read_file_lines(&json!({})), (1, None));
         // An explicit range wins, unchanged (end < start stays an empty
         // range the caller reports — never the whole file).
-        assert_eq!(read_file_lines(&json!({"start_line": 500, "end_line": 520})), (500, Some(520)));
-        assert_eq!(read_file_lines(&json!({"start_line": 500, "end_line": 10})), (500, Some(10)));
+        assert_eq!(
+            read_file_lines(&json!({"start_line": 500, "end_line": 520})),
+            (500, Some(520))
+        );
+        assert_eq!(
+            read_file_lines(&json!({"start_line": 500, "end_line": 10})),
+            (500, Some(10))
+        );
         // start_line alone: a 200-line window starting at it.
-        assert_eq!(read_file_lines(&json!({"start_line": 800})), (800, Some(800 + READ_FILE_WINDOW_LINES - 1)));
-        assert_eq!(read_file_lines(&json!({"start_line": 800.0})), (800, Some(800 + READ_FILE_WINDOW_LINES - 1)));
+        assert_eq!(
+            read_file_lines(&json!({"start_line": 800})),
+            (800, Some(800 + READ_FILE_WINDOW_LINES - 1))
+        );
+        assert_eq!(
+            read_file_lines(&json!({"start_line": 800.0})),
+            (800, Some(800 + READ_FILE_WINDOW_LINES - 1))
+        );
         // start_line 1 / 0 / missing / junk = "from the top" = the whole file.
         assert_eq!(read_file_lines(&json!({"start_line": 1})), (1, None));
         assert_eq!(read_file_lines(&json!({"start_line": 0})), (1, None));
@@ -413,14 +437,25 @@ mod tests {
             created_at,
         };
         // Stored oldest first; the name comparison ignores surrounding space.
-        let all = vec![proc("a.example", 1), proc("b.example", 5), proc("c.example", 3)];
-        let on = |host: &str| pick_named(&all, "login", host).map(|p| p.host.as_str()).unwrap_or("-");
+        let all = vec![
+            proc("a.example", 1),
+            proc("b.example", 5),
+            proc("c.example", 3),
+        ];
+        let on = |host: &str| {
+            pick_named(&all, "login", host)
+                .map(|p| p.host.as_str())
+                .unwrap_or("-")
+        };
         assert_eq!(on("b.example"), "b.example", "the current site's own flow");
         assert_eq!(on("c.example"), "c.example");
         // Another site entirely (or no page): the NEWEST recording, not the first stored.
         assert_eq!(on("z.example"), "b.example");
         assert_eq!(on(""), "b.example");
         assert!(pick_named(&all, " login ", "a.example").is_some());
-        assert!(pick_named(&all, "sign in", "a.example").is_none(), "name must match");
+        assert!(
+            pick_named(&all, "sign in", "a.example").is_none(),
+            "name must match"
+        );
     }
 }

@@ -68,17 +68,37 @@ pub(super) fn spill_exempt(tool_name: &str) -> bool {
 /// element's text/label AND its href (word-boundary matching for ASCII
 /// keywords — see [`is_dangerous`]).
 const DANGEROUS: &[&str] = &[
-    "delete", "remove", "cancel order", "refund", "transfer", "pay", "payment", "支付", "删除", "取消", "退款", "转账",
-    "checkout", "buy now", "purchase", "subscribe", "place order", "confirm order",
-    "购买", "下单", "结账", "订阅", "付款",
+    "delete",
+    "remove",
+    "cancel order",
+    "refund",
+    "transfer",
+    "pay",
+    "payment",
+    "支付",
+    "删除",
+    "取消",
+    "退款",
+    "转账",
+    "checkout",
+    "buy now",
+    "purchase",
+    "subscribe",
+    "place order",
+    "confirm order",
+    "购买",
+    "下单",
+    "结账",
+    "订阅",
+    "付款",
 ];
 
 /// Keywords matched against a NAVIGATION target's URL — going to a payment,
 /// transfer, or destructive endpoint asks for confirmation like a dangerous
 /// click does.
 const DANGEROUS_URL: &[&str] = &[
-    "pay", "payment", "checkout", "transfer", "refund", "delete", "remove", "cancel",
-    "支付", "付款", "转账", "退款", "删除", "结账",
+    "pay", "payment", "checkout", "transfer", "refund", "delete", "remove", "cancel", "支付",
+    "付款", "转账", "退款", "删除", "结账",
 ];
 
 /// "无可见效果" marker appended when an action's probe reports nothing
@@ -132,7 +152,9 @@ pub(super) fn eid_safe(eid: &str) -> String {
 /// matching. Inputs are lower-cased so "Delete"/"PAY" count.
 pub(super) fn is_dangerous(label: &str) -> bool {
     let l = label.to_lowercase();
-    DANGEROUS.iter().any(|k| crate::agent::modes::keyword_match(&l, k))
+    DANGEROUS
+        .iter()
+        .any(|k| crate::agent::modes::keyword_match(&l, k))
 }
 
 /// Percent-decode `%XX` sequences (lossy UTF-8), so encoded endpoints like
@@ -185,14 +207,20 @@ fn split_camel_for_keywords(s: &str) -> String {
 /// working). Hostnames are NOT decoded differently — "paypal" stays one word.
 fn url_keyword_text(url: &str) -> String {
     let decoded = percent_decode_for_keywords(url);
-    format!("{}\n{}", split_camel_for_keywords(&decoded), url.to_ascii_lowercase())
+    format!(
+        "{}\n{}",
+        split_camel_for_keywords(&decoded),
+        url.to_ascii_lowercase()
+    )
 }
 
 /// True if a navigation target URL matches a dangerous keyword (payment,
 /// transfer, destructive endpoints).
 pub(crate) fn is_dangerous_url(url: &str) -> bool {
     let u = url_keyword_text(url);
-    DANGEROUS_URL.iter().any(|k| crate::agent::modes::keyword_match(&u, k))
+    DANGEROUS_URL
+        .iter()
+        .any(|k| crate::agent::modes::keyword_match(&u, k))
 }
 
 /// Whether a click target needs the danger confirmation: its visible label
@@ -336,7 +364,10 @@ pub(super) async fn confirm_wait(
         }
         _ = cancel_poll(controller, task_id) => ConfirmOutcome::Cancelled,
     };
-    if matches!(outcome, ConfirmOutcome::TimedOut | ConfirmOutcome::Cancelled) {
+    if matches!(
+        outcome,
+        ConfirmOutcome::TimedOut | ConfirmOutcome::Cancelled
+    ) {
         controller.dismiss(id);
     }
     outcome
@@ -468,7 +499,9 @@ pub(crate) async fn maybe_confirm_with_auto(
     .emit(app);
     match confirm_wait(controller, task_id, &req_id, rx, 120).await {
         ConfirmOutcome::Allowed => Ok(controller.take_auto_approved(&req_id)),
-        ConfirmOutcome::Declined => Err("User declined this action. Choose a different one.".into()),
+        ConfirmOutcome::Declined => {
+            Err("User declined this action. Choose a different one.".into())
+        }
         ConfirmOutcome::Cancelled => Err("用户已停止任务。".into()),
         ConfirmOutcome::TimedOut => Err("Confirmation timed out; action skipped.".into()),
     }
@@ -516,7 +549,10 @@ fn gate_next(strict: bool, pre_asked: bool, dangerous: bool, unverified: bool) -
         // id, so a second dialog also resolved the first one's promise. Two
         // dialogs per action is exactly the confirmation fatigue that trains
         // users to click "allow" without reading.
-        return GateNext::Proceed { unverified, confirmed: true };
+        return GateNext::Proceed {
+            unverified,
+            confirmed: true,
+        };
     }
     if dangerous || strict {
         GateNext::Ask
@@ -599,8 +635,14 @@ pub(super) async fn gate_dangerous_targets(
         );
     }
     match gate_next(strict, pre_asked, dangerous.is_some(), unverified) {
-        GateNext::Proceed { unverified, confirmed } => {
-            return TargetGate::Proceed { unverified, confirmed }
+        GateNext::Proceed {
+            unverified,
+            confirmed,
+        } => {
+            return TargetGate::Proceed {
+                unverified,
+                confirmed,
+            }
         }
         GateNext::Ask => {}
     }
@@ -620,7 +662,12 @@ pub(super) async fn gate_dangerous_targets(
     AgentConfirmEvent {
         request_id: req_id.clone(),
         task_id: task_id.to_string(),
-        element_id: eids.first().copied().unwrap_or("").trim_matches('"').to_string(),
+        element_id: eids
+            .first()
+            .copied()
+            .unwrap_or("")
+            .trim_matches('"')
+            .to_string(),
         label,
         action: action.to_string(),
         reason,
@@ -633,7 +680,10 @@ pub(super) async fn gate_dangerous_targets(
     let outcome = confirm_wait(controller, task_id, &req_id, rx, 120).await;
     clear_highlight(state, tab_id).await;
     match outcome {
-        ConfirmOutcome::Allowed => TargetGate::Proceed { unverified, confirmed: true },
+        ConfirmOutcome::Allowed => TargetGate::Proceed {
+            unverified,
+            confirmed: true,
+        },
         ConfirmOutcome::Declined => {
             TargetGate::Refuse("User declined this action. Choose a different one.".into())
         }
@@ -671,7 +721,10 @@ pub(super) async fn gate_dangerous_point(
     cfg: &RunConfig,
 ) -> TargetGate {
     let Ok(wv) = state.tab_webview(tab_id) else {
-        return TargetGate::Proceed { unverified: true, confirmed: false };
+        return TargetGate::Proceed {
+            unverified: true,
+            confirmed: false,
+        };
     };
     let (x, y) = match at {
         Some((x, y)) => (x.to_string(), y.to_string()),
@@ -685,7 +738,10 @@ pub(super) async fn gate_dangerous_point(
     // Bridge not ready / eval failed: proceed, flagged — the real-input paths
     // have their own active-tab and foreground checks.
     let Ok(info) = crate::webview_manager::eval_webview(&wv, &expr).await else {
-        return TargetGate::Proceed { unverified: true, confirmed: false };
+        return TargetGate::Proceed {
+            unverified: true,
+            confirmed: false,
+        };
     };
     let arr = match info {
         serde_json::Value::String(s) => {
@@ -694,14 +750,28 @@ pub(super) async fn gate_dangerous_point(
         other => other,
     };
     let arr = arr.as_array().cloned().unwrap_or_default();
-    let label = arr.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let href = arr.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let label = arr
+        .first()
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let href = arr
+        .get(1)
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let exists = arr.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
     if !click_is_dangerous(&label, &href) {
-        return TargetGate::Proceed { unverified: !exists, confirmed: false };
+        return TargetGate::Proceed {
+            unverified: !exists,
+            confirmed: false,
+        };
     }
     if super::generic_gate_asks(cfg, action) {
-        return TargetGate::Proceed { unverified: !exists, confirmed: true };
+        return TargetGate::Proceed {
+            unverified: !exists,
+            confirmed: true,
+        };
     }
     let (reason, is_dangerous) = confirm_reason(&label, &href, false);
     let req_id = format!("{}-{}-{}-{}-{}", task_id, tab_id, step, action, tc_index);
@@ -718,7 +788,10 @@ pub(super) async fn gate_dangerous_point(
     .emit(app);
     let outcome = confirm_wait(controller, task_id, &req_id, rx, 120).await;
     match outcome {
-        ConfirmOutcome::Allowed => TargetGate::Proceed { unverified: !exists, confirmed: true },
+        ConfirmOutcome::Allowed => TargetGate::Proceed {
+            unverified: !exists,
+            confirmed: true,
+        },
         ConfirmOutcome::Declined => {
             TargetGate::Refuse("User declined this action. Choose a different one.".into())
         }
@@ -833,6 +906,8 @@ pub(super) async fn spill_result(app: &AppHandle, tool_name: &str, result: Strin
 /// merged effect probe); error → the message, plus the fresh candidate ids
 /// attached by the bridge's stale-id self-heal.
 pub(super) fn fmt_action(v: &serde_json::Value) -> String {
+    let value_bad = v.get("valueMatched").and_then(|x| x.as_bool()) == Some(false);
+    let selected_bad = v.get("selectedMatched").and_then(|x| x.as_bool()) == Some(false);
     if v.get("ok").and_then(|x| x.as_bool()) == Some(true) {
         let mut fx: Vec<String> = Vec::new();
         if v.get("urlChanged").and_then(|x| x.as_bool()) == Some(true) {
@@ -841,9 +916,6 @@ pub(super) fn fmt_action(v: &serde_json::Value) -> String {
         if v.get("targetGone").and_then(|x| x.as_bool()) == Some(true) {
             fx.push("元素已消失".into());
         }
-        // `focused` is NOT an effect: the synthetic action focuses the target
-        // itself, so reporting it made dead-but-focusable targets look
-        // "handled" and disabled the real-input fallback. Real signals:
         if v.get("domChanged").and_then(|x| x.as_bool()) == Some(true) {
             fx.push("DOM 变化".into());
         }
@@ -853,33 +925,44 @@ pub(super) fn fmt_action(v: &serde_json::Value) -> String {
         if let Some(s) = v.get("valueNow").and_then(|x| x.as_str()) {
             fx.push(format!("值={}", s));
         }
-        if v.get("valueMatched").and_then(|x| x.as_bool()) == Some(false) {
+        if value_bad {
             fx.push("值未写入(可能被页面回滚)".into());
         }
-        if v.get("selectedMatched").and_then(|x| x.as_bool()) == Some(false) {
+        if selected_bad {
             fx.push("选中值被页面改回".into());
         }
         if let Some(sel) = v.get("selected").and_then(|x| x.as_str()) {
             fx.push(format!("选中={}", sel));
         }
         if v.get("focusTarget").and_then(|x| x.as_bool()) == Some(true) {
-            fx.push(if v.get("focused").and_then(|x| x.as_bool()) == Some(true) {
-                "已聚焦".into()
-            } else {
-                "未获得焦点".into()
-            });
+            fx.push(
+                if v.get("focused").and_then(|x| x.as_bool()) == Some(true) {
+                    "已聚焦".into()
+                } else {
+                    "未获得焦点".into()
+                },
+            );
         }
         if let Some(i) = v.get("selectedIndex").and_then(|x| x.as_i64()) {
             fx.push(format!("selectedIndex={}", i));
         }
-        // scroll's actionProbe reports the resulting scroll position — without
-        // this line every real scroll rendered as "无可见效果" and tripped the
-        // repeat guard's anti-retry warning.
         if let Some(y) = v.get("scrollY").and_then(|x| x.as_f64()) {
             fx.push(format!("scrollY={}", y as i64));
         }
+        if v.get("verified").and_then(|x| x.as_bool()) == Some(false) {
+            fx.push("拖拽事件已派发但未验证效果(verified=false)，不要未经核实盲目重试".into());
+        } else if v.get("verified").and_then(|x| x.as_bool()) == Some(true) {
+            fx.push("拖拽效果已观测".into());
+        }
         if v.get("method").and_then(|x| x.as_str()) == Some("real") {
             fx.push("真实点击".into());
+        }
+        if value_bad || selected_bad {
+            return if fx.is_empty() {
+                "未完全生效（值/选中状态不匹配）".to_string()
+            } else {
+                format!("未完全生效（{}）", fx.join("，"))
+            };
         }
         if fx.is_empty() {
             format!("ok（{}）", NO_EFFECT)
@@ -890,8 +973,26 @@ pub(super) fn fmt_action(v: &serde_json::Value) -> String {
         let mut out = v
             .get("error")
             .and_then(|x| x.as_str())
-            .unwrap_or("failed")
-            .to_string();
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if value_bad {
+                    "值未写入(可能被页面回滚)".to_string()
+                } else if selected_bad {
+                    "选中值被页面改回".to_string()
+                } else {
+                    "failed".to_string()
+                }
+            });
+        if let Some(sel) = v.get("selected").and_then(|x| x.as_str()) {
+            out.push_str(&format!("（选中={}", sel));
+            if let Some(i) = v.get("selectedIndex").and_then(|x| x.as_i64()) {
+                out.push_str(&format!("，selectedIndex={}", i));
+            }
+            out.push('）');
+        } else if let Some(i) = v.get("selectedIndex").and_then(|x| x.as_i64()) {
+            out.push_str(&format!("（selectedIndex={}）", i));
+        }
         if let Some(arr) = v.get("freshIds").and_then(|x| x.as_array()) {
             if !arr.is_empty() {
                 let cands: Vec<String> = arr
@@ -913,9 +1014,35 @@ pub(super) fn fmt_action(v: &serde_json::Value) -> String {
     }
 }
 
+/// Effect signals for `with_probe` (pure so tests pin focus/select/drag rules
+/// without a live WebView). `focused` is ONLY a target effect for `"focus"`.
+fn probe_has_effect(kind: &str, p: &serde_json::Value) -> bool {
+    p.get("urlChanged")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || p.get("targetGone")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || p.get("valueMatched")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || p.get("selectedMatched")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        || (kind == "focus" && p.get("focused").and_then(|v| v.as_bool()).unwrap_or(false))
+        || (kind == "drag"
+            && (p.get("verified").and_then(|v| v.as_bool()).unwrap_or(false)
+                || p.get("domChanged")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                || p.get("stateChanged")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)))
+}
+
 /// Merge the bridge's actionProbe result (~300ms after the action) into the
-/// action's own result so the model sees whether it observably took effect —
-/// and, for fill, whether a framework rolled the value back after re-render.
+/// action's own result so the model sees whether the action observably took effect —
+/// and, for fill/select, whether a framework rolled the state back.
 pub(super) async fn with_probe(
     wv: &tauri::Webview,
     kind: &str,
@@ -923,6 +1050,7 @@ pub(super) async fn with_probe(
     value: &str,
     mut r: serde_json::Value,
 ) -> serde_json::Value {
+    let kind_lit = serde_json::to_string(kind).unwrap_or_else(|_| "\"\"".into());
     let eid_lit = if eid.is_empty() {
         "null".to_string()
     } else {
@@ -930,50 +1058,24 @@ pub(super) async fn with_probe(
     };
     // An EMPTY value is a real value here — `fill(element_id, "")` clears the
     // field. Sending `null` made the bridge compare `el.value === null`, false
-    // for the cleared `""`, so clearing a field always reported
-    // "值未写入（可能被页面回滚）" and the probe waited out its full window.
+    // for the cleared `""`, so clearing a field always reported mismatch.
     let val_lit = serde_json::to_string(value).unwrap_or_else(|_| "null".into());
-    // Adaptive window: check at 300ms, then poll every 250ms up to 1500ms.
-    // Slow SPA renders (or a framework rolling a fill back after a late
-    // re-render) need longer than one fixed 300ms sample to show up.
+    // Native bridge return (no page-side JSON.stringify).
+    let probe_script = format!("window.__xbr.actionProbe({kind_lit}, {eid_lit}, {val_lit})");
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let mut probe = crate::webview_manager::unwrap_json_string(
-        crate::webview_manager::eval_webview(
-            wv,
-            &format!(
-                "JSON.stringify(window.__xbr.actionProbe(\"{}\", {}, {}))",
-                kind, eid_lit, val_lit
-            ),
-        )
-        .await
-        .unwrap_or_default(),
+        crate::webview_manager::eval_webview(wv, &probe_script)
+            .await
+            .unwrap_or_default(),
     );
-    // Effect signals for the adaptive probe window. `focused` is deliberately
-    // NOT an effect for click/fill (see fmt_action): the synthetic action
-    // focuses the target itself, so counting it made dead-but-focusable targets
-    // stop the probe early looking "handled". For the focus tool itself,
-    // focused IS the target effect.
-    let focus_action = kind == "focus";
-    let has_effect = |p: &serde_json::Value| {
-        p.get("urlChanged").and_then(|v| v.as_bool()).unwrap_or(false)
-            || p.get("targetGone").and_then(|v| v.as_bool()).unwrap_or(false)
-            || p.get("valueMatched").and_then(|v| v.as_bool()).unwrap_or(false)
-            || (focus_action && p.get("focused").and_then(|v| v.as_bool()).unwrap_or(false))
-    };
     let mut probed = 300u64;
-    while !has_effect(&probe) && probed < 1500 {
+    while !probe_has_effect(kind, &probe) && probed < 1500 {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         probed += 250;
         probe = crate::webview_manager::unwrap_json_string(
-            crate::webview_manager::eval_webview(
-                wv,
-                &format!(
-                    "JSON.stringify(window.__xbr.actionProbe(\"{}\", {}, {}))",
-                    kind, eid_lit, val_lit
-                ),
-            )
-            .await
-            .unwrap_or_default(),
+            crate::webview_manager::eval_webview(wv, &probe_script)
+                .await
+                .unwrap_or_default(),
         );
     }
     if let (Some(o), Some(p)) = (r.as_object_mut(), probe.as_object()) {
@@ -985,13 +1087,17 @@ pub(super) async fn with_probe(
 }
 
 /// Compact a JSON value to a short string for the tool result.
-/// Results carrying verification probes (`valueMatched` / `selectedMatched`)
-/// are kept verbatim even on `ok: true` — collapsing them to `"ok"` used to
-/// swallow rollback / mismatch signals.
+/// Results carrying verification probes (`valueMatched` / `selectedMatched` /
+/// `verified`) are kept verbatim even on `ok: true` — collapsing them to `"ok"`
+/// used to swallow rollback / mismatch / unverified signals.
 pub(super) fn compact(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::Object(_) => {
-            let carries_probe = v.get("valueMatched").is_some() || v.get("selectedMatched").is_some();
+            let carries_probe = v.get("valueMatched").is_some()
+                || v.get("selectedMatched").is_some()
+                || v.get("verified").is_some()
+                || v.get("error").is_some_and(|e| !e.is_null())
+                || v.get("cancelled").and_then(|c| c.as_bool()) == Some(true);
             if v.get("ok") == Some(&serde_json::Value::Bool(true)) && !carries_probe {
                 "ok".into()
             } else {
@@ -1021,14 +1127,21 @@ pub(crate) async fn read_target_info(
     );
     let label = crate::webview_manager::eval_webview(&wv, &expr).await?;
     let arr = match label {
-        serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(&s)
-            .unwrap_or(serde_json::Value::Null),
+        serde_json::Value::String(s) => {
+            serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::Value::Null)
+        }
         other => other,
     };
     let arr = arr.as_array().cloned().unwrap_or_default();
     Ok((
-        arr.first().and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        arr.get(1).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        arr.first()
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        arr.get(1)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
         arr.get(2).and_then(|v| v.as_bool()).unwrap_or(false),
     ))
 }
@@ -1076,18 +1189,31 @@ pub(super) async fn refresh_on_stale(
 /// Best-effort MIME type from a file name for the upload tool.
 pub(super) fn mime_for_name(name: &str) -> &'static str {
     let lower = name.to_ascii_lowercase();
-    if lower.ends_with(".png") { "image/png" }
-    else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { "image/jpeg" }
-    else if lower.ends_with(".gif") { "image/gif" }
-    else if lower.ends_with(".webp") { "image/webp" }
-    else if lower.ends_with(".svg") { "image/svg+xml" }
-    else if lower.ends_with(".pdf") { "application/pdf" }
-    else if lower.ends_with(".json") { "application/json" }
-    else if lower.ends_with(".txt") || lower.ends_with(".md") { "text/plain" }
-    else if lower.ends_with(".csv") { "text/csv" }
-    else if lower.ends_with(".html") || lower.ends_with(".htm") { "text/html" }
-    else if lower.ends_with(".zip") { "application/zip" }
-    else { "application/octet-stream" }
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else if lower.ends_with(".txt") || lower.ends_with(".md") {
+        "text/plain"
+    } else if lower.ends_with(".csv") {
+        "text/csv"
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "text/html"
+    } else if lower.ends_with(".zip") {
+        "application/zip"
+    } else {
+        "application/octet-stream"
+    }
 }
 
 #[cfg(test)]
@@ -1104,12 +1230,18 @@ mod tests {
         // Auto mode, harmless target: act, flash the highlight.
         assert_eq!(
             gate_next(false, false, false, false),
-            Proceed { unverified: false, confirmed: false }
+            Proceed {
+                unverified: false,
+                confirmed: false
+            }
         );
         // Auto mode, target that could not be inspected: act, flagged.
         assert_eq!(
             gate_next(false, false, false, true),
-            Proceed { unverified: true, confirmed: false }
+            Proceed {
+                unverified: true,
+                confirmed: false
+            }
         );
         // Auto mode, dangerous target: the danger dialog.
         assert_eq!(gate_next(false, false, true, false), Ask);
@@ -1122,11 +1254,17 @@ mod tests {
         // One dialog per action: act, and don't flash the highlight again.
         assert_eq!(
             gate_next(true, true, false, false),
-            Proceed { unverified: false, confirmed: true }
+            Proceed {
+                unverified: false,
+                confirmed: true
+            }
         );
         assert_eq!(
             gate_next(true, true, true, false),
-            Proceed { unverified: false, confirmed: true }
+            Proceed {
+                unverified: false,
+                confirmed: true
+            }
         );
     }
 
@@ -1224,20 +1362,81 @@ mod tests {
         assert!(s.contains("选中=opt-a"), "selected label preserved: {s}");
         // Compact path must not swallow selectedMatched either.
         let c = compact(&rolled_back);
-        assert!(c.contains("selectedMatched"), "compact keeps probe fields: {c}");
+        assert!(
+            c.contains("selectedMatched"),
+            "compact keeps probe fields: {c}"
+        );
 
         // Happy select: selectedIndex still reported, no rollback text.
-        let matched = serde_json::json!({ "ok": true, "selectedIndex": 2, "selectedMatched": true });
+        let matched =
+            serde_json::json!({ "ok": true, "selectedIndex": 2, "selectedMatched": true });
         let m = fmt_action(&matched);
         assert!(m.contains("selectedIndex=2"), "{m}");
         assert!(!m.contains("选中值被页面改回"), "{m}");
 
         // Ordinary ok results without probes still compact to "ok".
         assert_eq!(compact(&serde_json::json!({ "ok": true })), "ok");
-        assert_eq!(compact(&serde_json::json!({ "ok": true, "scrollY": 10 })), "ok");
-        // valueMatched false also survives compact.
+        assert_eq!(
+            compact(&serde_json::json!({ "ok": true, "scrollY": 10 })),
+            "ok"
+        );
+        // valueMatched false also survives compact and is never phrased as plain ok.
         let vm = serde_json::json!({ "ok": true, "valueMatched": false });
         assert_ne!(compact(&vm), "ok");
+        assert!(
+            !fmt_action(&vm).starts_with("ok"),
+            "mismatch is not reported as ok"
+        );
+        assert!(
+            !s.starts_with("ok"),
+            "selected mismatch is not reported as ok"
+        );
+        let uv = serde_json::json!({ "ok": true, "verified": false });
+        assert_ne!(compact(&uv), "ok", "verified:false survives compact");
+        assert!(fmt_action(&uv).contains("verified=false"));
+    }
+
+    #[test]
+    fn focus_and_select_probe_semantics_treat_target_effects_correctly() {
+        let focused = serde_json::json!({
+            "ok": true, "focused": true, "focusTarget": true, "domChanged": false
+        });
+        assert!(
+            probe_has_effect("focus", &focused),
+            "focus target effect is focused:true"
+        );
+        let ftext = fmt_action(&focused);
+        assert!(
+            ftext.contains("已聚焦"),
+            "focus reported explicitly: {ftext}"
+        );
+        assert!(
+            !ftext.contains(NO_EFFECT),
+            "focus must not say no visible effect: {ftext}"
+        );
+
+        let click_like_focus = serde_json::json!({ "ok": true, "focused": true });
+        assert!(
+            !probe_has_effect("fill", &click_like_focus),
+            "fill's own focus is not an effect"
+        );
+        assert!(
+            !probe_has_effect("drag", &click_like_focus),
+            "unverified drag focus is not an effect"
+        );
+
+        let sel = serde_json::json!({ "selectedMatched": true, "selected": "b" });
+        assert!(probe_has_effect("select", &sel));
+        let sel_bad = serde_json::json!({
+            "ok": true, "selectedMatched": false, "selected": "a", "selectedIndex": 0
+        });
+        assert!(!probe_has_effect("select", &sel_bad));
+        assert!(compact(&sel_bad).contains("\"selectedMatched\":false"));
+
+        let focus_fail = serde_json::json!({
+            "ok": false, "focused": false, "error": "element 5 could not receive focus"
+        });
+        assert!(fmt_action(&focus_fail).contains("could not receive focus"));
     }
 
     #[test]
@@ -1272,7 +1471,10 @@ mod tests {
         );
         // Skipped / missing / malformed answers read as empty, never panic.
         assert_eq!(first_answer_text(&serde_json::json!([])), "");
-        assert_eq!(first_answer_text(&serde_json::json!([{ "question": "q" }])), "");
+        assert_eq!(
+            first_answer_text(&serde_json::json!([{ "question": "q" }])),
+            ""
+        );
         assert_eq!(first_answer_text(&serde_json::Value::Null), "");
     }
 
@@ -1281,8 +1483,14 @@ mod tests {
         // English keywords: whole words only.
         assert!(is_dangerous("delete account"));
         assert!(is_dangerous("Click to Remove"));
-        assert!(!is_dangerous("removed items list"), "substring inside a word");
-        assert!(!is_dangerous("paypal and pages overview"), "pay inside paypal/pages");
+        assert!(
+            !is_dangerous("removed items list"),
+            "substring inside a word"
+        );
+        assert!(
+            !is_dangerous("paypal and pages overview"),
+            "pay inside paypal/pages"
+        );
         // CJK keywords: substring.
         assert!(is_dangerous("取消订单"));
         assert!(is_dangerous("立即付款"));
@@ -1299,14 +1507,20 @@ mod tests {
     /// `navigate` to the same URL asked.
     #[test]
     fn click_target_href_uses_the_url_keyword_table() {
-        assert!(click_is_dangerous("Pay now", "https://shop.example.com/pay/123"));
+        assert!(click_is_dangerous(
+            "Pay now",
+            "https://shop.example.com/pay/123"
+        ));
         assert!(click_is_dangerous("", "https://example.com/checkout"));
         assert!(click_is_dangerous("OK", "/payment-methods"));
         // The label table still applies on its own.
         assert!(click_is_dangerous("Delete account", ""));
         assert!(click_is_dangerous("立即付款", "#"));
         // Innocent targets stay unconfirmed (word boundaries, "paypal"/"pages").
-        assert!(!click_is_dangerous("Open profile", "https://example.com/pages/about"));
+        assert!(!click_is_dangerous(
+            "Open profile",
+            "https://example.com/pages/about"
+        ));
         assert!(!click_is_dangerous("paypal", "https://www.paypal.com/home"));
         assert!(!click_is_dangerous("Next", ""));
     }
@@ -1326,7 +1540,10 @@ mod tests {
     #[test]
     fn nav_confirm_reason_precedence() {
         // Nothing matched: no dialog.
-        assert_eq!(nav_confirm_reason("https://example.com/docs", false), (String::new(), false));
+        assert_eq!(
+            nav_confirm_reason("https://example.com/docs", false),
+            (String::new(), false)
+        );
         // Blanket policy wins (same text the generic gate uses).
         assert_eq!(
             nav_confirm_reason("https://example.com/docs", true),

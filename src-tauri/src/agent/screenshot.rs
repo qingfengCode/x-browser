@@ -31,7 +31,7 @@
 //! numbers it sees against the `id`s in the element list. Everything is scaled
 //! by the window's DPI so physical pixels ↔ CSS px stay aligned.
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 
 use crate::webview_manager::{ContentRect, WebviewManager};
 
@@ -79,7 +79,13 @@ pub(crate) fn annotations_from_state(state_json: &str) -> Vec<ElementAnno> {
         if vx < -0.5 || vy < -0.5 || w <= 0.0 || h <= 0.0 {
             continue;
         }
-        out.push(ElementAnno { id, x: vx, y: vy, w, h });
+        out.push(ElementAnno {
+            id,
+            x: vx,
+            y: vy,
+            w,
+            h,
+        });
         if out.len() >= MAX_ANNOS {
             break;
         }
@@ -87,7 +93,92 @@ pub(crate) fn annotations_from_state(state_json: &str) -> Vec<ElementAnno> {
     out
 }
 
-/// Capture `tab_id`'s webview to a PNG file. Returns the file path.
+/// Identity and geometry a capture must still match right up to (and after)
+/// pixel acquisition. Every entry point — LLM tools, vision chat, scripts and
+/// MCP — flows through the capture helpers below, so the post-check lives in
+/// ONE place instead of relying on callers remembering a pre-check before a
+/// long DOM `await`.
+#[derive(Debug, Clone)]
+struct CaptureExpectation {
+    app: AppHandle,
+    tab_id: String,
+    rect: ContentRect,
+}
+
+fn rect_matches(a: &ContentRect, b: &ContentRect) -> bool {
+    const EPS: f64 = 0.5;
+    (a.x - b.x).abs() <= EPS
+        && (a.y - b.y).abs() <= EPS
+        && (a.width - b.width).abs() <= EPS
+        && (a.height - b.height).abs() <= EPS
+}
+
+fn verify_capture_expected(expected: &CaptureExpectation) -> Result<(), String> {
+    let state = expected
+        .app
+        .try_state::<WebviewManager>()
+        .ok_or_else(|| "webview manager unavailable; screenshot discarded".to_string())?;
+    if state.active_id().as_deref() != Some(expected.tab_id.as_str()) {
+        return Err("截图期间活动标签已切换，已丢弃该画面（防止把其它标签内容发给模型）".into());
+    }
+    if let Some(why) = crate::webview_manager::content_hidden_blocker(&state) {
+        return Err(format!("截图期间页面内容已被遮挡，已丢弃该画面：{why}"));
+    }
+    let current = state.webview_rect(&expected.tab_id)?;
+    if !rect_matches(&current, &expected.rect) {
+        return Err("截图期间视口位置或尺寸已变化，已丢弃该画面".into());
+    }
+    Ok(())
+}
+
+fn capture_expectation(
+    webview: &tauri::Webview,
+    rect: &ContentRect,
+) -> Result<CaptureExpectation, String> {
+    let tab_id = webview
+        .label()
+        .strip_prefix("tab-")
+        .ok_or_else(|| "截图目标不是浏览器标签 WebView".to_string())?
+        .to_string();
+    let app = webview.app_handle().clone();
+    let expected = CaptureExpectation {
+        app,
+        tab_id,
+        rect: *rect,
+    };
+    verify_capture_expected(&expected)?;
+    Ok(expected)
+}
+
+#[cfg(windows)]
+async fn target_webview_hwnd(webview: &tauri::Webview) -> Option<usize> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<usize>();
+    webview
+        .with_webview(move |platform| {
+            // ICoreWebView2Controller::ParentWindow returns wry's WebView2
+            // container HWND for this tab (distinct from the chrome WebView).
+            // Pass its address as usize so it is Send across spawn_blocking.
+            let controller = platform.controller();
+            let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+            if unsafe { controller.ParentWindow(&mut raw as *mut *mut core::ffi::c_void as *mut _) }
+                .is_ok()
+                && !raw.is_null()
+            {
+                let _ = tx.send(raw as usize);
+            }
+        })
+        .ok()?;
+    tokio::time::timeout(std::time::Duration::from_secs(1), rx)
+        .await
+        .ok()?
+        .ok()
+}
+
+#[cfg(not(windows))]
+async fn target_webview_hwnd(_webview: &tauri::Webview) -> Option<usize> {
+    None
+}
+
 #[tauri::command]
 pub async fn screenshot_tab(
     _app: AppHandle,
@@ -158,16 +249,18 @@ pub async fn capture_page_frame(
         return Ok(None);
     }
     let webview = state.tab_webview(&tab_id).map_err(|e| e.to_string())?;
-    let rect = state
-        .webview_rect(&tab_id)
-        .map_err(|e| e.to_string())?;
+    let rect = state.webview_rect(&tab_id).map_err(|e| e.to_string())?;
+    let expected = capture_expectation(&webview, &rect)?;
+    let target_hwnd = target_webview_hwnd(&webview).await;
     let window = webview.window();
     let dpr = window.scale_factor().unwrap_or(1.0);
     // PrintWindow + the file write are blocking work — off the async workers
     // (same pattern as `capture`).
-    tauri::async_runtime::spawn_blocking(move || still_window(&window, &rect, dpr))
-        .await
-        .map_err(|e| format!("截图任务失败: {}", e))?
+    tauri::async_runtime::spawn_blocking(move || {
+        still_window(&window, &rect, dpr, target_hwnd, &expected)
+    })
+    .await
+    .map_err(|e| format!("截图任务失败: {}", e))?
 }
 
 /// Delete a still taken by [`capture_page_frame`]. The chrome calls it when
@@ -191,21 +284,28 @@ pub(crate) async fn capture(
     rect: &ContentRect,
     annos: &[ElementAnno],
 ) -> Result<String, String> {
+    let expected = capture_expectation(webview, rect)?;
     // The active tab's webview fills the content area of the main window, so we
     // capture the webview's window. We resolve its HWND via the Tauri Window
     // (stable API) rather than the version-coupled WebView2 controller.
     let window = webview.window();
     let dpr = window.scale_factor().unwrap_or(1.0);
     let anno_dpr = page_render_dpr(webview, dpr).await;
+    verify_capture_expected(&expected)?;
     let rect = *rect;
     let annos = annos.to_vec();
     // PrintWindow + GDI+ + PNG encoding are synchronous heavy work; agent
     // loops capture every vision round, so running it inline on the tokio
     // worker stalls the runtime for the whole app. Offload to a blocking
     // thread (same pattern as type_text/upload_file).
-    tauri::async_runtime::spawn_blocking(move || capture_window(&window, &rect, &annos, dpr, anno_dpr))
-        .await
-        .map_err(|e| format!("截图任务失败: {}", e))?
+    let expected_for_task = expected.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        capture_window(&window, &rect, &annos, dpr, anno_dpr, &expected_for_task)
+    })
+    .await
+    .map_err(|e| format!("截图任务失败: {}", e))??;
+    verify_capture_expected(&expected)?;
+    Ok(result)
 }
 
 /// The DPR page content actually renders at: window scale factor × page zoom.
@@ -214,10 +314,19 @@ pub(crate) async fn capture(
 /// plain scale factor made every numbered frame drift/scale away from its
 /// element. Falls back to the window scale factor when the eval fails.
 async fn page_render_dpr(webview: &tauri::Webview, fallback: f64) -> f64 {
-    match crate::webview_manager::eval_webview(webview, "window.devicePixelRatio || 1").await {
-        Ok(v) => v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).unwrap_or(fallback),
-        Err(_) => fallback,
+    // Read the native WebView2 ZoomFactor mirrored by the ledger instead of
+    // evaluating page-writable `window.devicePixelRatio`. Avoiding an extra eval
+    // also shortens the check-to-capture window.
+    if let Some(state) = webview.app_handle().try_state::<WebviewManager>() {
+        if let Some(tab_id) = webview.label().strip_prefix("tab-") {
+            if let Some(t) = state.list_info().into_iter().find(|t| t.id == tab_id) {
+                if t.zoom.is_finite() && t.zoom > 0.0 {
+                    return (fallback * t.zoom).clamp(0.25, 16.0);
+                }
+            }
+        }
     }
+    fallback
 }
 
 /// Capture the webview's window and return raw PNG bytes (for feeding to a
@@ -227,14 +336,31 @@ pub(crate) async fn capture_bytes(
     rect: &ContentRect,
     annos: &[ElementAnno],
 ) -> Result<Vec<u8>, String> {
+    let expected = capture_expectation(webview, rect)?;
     let window = webview.window();
     let dpr = window.scale_factor().unwrap_or(1.0);
     let anno_dpr = page_render_dpr(webview, dpr).await;
+    let target_hwnd = target_webview_hwnd(webview).await;
+    verify_capture_expected(&expected)?;
     let rect = *rect;
     let annos = annos.to_vec();
-    tauri::async_runtime::spawn_blocking(move || capture_window_bytes(&window, &rect, &annos, dpr, anno_dpr))
-        .await
-        .map_err(|e| format!("截图任务失败: {}", e))?
+    let expected_for_task = expected.clone();
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        capture_window_bytes(
+            &window,
+            &rect,
+            &annos,
+            dpr,
+            anno_dpr,
+            target_hwnd,
+            &expected_for_task,
+        )
+    })
+    .await
+    .map_err(|e| format!("截图任务失败: {}", e))??;
+    // Final gate before the PNG bytes can be attached to an LLM message.
+    verify_capture_expected(&expected)?;
+    Ok(bytes)
 }
 
 /// Capture ONCE and hand back both the PNG bytes (for the model) and a saved
@@ -248,10 +374,19 @@ pub(crate) async fn capture_bytes_and_save(
     annos: &[ElementAnno],
 ) -> Result<(Vec<u8>, Option<String>), String> {
     let bytes = capture_bytes(webview, rect, annos).await?;
+    // capture_bytes verified immediately before returning; re-check before
+    // persisting evidence on disk, and delete the file if state moved under us.
+    let expected = capture_expectation(webview, rect)?;
     let path = std::env::temp_dir().join(format!("xbr-shot-{}.png", uuid::Uuid::new_v4()));
     cleanup_stale_shots();
     match write_png_bytes(&path, &bytes) {
-        Ok(()) => Ok((bytes, Some(path.to_string_lossy().into_owned()))),
+        Ok(()) => match verify_capture_expected(&expected) {
+            Ok(()) => Ok((bytes, Some(path.to_string_lossy().into_owned()))),
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                Err(e)
+            }
+        },
         Err(e) => {
             // The model still gets its image; only the evidence file is lost.
             log::warn!("failed to save screenshot evidence file: {}", e);
@@ -272,13 +407,7 @@ pub(crate) async fn capture_bytes_and_save(
 /// area that reaches the window's bottom, that band was the window's TOP:
 /// chrome plus the top of the page, which the page still then showed as a
 /// second browser header above the content.
-fn crop_bgra(
-    bits: &[u8],
-    w: u32,
-    h: u32,
-    rect: &ContentRect,
-    dpr: f64,
-) -> (u32, u32, Vec<u8>) {
+fn crop_bgra(bits: &[u8], w: u32, h: u32, rect: &ContentRect, dpr: f64) -> (u32, u32, Vec<u8>) {
     // Clamp the offsets first: a rect measured before the window shrank (or
     // before a DPI change) can sit outside the captured client area, and
     // `h - cy - ch` below would underflow — a panic in debug, a wild index in
@@ -333,7 +462,11 @@ struct ClientArea {
 /// origin, both in screen pixels; `client_size` the client area's size. The
 /// picture is never read outside itself (a rect measured while the window
 /// changed under it).
-fn client_in_window(window: [i32; 4], client_origin: [i32; 2], client_size: [i32; 2]) -> ClientArea {
+fn client_in_window(
+    window: [i32; 4],
+    client_origin: [i32; 2],
+    client_size: [i32; 2],
+) -> ClientArea {
     let [left, top, right, bottom] = window;
     let (window_w, window_h) = ((right - left).max(1), (bottom - top).max(1));
     let (w, h) = (
@@ -474,17 +607,24 @@ fn capture_window(
     annos: &[ElementAnno],
     dpr: f64,
     anno_dpr: f64,
+    expected: &CaptureExpectation,
 ) -> Result<String, String> {
     use windows_sys::Win32::Foundation::HWND;
+    verify_capture_expected(expected)?;
     let hwnd = window.hwnd().map_err(|e| e.to_string())?;
-    let (w, h, bits) = window_pixels(hwnd.0 as HWND, rect, dpr)?;
+    let verify = || verify_capture_expected(expected);
+    let (w, h, bits) = window_pixels(hwnd.0 as HWND, None, rect, dpr, &verify)?;
+    verify_capture_expected(expected)?;
     let (cw, ch, mut cropped) = crop_bgra(&bits, w, h, rect, dpr);
     draw_annotations(&mut cropped, cw, ch, annos, anno_dpr);
+    verify_capture_expected(expected)?;
     let path = std::env::temp_dir().join(format!("xbr-shot-{}.png", uuid::Uuid::new_v4()));
-    // Shot files were never cleaned up, so long agent runs grew the temp dir
-    // unboundedly. Sweep stale ones opportunistically while writing a new one.
     cleanup_stale_shots();
     write_png(&path, cw, ch, &cropped)?;
+    if let Err(e) = verify_capture_expected(expected) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -497,8 +637,7 @@ fn cleanup_stale_shots() {
     let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
         return;
     };
-    let cutoff =
-        std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let ours = (name.starts_with("xbr-shot-") && name.ends_with(".png"))
@@ -523,6 +662,7 @@ fn capture_window(
     _annos: &[ElementAnno],
     _dpr: f64,
     _anno_dpr: f64,
+    _expected: &CaptureExpectation,
 ) -> Result<String, String> {
     Err("screenshots are only supported on Windows in this build".into())
 }
@@ -534,13 +674,21 @@ fn capture_window_bytes(
     annos: &[ElementAnno],
     dpr: f64,
     anno_dpr: f64,
+    target_hwnd: Option<usize>,
+    expected: &CaptureExpectation,
 ) -> Result<Vec<u8>, String> {
     use windows_sys::Win32::Foundation::HWND;
+    verify_capture_expected(expected)?;
     let hwnd = window.hwnd().map_err(|e| e.to_string())?;
-    let (w, h, bits) = window_pixels(hwnd.0 as HWND, rect, dpr)?;
+    let target_hwnd = target_hwnd.map(|h| h as *mut core::ffi::c_void as HWND);
+    let verify = || verify_capture_expected(expected);
+    let (w, h, bits) = window_pixels(hwnd.0 as HWND, target_hwnd, rect, dpr, &verify)?;
+    verify_capture_expected(expected)?;
     let (cw, ch, mut cropped) = crop_bgra(&bits, w, h, rect, dpr);
     draw_annotations(&mut cropped, cw, ch, annos, anno_dpr);
-    encode_png_bytes(cw, ch, &cropped)
+    let png = encode_png_bytes(cw, ch, &cropped)?;
+    verify_capture_expected(expected)?;
+    Ok(png)
 }
 
 #[cfg(not(windows))]
@@ -550,6 +698,8 @@ fn capture_window_bytes(
     _annos: &[ElementAnno],
     _dpr: f64,
     _anno_dpr: f64,
+    _target_hwnd: Option<usize>,
+    _expected: &CaptureExpectation,
 ) -> Result<Vec<u8>, String> {
     Err("screenshots are only supported on Windows in this build".into())
 }
@@ -561,24 +711,29 @@ fn still_window(
     window: &tauri::Window,
     rect: &ContentRect,
     dpr: f64,
+    target_hwnd: Option<usize>,
+    expected: &CaptureExpectation,
 ) -> Result<Option<PageFrame>, String> {
     use windows_sys::Win32::Foundation::HWND;
+    if verify_capture_expected(expected).is_err() {
+        return Ok(None);
+    }
     let hwnd = window.hwnd().map_err(|e| e.to_string())?;
     let printed = printwindow_pixels(hwnd.0 as HWND).ok();
     let black = |w: u32, h: u32, bits: &[u8]| non_black_ratio(bits, w, h) < 0.005;
     let usable = printed
         .as_ref()
         .is_some_and(|(w, h, bits)| !black(*w, *h, bits));
-    // PrintWindow comes back black whenever the surface is not rendering
-    // into the GDI DC — an inactive window, and routinely in a remote
-    // session. A grab of the screen (the DWM-composited desktop) still works
-    // then; forcing the window to the foreground does not belong in a context
-    // menu, so that last resort of `window_pixels` stays out of this.
+    let target_hwnd = target_hwnd.map(|h| h as *mut core::ffi::c_void as HWND);
+    let verify = || verify_capture_expected(expected);
     let captured = if usable {
         printed
     } else {
-        screen_pixels(hwnd.0 as HWND, rect, dpr)
+        screen_pixels(hwnd.0 as HWND, target_hwnd, rect, dpr, &verify)
     };
+    if verify_capture_expected(expected).is_err() {
+        return Ok(None);
+    }
     // Neither way: a still of a black page is worse than no still.
     let Some((w, h, bits)) = captured else {
         return Ok(None);
@@ -590,7 +745,8 @@ fn still_window(
     if cw == 0 || ch == 0 {
         return Ok(None);
     }
-    let path = std::env::temp_dir().join(format!("xbr-frame-{}.bmp", uuid::Uuid::new_v4().simple()));
+    let path =
+        std::env::temp_dir().join(format!("xbr-frame-{}.bmp", uuid::Uuid::new_v4().simple()));
     std::fs::write(&path, bmp_bytes(cw, ch, &cropped)).map_err(|e| e.to_string())?;
     Ok(Some(PageFrame {
         path: path.to_string_lossy().into_owned(),
@@ -604,6 +760,8 @@ fn still_window(
     _window: &tauri::Window,
     _rect: &ContentRect,
     _dpr: f64,
+    _target_hwnd: Option<usize>,
+    _expected: &CaptureExpectation,
 ) -> Result<Option<PageFrame>, String> {
     Ok(None)
 }
@@ -629,7 +787,8 @@ fn bmp_bytes(w: u32, h: u32, bgra_bottom_up: &[u8]) -> Vec<u8> {
         let src = y * w as usize * 4;
         let dst = HEAD + y * row;
         for x in 0..w as usize {
-            out[dst + x * 3..dst + x * 3 + 3].copy_from_slice(&bgra_bottom_up[src + x * 4..src + x * 4 + 3]);
+            out[dst + x * 3..dst + x * 3 + 3]
+                .copy_from_slice(&bgra_bottom_up[src + x * 4..src + x * 4 + 3]);
         }
     }
     out
@@ -643,9 +802,13 @@ fn bmp_bytes(w: u32, h: u32, bgra_bottom_up: &[u8]) -> Vec<u8> {
 #[cfg(windows)]
 fn window_pixels(
     hwnd: windows_sys::Win32::Foundation::HWND,
+    target_hwnd: Option<windows_sys::Win32::Foundation::HWND>,
     rect: &ContentRect,
     dpr: f64,
+    verify: &dyn Fn() -> Result<(), String>,
 ) -> Result<(u32, u32, Vec<u8>), String> {
+    let _dpi = DpiContextGuard::per_monitor_v2();
+    verify()?;
     // First try WITHOUT touching window state: PrintWindow captures the
     // client area even while occluded, and we must not steal focus from
     // whatever the user is doing just because an agent asked for a screenshot.
@@ -661,22 +824,23 @@ fn window_pixels(
     // and only when the window doesn't already hold the foreground.
     let (w, h, bits) = printwindow_pixels(hwnd)?;
     if non_black_ratio(&bits, w, h) < 0.005 {
-        let fg = unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
-        };
+        let fg = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
         if fg != hwnd {
             force_foreground(hwnd);
+            verify()?;
             let (w, h, bits) = printwindow_pixels(hwnd)?;
+            verify()?;
             if non_black_ratio(&bits, w, h) >= 0.005 {
                 log::warn!("PrintWindow capture was black until the window was foregrounded");
                 return Ok((w, h, bits));
             }
         }
-        if let Some(screen) = screen_pixels(hwnd, rect, dpr) {
+        if let Some(screen) = screen_pixels(hwnd, target_hwnd, rect, dpr, verify) {
             log::warn!("PrintWindow capture came back black — using screen grab instead");
             return Ok(screen);
         }
     }
+    verify()?;
     Ok((w, h, bits))
 }
 
@@ -697,7 +861,15 @@ fn force_foreground(hwnd: windows_sys::Win32::Foundation::HWND) {
         let _ = ShowWindow(hwnd, SW_RESTORE);
         // Push to the top of the z-order (works from a background process,
         // unlike SetForegroundWindow), then drop the TOPMOST flag again.
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
         let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
         // Fake an ALT press so the OS grants us foreground rights, then
         // activate: WebView2 only repaints/captures while visible + active.
@@ -724,15 +896,35 @@ fn force_foreground(hwnd: windows_sys::Win32::Foundation::HWND) {
 /// is read out of it.
 /// Returns (w, h, BGRA bottom-up) of the CLIENT area.
 #[cfg(windows)]
-fn printwindow_pixels(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<(u32, u32, Vec<u8>), String> {
+fn printwindow_pixels(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let _dpi = DpiContextGuard::per_monitor_v2();
+    printwindow_pixels_in_current_context(hwnd)
+}
+
+#[cfg(windows)]
+fn printwindow_pixels_in_current_context(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+) -> Result<(u32, u32, Vec<u8>), String> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
 
     // Measured in the thread's own DPI context, like the sizes always were:
     // physical pixels — the pixels of the picture too.
-    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    let mut window = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut client = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    let mut window = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
     let mut origin = POINT { x: 0, y: 0 };
     let measured = unsafe {
         let _ = GetClientRect(hwnd, &mut client);
@@ -751,22 +943,49 @@ fn printwindow_pixels(hwnd: windows_sys::Win32::Foundation::HWND) -> Result<(u32
             size,
         )
     } else {
-        ClientArea { x: 0, y: 0, w: size[0], h: size[1], window_w: size[0], window_h: size[1] }
+        ClientArea {
+            x: 0,
+            y: 0,
+            w: size[0],
+            h: size[1],
+            window_w: size[0],
+            window_h: size[1],
+        }
     };
 
     let Some(_token) = gdiplus_token() else {
         return Err("GDI+ failed to initialize".into());
     };
 
-    // DPI context: the app process is DPI-aware, but WebView2's WM_PRINT
-    // rendering (via DWM) is verified to work from a DPI-unaware caller in
-    // RDP sessions — wrap the capture so the GDI+ HDC inherits the unaware
-    // context, then restore. `DPI_AWARENESS_CONTEXT_UNAWARE` == -1.
-    unsafe {
-        let _dpi = windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(-1isize as _);
-        let result = capture_into_gdiplus(hwnd, area);
-        let _ = windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(_dpi);
-        result
+    // Measurement above and PrintWindow below both run in the SAME explicit
+    // PerMonitorV2 context (established by the caller's DpiContextGuard), so
+    // window/client dimensions, border offsets and bitmap pixels share one
+    // physical-pixel coordinate space on 125%/150%/mixed-DPI monitors.
+    unsafe { capture_into_gdiplus(hwnd, area) }
+}
+
+/// Restores the calling thread's previous DPI awareness context on every exit.
+#[cfg(windows)]
+struct DpiContextGuard(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT);
+
+#[cfg(windows)]
+impl DpiContextGuard {
+    fn per_monitor_v2() -> Self {
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == -4 (documented handle value).
+        let prev =
+            unsafe { windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(-4isize as _) };
+        Self(prev)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DpiContextGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(self.0);
+            }
+        }
     }
 }
 
@@ -780,8 +999,8 @@ unsafe fn capture_into_gdiplus(
 ) -> Result<(u32, u32, Vec<u8>), String> {
     use windows_sys::Win32::Graphics::GdiPlus::{
         BitmapData, GdipBitmapLockBits, GdipBitmapUnlockBits, GdipCreateBitmapFromScan0,
-        GdipDeleteGraphics, GdipDisposeImage, GdipGetDC, GdipGetImageGraphicsContext, GdipReleaseDC,
-        GpBitmap, GpGraphics, GpImage, ImageLockModeRead, Rect,
+        GdipDeleteGraphics, GdipDisposeImage, GdipGetDC, GdipGetImageGraphicsContext,
+        GdipReleaseDC, GpBitmap, GpGraphics, GpImage, ImageLockModeRead, Rect,
     };
     use windows_sys::Win32::Storage::Xps::PrintWindow;
     let (w, h) = (area.w, area.h);
@@ -814,10 +1033,10 @@ unsafe fn capture_into_gdiplus(
             return Err("GdipGetDC failed".into());
         }
 
-            // PW_RENDERFULLCONTENT (0x2) forces full composition for the
-            // hardware-accelerated WebView2 surface (plain BitBlt yields black).
-            let _ = PrintWindow(hwnd, hdc, 0x2);
-            let _ = GdipReleaseDC(graphics, hdc);
+        // PW_RENDERFULLCONTENT (0x2) forces full composition for the
+        // hardware-accelerated WebView2 surface (plain BitBlt yields black).
+        let _ = PrintWindow(hwnd, hdc, 0x2);
+        let _ = GdipReleaseDC(graphics, hdc);
 
         // Copy the locked scanlines (top-down) into a bottom-up BGRA buffer so
         // the shared crop/annotate/encode pipeline stays unchanged.
@@ -834,7 +1053,12 @@ unsafe fn capture_into_gdiplus(
         // whole bitmap (checked against a plain capture of the same window).
         let status = GdipBitmapLockBits(
             bitmap,
-            &Rect { X: area.x, Y: area.y, Width: w, Height: h },
+            &Rect {
+                X: area.x,
+                Y: area.y,
+                Width: w,
+                Height: h,
+            },
             ImageLockModeRead as u32,
             GDI_PLUS_PF_32BPP_ARGB,
             &mut data,
@@ -900,24 +1124,92 @@ const GDI_PLUS_PF_32BPP_ARGB: i32 = 0x0026_200A;
 #[cfg(windows)]
 fn screen_pixels(
     hwnd: windows_sys::Win32::Foundation::HWND,
+    target_hwnd: Option<windows_sys::Win32::Foundation::HWND>,
     rect: &ContentRect,
     dpr: f64,
+    verify: &dyn Fn() -> Result<(), String>,
 ) -> Option<(u32, u32, Vec<u8>)> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetClientRect, GetSystemMetrics, GetWindowRect, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        GetAncestor, GetClientRect, GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsChild,
+        IsWindow, WindowFromPoint, GA_ROOT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
         SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
 
+    // Capture a physical rectangle from the desktop ONLY when it is provably
+    // showing our target WebView — never another foreground app, never the
+    // chrome main WebView that appears where a page was parked.
+    unsafe fn area_is_target(
+        hwnd: windows_sys::Win32::Foundation::HWND,
+        target_hwnd: Option<windows_sys::Win32::Foundation::HWND>,
+        screen_box: (i32, i32, i32, i32),
+    ) -> bool {
+        if GetForegroundWindow() != hwnd {
+            return false;
+        }
+        if target_hwnd.is_some_and(|t| IsWindow(t) == 0) {
+            return false;
+        }
+        let (left, top, right, bottom) = screen_box;
+        if right - left < 4 || bottom - top < 4 {
+            return false;
+        }
+        let inset = 2;
+        let points = [
+            POINT {
+                x: left + inset,
+                y: top + inset,
+            },
+            POINT {
+                x: right - 1 - inset,
+                y: top + inset,
+            },
+            POINT {
+                x: left + inset,
+                y: bottom - 1 - inset,
+            },
+            POINT {
+                x: right - 1 - inset,
+                y: bottom - 1 - inset,
+            },
+            POINT {
+                x: (left + right) / 2,
+                y: (top + bottom) / 2,
+            },
+        ];
+        for pt in points {
+            let hit = WindowFromPoint(pt);
+            if hit.is_null() {
+                return false;
+            }
+            if let Some(target) = target_hwnd {
+                if hit != target && IsChild(target, hit) == 0 {
+                    return false;
+                }
+            } else if GetAncestor(hit, GA_ROOT) != hwnd {
+                return false;
+            }
+            if GetForegroundWindow() != hwnd {
+                return false;
+            }
+        }
+        true
+    }
+
     unsafe {
-        let mut wr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let _dpi = DpiContextGuard::per_monitor_v2();
+        let mut wr = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
         if GetWindowRect(hwnd, &mut wr) == 0 {
             return None;
         }
         let win_w = wr.right - wr.left;
         let win_h = wr.bottom - wr.top;
-        // Minimized windows report -32000; nothing visible to grab then.
         if win_w <= 0 || win_h <= 0 || wr.left <= -30000 || wr.top <= -30000 {
             return None;
         }
@@ -925,19 +1217,61 @@ fn screen_pixels(
         if ClientToScreen(hwnd, &mut origin) == 0 {
             return None;
         }
-        let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut cr = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
         let _ = GetClientRect(hwnd, &mut cr);
         let cw = (cr.right - cr.left).max(1);
         let ch = (cr.bottom - cr.top).max(1);
         let sx = origin.x;
         let sy = origin.y;
-        // BitBlt cannot read off the virtual screen; bail if the client rect
-        // sticks out (fall back to keeping the PrintWindow result).
+
         let vsx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let vsy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let vsw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
         let vsh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        // Only read the region we will actually send to the model (the crop),
+        // and verify THAT region's on-screen ownership. Requiring the whole
+        // client area to be on one monitor used to reject harmless edge cases,
+        // while cropping only later meant corners outside the crop weren't
+        // checked. Verify both: the crop is on-screen and belongs to target.
+        let cx0 = (rect.x * dpr).max(0.0).round() as i32;
+        let cy0 = (rect.y * dpr).max(0.0).round() as i32;
+        let crop_w = (rect.width.max(1.0) * dpr).round() as i32;
+        let crop_h = (rect.height.max(1.0) * dpr).round() as i32;
+        let crop_left = (sx + cx0).max(sx).min(sx + cw);
+        let crop_top = (sy + cy0).max(sy).min(sy + ch);
+        let crop_right = (sx + cx0 + crop_w).min(sx + cw).min(vsx + vsw);
+        let crop_bottom = (sy + cy0 + crop_h).min(sy + ch).min(vsy + vsh);
+        if crop_left < vsx
+            || crop_top < vsy
+            || crop_right - crop_left < 4
+            || crop_bottom - crop_top < 4
+        {
+            return None;
+        }
+        let _ = verify();
+
+        // Compute grab rectangle for the whole client area (keeps crop_bgra's
+        // bottom-up full-client coordinate space intact), but verify all four
+        // corners + centre of the CROP region so a popup over part of the page
+        // outside the crop cannot poison it, and none of the crop is foreign.
         if sx < vsx || sy < vsy || sx + cw > vsx + vsw || sy + ch > vsy + vsh {
+            return None;
+        }
+        if !area_is_target(
+            hwnd,
+            target_hwnd,
+            (crop_left, crop_top, crop_right, crop_bottom),
+        ) {
+            return None;
+        }
+        // Also require target ownership for the full client area when it is
+        // captured, because PrintWindow returns full client pixels.
+        if !area_is_target(hwnd, target_hwnd, (sx, sy, sx + cw, sy + ch)) {
             return None;
         }
 
@@ -950,8 +1284,6 @@ fn screen_pixels(
             let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
             return None;
         }
-        // 32bpp bottom-up DIB section — BitBlt writes straight into its memory
-        // (GetDIBits on a compatible bitmap fails in RDP sessions).
         let bi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -959,14 +1291,19 @@ fn screen_pixels(
                 biHeight: ch,
                 biPlanes: 1,
                 biBitCount: 32,
-                biCompression: 0, // BI_RGB
+                biCompression: 0,
                 biSizeImage: 0,
                 biXPelsPerMeter: 0,
                 biYPelsPerMeter: 0,
                 biClrUsed: 0,
                 biClrImportant: 0,
             },
-            bmiColors: [RGBQUAD { rgbRed: 0, rgbGreen: 0, rgbBlue: 0, rgbReserved: 0 }; 1],
+            bmiColors: [RGBQUAD {
+                rgbRed: 0,
+                rgbGreen: 0,
+                rgbBlue: 0,
+                rgbReserved: 0,
+            }; 1],
         };
         let mut dib_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
         let bmp = CreateDIBSection(
@@ -978,9 +1315,6 @@ fn screen_pixels(
             0,
         );
         if bmp.is_null() || dib_ptr.is_null() {
-            // The failure path used to leak mem_dc (and the DIB section, if it
-            // was created but had a null bit pointer) — GDI handles are a
-            // bounded process resource.
             if !bmp.is_null() {
                 let _ = DeleteObject(bmp as _);
             }
@@ -990,19 +1324,29 @@ fn screen_pixels(
         }
         let old = SelectObject(mem_dc, bmp as _);
         let ok = BitBlt(mem_dc, 0, 0, cw, ch, screen_dc, sx, sy, SRCCOPY);
-        // Copy the DIB memory NOW — DeleteObject below frees it.
-        let bits = std::slice::from_raw_parts(dib_ptr as *const u8, (cw * ch * 4) as usize).to_vec();
+        // Re-verify ownership AFTER BitBlt: if the user switched foreground or
+        // an overlay covered content during the grab, discard the pixels and
+        // never return them (not even as a local file).
+        let still_safe = ok != 0
+            && verify().is_ok()
+            && area_is_target(
+                hwnd,
+                target_hwnd,
+                (crop_left, crop_top, crop_right, crop_bottom),
+            )
+            && area_is_target(hwnd, target_hwnd, (sx, sy, sx + cw, sy + ch));
+        let bits = if still_safe {
+            std::slice::from_raw_parts(dib_ptr as *const u8, (cw * ch * 4) as usize).to_vec()
+        } else {
+            Vec::new()
+        };
         SelectObject(mem_dc, old);
         let _ = DeleteObject(bmp as _);
         let _ = DeleteDC(mem_dc);
         let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
-        if ok == 0 {
+        if !still_safe {
             return None;
         }
-        // The `rect`/`dpr` args are unused in the grab itself (the caller crops
-        // afterwards with the same values) — kept for symmetry with the other
-        // capture paths.
-        let _ = (rect, dpr);
         Some((cw as u32, ch as u32, bits))
     }
 }
@@ -1025,8 +1369,8 @@ fn non_black_ratio(bits: &[u8], w: u32, h: u32) -> f64 {
         let mut x = 0usize;
         while x < w as usize {
             let i = row + x * 4;
-            let luma = (bits[i] as u32 * 11 + bits[i + 1] as u32 * 59 + bits[i + 2] as u32 * 30)
-                / 100;
+            let luma =
+                (bits[i] as u32 * 11 + bits[i + 1] as u32 * 59 + bits[i + 2] as u32 * 30) / 100;
             if luma > 24 {
                 lit += 1;
             }
@@ -1076,7 +1420,12 @@ fn flip_bgra_to_rgba(w: u32, h: u32, bgra_bottom_up: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(windows)]
-fn write_png(path: &std::path::Path, w: u32, h: u32, bgra_bottom_up: &[u8]) -> Result<std::path::PathBuf, String> {
+fn write_png(
+    path: &std::path::Path,
+    w: u32,
+    h: u32,
+    bgra_bottom_up: &[u8],
+) -> Result<std::path::PathBuf, String> {
     let bytes = encode_png_bytes(w, h, bgra_bottom_up)?;
     std::fs::write(path, &bytes).map_err(|e| e.to_string())?;
     Ok(path.to_path_buf())
@@ -1103,28 +1452,62 @@ mod tests {
         let area = client_in_window([45, 149, 1261, 957], [53, 149], [1200, 800]);
         assert_eq!(
             area,
-            ClientArea { x: 8, y: 0, w: 1200, h: 800, window_w: 1216, window_h: 808 }
+            ClientArea {
+                x: 8,
+                y: 0,
+                w: 1200,
+                h: 800,
+                window_w: 1216,
+                window_h: 808
+            }
         );
         // Maximized: the window rect hangs over the work area on every side.
         assert_eq!(
             client_in_window([-8, -8, 1928, 1048], [0, 0], [1920, 1040]),
-            ClientArea { x: 8, y: 8, w: 1920, h: 1040, window_w: 1936, window_h: 1056 }
+            ClientArea {
+                x: 8,
+                y: 8,
+                w: 1920,
+                h: 1040,
+                window_w: 1936,
+                window_h: 1056
+            }
         );
         // No frame at all: the picture IS the client area.
         assert_eq!(
             client_in_window([0, 0, 640, 480], [0, 0], [640, 480]),
-            ClientArea { x: 0, y: 0, w: 640, h: 480, window_w: 640, window_h: 480 }
+            ClientArea {
+                x: 0,
+                y: 0,
+                w: 640,
+                h: 480,
+                window_w: 640,
+                window_h: 480
+            }
         );
         // Never read outside the picture — a rect measured while the window
         // changed under it is pulled back in, not indexed past the edge.
         let clamped = client_in_window([0, 0, 100, 100], [10, -20], [80, 60]);
-        assert_eq!((clamped.x, clamped.y, clamped.w, clamped.h), (10, 0, 80, 60));
+        assert_eq!(
+            (clamped.x, clamped.y, clamped.w, clamped.h),
+            (10, 0, 80, 60)
+        );
         let oversized = client_in_window([0, 0, 100, 100], [90, 0], [120, 60]);
-        assert_eq!((oversized.x, oversized.y, oversized.w, oversized.h), (0, 0, 100, 60));
+        assert_eq!(
+            (oversized.x, oversized.y, oversized.w, oversized.h),
+            (0, 0, 100, 60)
+        );
         let nothing = client_in_window([0, 0, 0, 0], [0, 0], [0, 0]);
         assert_eq!(
             nothing,
-            ClientArea { x: 0, y: 0, w: 1, h: 1, window_w: 1, window_h: 1 }
+            ClientArea {
+                x: 0,
+                y: 0,
+                w: 1,
+                h: 1,
+                window_w: 1,
+                window_h: 1
+            }
         );
     }
 
@@ -1219,5 +1602,77 @@ mod tests {
         // A width that needs no padding leaves none.
         let wide = bmp_bytes(4, 1, &[0; 64]);
         assert_eq!(wide.len(), 54 + 12);
+    }
+}
+
+#[cfg(test)]
+mod capture_guard_tests {
+    use super::{rect_matches, ContentRect};
+
+    #[test]
+    fn capture_rect_guard_rejects_geometry_drift() {
+        let base = ContentRect {
+            x: 12.0,
+            y: 80.0,
+            width: 1000.0,
+            height: 700.0,
+        };
+        assert!(rect_matches(
+            &base,
+            &ContentRect {
+                x: 12.2,
+                y: 79.9,
+                width: 1000.0,
+                height: 700.2
+            }
+        ));
+        assert!(!rect_matches(
+            &base,
+            &ContentRect {
+                x: 0.0,
+                y: 80.0,
+                width: 1000.0,
+                height: 700.0
+            }
+        ));
+        assert!(!rect_matches(
+            &base,
+            &ContentRect {
+                x: 12.0,
+                y: 80.0,
+                width: 800.0,
+                height: 700.0
+            }
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpi_context_guard_restores_previous_context() {
+        use windows_sys::Win32::UI::HiDpi::{
+            AreDpiAwarenessContextsEqual, GetAwarenessFromDpiAwarenessContext,
+            GetThreadDpiAwarenessContext, SetThreadDpiAwarenessContext,
+            DPI_AWARENESS_CONTEXT_UNAWARE, DPI_AWARENESS_PER_MONITOR_AWARE,
+        };
+        unsafe {
+            let original = GetThreadDpiAwarenessContext();
+            // Put the thread in a known DIFFERENT context (UNAWARE) so the
+            // guard's switch and restoration are both observable.
+            SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+            let prior_unaware = GetThreadDpiAwarenessContext();
+            {
+                let _guard = super::DpiContextGuard::per_monitor_v2();
+                let current = GetThreadDpiAwarenessContext();
+                assert_eq!(
+                    GetAwarenessFromDpiAwarenessContext(current),
+                    DPI_AWARENESS_PER_MONITOR_AWARE
+                );
+            }
+            let restored = GetThreadDpiAwarenessContext();
+            let restored_matches = AreDpiAwarenessContextsEqual(restored, prior_unaware) != 0;
+            // Restore the test runner thread's original context BEFORE asserting.
+            SetThreadDpiAwarenessContext(original);
+            assert!(restored_matches);
+        }
     }
 }

@@ -11,9 +11,9 @@
 //! with a `<goal_blocked>` wrap-up prompt. State is per-task and cleared when
 //! the run ends, mirroring todo.rs.
 
+use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::LazyLock;
-use parking_lot::Mutex;
 
 /// Default round budget (harness uses 256; the agent's hard step cap is 500,
 /// so 64 rounds of work is already a very long run).
@@ -82,7 +82,11 @@ pub fn create(task_id: &str, objective: &str, max_rounds: u32) -> Result<String,
     }
     // 0 means "unset" (default budget); absurd values are clamped so a
     // typo'd max_rounds=1_000_000 can't outlive the step cap by accident.
-    let max_rounds = if max_rounds == 0 { DEFAULT_MAX_ROUNDS } else { max_rounds.clamp(1, 1_000) };
+    let max_rounds = if max_rounds == 0 {
+        DEFAULT_MAX_ROUNDS
+    } else {
+        max_rounds.clamp(1, 1_000)
+    };
     let state = GoalState {
         objective: objective.to_string(),
         phase: Phase::Active,
@@ -120,7 +124,9 @@ pub fn update(
     reason: Option<&str>,
 ) -> Result<String, String> {
     let mut guard = STATE.lock();
-    let state = guard.get_mut(task_id).ok_or("update_goal: no goal for this run — call create_goal first")?;
+    let state = guard
+        .get_mut(task_id)
+        .ok_or("update_goal: no goal for this run — call create_goal first")?;
     match action {
         "edit" => {
             let objective = objective.map(str::trim).filter(|s| !s.is_empty());
@@ -135,29 +141,47 @@ pub fn update(
         }
         "pause" => {
             if state.phase != Phase::Active {
-                return Err(format!("update_goal(pause): goal is {} — only active goals pause", state.phase.label()));
+                return Err(format!(
+                    "update_goal(pause): goal is {} — only active goals pause",
+                    state.phase.label()
+                ));
             }
             state.phase = Phase::Paused;
-            Ok(format!("Goal paused — done() will now finish the run: {}", render(state)))
+            Ok(format!(
+                "Goal paused — done() will now finish the run: {}",
+                render(state)
+            ))
         }
         "resume" => {
             if state.phase != Phase::Paused {
-                return Err(format!("update_goal(resume): goal is {} — only paused goals resume", state.phase.label()));
+                return Err(format!(
+                    "update_goal(resume): goal is {} — only paused goals resume",
+                    state.phase.label()
+                ));
             }
             state.phase = Phase::Active;
-            Ok(format!("Goal resumed — automatic rounds are on again: {}", render(state)))
+            Ok(format!(
+                "Goal resumed — automatic rounds are on again: {}",
+                render(state)
+            ))
         }
         "complete" => {
             if state.phase == Phase::Completed {
                 return Err("update_goal(complete): goal is already completed".into());
             }
             state.phase = Phase::Completed;
-            Ok(format!("Goal completed 🎉 — wrap up with done(): {}", render(state)))
+            Ok(format!(
+                "Goal completed 🎉 — wrap up with done(): {}",
+                render(state)
+            ))
         }
         "block" => {
             state.phase = Phase::Blocked;
             state.blocked_reason = Some(reason.unwrap_or("blocked by agent").to_string());
-            Ok(format!("Goal blocked — wrap up with done(): {}", render(state)))
+            Ok(format!(
+                "Goal blocked — wrap up with done(): {}",
+                render(state)
+            ))
         }
         "clear" => {
             guard.remove(task_id);
@@ -185,7 +209,8 @@ pub fn round_driver(task_id: &str, success: bool) -> GoalDecision {
         state.consecutive_blocked = 0;
         if state.rounds_started >= state.max_rounds {
             state.phase = Phase::Blocked;
-            state.blocked_reason = Some(format!("round limit reached ({} rounds)", state.max_rounds));
+            state.blocked_reason =
+                Some(format!("round limit reached ({} rounds)", state.max_rounds));
             return GoalDecision::Continue {
                 prompt: wrapup_blocked(state),
             };
@@ -202,7 +227,8 @@ pub fn round_driver(task_id: &str, success: bool) -> GoalDecision {
         // bounding it).
         if state.rounds_started >= state.max_rounds {
             state.phase = Phase::Blocked;
-            state.blocked_reason = Some(format!("round limit reached ({} rounds)", state.max_rounds));
+            state.blocked_reason =
+                Some(format!("round limit reached ({} rounds)", state.max_rounds));
             return GoalDecision::Continue {
                 prompt: wrapup_blocked(state),
             };
@@ -341,14 +367,26 @@ mod tests {
         // edit replaces the objective and resets failure count.
         update("g2", "edit", Some("revised task"), None).unwrap();
         assert!(get("g2").contains("revised task"));
-        assert!(update("g2", "pause", None, None).unwrap().contains("paused"));
+        assert!(update("g2", "pause", None, None)
+            .unwrap()
+            .contains("paused"));
         assert!(update("g2", "pause", None, None).is_err(), "double pause");
-        assert!(update("g2", "resume", None, None).unwrap().contains("resumed"));
-        assert!(update("g2", "complete", None, None).unwrap().contains("completed"));
-        assert!(update("g2", "complete", None, None).is_err(), "double complete");
+        assert!(update("g2", "resume", None, None)
+            .unwrap()
+            .contains("resumed"));
+        assert!(update("g2", "complete", None, None)
+            .unwrap()
+            .contains("completed"));
+        assert!(
+            update("g2", "complete", None, None).is_err(),
+            "double complete"
+        );
         assert!(update("g2", "clear", None, None).is_ok());
         assert!(get("g2").contains("No goal"));
-        assert!(update("g2", "edit", Some("x"), None).is_err(), "cleared goal");
+        assert!(
+            update("g2", "edit", Some("x"), None).is_err(),
+            "cleared goal"
+        );
     }
 
     #[test]
@@ -386,7 +424,11 @@ mod tests {
             panic!("third failure must block");
         };
         assert!(prompt.contains("goal_blocked"));
-        assert_eq!(round_driver("g4", true), GoalDecision::Finish, "blocked goals finish");
+        assert_eq!(
+            round_driver("g4", true),
+            GoalDecision::Finish,
+            "blocked goals finish"
+        );
         clear("g4");
     }
 
@@ -435,18 +477,29 @@ mod tests {
         // abandon_active (which flips it to Blocked and then returns Some).
         create("g-unf", "objective", 5).unwrap();
         assert!(unfinished_reason("g-unf").is_none());
-        assert!(matches!(round_driver("g-unf", true), GoalDecision::Continue { .. }));
+        assert!(matches!(
+            round_driver("g-unf", true),
+            GoalDecision::Continue { .. }
+        ));
 
         // Pause via update_goal -> round_driver Finish AND unfinished_reason None.
         create("g-unf-pause", "objective", 5).unwrap();
         update("g-unf-pause", "pause", None, None).unwrap();
         assert_eq!(round_driver("g-unf-pause", true), GoalDecision::Finish);
-        assert_eq!(unfinished_reason("g-unf-pause"), None, "paused goal finishes on done()");
+        assert_eq!(
+            unfinished_reason("g-unf-pause"),
+            None,
+            "paused goal finishes on done()"
+        );
 
         // Truncation disarm also pauses -> None.
         create("g-unf-disarm", "objective", 5).unwrap();
         assert!(disarm("g-unf-disarm"));
-        assert_eq!(unfinished_reason("g-unf-disarm"), None, "disarmed goal not unfinished");
+        assert_eq!(
+            unfinished_reason("g-unf-disarm"),
+            None,
+            "disarmed goal not unfinished"
+        );
 
         // Blocked -> Some(reason).
         update("g-unf-pause", "resume", None, None).unwrap();

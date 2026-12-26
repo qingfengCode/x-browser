@@ -14,7 +14,15 @@ pub(super) async fn run(
     tc: &ToolCall,
     args: &serde_json::Value,
 ) -> Result<String, String> {
-    let ToolCtx { app, controller, task_id, step, tc_index, unattended, .. } = ctx;
+    let ToolCtx {
+        app,
+        controller,
+        task_id,
+        step,
+        tc_index,
+        unattended,
+        ..
+    } = ctx;
     let (step, tc_index) = (*step, *tc_index);
 
     match tc.function.name.as_str() {
@@ -41,9 +49,7 @@ pub(super) async fn run(
             let questions = args.get("questions").cloned().unwrap_or(json!([]));
             let count = questions.as_array().map(|a| a.len()).unwrap_or(0);
             if count == 0 {
-                return Err(
-                    "ask_user_question requires a non-empty `questions` array".into()
-                );
+                return Err("ask_user_question requires a non-empty `questions` array".into());
             }
             if count > 5 {
                 return Err("ask_user_question supports at most 5 questions per call".into());
@@ -132,14 +138,28 @@ pub(super) async fn run(
         // --- goals: long-running objectives with automatic rounds -----------
         "get_goal" => Ok(crate::agent::goal::get(task_id)),
         "create_goal" => {
-            let objective = args.get("objective").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let objective = args
+                .get("objective")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let max_rounds = arg_u64(args, "max_rounds").unwrap_or(0) as u32;
             crate::agent::goal::create(task_id, &objective, max_rounds)
         }
         "update_goal" => {
-            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let objective = args.get("objective").and_then(|v| v.as_str()).map(|s| s.to_string());
-            let reason = args.get("reason").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let objective = args
+                .get("objective")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             crate::agent::goal::update(task_id, &action, objective.as_deref(), reason.as_deref())
         }
         other => Err(format!("meta: unknown tool {}", other)),
@@ -287,7 +307,14 @@ mod tests {
 
     #[test]
     fn custom_approval_text_still_approves() {
-        for verdict in ["批准", "同意", "我同意", "通过", "没问题，批准吧", "approve"] {
+        for verdict in [
+            "批准",
+            "同意",
+            "我同意",
+            "通过",
+            "没问题，批准吧",
+            "approve",
+        ] {
             assert!(is_plan_approval(verdict), "{verdict:?} must approve");
         }
     }
@@ -305,7 +332,7 @@ mod tests {
     /// approval.
     #[test]
     fn approval_timeout_keeps_interactive_runs_in_plan_mode() {
-        use crate::agent::plan as plan;
+        use crate::agent::plan;
         const INTERACTIVE: &str = "meta-interactive-timeout";
         const UNATTENDED: &str = "meta-unattended-timeout";
 

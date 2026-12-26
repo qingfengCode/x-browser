@@ -56,6 +56,46 @@ You are in PLAN MODE: plan first, execute after approval.\n\
 /// Context-overflow retries per run (each retry force-compacts first).
 pub(crate) const MAX_OVERFLOW_RETRIES: u32 = 2;
 
+/// Hard outer step budget for the ReAct loop's turn loop. Kept separate from
+/// the goal round budget (`goal::round_driver`): a goal returning `Continue`
+/// after `done()` must never extend the outer `max_steps` turn limit.
+#[derive(Debug, Clone)]
+pub(crate) struct StepBudget {
+    max_steps: u32,
+    next: u32,
+}
+
+impl StepBudget {
+    pub(crate) fn new(max_steps: u32) -> Self {
+        Self { max_steps, next: 1 }
+    }
+
+    /// Next 1-based step index (`1..=max_steps`), or `None` once exhausted.
+    pub(crate) fn next_step(&mut self) -> Option<u32> {
+        if self.next > self.max_steps {
+            return None;
+        }
+        let cur = self.next;
+        self.next = self.next.saturating_add(1);
+        Some(cur)
+    }
+}
+
+/// Fold one model response's usage into the run/turn total. `total` is `Some`
+/// only after at least one response actually reported `usage` (`Some`); a
+/// provider that never reports usage leaves `total` at `None` (never confused
+/// with a real `0/0` report), while a real reported `0/0` yields `Some({0,0})`.
+pub(crate) fn accumulate_usage(
+    total: &mut Option<crate::llm::Usage>,
+    reported: Option<crate::llm::Usage>,
+) {
+    if let Some(u) = reported {
+        let acc = total.get_or_insert_with(crate::llm::Usage::default);
+        acc.prompt_tokens = acc.prompt_tokens.saturating_add(u.prompt_tokens);
+        acc.completion_tokens = acc.completion_tokens.saturating_add(u.completion_tokens);
+    }
+}
+
 /// One observable step in the run, emitted to the frontend for visualization.
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentStep {
@@ -254,7 +294,7 @@ pub async fn run_agent_task_inner(
     let started_at = crate::storage::now_millis();
     let mut steps: Vec<serde_json::Value> = Vec::new();
     let mut screenshots: Vec<String> = Vec::new();
-    let mut usage = crate::llm::Usage::default();
+    let mut usage: Option<crate::llm::Usage> = None;
     let result = run_agent_loop(
         app,
         state,
@@ -280,7 +320,7 @@ pub async fn run_agent_task_inner(
             AgentRunResult::error(e.clone(), turns)
         }
     };
-    run_result.usage = Some(usage);
+    run_result.usage = usage;
     status.finish(&run_result.summary, &run_result.outcome);
     drop(status);
     persist_job(
@@ -342,11 +382,12 @@ pub(crate) async fn persist_job(
     let app2 = app.clone();
     // Both the task failure and the storage failure surface as String here —
     // persisting a job is best-effort and must never fail the run itself.
-    let save_res =
-        tauri::async_runtime::spawn_blocking(move || crate::storage::jobs::save_job_sync(&app2, job))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r);
+    let save_res = tauri::async_runtime::spawn_blocking(move || {
+        crate::storage::jobs::save_job_sync(&app2, job)
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
     if let Err(e) = save_res {
         log::warn!("failed to persist job {}: {}", task_id, e);
     }
@@ -371,7 +412,8 @@ pub(crate) enum ObsMode {
 /// drifted apart. `steps` collects step records (action/result/thought) and
 /// `screenshots` the saved evidence file paths — both feed the persisted Job,
 /// so callers don't need to capture the event stream to build history;
-/// `usage` accumulates the run's token totals.
+/// `usage` accumulates provider-reported token totals (`None` until at least
+/// one response reports usage; callers mirror it into `run_result.usage`).
 #[allow(clippy::too_many_arguments)] // internal loop interface — a param struct would just mirror these 1:1
 pub(crate) async fn run_agent_loop(
     app: &AppHandle,
@@ -382,8 +424,10 @@ pub(crate) async fn run_agent_loop(
     obs_mode: ObsMode,
     steps: &mut Vec<serde_json::Value>,
     screenshots: &mut Vec<String>,
-    usage: &mut crate::llm::Usage,
+    usage: &mut Option<crate::llm::Usage>,
 ) -> Result<AgentRunResult, String> {
+    // Let `openai::send` read `SettingsState.proxy` per request via `client_for_request`.
+    crate::net::note_app_handle(app);
     let scene = params.scene;
     let (mut system, tool_names, mut cfg) = scene_spec(scene, &params.task);
     // Execution mode (自动/手动/白名单): the run's picker overrides the stored
@@ -520,7 +564,8 @@ pub(crate) async fn run_agent_loop(
     let mut last_state_json = String::new();
     let mut last_screenshot_uri: Option<String> = None;
 
-    for step_index in 1..=max_steps {
+    let mut step_budget = StepBudget::new(max_steps);
+    while let Some(step_index) = step_budget.next_step() {
         // Cooperative cancellation: the frontend may have called
         // cancel_agent_task(task_id). Stop gracefully and report it.
         if controller.is_cancelled(&task_id) {
@@ -620,9 +665,8 @@ pub(crate) async fn run_agent_loop(
                                 // the element list's ids. ONE capture serves the
                                 // model (base64), the frontend evidence display
                                 // and the job record.
-                                let annos = crate::agent::screenshot::annotations_from_state(
-                                    &state_json,
-                                );
+                                let annos =
+                                    crate::agent::screenshot::annotations_from_state(&state_json);
                                 match crate::agent::screenshot::capture_bytes_and_save(
                                     &wv, &rect, &annos,
                                 )
@@ -699,7 +743,10 @@ pub(crate) async fn run_agent_loop(
                 // sense if something was actually dropped/pruned. The check
                 // matches the LlmError VARIANT (Api + overflow body), not the
                 // formatted string — the Display wording is no longer load-
-                // bearing for recovery.
+                // bearing for recovery. Note `openai::send` already retried
+                // output-cap reductions (`min(current/2, window - input - margin)`)
+                // internally first: reaching here means lowering output alone
+                // did not fit, so compacting input is the remaining remedy.
                 if crate::llm::llm_error_is_context_overflow(&e)
                     && overflow_retries < MAX_OVERFLOW_RETRIES
                     && force_compact(&mut messages, context_window, tools_tokens)
@@ -724,11 +771,8 @@ pub(crate) async fn run_agent_loop(
             }
         };
 
-        // Accumulate the provider-reported token usage into the run total.
-        if let Some(u) = resp.usage {
-            usage.prompt_tokens += u.prompt_tokens;
-            usage.completion_tokens += u.completion_tokens;
-        }
+        // Accumulate only provider-reported token usage (`None` if never reported).
+        accumulate_usage(usage, resp.usage);
 
         // Check cancellation again after the (potentially long) LLM round-trip.
         if controller.is_cancelled(&task_id) {
@@ -803,8 +847,8 @@ pub(crate) async fn run_agent_loop(
             // "completed" on half a reply with nobody told.
             let abandoned =
                 crate::agent::goal::abandon_active(&task_id, text_reply_end_reason(truncated));
-            let unfinished = abandoned.is_some()
-                || crate::agent::goal::unfinished_reason(&task_id).is_some();
+            let unfinished =
+                abandoned.is_some() || crate::agent::goal::unfinished_reason(&task_id).is_some();
             if let Some(notice) = abandoned {
                 summary.push_str(&format!("\n\n{}", notice));
             } else if let Some(reason) = crate::agent::goal::unfinished_reason(&task_id) {
@@ -1199,8 +1243,7 @@ pub(crate) fn readonly_batch_allowed(
             let name = tc.function.name.as_str();
             let args_raw = tc.function.arguments.trim();
             let args_ok = args_raw.is_empty()
-                || serde_json::from_str::<serde_json::Value>(args_raw)
-                    .is_ok_and(|v| v.is_object());
+                || serde_json::from_str::<serde_json::Value>(args_raw).is_ok_and(|v| v.is_object());
             name != "done"
                 && args_ok
                 && crate::agent::tools::is_parallel_safe(name)
@@ -1228,7 +1271,8 @@ mod tests {
         let cjk = job_step_result(&"中".repeat(5_000));
         assert!(cjk.contains("…(已截断，完整结果共 15000 字节)"), "{cjk}");
         assert!(
-            cjk.chars().all(|c| c == '中' || "…(已截断，完整结果共 字节)0123456789".contains(c)),
+            cjk.chars()
+                .all(|c| c == '中' || "…(已截断，完整结果共 字节)0123456789".contains(c)),
             "no half character may survive the cut: {cjk}"
         );
     }
@@ -1670,5 +1714,153 @@ mod tests {
             len_before,
             "below pressure threshold → untouched"
         );
+    }
+}
+
+#[cfg(test)]
+mod l11_l14_tests {
+    use super::{accumulate_usage, StepBudget};
+    use crate::agent::goal::{self, GoalDecision};
+    use crate::llm::Usage;
+
+    /// Deletes a test goal's global STATE entry even if an assert panics.
+    struct GoalCleanup(String);
+    impl Drop for GoalCleanup {
+        fn drop(&mut self) {
+            goal::clear(&self.0);
+        }
+    }
+
+    #[test]
+    fn usage_is_none_until_at_least_one_response_reports_it() {
+        let mut none_total: Option<Usage> = None;
+        accumulate_usage(&mut none_total, None);
+        accumulate_usage(&mut none_total, None);
+        assert_eq!(none_total, None, "no reported usage → None, not Some(0/0)");
+
+        // A genuine reported 0/0 IS usage (distinguished from unreported).
+        let mut zero_reported: Option<Usage> = None;
+        accumulate_usage(
+            &mut zero_reported,
+            Some(Usage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+            }),
+        );
+        assert_eq!(
+            zero_reported,
+            Some(Usage {
+                prompt_tokens: 0,
+                completion_tokens: 0
+            })
+        );
+
+        let mut total: Option<Usage> = None;
+        accumulate_usage(&mut total, None);
+        accumulate_usage(
+            &mut total,
+            Some(Usage {
+                prompt_tokens: 5,
+                completion_tokens: 9,
+            }),
+        );
+        accumulate_usage(&mut total, None);
+        accumulate_usage(
+            &mut total,
+            Some(Usage {
+                prompt_tokens: 3,
+                completion_tokens: 1,
+            }),
+        );
+        assert_eq!(
+            total,
+            Some(Usage {
+                prompt_tokens: 8,
+                completion_tokens: 10
+            })
+        );
+    }
+
+    #[test]
+    fn step_budget_yields_exact_1_based_range() {
+        let mut b = StepBudget::new(3);
+        assert_eq!(b.next_step(), Some(1));
+        assert_eq!(b.next_step(), Some(2));
+        assert_eq!(b.next_step(), Some(3));
+        assert_eq!(b.next_step(), None);
+        assert_eq!(b.next_step(), None);
+
+        let mut empty = StepBudget::new(0);
+        assert_eq!(empty.next_step(), None);
+    }
+
+    /// L14 cross-layer budget: drives production `goal::create` + `goal::round_driver`
+    /// alongside production `StepBudget`. Even when the model calls `done(success=true)`
+    /// every turn and the goal round budget is huge (always `Continue`), the outer
+    /// `max_steps` budget cuts the loop off at exactly `max_steps`. Also checks
+    /// that the goal's own round cap still terminates a loop whose outer step
+    /// budget is generous. Global goal STATE is cleaned up (Drop guard included).
+    #[test]
+    fn outer_step_budget_wins_over_endless_goal_continues_and_goal_cap_still_holds() {
+        // Part 1: huge goal budget + small outer step budget → outer budget wins.
+        let task_id = format!("l14-outer-{}", uuid::Uuid::new_v4().simple());
+        let _cleanup = GoalCleanup(task_id.clone());
+        goal::create(&task_id, "long multi-round objective", 1_000).unwrap();
+
+        let max_steps = 7u32;
+        let mut budget = StepBudget::new(max_steps);
+        let mut seen_steps = Vec::new();
+        let mut goal_continues = 0u32;
+        // Same control flow as `run_agent_loop`'s `while let` + `done` branch:
+        // `goal::round_driver` returning `Continue` does `continue` (spends a
+        // step from the outer budget); `Finish` exits the loop.
+        while let Some(step_index) = budget.next_step() {
+            seen_steps.push(step_index);
+            match goal::round_driver(&task_id, true) {
+                GoalDecision::Continue { .. } => {
+                    goal_continues += 1;
+                    continue;
+                }
+                GoalDecision::Finish => break,
+            }
+        }
+        assert_eq!(
+            goal_continues, max_steps,
+            "every turn ended in goal Continue"
+        );
+        assert_eq!(
+            seen_steps,
+            (1..=max_steps).collect::<Vec<_>>(),
+            "stopped at exact max_steps"
+        );
+        assert_eq!(budget.next_step(), None, "step budget exhausted");
+
+        // Part 2: generous outer step budget + small goal round cap → goal's
+        // round budget still stops the run (with its wrap-up + Finish semantics).
+        let task_id2 = format!("l14-goalcap-{}", uuid::Uuid::new_v4().simple());
+        let _cleanup2 = GoalCleanup(task_id2.clone());
+        goal::create(&task_id2, "short objective", 3).unwrap();
+        let mut budget2 = StepBudget::new(500);
+        let mut steps2 = 0u32;
+        while let Some(_step_index) = budget2.next_step() {
+            steps2 += 1;
+            match goal::round_driver(&task_id2, true) {
+                GoalDecision::Continue { .. } => continue,
+                GoalDecision::Finish => break,
+            }
+        }
+        assert!(
+            steps2 <= 5,
+            "goal round cap must terminate the loop on its own (got {steps2} steps)"
+        );
+        assert!(
+            goal::unfinished_reason(&task_id2).is_some(),
+            "goal was blocked at its round limit"
+        );
+        // Cleanup runs explicitly here AND via Drop guards (idempotent).
+        goal::clear(&task_id);
+        goal::clear(&task_id2);
+        assert!(goal::get(&task_id).starts_with("No goal for this run"));
+        assert!(goal::get(&task_id2).starts_with("No goal for this run"));
     }
 }

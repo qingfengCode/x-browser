@@ -33,7 +33,11 @@ const CAP: usize = 1000;
 /// the UI. The blocking pool keeps both the UI thread and the tokio workers
 /// free.
 #[tauri::command]
-pub async fn add_history(app: AppHandle, url: String, title: String) -> Result<(), crate::error::AppError> {
+pub async fn add_history(
+    app: AppHandle,
+    url: String,
+    title: String,
+) -> Result<(), crate::error::AppError> {
     tauri::async_runtime::spawn_blocking(move || add_history_sync(app, url, title))
         .await
         .map_err(crate::error::AppError::from)?

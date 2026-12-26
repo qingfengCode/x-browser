@@ -1,7 +1,8 @@
 //! Script actions: the backend half of the script panel.
 //!
-//! User scripts run in the frontend webview (browser's own JS engine) and
-//! drive the browser by calling `script_action` with an action name + params.
+//! User scripts run in a one-shot Blob ES-module Web Worker (isolated from
+//! chrome's DOM and Tauri IPC internals). The chrome host proxies only its
+//! whitelisted `xbr.*` methods to `script_action` with a per-run `runId`.
 //! Every action delegates to the same `webview_manager` / agent logic the MCP
 //! server uses, so the two entry points stay behaviorally identical.
 
@@ -11,8 +12,8 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use serde_json::{Value, json};
-use tauri::{AppHandle, Emitter, Manager};
+use serde_json::{json, Value};
+use tauri::{AppHandle, Manager};
 
 use crate::webview_manager::WebviewManager;
 
@@ -23,7 +24,9 @@ fn get<'a>(params: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 fn get_str(params: &Value, key: &str) -> Option<String> {
-    get(params, key).and_then(|v| v.as_str()).map(|s| s.to_string())
+    get(params, key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
 }
 
 fn get_u64(params: &Value, key: &str) -> Option<u64> {
@@ -36,6 +39,16 @@ fn get_f64(params: &Value, key: &str) -> Option<f64> {
 
 fn get_bool(params: &Value, key: &str) -> Option<bool> {
     get(params, key).and_then(|v| v.as_bool())
+}
+
+/// Serialize a bridge call's result with the bridge's frozen `__xbr.json`
+/// (snapshotted native `JSON.stringify`) rather than the page-writable global
+/// `JSON.stringify` (H03). Callers unwrap with `unwrap_json_string` so both a
+/// string payload and the plain-object fallback below parse uniformly.
+fn bridge_json_expr(ready_check: &str, call: &str) -> String {
+    format!(
+        "(window.__xbr && {ready_check}) ? window.__xbr.json({call}) : {{error:'bridge not ready'}}"
+    )
 }
 
 /// Resolve a tab id, falling back to the active tab (mirrors mcp.rs).
@@ -328,6 +341,18 @@ fn run_stopped(run: &Option<ScriptRunHandle>) -> bool {
         .is_some_and(|r| r.cancel.load(Ordering::SeqCst))
 }
 
+/// Resolves once this run's cancel flag flips (or never, for run-less calls).
+/// Used to abort OS input sequences as soon as Stop lands on `script_action`.
+async fn wait_run_cancelled(run: &Option<ScriptRunHandle>) {
+    let Some(r) = run else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    while !r.cancel.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 fn wait_checked(v: Value) -> Result<Value, String> {
     if v.get("cancelled").and_then(|c| c.as_bool()) == Some(true) {
         return Err(RUN_CANCELLED_ERR.into());
@@ -391,7 +416,10 @@ pub fn finish_script_run(app: AppHandle, run_id: String) {
 /// is focused, over whatever is on screen. A background `tabId` used to send
 /// the keys into the active page (or the chrome) instead, and with a settings
 /// / library dialog open they landed on that dialog's own buttons.
-fn real_input_target(state: &WebviewManager, tab_id: &Option<String>) -> Result<tauri::Webview, String> {
+fn real_input_target(
+    state: &WebviewManager,
+    tab_id: &Option<String>,
+) -> Result<tauri::Webview, String> {
     let id = resolve_tab(state, tab_id)?;
     if let Some(why) = crate::webview_manager::real_input_blocker(state, &id) {
         return Err(why);
@@ -400,13 +428,16 @@ fn real_input_target(state: &WebviewManager, tab_id: &Option<String>) -> Result<
 }
 
 /// Execute a script action. Errors are returned as Err (→ invoke rejection)
-/// so the frontend can reject the awaiting xbr call in the script.
+/// so the host bridge rejects the awaiting Worker `xbr.*` call with an Error.
+///
+/// `evaluate` accepts `expression` (or `code`) and resolves to the native JSON
+/// value produced by host-injected execution (exempt from page CSP, no page
+/// `eval()`). Single expressions return their value; multi-statement scripts
+/// must use an explicit `return`. To persist data across separate `evaluate`
+/// calls, write `window.x` (`var` is local to one call's function scope).
+/// Page exceptions, timeouts, and non-JSON-serializable results return Err.
 #[tauri::command]
-pub async fn script_action(
-    app: AppHandle,
-    action: String,
-    params: Value,
-) -> Result<Value, String> {
+pub async fn script_action(app: AppHandle, action: String, params: Value) -> Result<Value, String> {
     let state = app.state::<WebviewManager>();
     // `inner()` (not `&state`): the guard borrows the manager for the whole
     // call while the `State` handle itself is still handed to the sibling
@@ -431,9 +462,9 @@ pub async fn script_action(
         }
         "getState" => {
             let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
-            let expr = "window.__xbr && window.__xbr.getState ? JSON.stringify(window.__xbr.getState()) : JSON.stringify({error:'bridge not ready'})";
+            let expr = bridge_json_expr("window.__xbr.getState", "window.__xbr.getState()");
             Ok(crate::webview_manager::unwrap_json_string(
-                crate::webview_manager::eval_webview(&wv, expr).await?,
+                crate::webview_manager::eval_webview(&wv, &expr).await?,
             ))
         }
         "click" => {
@@ -452,11 +483,12 @@ pub async fn script_action(
             );
             let value = get_str(&params, "value").ok_or("缺少参数 value")?;
             let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
-            let expr = format!(
-                "JSON.stringify(window.__xbr && window.__xbr.fill ? window.__xbr.fill({}, {}) : {{error:'bridge not ready'}})",
+            let call = format!(
+                "window.__xbr.fill({}, {})",
                 eid,
                 serde_json::to_string(&value).map_err(|e| e.to_string())?
             );
+            let expr = bridge_json_expr("window.__xbr.fill", &call);
             Ok(crate::webview_manager::unwrap_json_string(
                 crate::webview_manager::eval_webview(&wv, &expr).await?,
             ))
@@ -464,19 +496,20 @@ pub async fn script_action(
         "scroll" => {
             let direction = get_str(&params, "direction").unwrap_or_else(|| "down".into());
             let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
-            let expr = format!(
-                "JSON.stringify(window.__xbr && window.__xbr.scroll ? window.__xbr.scroll({}) : {{error:'bridge not ready'}})",
+            let call = format!(
+                "window.__xbr.scroll({})",
                 serde_json::to_string(&direction).map_err(|e| e.to_string())?
             );
+            let expr = bridge_json_expr("window.__xbr.scroll", &call);
             Ok(crate::webview_manager::unwrap_json_string(
                 crate::webview_manager::eval_webview(&wv, &expr).await?,
             ))
         }
         "extract" => {
             let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
-            let expr = "JSON.stringify(window.__xbr && window.__xbr.extract ? window.__xbr.extract() : {error:'bridge not ready'})";
+            let expr = bridge_json_expr("window.__xbr.extract", "window.__xbr.extract()");
             Ok(crate::webview_manager::unwrap_json_string(
-                crate::webview_manager::eval_webview(&wv, expr).await?,
+                crate::webview_manager::eval_webview(&wv, &expr).await?,
             ))
         }
         "extractAll" => {
@@ -493,17 +526,18 @@ pub async fn script_action(
                 Some(s) => json!({ "selector": s }).to_string(),
                 None => "{}".into(),
             };
-            let expr = format!(
-                "JSON.stringify(window.__xbr && window.__xbr.extractTable ? window.__xbr.extractTable({}) : {{error:'bridge not ready'}})",
-                o
-            );
+            let call = format!("window.__xbr.extractTable({})", o);
+            let expr = bridge_json_expr("window.__xbr.extractTable", &call);
             Ok(crate::webview_manager::unwrap_json_string(
                 crate::webview_manager::eval_webview(&wv, &expr).await?,
             ))
         }
         "extractLinks" => {
             let id = resolve_tab(&state, &tab_id)?;
-            Ok(crate::webview_manager::extract_links(state, id, get_str(&params, "selector")).await?)
+            Ok(
+                crate::webview_manager::extract_links(state, id, get_str(&params, "selector"))
+                    .await?,
+            )
         }
         "waitForSelector" => {
             let selector = get_str(&params, "selector").ok_or("缺少参数 selector")?;
@@ -585,26 +619,22 @@ pub async fn script_action(
                 return Err(why);
             }
             let wv = state.tab_webview(&id)?;
-            // `eval_webview` hands back the JS STRING `JSON.stringify` produced,
-            // so `.to_string()` on it yields a quoted+escaped JSON literal and
-            // `annotations_from_state` parsed a string, found no `elements` and
-            // returned nothing — every script screenshot came back without the
-            // numbered element frames. Unwrap the string layer first (the same
-            // pitfall `react_loop::get_state` documents).
+            // `__xbr.json` yields a JS string; unwrap that string layer to the
+            // native state object before `.to_string()` for annotations_from_state.
+            let state_expr = bridge_json_expr("window.__xbr.getState", "window.__xbr.getState()");
             let annos = crate::agent::screenshot::annotations_from_state(
                 &crate::webview_manager::unwrap_json_string(
-                    crate::webview_manager::eval_webview(
-                        &wv,
-                        "JSON.stringify(window.__xbr.getState())",
-                    )
-                    .await
-                    .unwrap_or_default(),
+                    crate::webview_manager::eval_webview(&wv, &state_expr)
+                        .await
+                        .unwrap_or_default(),
                 )
                 .to_string(),
             );
-            let rect = state.webview_rect(&id).unwrap_or_else(|_| state.content_rect());
+            let rect = state
+                .webview_rect(&id)
+                .unwrap_or_else(|_| state.content_rect());
             let bytes = crate::agent::screenshot::capture_bytes(&wv, &rect, &annos).await?;
-            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
             Ok(json!({ "image": STANDARD.encode(&bytes) }))
         }
         "listTabs" => Ok(json!({
@@ -619,10 +649,12 @@ pub async fn script_action(
         "switchTab" => {
             let reference = get_str(&params, "tabId").ok_or("缺少参数 tabId")?;
             let real = crate::webview_manager::resolve_tab_ref(&state, &reference)?;
-            crate::webview_manager::activate_tab_inner(&state, &real);
-            state.set_active_id(real.clone());
-            state.session_changed(&app);
-            let _ = app.emit("xbr://active-changed", &real);
+            // activate_tab_inner atomically validates existence, updates active_id,
+            // places tabs, emits active-changed/tab-updated and calls session_changed
+            // on the main thread — never duplicate active_id writes or events here.
+            if !crate::webview_manager::activate_tab_inner(&state, &real) {
+                return Err(format!("标签页无法激活（可能已关闭）: {}", real));
+            }
             Ok(json!({ "ok": true, "tabId": real }))
         }
         "closeTab" => {
@@ -646,17 +678,16 @@ pub async fn script_action(
             Ok(json!({ "ok": true }))
         }
         "evaluate" => {
-            let expression = get_str(&params, "expression").ok_or("缺少参数 expression")?;
+            // Host-injected native execution (M20/H03): exempt from page CSP, no
+            // page `eval`, no double JSON encoding, native Value on success and
+            // Err on throw/timeout — so xbr.evaluate rejects rather than getting
+            // `{error: ...}` disguised as a successful result. Returned objects
+            // with their own `error` key are ordinary data and pass through.
+            let code = get_str(&params, "expression")
+                .or_else(|| get_str(&params, "code"))
+                .ok_or("缺少参数 expression")?;
             let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
-            let js = format!(
-                "JSON.stringify((function(){{try{{return eval({})}}catch(e){{return {{error:e.message}}}}}})())",
-                serde_json::to_string(&expression).map_err(|e| e.to_string())?
-            );
-            let v = crate::webview_manager::eval_webview(&wv, &js).await?;
-            // Unwrap the JSON.stringify'd string like every sibling action —
-            // scripts used to receive doubly-encoded `"{\"a\":1}"` for object
-            // results and had to parse twice.
-            Ok(crate::webview_manager::unwrap_json_string(v))
+            crate::webview_manager::eval_user_code(&wv, &code).await
         }
         "setZoom" => {
             let factor = get_f64(&params, "factor").ok_or("缺少参数 factor")?;
@@ -673,43 +704,42 @@ pub async fn script_action(
         }
         "typeText" => {
             let text = get_str(&params, "text").ok_or("缺少参数 text")?;
+            if run_stopped(&run) {
+                return Err(RUN_CANCELLED_ERR.into());
+            }
             let wv = real_input_target(&state, &tab_id)?;
-            crate::agent::input::blocking_input(move || {
-                crate::agent::input::ensure_foreground(&wv)
-            })
-            .await?;
-            // Real keystrokes must be bounded: script stop flags are only
-            // checked BETWEEN actions, so an unbounded typeText kept injecting
-            // keys for minutes after a stop request.
+            // Foreground check and typing share ONE blocking step (no Alt-Tab
+            // window between them); both timeout and Stop abort `seq` so the
+            // detached blocking thread stops at its next keystroke.
             let chars = text.chars().count();
             let seq = crate::agent::input::InputSeq::new();
-            let typing = crate::agent::input::type_text_with(seq.clone(), text);
-            match tokio::time::timeout(std::time::Duration::from_secs(30), typing).await {
-                Ok(typed) => typed?,
-                Err(_) => {
-                    // Giving up the wait is not giving up the typing: the
-                    // blocking thread runs on, into whatever is focused by
-                    // then. Abort the sequence itself — it stops at its next
-                    // keystroke.
-                    seq.abort();
-                    return Err("typeText 超时（30s），已中止输入（超时前的按键可能已注入）".to_string());
-                }
+            let typing = crate::agent::input::type_text_with_foreground(seq.clone(), wv, text);
+            let outcome: Result<(), String> = tokio::select! {
+                r = tokio::time::timeout(Duration::from_secs(30), typing) => match r {
+                    Ok(inner) => inner,
+                    Err(_) => Err("typeText 超时（30s），已中止输入（超时前的按键可能已注入）".to_string()),
+                },
+                _ = wait_run_cancelled(&run) => Err(RUN_CANCELLED_ERR.to_string()),
+            };
+            if let Err(e) = outcome {
+                seq.abort();
+                return Err(e);
             }
             Ok(json!({ "ok": true, "chars": chars }))
         }
         "pressKey" => {
             let key = get_str(&params, "key").ok_or("缺少参数 key")?;
+            if run_stopped(&run) {
+                return Err(RUN_CANCELLED_ERR.into());
+            }
             let wv = real_input_target(&state, &tab_id)?;
-            crate::agent::input::blocking_input(move || {
-                crate::agent::input::ensure_foreground(&wv)
-            })
-            .await?;
-            tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                crate::agent::input::press_key_async(key.clone()),
-            )
-            .await
-            .map_err(|_| "pressKey 超时".to_string())??;
+            tokio::select! {
+                r = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    crate::agent::input::press_key_with_foreground(wv, key.clone()),
+                ) => r.map_err(|_| "pressKey 超时".to_string())??,
+                _ = wait_run_cancelled(&run) => return Err(RUN_CANCELLED_ERR.into()),
+            }
             Ok(json!({ "ok": true, "key": key }))
         }
         "setAutomation" => {
@@ -747,12 +777,10 @@ pub async fn script_action(
         }
         "getAriaSnapshot" => {
             let id = resolve_tab(&state, &tab_id)?;
-            Ok(crate::webview_manager::get_aria_snapshot(
-                state,
-                id,
-                get_u64(&params, "maxNodes"),
+            Ok(
+                crate::webview_manager::get_aria_snapshot(state, id, get_u64(&params, "maxNodes"))
+                    .await?,
             )
-            .await?)
         }
         "agentTask" => {
             let task = get_str(&params, "task").ok_or("缺少参数 task")?;
@@ -1142,5 +1170,43 @@ mod tests {
             Err("Execution context was destroyed".to_string())
         );
         assert!(wait_checked(json!({ "error": { "code": "E_BRIDGE" } })).is_err());
+    }
+
+    #[test]
+    fn bridge_json_expr_uses_frozen_bridge_json_without_page_globals_or_eval() {
+        let expr = bridge_json_expr("window.__xbr.fill", "window.__xbr.fill(1, \"x\")");
+        assert!(expr.contains("window.__xbr.json(window.__xbr.fill(1, \"x\"))"));
+        assert!(expr.contains("window.__xbr && window.__xbr.fill"));
+        assert!(expr.contains("bridge not ready"));
+        assert!(!expr.contains("JSON.stringify"));
+        assert!(!expr.contains("eval("));
+    }
+
+    #[tokio::test]
+    async fn wait_run_cancelled_resolves_only_after_cancel_or_never_without_run() {
+        let mut reg = test_registry();
+        let handle = reg.action_handle("run-input").unwrap();
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(30),
+                wait_run_cancelled(&Some(handle.clone()))
+            )
+            .await
+            .is_err(),
+            "active run must keep waiting"
+        );
+        assert!(reg.cancel("run-input").is_empty());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), wait_run_cancelled(&Some(handle)))
+                .await
+                .is_ok(),
+            "cancelled run resolves promptly"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), wait_run_cancelled(&None))
+                .await
+                .is_err(),
+            "run-less input never reports script cancellation"
+        );
     }
 }

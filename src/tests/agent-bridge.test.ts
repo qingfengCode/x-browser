@@ -352,28 +352,20 @@ describe("agent bridge (production file, jsdom)", () => {
 
   // --- meta report fields ----------------------------------------------------
 
-  it("reports how far the load got: ready before loaded", () => {
-    const b = bridge();
-    // `send` hands the payload to a pseudo-navigation after encoding it; the
-    // encoder is the one step that can be observed from here.
-    const payloads: Array<Record<string, unknown>> = [];
-    const realEncode = window.encodeURIComponent;
-    const readyState = Object.getOwnPropertyDescriptor(document, "readyState");
-    const setReadyState = (state: string) =>
-      Object.defineProperty(document, "readyState", { configurable: true, get: () => state });
+  it("reports how far the load got: ready before loaded", async () => {
+    // Use a fresh bridge with its pre-injection encoder hook: production send()
+    // uses the init-time encodeURIComponent snapshot (hostile page scripts
+    // overriding it later cannot observe or corrupt meta payloads).
+    const page = await bareBridge("<!doctype html><title>Bridge</title><body></body>", { ready: "loading" });
+    const b = page.win.__xbr!;
+    const payloads = page.reports;
     try {
-      window.encodeURIComponent = (value) => {
-        const text = String(value);
-        if (text.startsWith("{")) {
-          payloads.push(JSON.parse(text) as Record<string, unknown>);
-        }
-        return realEncode(value);
-      };
+      payloads.length = 0;
       // Nothing leaves the page before `load`: the pseudo-navigation would
       // make the engine drop that event, and pages bootstrap from it.
-      setReadyState("loading");
+      page.setReady("loading");
       b.reportMeta();
-      setReadyState("interactive");
+      page.setReady("interactive");
       b.reportMeta();
       expect(payloads).toEqual([]);
 
@@ -389,12 +381,11 @@ describe("agent bridge (production file, jsdom)", () => {
       expect(payloads[payloads.length - 1]).toMatchObject({ ready: true });
 
       // A finished document reports exactly that.
-      setReadyState("complete");
+      page.setReady("complete");
       b.reportMeta();
       expect(payloads[payloads.length - 1]).toMatchObject({ loading: false, ready: true, leaving: false });
     } finally {
-      window.encodeURIComponent = realEncode;
-      if (readyState) Object.defineProperty(document, "readyState", readyState);
+      page.win.close();
     }
   });
 
@@ -509,29 +500,42 @@ describe("agent bridge (production file, jsdom)", () => {
       void b.intentSearch("hello");
       return () => submits;
     };
-    // The fallback waits for the page to react before it gives up on it.
-    const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 600));
+    // The fallback waits for the page to react before it gives up on it: the
+    // intent's own timers add up to ~550ms (150ms key + 400ms reaction window).
+    // A fixed wait just above that failed whenever a loaded machine slipped
+    // the two chained timers past it, so a positive expectation is polled; a
+    // "never submits" one is checked once that window has certainly passed.
+    const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    const settlesTo = async (expected: number, submits: () => number) => {
+      const deadline = Date.now() + 4000;
+      for (;;) {
+        await sleep(600);
+        const got = submits();
+        if (got === expected) return;
+        if (expected === 0 || Date.now() > deadline) {
+          expect(got).toBe(expected);
+          return;
+        }
+      }
+    };
 
     // No script at all: a synthetic Enter has no default action, so the form
-    // is submitted the way a real Enter would have.
+    // is submitted the way a real Enter would have been.
     const plain = searchPage(() => undefined);
-    await settle();
-    expect(plain()).toBe(1);
+    await settlesTo(1, plain);
 
     // A handler that owns the key …
     const prevented = searchPage((_form, box) =>
       box.addEventListener("keydown", (event) => event.preventDefault()),
     );
-    await settle();
-    expect(prevented()).toBe(0);
+    await settlesTo(0, prevented);
 
     // … a framework-managed form (its Enter handler need not prevent the
     // default, and a native submit would navigate the app away) …
     const wired = searchPage((form) => {
       Object.defineProperty(form, "__reactFiber$k", { value: {}, enumerable: true });
     });
-    await settle();
-    expect(wired()).toBe(0);
+    await settlesTo(0, wired);
 
     // … and any reaction from the page at all keep the form to the page.
     // (The intent presses Enter ~150ms in; the fallback then gives the page
@@ -539,8 +543,7 @@ describe("agent bridge (production file, jsdom)", () => {
     const reacting = searchPage((form) => {
       setTimeout(() => form.appendChild(document.createElement("p")), 250);
     });
-    await settle();
-    expect(reacting()).toBe(0);
+    await settlesTo(0, reacting);
   });
 
   // --- password echo ---------------------------------------------------------
@@ -640,13 +643,21 @@ describe("agent bridge (production file, jsdom)", () => {
         return timers.length;
       };
       win.setInterval = () => 0;
-      win.eval(bridgeSource);
       const reports: Array<Record<string, unknown>> = [];
+
       const realEncode = win.encodeURIComponent;
+
       win.encodeURIComponent = (value) => {
+
         if (value.startsWith("{")) reports.push(JSON.parse(value) as Record<string, unknown>);
+
         return realEncode(value);
+
       };
+
+      // Installed BEFORE bridge eval: send() uses the init-time snapshot.
+
+      win.eval(bridgeSource);
       const setReadyState = (state: string) =>
         Object.defineProperty(win.document, "readyState", { configurable: true, get: () => state });
       let image: HTMLImageElement | null = null;
@@ -737,13 +748,21 @@ describe("agent bridge (production file, jsdom)", () => {
     const win = dom.window as unknown as FreshWindow;
     win.setTimeout = () => 0;
     win.setInterval = () => 0;
-    win.eval(bridgeSource);
     const reports: Array<Record<string, unknown>> = [];
+
     const realEncode = win.encodeURIComponent;
+
     win.encodeURIComponent = (value) => {
+
       if (value.startsWith("{")) reports.push(JSON.parse(value) as Record<string, unknown>);
+
       return realEncode(value);
+
     };
+
+    // Installed BEFORE bridge eval: send() uses the init-time snapshot.
+
+    win.eval(bridgeSource);
     const setReadyState = (state: string) =>
       Object.defineProperty(win.document, "readyState", { configurable: true, get: () => state });
     try {
@@ -864,13 +883,21 @@ describe("agent bridge (production file, jsdom)", () => {
       }
       realAdd(type, fn, options);
     };
-    win.eval(bridgeSource);
     const reports: Array<Record<string, unknown>> = [];
+
     const realEncode = win.encodeURIComponent;
+
     win.encodeURIComponent = (value) => {
+
       if (value.startsWith("{")) reports.push(JSON.parse(value) as Record<string, unknown>);
+
       return realEncode(value);
+
     };
+
+    // Installed BEFORE bridge eval: send() uses the init-time snapshot.
+
+    win.eval(bridgeSource);
     Object.defineProperty(win.document, "readyState", {
       configurable: true,
       get: () => "complete",
@@ -1046,13 +1073,21 @@ describe("agent bridge (production file, jsdom)", () => {
     try {
       win.setTimeout = () => 0;
       win.setInterval = () => 0;
-      win.eval(bridgeSource);
       const reports: Array<Record<string, unknown>> = [];
+
       const realEncode = win.encodeURIComponent;
+
       win.encodeURIComponent = (value) => {
+
         if (value.startsWith("{")) reports.push(JSON.parse(value) as Record<string, unknown>);
+
         return realEncode(value);
+
       };
+
+      // Installed BEFORE bridge eval: send() uses the init-time snapshot.
+
+      win.eval(bridgeSource);
       Object.defineProperty(win.document, "readyState", {
         configurable: true,
         get: () => "loading",

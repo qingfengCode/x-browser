@@ -47,7 +47,10 @@ pub struct AppError {
 
 impl AppError {
     pub fn new(code: AppErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self {
+            code,
+            message: message.into(),
+        }
     }
 
     pub fn not_found(message: impl Into<String>) -> Self {
@@ -164,7 +167,10 @@ impl From<crate::llm::LlmError> for AppError {
                 // provider wrapped the failure in a 200 (see
                 // `openai::wrapped_error`), and the body is the whole message.
                 let message = if status >= 400 {
-                    format!("provider returned error ({status}): {}", llm_error_body(&body))
+                    format!(
+                        "provider returned error ({status}): {}",
+                        llm_error_body(&body)
+                    )
                 } else {
                     format!("provider returned error: {}", llm_error_body(&body))
                 };
@@ -244,14 +250,29 @@ mod tests {
         }
         .into();
         assert_eq!(e.code, AppErrorCode::Permission);
-        assert_eq!(e.message, "provider returned error (401): Incorrect API key provided");
-        let e: AppError = LlmError::Api { status: 429, body: "slow down".into() }.into();
+        assert_eq!(
+            e.message,
+            "provider returned error (401): Incorrect API key provided"
+        );
+        let e: AppError = LlmError::Api {
+            status: 429,
+            body: "slow down".into(),
+        }
+        .into();
         assert_eq!(e.code, AppErrorCode::NotReady);
-        let e: AppError = LlmError::Api { status: 500, body: "boom".into() }.into();
+        let e: AppError = LlmError::Api {
+            status: 500,
+            body: "boom".into(),
+        }
+        .into();
         assert_eq!(e.code, AppErrorCode::Unknown);
         // An error the provider wrapped in a success status: the body is the
         // message — "(200)" would only read as a contradiction.
-        let e: AppError = LlmError::Api { status: 200, body: "余额不足".into() }.into();
+        let e: AppError = LlmError::Api {
+            status: 200,
+            body: "余额不足".into(),
+        }
+        .into();
         assert_eq!(e.code, AppErrorCode::Unknown);
         assert_eq!(e.message, "provider returned error: 余额不足");
 
@@ -281,8 +302,14 @@ mod tests {
             llm_error_body(r#"{"error":{"message":"quota exhausted","code":"x"}}"#),
             "quota exhausted"
         );
-        assert_eq!(llm_error_body(r#"{"error":"quota exhausted"}"#), "quota exhausted");
-        assert_eq!(llm_error_body(r#"{"message":"upstream said no"}"#), "upstream said no");
+        assert_eq!(
+            llm_error_body(r#"{"error":"quota exhausted"}"#),
+            "quota exhausted"
+        );
+        assert_eq!(
+            llm_error_body(r#"{"message":"upstream said no"}"#),
+            "upstream said no"
+        );
         assert_eq!(llm_error_body(r#"{"detail":"not found"}"#), "not found");
         // Not JSON (an HTML error page) passes through, cut to 500 chars.
         assert_eq!(llm_error_body("<html>502</html>"), "<html>502</html>");

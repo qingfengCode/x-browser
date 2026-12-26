@@ -5,8 +5,12 @@
 // shell (nav dot) via the "running" event.
 
 import { computed, onBeforeUnmount, reactive, ref, watch } from "vue";
-import { loadSavedSkills } from "../../composables/useSkills";
-import type { SavedSkill } from "../../composables/useSkills";
+import {
+  useSkills,
+  MAX_EXPOSED_SKILLS,
+  limitExposedSkillIds,
+  buildExposedSkillSnapshots,
+} from "../../composables/useSkills";
 import { errorMessage } from "../../lib/errors";
 import { useSettingsStore } from "../../stores/settings";
 import * as api from "../../lib/tauri";
@@ -21,6 +25,12 @@ const props = defineProps<{
 const emit = defineEmits<{ (e: "running", v: boolean): void }>();
 
 const settings = useSettingsStore();
+// Live authoritative skill library (backend `skills-library.json` backed,
+// with localStorage migration handled inside useSkills).
+const { skills: librarySkills, reloadSkills: reloadSkillLibrary } = useSkills();
+const availableSkills = computed(() => librarySkills.value);
+/** Explicit user-facing notice for the 50-skill exposure cap. */
+const skillLimitNotice = ref("");
 
 /** Tool catalog for the exposure checklist: display groups over the 52 tools
  *  the backend registers (mcp/server.rs TOOL_NAMES). Keep in sync when a tool
@@ -243,7 +253,24 @@ watch(
   () => props.initial,
   (v) => {
     Object.assign(localMcp, v);
-    localMcp.exposedSkills = (v.exposedSkills ?? []).map((s) => ({ ...s }));
+    // Dedupe by id and cap to MAX_EXPOSED_SKILLS up front so the UI never
+    // displays 60 checked while backend serves 50; content is never carried.
+    const rawSelected = (v.exposedSkills ?? []).map((s) => ({
+      id: String(s.id ?? "").trim(),
+      name: s.name ?? "",
+      description: s.description ?? "",
+    }));
+    const limited = limitExposedSkillIds(
+      rawSelected.map((s) => s.id),
+      MAX_EXPOSED_SKILLS,
+    );
+    localMcp.exposedSkills = buildExposedSkillSnapshots(
+      limited.ids,
+      [],
+      rawSelected,
+      MAX_EXPOSED_SKILLS,
+    );
+    skillLimitNotice.value = limited.truncated ? "最多暴露 50 个，已选前 50 个" : "";
     // Old configs (pre-feature) have no list — materialize "all" so the
     // checklist starts fully checked and unchecking actually removes tools
     // (an empty saved list would mean "expose everything" on the backend).
@@ -284,10 +311,9 @@ function selectAllApprove(on: boolean) {
   localMcp.autoApproveTools = on ? [...ALL_TOOL_NAMES] : [];
 }
 
-/** Saved skills from the AI assistant's library, offered as a multi-select
- *  exposure list. The library lives in localStorage; selected skills carry a
- *  content snapshot in the MCP settings so the backend can serve them. */
-const availableSkills = ref<SavedSkill[]>([]);
+/** Saved skills from the backend library, offered as a multi-select
+ *  exposure list. `McpExposedSkill.content` stays empty (`""`): backend MCP
+ *  resolves skill bodies live from the skill library by `id`. */
 const skillOptions = computed(() => {
   const options: { id: string; name: string; description: string; missing: boolean }[] = [];
   const seen = new Set<string>();
@@ -296,8 +322,8 @@ const skillOptions = computed(() => {
     seen.add(s.id);
     options.push({ id: s.id, name: s.name || s.id, description: s.description || "", missing: false });
   }
-  // Keep saved snapshots whose library entry disappeared visible so they can
-  // still be unchecked (or intentionally kept).
+  // Keep selected ids whose library entry disappeared visible so they can be
+  // unchecked/cleaned up.
   for (const s of localMcp.exposedSkills ?? []) {
     if (!s.id || seen.has(s.id)) continue;
     seen.add(s.id);
@@ -306,30 +332,29 @@ const skillOptions = computed(() => {
   return options;
 });
 
-/** Re-read the skill library; refresh selected snapshots with the latest
- *  name/description/content. */
-function refreshSkillLibrary() {
-  availableSkills.value = loadSavedSkills();
+/** Re-read the skill library from the backend and refresh selected item
+ *  metadata (id/name/description only; never `content`). */
+async function refreshSkillLibrary() {
+  await reloadSkillLibrary();
   const cur = localMcp.exposedSkills ?? [];
   if (!cur.length) return;
-  localMcp.exposedSkills = cur.map((s) => {
-    const lib = availableSkills.value.find((x) => x.id === s.id);
-    return lib
-      ? { id: lib.id, name: lib.name, description: lib.description, content: lib.content }
-      : s;
-  });
+  localMcp.exposedSkills = buildExposedSkillSnapshots(
+    cur.map((s) => s.id),
+    availableSkills.value,
+    cur,
+    MAX_EXPOSED_SKILLS,
+  );
 }
 
-/** Sync selected skill snapshots against the live library and return them. */
+/** Sync selected skill metadata against the live library (capped at 50,
+ *  deduped by id, `content: ""`) and return it for `apply` / `collect`. */
 function syncSkillSnapshots(): McpExposedSkill[] {
-  const lib = loadSavedSkills();
-  availableSkills.value = lib;
-  const merged = (localMcp.exposedSkills ?? []).map((s) => {
-    const cur = lib.find((x) => x.id === s.id);
-    return cur
-      ? { id: cur.id, name: cur.name, description: cur.description, content: cur.content }
-      : { ...s };
-  });
+  const merged = buildExposedSkillSnapshots(
+    (localMcp.exposedSkills ?? []).map((s) => s.id),
+    availableSkills.value,
+    localMcp.exposedSkills ?? [],
+    MAX_EXPOSED_SKILLS,
+  );
   localMcp.exposedSkills = merged;
   return merged;
 }
@@ -342,37 +367,50 @@ function toggleSkill(id: string, on: boolean) {
   const cur = localMcp.exposedSkills ?? [];
   if (on) {
     if (cur.some((s) => s.id === id)) return;
-    const lib = availableSkills.value.find((s) => s.id === id);
-    if (lib) {
-      localMcp.exposedSkills = [
-        ...cur,
-        { id: lib.id, name: lib.name, description: lib.description, content: lib.content },
-      ];
+    if (cur.length >= MAX_EXPOSED_SKILLS) {
+      skillLimitNotice.value = `最多同时暴露 ${MAX_EXPOSED_SKILLS} 个技能，已达上限（请先取消部分勾选）`;
+      return;
     }
+    localMcp.exposedSkills = buildExposedSkillSnapshots(
+      [...cur.map((s) => s.id), id],
+      availableSkills.value,
+      [...cur, { id, name: id, description: "" }],
+      MAX_EXPOSED_SKILLS,
+    );
+    skillLimitNotice.value = "";
   } else {
     localMcp.exposedSkills = cur.filter((s) => s.id !== id);
+    if (localMcp.exposedSkills.length < MAX_EXPOSED_SKILLS) skillLimitNotice.value = "";
   }
 }
 
 function selectAllSkills(on: boolean) {
   if (!on) {
     localMcp.exposedSkills = [];
+    skillLimitNotice.value = "";
     return;
   }
-  const byId = new Map<string, McpExposedSkill>();
-  for (const lib of loadSavedSkills()) {
-    if (!lib.id) continue;
-    byId.set(lib.id, {
-      id: lib.id,
-      name: lib.name,
-      description: lib.description,
-      content: lib.content,
-    });
+  const candidates: string[] = [];
+  const seen = new Set<string>();
+  for (const lib of availableSkills.value) {
+    if (!lib.id || seen.has(lib.id)) continue;
+    seen.add(lib.id);
+    candidates.push(lib.id);
   }
   for (const s of localMcp.exposedSkills ?? []) {
-    if (s.id && !byId.has(s.id)) byId.set(s.id, s);
+    if (s.id && !seen.has(s.id)) {
+      seen.add(s.id);
+      candidates.push(s.id);
+    }
   }
-  localMcp.exposedSkills = [...byId.values()];
+  const limited = limitExposedSkillIds(candidates, MAX_EXPOSED_SKILLS);
+  localMcp.exposedSkills = buildExposedSkillSnapshots(
+    limited.ids,
+    availableSkills.value,
+    localMcp.exposedSkills ?? [],
+    MAX_EXPOSED_SKILLS,
+  );
+  skillLimitNotice.value = limited.truncated ? "最多暴露 50 个，已选前 50 个" : "";
 }
 
 const mcpServerStatus = ref<api.McpServerStatus | null>(null);
@@ -398,8 +436,8 @@ watch(
   () => props.active,
   (a) => {
     if (a) {
-      refreshMcpStatus();
-      refreshSkillLibrary();
+      void refreshMcpStatus();
+      void refreshSkillLibrary();
     }
   },
   { immediate: true },
@@ -452,9 +490,15 @@ async function applyLocalMcp(regenerateToken = false) {
       auditLogPersist,
       auditLogMaxEntries,
     };
+    // Align the mirror with the normalized backend state (never keep stale
+    // fields after apply).
+    await settings.load().catch(() => undefined);
   } catch (e) {
     mcpApplyError.value = errorMessage(e);
-    refreshMcpStatus();
+    // Pull the backend's actual state so a runtime failure never leaves the
+    // form/store asserting an MCP config the server is not running with.
+    await settings.load().catch(() => undefined);
+    await refreshMcpStatus();
   } finally {
     mcpApplyBusy.value = false;
   }
@@ -725,12 +769,13 @@ onBeforeUnmount(() => {
           <span class="help-icon">?</span>
           <span class="help-pop">
             勾选要暴露给外部 MCP 客户端的技能（来自 AI 助手的「技能管理」）。
-            客户端可通过 MCP Prompts（prompts/list + prompts/get）或 load_skill 工具读取技能内容；
-            未勾选的技能不会暴露。修改后点击「应用更改」或底部「保存」生效，无需重启服务。
+            客户端可通过 MCP Prompts（prompts/list + prompts/get）或 load_skill 工具按技能库最新内容实时读取正文；
+            未勾选的技能不会暴露。保存并应用后正文立即按最新内容提供；勾选集合变化会随「应用更改」或底部「保存」
+            重启本地 MCP 服务以刷新客户端 Prompt 列表（已有连接会断开重连）。最多同时暴露 {{ MAX_EXPOSED_SKILLS }} 个技能。
           </span>
         </span>
-        <span class="te-count">{{ (localMcp.exposedSkills ?? []).length }} / {{ skillOptions.length }}</span>
-        <button class="link te-act" @click="refreshSkillLibrary" title="重新读取技能库并同步已选技能的最新内容">
+        <span class="te-count">已选 {{ (localMcp.exposedSkills ?? []).length }} / {{ MAX_EXPOSED_SKILLS }}</span>
+        <button class="link te-act" @click="refreshSkillLibrary" title="重新读取技能库并同步已选技能的名称与描述">
           刷新技能库
         </button>
         <button class="link te-act" @click="selectAllSkills(true)">全选</button>
@@ -755,15 +800,16 @@ onBeforeUnmount(() => {
           <span
             v-if="s.missing"
             class="skill-missing"
-            title="技能库中已不存在，使用已保存的快照"
+            title="技能库中已不存在；已初始化的技能库不会通过 MCP 提供已删除技能，可取消勾选清理"
           >
             已从技能库移除
           </span>
           <span v-if="s.description" class="skill-desc">{{ s.description }}</span>
         </label>
       </div>
+      <p v-if="skillLimitNotice" class="skill-hint skill-limit-hint">{{ skillLimitNotice }}</p>
       <p v-if="skillOptions.length" class="skill-hint">
-        选中的技能会随「应用更改」或底部「保存」同步到 MCP 服务，立即生效。
+        技能正文按技能库最新内容实时提供（最多同时暴露 {{ MAX_EXPOSED_SKILLS }} 个）。修改勾选后点击「应用更改」或底部「保存」生效，会重启 MCP 服务并让客户端重连刷新 Prompt 列表。
       </p>
     </div>
     <div v-if="mcpApplyError" class="test-result">{{ mcpApplyError }}</div>
@@ -1007,5 +1053,9 @@ onBeforeUnmount(() => {
   margin: var(--space-2) 0 0;
   font-size: 11px;
   color: var(--text-faint);
+}
+.skill-limit-hint {
+  color: var(--warn);
+  font-weight: 600;
 }
 </style>

@@ -41,22 +41,76 @@ fn workspace_root(app: &AppHandle) -> Result<PathBuf, crate::error::AppError> {
     Ok(root)
 }
 
-/// Resolve a user-supplied relative path inside the workspace, rejecting
-/// absolute paths, `..` traversal components and Windows drive-relative paths.
+/// True when a single normalized relative path component would resolve to a
+/// Windows DOS device (case-insensitive, even with an extension like `nul.txt`).
+fn is_dos_device_component(component: &str) -> bool {
+    let trimmed = component.trim_end_matches([' ', '.']);
+    let base = trimmed
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    match base.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" => true,
+        _ => {
+            let bytes = base.as_bytes();
+            bytes.len() == 4
+                && (base.starts_with("COM") || base.starts_with("LPT"))
+                && (b'1'..=b'9').contains(&bytes[3])
+        }
+    }
+}
+
+/// Resolve a user-supplied relative path inside the workspace. Besides `..` /
+/// absolute / prefix escapes, reject NTFS ADS colons, DOS device basenames,
+/// redundant `.` segments (normalized away, so `./a.txt` == `a.txt` but bare
+/// `.` cannot name the root itself), control characters and trailing
+/// dots/spaces (which Win32 strips to create alias or hard-to-delete names). Only `rel` components are
+/// inspected — the canonical root's own `\\?\` verbatim prefix is never touched.
 fn resolve_rel(root: &Path, rel: &str) -> Result<PathBuf, crate::error::AppError> {
     if rel.trim().is_empty() {
         return Err(crate::error::AppError::invalid("路径不能为空"));
     }
     let rel = rel.replace('\\', "/");
+    for comp in rel.split('/') {
+        if comp.is_empty() {
+            // Leading slash is rejected by `has_root()` below; `a//b` has no
+            // filename hygiene meaning of its own.
+            continue;
+        }
+        if comp.contains(':') {
+            return Err(crate::error::AppError::invalid(
+                "非法路径：不允许包含 ':'（禁止 NTFS 备用数据流与盘符变体）",
+            ));
+        }
+        if comp == ".." {
+            return Err(crate::error::AppError::permission(
+                "非法路径：不允许 '..' 路径分量",
+            ));
+        }
+        if comp == "." {
+            // Harmless current-dir segment: normalized away below (bare `.`
+            // still rejected there because the clean result would be empty).
+            continue;
+        }
+        if comp.ends_with('.') || comp.ends_with(' ') {
+            return Err(crate::error::AppError::invalid(
+                "非法路径：文件名或目录名不能以 '.' 或空格结尾",
+            ));
+        }
+        if comp.chars().any(char::is_control) {
+            return Err(crate::error::AppError::invalid(
+                "非法路径：文件名或目录名不能包含控制字符",
+            ));
+        }
+        if is_dos_device_component(comp) {
+            return Err(crate::error::AppError::invalid(format!(
+                "非法路径：'{comp}' 是 Windows 保留设备名（含带扩展名形式）"
+            )));
+        }
+    }
     let p = Path::new(&rel);
-    // A drive-relative path like `C:foo` is neither absolute nor a `..`, but
-    // `PathBuf::join` REPLACES the base for anything carrying a prefix — the
-    // result was resolved against the process CWD instead of the workspace.
-    // (`ensure_inside` still caught it afterwards; this closes the check the
-    // module advertises rather than relying on the second line of defence.)
-    // `has_root()` instead of `is_absolute()`: on Windows `/etc/passwd` is NOT
-    // absolute (it has no drive prefix) yet it does carry a root, and `join`
-    // discards the base for it just the same.
     if p.has_root()
         || p.components()
             .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
@@ -65,7 +119,26 @@ fn resolve_rel(root: &Path, rel: &str) -> Result<PathBuf, crate::error::AppError
             "非法路径：不允许绝对路径、盘符前缀或 ..",
         ));
     }
-    Ok(root.join(p))
+    // Normalize away CurDir (`.`) components so `./out.txt` and
+    // `sub/./file.txt` behave naturally without leaving `.` aliases behind.
+    let mut clean = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => continue,
+            Component::Normal(part) => clean.push(part),
+            _ => {
+                return Err(crate::error::AppError::permission(
+                    "非法路径：包含不允许的路径分量",
+                ));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(crate::error::AppError::invalid(
+            "路径不能只指向当前目录 '.'",
+        ));
+    }
+    Ok(root.join(clean))
 }
 
 /// Verify `target` (after creating missing parent dirs) really sits inside
@@ -114,7 +187,10 @@ fn set_workspace_dir_sync(app: &AppHandle, path: String) -> Result<(), crate::er
     }
     let dir = Path::new(&trimmed);
     if !dir.is_dir() {
-        return Err(crate::error::AppError::not_found(format!("目录不存在: {}", trimmed)));
+        return Err(crate::error::AppError::not_found(format!(
+            "目录不存在: {}",
+            trimmed
+        )));
     }
     crate::storage::set_workspace_dir(app, trimmed).map_err(crate::error::AppError::from)
 }
@@ -184,7 +260,9 @@ fn collect(
         }
         let Ok(entry) = entry else { continue };
         let p = entry.path();
-        let Ok(rel_raw) = p.strip_prefix(root) else { continue };
+        let Ok(rel_raw) = p.strip_prefix(root) else {
+            continue;
+        };
         let rel = rel_raw.to_string_lossy().replace('\\', "/");
         let Ok(ft) = entry.file_type() else { continue };
         let is_dir = ft.is_dir();
@@ -233,8 +311,8 @@ pub async fn workspace_read(
 pub(crate) fn workspace_read_sync(app: &AppHandle, rel_path: String) -> Result<String, String> {
     let root = workspace_root(app)?;
     let target = resolve_rel(&root, &rel_path)?;
-    let canonical = std::fs::canonicalize(&target)
-        .map_err(|e| format!("无法读取 {}: {}", rel_path, e))?;
+    let canonical =
+        std::fs::canonicalize(&target).map_err(|e| format!("无法读取 {}: {}", rel_path, e))?;
     if !canonical.starts_with(&root) {
         return Err("路径超出工作区".into());
     }
@@ -262,8 +340,8 @@ pub(crate) fn workspace_read_lines(
 ) -> Result<String, String> {
     let root = workspace_root(app)?;
     let target = resolve_rel(&root, rel_path)?;
-    let canonical = std::fs::canonicalize(&target)
-        .map_err(|e| format!("无法读取 {}: {}", rel_path, e))?;
+    let canonical =
+        std::fs::canonicalize(&target).map_err(|e| format!("无法读取 {}: {}", rel_path, e))?;
     if !canonical.starts_with(&root) {
         return Err("路径超出工作区".into());
     }
@@ -280,7 +358,11 @@ pub(crate) fn workspace_read_lines(
 /// (and the tails of over-long requested lines) are streamed through a fixed
 /// `BufReader` buffer without buffering line contents, bounding memory to the
 /// per-line cap plus 40 KiB of output.
-fn read_line_range<R: std::io::Read>(reader: R, start: usize, end: usize) -> Result<String, String> {
+fn read_line_range<R: std::io::Read>(
+    reader: R,
+    start: usize,
+    end: usize,
+) -> Result<String, String> {
     use std::io::{BufRead, BufReader};
     const MAX_RANGE_CHARS: usize = 40_000;
     // Only the first 64 KiB of a requested line is kept and the rest is
@@ -382,13 +464,32 @@ fn read_line_range<R: std::io::Read>(reader: R, start: usize, end: usize) -> Res
     Ok(out)
 }
 
+/// Maximum size of ONE workspace write (10 MiB, matching the whole-file read
+/// cap). Checked before mkdir/open/write so an oversized request never creates
+/// directories or truncates an existing file before failing.
+const MAX_WORKSPACE_WRITE_BYTES: usize = 10 * 1024 * 1024;
+
+fn ensure_write_size(byte_len: usize) -> Result<(), String> {
+    if byte_len > MAX_WORKSPACE_WRITE_BYTES {
+        return Err(format!(
+            "写入内容过大（{} 字节，约 {:.2} MiB）：单次写入上限为 10 MiB（{} 字节），请拆分后分段写入。",
+            byte_len,
+            byte_len as f64 / (1024.0 * 1024.0),
+            MAX_WORKSPACE_WRITE_BYTES
+        ));
+    }
+    Ok(())
+}
+
 /// Write a text file into the workspace (parent dirs are created as needed).
+/// Content is capped at 10 MiB per call (enforced in `workspace_write_sync`).
 #[tauri::command]
 pub async fn workspace_write(
     app: AppHandle,
     rel_path: String,
     content: String,
 ) -> Result<(), crate::error::AppError> {
+    ensure_write_size(content.len()).map_err(crate::error::AppError::invalid)?;
     tauri::async_runtime::spawn_blocking(move || workspace_write_sync(&app, rel_path, content))
         .await
         .map_err(crate::error::AppError::from)?
@@ -400,6 +501,7 @@ pub(crate) fn workspace_write_sync(
     rel_path: String,
     content: String,
 ) -> Result<(), String> {
+    ensure_write_size(content.len())?;
     let root = workspace_root(app)?;
     let target = resolve_rel(&root, &rel_path)?;
     // Validate BEFORE creating anything: create_dir_all used to run first, so
@@ -424,15 +526,17 @@ pub(crate) fn workspace_write_sync(
 }
 
 /// Atomically create a NEW file in the workspace (`create_new(true)`), never
-/// truncating an existing one. On Windows NTFS `CREATE_NEW` is case-insensitive,
-/// and Path resolution collapses `.`/`./` segments, so aliases like `TASK.js`
-/// or `./task.js` cannot bypass the frontend duplicate check or race it (TOCTOU).
+/// truncating an existing one, with the same 10 MiB per-call content limit.
+/// On Windows NTFS `CREATE_NEW` is case-insensitive, and `resolve_rel` rejects
+/// `.`/`./` segments, so aliases like `TASK.js` or `./task.js` cannot bypass
+/// the frontend duplicate check or race it (TOCTOU).
 #[tauri::command]
 pub async fn workspace_create_file(
     app: AppHandle,
     rel_path: String,
     content: String,
 ) -> Result<(), crate::error::AppError> {
+    ensure_write_size(content.len()).map_err(crate::error::AppError::invalid)?;
     tauri::async_runtime::spawn_blocking(move || workspace_create_sync(&app, rel_path, content))
         .await
         .map_err(crate::error::AppError::from)?
@@ -451,6 +555,7 @@ pub(crate) fn workspace_create_sync(
 fn write_new_file_in(root: &Path, rel_path: &str, content: &str) -> Result<(), String> {
     use std::io::Write as _;
 
+    ensure_write_size(content.len())?;
     let target = resolve_rel(root, rel_path)?;
     ensure_inside(root, &target)?;
     if let Ok(meta) = std::fs::symlink_metadata(&target) {
@@ -533,8 +638,19 @@ pub(crate) fn workspace_delete_sync(app: &AppHandle, rel_path: String) -> Result
 pub(crate) fn is_generated_dir(name: &str) -> bool {
     matches!(
         name,
-        "node_modules" | ".git" | "dist" | "build" | "out" | "target"
-            | "__pycache__" | ".venv" | "venv" | ".idea" | ".vscode" | "coverage" | "logs"
+        "node_modules"
+            | ".git"
+            | "dist"
+            | "build"
+            | "out"
+            | "target"
+            | "__pycache__"
+            | ".venv"
+            | "venv"
+            | ".idea"
+            | ".vscode"
+            | "coverage"
+            | "logs"
             | ".xbr-spill"
     )
 }
@@ -553,8 +669,7 @@ pub(crate) fn cleanup_stale_spills(app: &AppHandle) {
     let Ok(entries) = std::fs::read_dir(&spill_dir) else {
         return;
     };
-    let cutoff =
-        std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         if !name.ends_with(".txt") {
@@ -694,10 +809,18 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
         std::fs::create_dir_all(dir.join(".git")).unwrap();
-        std::fs::write(dir.join("src/main.rs"), "fn main() {\n    let api = \"/api/login\";\n}\n").unwrap();
+        std::fs::write(
+            dir.join("src/main.rs"),
+            "fn main() {\n    let api = \"/api/login\";\n}\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("README.md"), "project docs\n").unwrap();
         // Generated dirs must be skipped by the search:
-        std::fs::write(dir.join("node_modules/pkg/index.js"), "const api = \"/api/login\";\n").unwrap();
+        std::fs::write(
+            dir.join("node_modules/pkg/index.js"),
+            "const api = \"/api/login\";\n",
+        )
+        .unwrap();
         std::fs::write(dir.join(".git/config"), "[core]\n").unwrap();
         // Binary file (NUL byte) must be skipped:
         std::fs::write(dir.join("src/blob.dat"), b"\x00\x01\x02/api/login").unwrap();
@@ -710,7 +833,10 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         write_new_file_in(&root, "sub/task.js", "original script").unwrap();
         for alias in ["sub/task.js", "./sub/task.js", "sub/./task.js"] {
-            assert!(write_new_file_in(&root, alias, "OVERWRITE").is_err(), "{alias}");
+            assert!(
+                write_new_file_in(&root, alias, "OVERWRITE").is_err(),
+                "{alias}"
+            );
         }
         #[cfg(windows)]
         assert!(write_new_file_in(&root, "SUB/TASK.js", "OVERWRITE").is_err());
@@ -728,24 +854,111 @@ mod tests {
     }
 
     #[test]
-    fn resolve_rel_rejects_escapes_and_drive_relative_paths() {
+    fn resolve_rel_rejects_escapes_ads_devices_and_alias_names() {
         let root = std::env::temp_dir();
-        for bad in ["..", "../outside", "a/../../b", "/etc/passwd", "C:/Windows", "C:foo"] {
-            assert!(
-                resolve_rel(&root, bad).is_err(),
-                "{bad} must be refused"
-            );
+        for bad in [
+            "..",
+            "../outside",
+            "a/../../b",
+            "/etc/passwd",
+            "C:/Windows",
+            "C:foo",
+            "\\\\server\\share\\x",
+            "\\\\?\\C:\\temp\\x",
+            // NTFS ADS hidden streams (and any ':' variant).
+            "notes:2026.md",
+            "a/b:c.txt",
+            "sub/a.txt:hidden",
+            "a\\b:c.txt",
+            // DOS device basenames, case-insensitive and with extensions.
+            "nul",
+            "NUL",
+            "nul.txt",
+            "CON.txt",
+            "dir/con",
+            "PRN.md",
+            "aux.log",
+            "a/com1.txt",
+            "COM9",
+            "lpt1.txt",
+            "LPT9.any.ext",
+            "nul.txt ",
+            "CON.",
+            // Trailing dots/spaces stripped by Win32 into aliases.
+            "file.",
+            "file ",
+            "dir./file.txt",
+            "dir /file.txt",
+            "dir/file.txt.",
+            // Dot components and control characters.
+            ".",
+            "bad\nname.txt",
+            "bad\0name.txt",
+            "tab\tname",
+        ] {
+            assert!(resolve_rel(&root, bad).is_err(), "{bad:?} must be refused");
         }
-        // Ordinary relative paths (including a colon in the middle of a name)
-        // still resolve under the root.
-        for ok in ["src/main.rs", "a/b.txt", "notes:2026.md", "./src"] {
-            assert!(resolve_rel(&root, ok).is_ok(), "{ok} should resolve");
+
+        // Normal English/Chinese relative paths (and non-device COM10) resolve
+        // directly under `root`, regardless of root's verbatim canonical form.
+        assert_eq!(
+            resolve_rel(&root, "./out.txt").unwrap(),
+            root.join("out.txt")
+        );
+        assert_eq!(
+            resolve_rel(&root, "sub/./file.txt").unwrap(),
+            root.join("sub/file.txt")
+        );
+        // (`./...` cases asserted by exact normalized equality above.)
+        for ok in [
+            "src/main.rs",
+            "a/b.txt",
+            "notes-2026.md",
+            "COM10.txt",
+            "com1st.txt",
+            "文档/说明 2026.txt",
+            "测试/数据.json",
+        ] {
+            let resolved = resolve_rel(&root, ok).expect("{ok} should resolve");
+            assert!(resolved.starts_with(&root));
+            assert_eq!(resolved.strip_prefix(&root).unwrap(), Path::new(ok));
         }
     }
 
     #[test]
+    fn write_size_limit_enforces_10mib_before_touching_files() {
+        assert_eq!(MAX_WORKSPACE_WRITE_BYTES, 10 * 1024 * 1024);
+        assert!(ensure_write_size(0).is_ok());
+        assert!(ensure_write_size(MAX_WORKSPACE_WRITE_BYTES).is_ok());
+        let err = ensure_write_size(MAX_WORKSPACE_WRITE_BYTES + 1).unwrap_err();
+        assert!(err.contains("10 MiB"), "{err}");
+
+        // Pure create path checks size BEFORE opening/truncating: an existing
+        // file's content stays intact and an over-limit new file is not created.
+        let root = std::fs::canonicalize(tmp_workspace()).unwrap();
+        let existing = root.join("keep.txt");
+        std::fs::write(&existing, "ORIGINAL").unwrap();
+        let oversized = "x".repeat(MAX_WORKSPACE_WRITE_BYTES + 1);
+        assert!(write_new_file_in(&root, "keep.txt", &oversized).is_err());
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "ORIGINAL");
+        assert!(write_new_file_in(&root, "new/sub/big.txt", &oversized).is_err());
+        assert!(!root.join("new/sub/big.txt").exists());
+        assert!(write_new_file_in(&root, "nul.txt", "tiny").is_err());
+        assert!(!root.join("nul.txt").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn is_generated_dir_covers_common_dirs() {
-        for name in ["node_modules", ".git", "dist", "build", "target", "__pycache__", ".venv"] {
+        for name in [
+            "node_modules",
+            ".git",
+            "dist",
+            "build",
+            "target",
+            "__pycache__",
+            ".venv",
+        ] {
             assert!(is_generated_dir(name), "{name} should be generated");
         }
         assert!(!is_generated_dir("src"));
@@ -756,8 +969,14 @@ mod tests {
     fn search_finds_source_but_skips_generated_and_binary() {
         let root = tmp_workspace();
         let hits = search_root(&root, "/api/login", 100).unwrap();
-        assert!(hits.contains("src/main.rs:2:"), "source hit missing: {hits}");
-        assert!(!hits.contains("node_modules"), "generated dir leaked: {hits}");
+        assert!(
+            hits.contains("src/main.rs:2:"),
+            "source hit missing: {hits}"
+        );
+        assert!(
+            !hits.contains("node_modules"),
+            "generated dir leaked: {hits}"
+        );
         assert!(!hits.contains("blob.dat"), "binary file leaked: {hits}");
         assert!(!hits.contains(".git"), "hidden dir leaked: {hits}");
         let _ = std::fs::remove_dir_all(&root);
@@ -767,7 +986,10 @@ mod tests {
     fn search_is_case_insensitive_and_reports_line_numbers() {
         let root = tmp_workspace();
         let hits = search_root(&root, "API/LOGIN", 100).unwrap();
-        assert!(hits.contains("src/main.rs:2:"), "expected line-numbered hit: {hits}");
+        assert!(
+            hits.contains("src/main.rs:2:"),
+            "expected line-numbered hit: {hits}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -808,7 +1030,10 @@ mod tests {
             "line 5\nline 6\nline 7\nline 8\n"
         );
         let f = std::fs::File::open(&path).unwrap();
-        assert_eq!(read_line_range(f, 21, 21).unwrap(), "last without newline\n");
+        assert_eq!(
+            read_line_range(f, 21, 21).unwrap(),
+            "last without newline\n"
+        );
         let f = std::fs::File::open(&path).unwrap();
         assert_eq!(read_line_range(f, 500, 600).unwrap(), "");
         let f = std::fs::File::open(&path).unwrap();
@@ -837,7 +1062,8 @@ mod tests {
                 w.write_all(b"\n").unwrap();
             }
             for i in 35..=40 {
-                w.write_all(format!("target line {i}\n").as_bytes()).unwrap();
+                w.write_all(format!("target line {i}\n").as_bytes())
+                    .unwrap();
             }
             w.flush().unwrap();
         }
@@ -870,18 +1096,30 @@ mod tests {
         let out = read_line_range(body.as_bytes(), 1, 100).unwrap();
         assert!(out.len() > 30_000);
         assert!(out.starts_with("line-001:"));
-        assert!(out.contains("…(range truncated: returned lines 1..="), "{out}");
+        assert!(
+            out.contains("…(range truncated: returned lines 1..="),
+            "{out}"
+        );
         // Parse the marker's last returned line and verify the body really
         // stops right after that exact line.
         let marker_pos = out.rfind("…(range truncated:").unwrap();
         let marker = &out[marker_pos..];
         let range_part = marker.split("returned lines ").nth(1).unwrap();
-        let last_str = range_part.split("..=").nth(1).unwrap().split(',').next().unwrap();
+        let last_str = range_part
+            .split("..=")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap();
         let last_line: usize = last_str.parse().unwrap();
         assert!(last_line < 100);
         let body_lines: Vec<&str> = out[..marker_pos].lines().collect();
         assert_eq!(body_lines.len(), last_line);
-        assert!(body_lines.last().unwrap().starts_with(&format!("line-{last_line:03}:")));
+        assert!(body_lines
+            .last()
+            .unwrap()
+            .starts_with(&format!("line-{last_line:03}:")));
         assert!(marker.contains(&format!("stopped before line {}", last_line + 1)));
         assert!(!out.contains("scan limit"));
 

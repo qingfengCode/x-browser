@@ -9,6 +9,306 @@ use crate::error::AppError;
 // stronger than any JS `document.cookie`). On Windows these MUST be async
 // commands: the synchronous path deadlocks (wry#583).
 
+/// Plain cookie fields shared by the WebView2 COM path and the fallback path
+/// (keeps the exact JSON field names `get_cookies` has always returned).
+/// Crate-internal export so agent/MCP tools (`net.rs`, `observe.rs`) can query
+/// cookies without touching wry's panic-on-close `cookies_for_url`.
+pub(crate) struct CookieEntry {
+    pub(crate) name: String,
+    pub(crate) value: String,
+    pub(crate) domain: String,
+    pub(crate) path: String,
+    pub(crate) secure: bool,
+    pub(crate) http_only: bool,
+}
+
+impl CookieEntry {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "name": self.name,
+            "value": self.value,
+            "domain": self.domain,
+            "path": self.path,
+            "secure": self.secure,
+            "httpOnly": self.http_only,
+        })
+    }
+}
+
+const COOKIE_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Non-blocking cookie query via WebView2's `ICoreWebView2CookieManager` on the
+/// UI thread (`wv.with_webview` posts a closure and returns immediately; the
+/// `GetCookies` completion handler pushes the result into a `tokio::sync::oneshot`).
+///
+/// Why not `wv.cookies_for_url` / `wv.cookies`: wry implements those with a
+/// blocking `std::sync::mpsc::Receiver::recv().unwrap()`. If the webview is
+/// closed before the main loop processes the queued message, the main loop
+/// drops it WITHOUT sending on that channel and `.unwrap()` PANICS inside the
+/// dependency — killing the async task and leaving the frontend's `invoke`
+/// Promise permanently pending (L17). Here a closed tab drops our closure or
+/// never calls back, which resolves `oneshot` with `Err(RecvError)` (or the
+/// timeout fires) — both mapped to a normal `Err(String)`, never a panic.
+#[cfg(windows)]
+async fn query_cookies_com(wv: &Webview, uri: Option<String>) -> Result<Vec<CookieEntry>, String> {
+    use webview2_com::{
+        GetCookiesCompletedHandler, Microsoft::Web::WebView2::Win32::ICoreWebView2_2,
+    };
+    use windows_core::{Interface, HSTRING, PCWSTR};
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<Vec<CookieEntry>, String>>();
+    let tx = std::sync::Arc::new(parking_lot::Mutex::new(Some(tx)));
+    let send_tx = tx.clone();
+    let wv = wv.clone();
+    wv.with_webview(move |platform| {
+        let send = move |res: Result<Vec<CookieEntry>, String>| {
+            if let Some(s) = send_tx.lock().take() {
+                let _ = s.send(res);
+            }
+        };
+        let cm = (|| -> Result<_, String> {
+            let core =
+                unsafe { platform.controller().CoreWebView2() }.map_err(|e| e.to_string())?;
+            let core2 = core.cast::<ICoreWebView2_2>().map_err(|e| e.to_string())?;
+            unsafe { core2.CookieManager() }.map_err(|e| e.to_string())
+        })();
+        let cm = match cm {
+            Ok(cm) => cm,
+            Err(e) => {
+                send(Err(format!("无法获取 CookieManager：{e}")));
+                return;
+            }
+        };
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |error_code, list| {
+            let out = (|| -> Result<Vec<CookieEntry>, String> {
+                error_code.map_err(|e| format!("GetCookies 回调错误：{e}"))?;
+                let Some(list) = list else {
+                    return Ok(Vec::new());
+                };
+                let mut count = 0u32;
+                unsafe { list.Count(&mut count) }.map_err(|e| e.to_string())?;
+                let mut out = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    let c = unsafe { list.GetValueAtIndex(i) }.map_err(|e| e.to_string())?;
+                    out.push(cookie_entry_from_win32(&c)?);
+                }
+                Ok(out)
+            })();
+            // Never fail the WebView2 callback channel itself: we already
+            // delivered a structured Result to our oneshot receiver.
+            if let Some(s) = tx.lock().take() {
+                let _ = s.send(out);
+            }
+            Ok(())
+        }));
+        let uri_h = uri
+            .filter(|u| !u.trim().is_empty())
+            .map(|u| HSTRING::from(u.as_str()));
+        let pcw = match &uri_h {
+            Some(h) => PCWSTR::from_raw(h.as_ptr()),
+            None => PCWSTR::null(),
+        };
+        if let Err(e) = unsafe { cm.GetCookies(pcw, &handler) } {
+            send(Err(format!("GetCookies 调用失败：{e}")));
+        }
+    })
+    .map_err(|e| format!("Cookie 查询主线程投递失败：{e}"))?;
+
+    tokio::time::timeout(COOKIE_OP_TIMEOUT, rx)
+        .await
+        .map_err(|_| "Cookie 查询超时（标签页可能已关闭）".to_string())?
+        .map_err(|_| "标签页已关闭，Cookie 查询未执行".to_string())?
+}
+
+#[cfg(windows)]
+fn read_pwstr(
+    f: impl FnOnce(*mut windows_core::PWSTR) -> windows_core::Result<()>,
+) -> Result<String, String> {
+    let mut p = windows_core::PWSTR::null();
+    let r = f(&mut p);
+    // `take_pwstr` copies and CoTaskMemFree's the buffer (also frees on Err).
+    let s = webview2_com::take_pwstr(p);
+    r.map(|_| s).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn cookie_entry_from_win32(
+    c: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Cookie,
+) -> Result<CookieEntry, String> {
+    unsafe {
+        Ok(CookieEntry {
+            name: read_pwstr(|p| c.Name(p))?,
+            value: read_pwstr(|p| c.Value(p))?,
+            domain: read_pwstr(|p| c.Domain(p))?,
+            path: read_pwstr(|p| c.Path(p))?,
+            secure: {
+                let mut b = windows_core::BOOL::default();
+                c.IsSecure(&mut b).map_err(|e| e.to_string())?;
+                b.as_bool()
+            },
+            http_only: {
+                let mut b = windows_core::BOOL::default();
+                c.IsHttpOnly(&mut b).map_err(|e| e.to_string())?;
+                b.as_bool()
+            },
+        })
+    }
+}
+
+/// Delete every cookie for `url` via WebView2's `CookieManager` on the UI
+/// thread — no `cookies_for_url` blocking `recv().unwrap()` involved. Cookie
+/// deletion runs inside the `GetCookies` callback with the engine cookie
+/// objects themselves, and `oneshot` + timeout guarantees an `Err` instead of
+/// a panic or hang when the tab closes concurrently.
+#[cfg(windows)]
+async fn delete_cookies_for_url(wv: &Webview, url: &url::Url) -> Result<usize, String> {
+    use webview2_com::{
+        GetCookiesCompletedHandler, Microsoft::Web::WebView2::Win32::ICoreWebView2_2,
+    };
+    use windows_core::{Interface, HSTRING, PCWSTR};
+
+    let uri_str = url.as_str().to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<usize, String>>();
+    let tx = std::sync::Arc::new(parking_lot::Mutex::new(Some(tx)));
+    let send_tx = tx.clone();
+    let wv = wv.clone();
+    wv.with_webview(move |platform| {
+        let send = move |res: Result<usize, String>| {
+            if let Some(s) = send_tx.lock().take() {
+                let _ = s.send(res);
+            }
+        };
+        let cm = (|| -> Result<_, String> {
+            let core =
+                unsafe { platform.controller().CoreWebView2() }.map_err(|e| e.to_string())?;
+            let core2 = core.cast::<ICoreWebView2_2>().map_err(|e| e.to_string())?;
+            unsafe { core2.CookieManager() }.map_err(|e| e.to_string())
+        })();
+        let cm = match cm {
+            Ok(cm) => cm,
+            Err(e) => {
+                send(Err(format!("无法获取 CookieManager：{e}")));
+                return;
+            }
+        };
+        let cm_in_cb = cm.clone();
+        let handler = GetCookiesCompletedHandler::create(Box::new(move |error_code, list| {
+            let out = (|| -> Result<usize, String> {
+                error_code.map_err(|e| format!("GetCookies 回调错误：{e}"))?;
+                let Some(list) = list else {
+                    return Ok(0usize);
+                };
+                let mut count = 0u32;
+                unsafe { list.Count(&mut count) }.map_err(|e| e.to_string())?;
+                let mut removed = 0usize;
+                for i in 0..count {
+                    let Ok(c) = (unsafe { list.GetValueAtIndex(i) }) else {
+                        continue;
+                    };
+                    if unsafe { cm_in_cb.DeleteCookie(&c) }.is_ok() {
+                        removed += 1;
+                    }
+                }
+                Ok(removed)
+            })();
+            if let Some(s) = tx.lock().take() {
+                let _ = s.send(out);
+            }
+            Ok(())
+        }));
+        let uri_h = HSTRING::from(uri_str.as_str());
+        let pcw = PCWSTR::from_raw(uri_h.as_ptr());
+        if let Err(e) = unsafe { cm.GetCookies(pcw, &handler) } {
+            send(Err(format!("GetCookies 调用失败：{e}")));
+        }
+    })
+    .map_err(|e| format!("Cookie 删除主线程投递失败：{e}"))?;
+
+    tokio::time::timeout(COOKIE_OP_TIMEOUT, rx)
+        .await
+        .map_err(|_| "Cookie 删除超时（标签页可能已关闭）".to_string())?
+        .map_err(|_| "标签页已关闭，Cookie 删除未完成".to_string())?
+}
+
+/// Non-Windows fallback: never call blocking `cookies_for_url` without
+/// `catch_unwind` + `spawn_blocking` + `timeout`, so the dependency's internal
+/// `recv().unwrap()` can still never panic an invoke into a permanent pending.
+#[cfg(not(windows))]
+async fn query_cookies_com(wv: &Webview, uri: Option<String>) -> Result<Vec<CookieEntry>, String> {
+    let wv = wv.clone();
+    let work = tauri::async_runtime::spawn_blocking(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> Result<Vec<CookieEntry>, String> {
+                let cookies = match uri {
+                    Some(u) => {
+                        let parsed = url::Url::parse(&u).map_err(|e| e.to_string())?;
+                        wv.cookies_for_url(parsed)
+                    }
+                    None => wv.cookies(),
+                }
+                .map_err(|e| e.to_string())?;
+                Ok(cookies
+                    .iter()
+                    .map(|c| CookieEntry {
+                        name: c.name().to_string(),
+                        value: c.value().to_string(),
+                        domain: c.domain().unwrap_or("").to_string(),
+                        path: c.path().unwrap_or("/").to_string(),
+                        secure: c.secure().unwrap_or(false),
+                        http_only: c.http_only().unwrap_or(false),
+                    })
+                    .collect::<Vec<CookieEntry>>())
+            },
+        ))
+    });
+    match tokio::time::timeout(COOKIE_OP_TIMEOUT, work).await {
+        Ok(Ok(Ok(Ok(list)))) => Ok(list),
+        Ok(Ok(Ok(Err(e)))) => Err(e),
+        Ok(Ok(Err(_))) => Err("Cookie 查询线程发生 panic（标签页可能已关闭）".into()),
+        Ok(Err(e)) => Err(format!("Cookie 查询任务失败：{e}")),
+        Err(_) => Err("Cookie 查询超时（标签页可能已关闭）".into()),
+    }
+}
+
+#[cfg(not(windows))]
+async fn delete_cookies_for_url(wv: &Webview, url: &url::Url) -> Result<usize, String> {
+    let wv = wv.clone();
+    let url = url.clone();
+    let work = tauri::async_runtime::spawn_blocking(move || {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<usize, String> {
+            let cookies = wv.cookies_for_url(url).map_err(|e| e.to_string())?;
+            let mut removed = 0usize;
+            for c in cookies {
+                if wv.delete_cookie(c).is_ok() {
+                    removed += 1;
+                }
+            }
+            Ok(removed)
+        }))
+    });
+    match tokio::time::timeout(COOKIE_OP_TIMEOUT, work).await {
+        Ok(Ok(Ok(Ok(n)))) => Ok(n),
+        Ok(Ok(Ok(Err(e)))) => Err(e),
+        Ok(Ok(Err(_))) => Err("Cookie 删除线程发生 panic（标签页可能已关闭）".into()),
+        Ok(Err(e)) => Err(format!("Cookie 删除任务失败：{e}")),
+        Err(_) => Err("Cookie 删除超时（标签页可能已关闭）".into()),
+    }
+}
+
+/// Crate-internal safe cookie query for a specific URL — no `rx.recv().unwrap()`
+/// panic and no unbounded hang on ANY platform:
+/// - Windows: non-blocking WebView2 `CookieManager.GetCookies` via `with_webview`
+///   + `tokio::sync::oneshot` + 10s timeout (closed webview drops the oneshot or
+///     times out, mapped to `Err(String)`);
+/// - non-Windows: `wv.cookies_for_url` inside `spawn_blocking` +
+///   `catch_unwind(AssertUnwindSafe(...))` + 10s timeout, mapped to `Err`.
+pub(crate) async fn fetch_cookies_for_url(
+    wv: &Webview,
+    url: &url::Url,
+) -> Result<Vec<CookieEntry>, String> {
+    query_cookies_com(wv, Some(url.as_str().to_owned())).await
+}
+
 /// List cookies for a URL (or ALL cookies when `url` is empty). Values are
 /// included — this is for the user/agent diagnosing session state.
 #[tauri::command]
@@ -20,30 +320,22 @@ pub async fn get_cookies(
     let wv = match tab_id {
         Some(id) => state.tab_webview(&id)?,
         None => {
-            let active = state.active_id().ok_or_else(|| "no active tab".to_string())?;
+            let active = state
+                .active_id()
+                .ok_or_else(|| "no active tab".to_string())?;
             state.tab_webview(&active)?
         }
     };
-    let cookies = match url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
-        Some(u) => {
-            let parsed = url::Url::parse(u).map_err(|e| format!("invalid url: {}", e))?;
-            wv.cookies_for_url(parsed).map_err(crate::error::AppError::from)?
-        }
-        None => wv.cookies().map_err(crate::error::AppError::from)?,
-    };
-    let list: Vec<serde_json::Value> = cookies
-        .iter()
-        .map(|c| {
-            serde_json::json!({
-                "name": c.name(),
-                "value": c.value(),
-                "domain": c.domain().unwrap_or(""),
-                "path": c.path().unwrap_or("/"),
-                "secure": c.secure().unwrap_or(false),
-                "httpOnly": c.http_only().unwrap_or(false),
-            })
-        })
-        .collect();
+    let target = url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string);
+    if let Some(u) = &target {
+        url::Url::parse(u).map_err(|e| format!("invalid url: {}", e))?;
+    }
+    let cookies = query_cookies_com(&wv, target).await?;
+    let list: Vec<serde_json::Value> = cookies.iter().map(CookieEntry::to_json).collect();
     Ok(serde_json::json!({ "count": list.len(), "cookies": list }))
 }
 
@@ -60,7 +352,9 @@ pub async fn set_cookie(
     let wv = match tab_id {
         Some(id) => state.tab_webview(&id)?,
         None => {
-            let active = state.active_id().ok_or_else(|| "no active tab".to_string())?;
+            let active = state
+                .active_id()
+                .ok_or_else(|| "no active tab".to_string())?;
             state.tab_webview(&active)?
         }
     };
@@ -74,7 +368,9 @@ pub async fn set_cookie(
     // or a second cookie instead of being part of the value. Reject rather
     // than silently altering the caller's intent.
     if name.trim().is_empty() || name.contains(['=', ';', '\r', '\n']) {
-        return Err("bad cookie name: must be non-empty and contain no '=', ';' or newlines".into());
+        return Err(
+            "bad cookie name: must be non-empty and contain no '=', ';' or newlines".into(),
+        );
     }
     if value.contains([';', '\r', '\n']) {
         return Err("bad cookie value: must not contain ';' or newlines".into());
@@ -84,8 +380,16 @@ pub async fn set_cookie(
         name,
         value,
         host,
-        if http_only.unwrap_or(false) { "; HttpOnly" } else { "" },
-        if parsed.scheme() == "https" { "; Secure" } else { "" },
+        if http_only.unwrap_or(false) {
+            "; HttpOnly"
+        } else {
+            ""
+        },
+        if parsed.scheme() == "https" {
+            "; Secure"
+        } else {
+            ""
+        },
     );
     let cookie = tauri::webview::Cookie::parse(attrs).map_err(|e| format!("bad cookie: {}", e))?;
     wv.set_cookie(cookie).map_err(crate::error::AppError::from)
@@ -101,20 +405,14 @@ pub async fn clear_site_cookies(
     let wv = match tab_id {
         Some(id) => state.tab_webview(&id)?,
         None => {
-            let active = state.active_id().ok_or_else(|| "no active tab".to_string())?;
+            let active = state
+                .active_id()
+                .ok_or_else(|| "no active tab".to_string())?;
             state.tab_webview(&active)?
         }
     };
     let parsed = url::Url::parse(&url).map_err(|e| format!("invalid url: {}", e))?;
-    let cookies = wv
-        .cookies_for_url(parsed.clone())
-        .map_err(crate::error::AppError::from)?;
-    let mut removed = 0usize;
-    for c in cookies {
-        if wv.delete_cookie(c).is_ok() {
-            removed += 1;
-        }
-    }
+    let removed = delete_cookies_for_url(&wv, &parsed).await?;
     Ok(serde_json::json!({ "removed": removed }))
 }
 
@@ -237,7 +535,11 @@ pub(crate) async fn clear_site_data_inner(
     //    Storage/service workers are async so their delete calls are
     //    dispatched (fire-and-forget) and reported as "scheduled".
     let cleared = if same_origin {
-        let js = r#"JSON.stringify((function(){
+        // H03: return the native JS object directly instead of wrapping it in
+        // page-overwritable global `JSON.stringify(...)`; `wrap_script` returns
+        // `[0, (expr)]` and WebView2 serializes the native object itself, while
+        // `unwrap_json_string` still accepts a string if ever given one.
+        let js = r#"(function(){
       var out = { origin: location.origin, localStorageCount: 0, async: [] };
       try { out.localStorageCount = localStorage.length; localStorage.clear(); } catch (e) { out.error = e.message; }
       try { sessionStorage.clear(); } catch (e) { out.sessionError = e.message; }
@@ -245,7 +547,7 @@ pub(crate) async fn clear_site_data_inner(
       try { if (window.caches && caches.keys) caches.keys().then(function(ks){ ks.forEach(function(k){ caches.delete(k); }); }); out.async.push("cacheStorage"); } catch (e) {}
       try { if (navigator.serviceWorker) navigator.serviceWorker.getRegistrations().then(function(rs){ rs.forEach(function(r){ r.unregister(); }); }); out.async.push("serviceWorkers"); } catch (e) {}
       return out;
-    })())"#;
+    })()"#;
         match eval_webview(wv, js).await {
             Ok(v) => unwrap_json_string(v),
             Err(_) => serde_json::json!({ "origin": "", "async": [] }),
@@ -255,16 +557,8 @@ pub(crate) async fn clear_site_data_inner(
     };
 
     // 4. Clear the site's cookies (HttpOnly/Secure included) via the cookie
-    //    manager. Defaults to the tab's current URL when none is given.
-    let cookies = wv
-        .cookies_for_url(parsed.clone())
-        .map_err(crate::error::AppError::from)?;
-    let mut removed_cookies = 0usize;
-    for c in cookies {
-        if wv.delete_cookie(c).is_ok() {
-            removed_cookies += 1;
-        }
-    }
+    //    manager on the UI thread (non-blocking COM callback + oneshot + timeout).
+    let removed_cookies = delete_cookies_for_url(wv, &parsed).await?;
 
     // Foreign-origin partial path: cookies above ARE already removed, local
     // storage is NOT. Never return `{ok:true, …}` here — callers propagate
@@ -328,7 +622,9 @@ pub async fn clear_site_data(
     let wv = match tab_id {
         Some(id) => state.tab_webview(&id)?,
         None => {
-            let active = state.active_id().ok_or_else(|| "no active tab".to_string())?;
+            let active = state
+                .active_id()
+                .ok_or_else(|| "no active tab".to_string())?;
             state.tab_webview(&active)?
         }
     };
@@ -337,9 +633,15 @@ pub async fn clear_site_data(
 
 // --- DevTools + zoom -------------------------------------------------------
 
-/// Toggle the WebView devtools for a tab (debug builds only).
+/// Toggle DevTools for a PAGE tab webview. By product design this is available
+/// in release builds too (users can inspect web tabs with F12 / this command);
+/// only the chrome main window defaults to DevTools off (wry's default in
+/// release), and we never open DevTools on the chrome here.
 #[tauri::command]
-pub fn toggle_devtools(state: State<'_, WebviewManager>, id: String) -> Result<(), crate::error::AppError> {
+pub fn toggle_devtools(
+    state: State<'_, WebviewManager>,
+    id: String,
+) -> Result<(), crate::error::AppError> {
     let wv = state.tab_webview(&id)?;
     if wv.is_devtools_open() {
         wv.close_devtools();
@@ -374,7 +676,11 @@ pub(crate) fn set_zoom_inner(
     id: &str,
     factor: f64,
 ) -> Result<f64, String> {
-    let f = if factor.is_finite() { factor.clamp(0.25, 5.0) } else { 1.0 };
+    let f = if factor.is_finite() {
+        factor.clamp(0.25, 5.0)
+    } else {
+        1.0
+    };
     // Snapshot the webview under the lock, apply outside it (`set_zoom` is a
     // main-thread dispatch — same discipline as navigate/eval).
     let wv = {
@@ -393,8 +699,7 @@ pub(crate) fn set_zoom_inner(
 
 /// Chrome-style discrete zoom levels (the ladder Ctrl +/- walks up and down).
 const ZOOM_LEVELS: [f64; 17] = [
-    0.25, 0.3333, 0.5, 0.6667, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0,
-    5.0,
+    0.25, 0.3333, 0.5, 0.6667, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
 ];
 
 /// The next ladder level strictly above (`delta` > 0) or below (`delta` < 0)
@@ -488,6 +793,7 @@ pub(crate) fn note_page_fullscreen(
         }
     };
     if changed {
+        refresh_placement(state);
         state.emit_tabs(app);
     }
 }
@@ -497,10 +803,7 @@ pub(crate) fn note_page_fullscreen(
 /// `exitFullscreen()` needs no user gesture — and reports back through the
 /// same event as when it leaves full screen on its own.
 #[tauri::command]
-pub fn exit_page_fullscreen(
-    state: State<'_, WebviewManager>,
-    id: String,
-) -> Result<(), AppError> {
+pub fn exit_page_fullscreen(state: State<'_, WebviewManager>, id: String) -> Result<(), AppError> {
     let wv = state.tab_webview(&id)?;
     wv.eval(
         "if (document.fullscreenElement && document.exitFullscreen) { document.exitFullscreen().catch(function(){}); }",
@@ -513,42 +816,109 @@ pub fn exit_page_fullscreen(
 /// launched through this.
 #[tauri::command]
 pub async fn open_in_external_browser(url: String) -> Result<(), AppError> {
-    let parsed = url::Url::parse(&url).map_err(|e| AppError::invalid(format!("无效的网址：{e}")))?;
+    let parsed =
+        url::Url::parse(&url).map_err(|e| AppError::invalid(format!("无效的网址：{e}")))?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(AppError::invalid("只能用外部浏览器打开网页（http / https）"));
+        return Err(AppError::invalid(
+            "只能用外部浏览器打开网页（http / https）",
+        ));
     }
     tauri_plugin_opener::open_url(&parsed, None::<&str>)
         .map_err(|e| AppError::from(format!("无法打开外部浏览器：{e}")))
 }
 
-/// Emulate a viewport size for a tab (responsive testing): the webview is
-/// letterboxed to `width`×`height` logical px (clamped to the content rect)
-/// and centered. Screenshots crop to the letterboxed area and human-mode
-/// coordinates account for the offset, so visual grounding stays 1:1.
-/// Width or height ≤ 0 resets to the full content rect.
-fn set_viewport_inner(state: &WebviewManager, id: &str, width: f64, height: f64) -> Result<(), crate::error::AppError> {
+/// Upper bound for a requested emulated viewport dimension (logical px).
+/// Prevents `1e100` inputs from saturating `as i64` conversions or asking the
+/// engine for absurd sizes (`effective_rect` also clamps to the content rect).
+pub(crate) const MAX_VIEWPORT_DIM: f64 = 32_768.0;
+
+/// Pure validation of a viewport request: `0×0` explicitly resets, two finite
+/// positive dimensions within [`MAX_VIEWPORT_DIM`] emulate, and anything else
+/// (negative, partial zero such as 800×0 or 800×-1, NaN, ±inf, > max) is an
+/// error — NEVER a silent reset of the whole window that gets reported as the
+/// caller's size.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ViewportRequest {
+    Reset,
+    Emulate(f64, f64),
+}
+
+fn validate_viewport_request(width: f64, height: f64) -> Result<ViewportRequest, String> {
+    if width == 0.0 && height == 0.0 {
+        return Ok(ViewportRequest::Reset);
+    }
+    if width.is_finite()
+        && height.is_finite()
+        && width > 0.0
+        && height > 0.0
+        && width <= MAX_VIEWPORT_DIM
+        && height <= MAX_VIEWPORT_DIM
+    {
+        return Ok(ViewportRequest::Emulate(width, height));
+    }
+    Err(format!(
+        "无效的视口尺寸 {width}×{height}：请提供 0×0（重置为全窗口）或两个 1..={MAX_VIEWPORT_DIM} 范围内的有限正数"
+    ))
+}
+
+/// What a viewport change actually applied, for MCP / callers that report
+/// the result (`emulated == false` means "reset to full window").
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewportOutcome {
+    pub emulated: bool,
+    /// Requested override width (0 when reset).
+    pub width: f64,
+    /// Requested override height (0 when reset).
+    pub height: f64,
+    /// Actual on-screen logical size of the tab's webview after placement.
+    pub effective_width: f64,
+    pub effective_height: f64,
+}
+
+/// Shared viewport setter. Updates `viewports.user`, re-places all tabs on the
+/// main thread via the `transition` state machine (only affects placement if
+/// this tab is the visible one; never covers a modal overlay), and returns the
+/// effective on-screen size.
+pub(crate) fn set_viewport_report(
+    state: &WebviewManager,
+    id: &str,
+    width: f64,
+    height: f64,
+) -> Result<ViewportOutcome, crate::error::AppError> {
+    let req = validate_viewport_request(width, height).map_err(crate::error::AppError::invalid)?;
     {
         let mut tabs = state.tabs.lock();
         let tab = tabs
             .iter_mut()
             .find(|t| t.id == id)
-            .ok_or_else(|| format!("tab {} not found", id))?;
+            .ok_or_else(|| crate::error::AppError::not_found(format!("tab {} not found", id)))?;
         // The USER's size — kept even while mobile page mode is showing its
         // own letterbox, so it is what the tab returns to on desktop.
-        tab.viewports.user = if width > 0.0 && height > 0.0 {
-            Some((width, height))
-        } else {
-            None
+        tab.viewports.user = match req {
+            ViewportRequest::Emulate(w, h) => Some((w, h)),
+            ViewportRequest::Reset => None,
         };
     }
-    // Reposition the active tab (letterboxed) if it's the target.
-    if state.active_id.lock().as_deref() == Some(id) {
-        activate_tab_inner(state, id);
-    }
-    Ok(())
+    refresh_placement(state);
+    let eff = state
+        .webview_rect(id)
+        .map_err(crate::error::AppError::from)?;
+    let emulated = matches!(req, ViewportRequest::Emulate(..));
+    Ok(ViewportOutcome {
+        emulated,
+        width: if emulated { width } else { 0.0 },
+        height: if emulated { height } else { 0.0 },
+        effective_width: eff.width,
+        effective_height: eff.height,
+    })
 }
 
-/// Set (or reset with 0×0) a tab's emulated viewport size.
+/// Set (or reset with 0×0) a tab's emulated viewport size. Invalid dimensions
+/// (negative, partial zero, NaN, infinite, over [`MAX_VIEWPORT_DIM`]) return
+/// `Err` WITHOUT resetting the viewport. Kept as `Result<(), AppError>` so
+/// existing `Ok(())` matchers compile; MCP/agent callers wanting the exact
+/// applied size use [`set_viewport_report`].
 #[tauri::command]
 pub fn set_viewport(
     state: State<'_, WebviewManager>,
@@ -556,13 +926,16 @@ pub fn set_viewport(
     width: f64,
     height: f64,
 ) -> Result<(), crate::error::AppError> {
-    set_viewport_inner(&state, &id, width, height)
+    set_viewport_report(&state, &id, width, height).map(|_| ())
 }
 
 /// Clear a tab's viewport override (back to filling the content rect).
 #[tauri::command]
-pub fn reset_viewport(state: State<'_, WebviewManager>, id: String) -> Result<(), crate::error::AppError> {
-    set_viewport_inner(&state, &id, 0.0, 0.0)
+pub fn reset_viewport(
+    state: State<'_, WebviewManager>,
+    id: String,
+) -> Result<(), crate::error::AppError> {
+    set_viewport_report(&state, &id, 0.0, 0.0).map(|_| ())
 }
 
 /// Toggle a tab's pinned state (pinned tabs sort first, hide their close btn).
@@ -606,16 +979,21 @@ pub(crate) fn load_linkage_mode(app: &AppHandle) -> bool {
     let Some(store) = crate::storage::open_store(app) else {
         return false;
     };
-    matches!(store.get(LINKAGE_STORE_KEY), Some(serde_json::Value::Bool(true)))
+    matches!(
+        store.get(LINKAGE_STORE_KEY),
+        Some(serde_json::Value::Bool(true))
+    )
 }
 
 fn persist_linkage_mode(app: &AppHandle, enabled: bool) {
-    let Some(store) = crate::storage::open_store(app) else {
-        return;
-    };
     let _guard = crate::storage::STORE_WRITE_LOCK.lock();
-    store.set(LINKAGE_STORE_KEY, serde_json::Value::Bool(enabled));
-    if let Err(e) = store.save() {
+    if let Err(e) = crate::storage::update_store_atomically_locked(app, |map| {
+        map.insert(
+            LINKAGE_STORE_KEY.to_string(),
+            serde_json::Value::Bool(enabled),
+        );
+        Ok(())
+    }) {
         log::error!("linkage mode: failed to persist the switch: {e}");
     }
 }
@@ -779,18 +1157,10 @@ pub(crate) async fn set_tab_ua_inner(
         // what the tab shows again once this is switched back to desktop.
         tab.viewports.mobile = mobile;
     }
-    // Compute the is-active flag and DROP the guard before activating: the
-    // guard in an `if` condition lives to the end of the statement (see the
-    // comment in create_tab_inner), and activate_tab_inner's place() calls
-    // dispatch to the main thread — same explicit-drop idiom as
-    // close_tab_inner, never hold active_id across a dispatch.
-    let is_active = {
-        let active = state.active_id.lock();
-        active.as_deref() == Some(id)
-    };
-    if is_active {
-        activate_tab_inner(state, id);
-    }
+    // Re-place from current ledger/active/content_hidden on the main thread:
+    // the letterbox is applied when this tab is active, and a background tab
+    // stays parked off-screen without touching `active_id`.
+    refresh_placement(state);
 
     // The UA only affects document loads from here on — reload so the switch
     // is visible immediately. A new-tab page has no document to reload; its
@@ -821,14 +1191,12 @@ async fn apply_user_agent(wv: &Webview, ua: &str) -> Result<(), String> {
         let res = (|| -> Result<(), String> {
             use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings2;
             use windows_core::{Interface, HSTRING};
-            let core = unsafe { platform.controller().CoreWebView2() }
-                .map_err(|e| e.to_string())?;
+            let core =
+                unsafe { platform.controller().CoreWebView2() }.map_err(|e| e.to_string())?;
             let settings = unsafe { core.Settings() }.map_err(|e| e.to_string())?;
-            let s2: ICoreWebView2Settings2 =
-                settings.cast().map_err(|e| e.to_string())?;
+            let s2: ICoreWebView2Settings2 = settings.cast().map_err(|e| e.to_string())?;
             // Safe: HSTRING is a valid wide string for the call's lifetime.
-            unsafe { s2.SetUserAgent(&HSTRING::from(ua.as_str())) }
-                .map_err(|e| e.to_string())
+            unsafe { s2.SetUserAgent(&HSTRING::from(ua.as_str())) }.map_err(|e| e.to_string())
         })();
         let _ = tx.send(res);
     })
@@ -858,7 +1226,7 @@ pub async fn insert_to_page(
         r#"(function() {{
             var el = document.activeElement;
             var text = {};
-            function fail(msg) {{ return JSON.stringify({{ ok: false, error: msg }}); }}
+            function fail(msg) {{ return {{ ok: false, error: msg }}; }}
             if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {{
                 // Assigning a value to a file input throws — refuse up front.
                 if (el.type === 'file') return fail('不能向文件选择框插入文本');
@@ -899,7 +1267,7 @@ pub async fn insert_to_page(
                 try {{ el.setSelectionRange(caret, caret); }} catch (err) {{}}
                 el.dispatchEvent(new Event('input', {{ bubbles: true }}));
                 el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                return JSON.stringify({{ ok: true, method: 'value', inserted: text.length }});
+                return {{ ok: true, method: 'value', inserted: text.length }};
             }}
             if (el && el.isContentEditable) {{
                 // Through the editing host: the caret position is honoured and
@@ -909,9 +1277,9 @@ pub async fn insert_to_page(
                 var done = false;
                 try {{ done = !!document.execCommand('insertText', false, text); }} catch (err) {{ done = false; }}
                 if (!done) return fail('页面拒绝了文本插入（焦点不在可编辑区域）');
-                return JSON.stringify({{ ok: true, method: 'execCommand' }});
+                return {{ ok: true, method: 'execCommand' }};
             }}
-            return JSON.stringify({{ ok: false, error: 'no active editable element' }});
+            return {{ ok: false, error: 'no active editable element' }};
         }})()"#,
         escaped
     );
@@ -964,7 +1332,8 @@ mod tests {
 
     #[test]
     fn foreign_origin_partial_clear_reports_non_success_with_both_halves() {
-        let msg = foreign_origin_storage_error("https://other.example", "https://current.example", 3);
+        let msg =
+            foreign_origin_storage_error("https://other.example", "https://current.example", 3);
         assert!(msg.contains("https://other.example"));
         assert!(msg.contains("https://current.example"));
         assert!(msg.contains('3'));
@@ -977,6 +1346,38 @@ mod tests {
         // Unknown current page origin is stated explicitly, not blank.
         let unknown = foreign_origin_storage_error("https://other.example", "", 0);
         assert!(unknown.contains("unknown (origin eval failed)"));
+    }
+
+    #[test]
+    fn viewport_validation_never_silently_resets_on_bad_dimensions() {
+        use super::{validate_viewport_request, ViewportRequest, MAX_VIEWPORT_DIM};
+        assert_eq!(
+            validate_viewport_request(0.0, 0.0),
+            Ok(ViewportRequest::Reset)
+        );
+        assert_eq!(
+            validate_viewport_request(800.0, 600.0),
+            Ok(ViewportRequest::Emulate(800.0, 600.0))
+        );
+        assert_eq!(
+            validate_viewport_request(MAX_VIEWPORT_DIM, MAX_VIEWPORT_DIM),
+            Ok(ViewportRequest::Emulate(MAX_VIEWPORT_DIM, MAX_VIEWPORT_DIM))
+        );
+        for (w, h) in [
+            (800.0, -1.0),
+            (-1.0, 800.0),
+            (800.0, 0.0),
+            (0.0, 800.0),
+            (f64::NAN, 100.0),
+            (100.0, f64::INFINITY),
+            (1e100, 800.0),
+            (MAX_VIEWPORT_DIM + 1.0, 100.0),
+        ] {
+            assert!(
+                validate_viewport_request(w, h).is_err(),
+                "{w}×{h} must be rejected rather than resetting viewport"
+            );
+        }
     }
 
     #[test]

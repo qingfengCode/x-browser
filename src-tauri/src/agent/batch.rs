@@ -9,36 +9,191 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::LazyLock;
+use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
 
 use crate::webview_manager::{eval_webview, WebviewManager};
 
-/// Per-run cancel flags for batch crawls. The old single global `AtomicBool`
-/// let two concurrent crawls stomp each other: run B's start cleared run A's
-/// pending stop, and A's stop killed B. Each run now owns its flag (removed
+/// Hard upper bound for `delay_ms` (10 seconds; valid range 0..=10_000).
+const MAX_BATCH_DELAY_MS: u64 = 10_000;
+const DEFAULT_BATCH_DELAY_MS: u64 = 400;
+/// Polling fallback slice so even a missed `notify_waiters()` wakes within
+/// 100ms; `cancelled` is still checked on every wake.
+const CANCEL_POLL_SLICE_MS: u64 = 100;
+
+/// Per-run cancellation signal: AtomicBool is the authoritative state (never
+/// loses a notification), `notify` wakes sleeps immediately in the common case.
+struct RunCancel {
+    cancelled: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl RunCancel {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.notify.notify_waiters();
+    }
+}
+
+/// Per-run cancel registry for batch crawls. Each run owns its signal (removed
 /// on every exit path by [`BatchRunGuard`]); `cancel_batch_crawl` stops EVERY
 /// active run, which is what a stop button means.
-static BATCH_RUNS: LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>,
-> = LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
+static BATCH_RUNS: LazyLock<parking_lot::Mutex<std::collections::HashMap<String, Arc<RunCancel>>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashMap::new()));
 
-/// Removes a run's cancel flag from the registry on scope exit — including
-/// panics and early returns, so the map cannot leak finished runs (same
-/// pattern as the agent loop's RunGuard).
+/// Removes a run's cancel entry from the registry on scope exit — including
+/// panics, future drop/abort and early returns — and signals any lingering
+/// cancellable waits before releasing it, so the map cannot leak finished runs.
 struct BatchRunGuard {
     id: String,
 }
 
 impl Drop for BatchRunGuard {
     fn drop(&mut self) {
-        BATCH_RUNS.lock().remove(&self.id);
+        let removed = BATCH_RUNS.lock().remove(&self.id);
+        if let Some(cancel) = removed {
+            cancel.cancel();
+        }
     }
 }
 
 #[tauri::command]
 pub fn cancel_batch_crawl() {
-    for flag in BATCH_RUNS.lock().values() {
-        flag.store(true, Ordering::Relaxed);
+    let runs: Vec<Arc<RunCancel>> = BATCH_RUNS.lock().values().cloned().collect();
+    for cancel in runs {
+        cancel.cancel();
+    }
+}
+
+fn validate_delay_ms(delay_ms: Option<u64>) -> Result<u64, String> {
+    let delay = delay_ms.unwrap_or(DEFAULT_BATCH_DELAY_MS);
+    if delay > MAX_BATCH_DELAY_MS {
+        return Err(format!(
+            "delay_ms 超出上限（{delay} ms）：允许范围为 0..={MAX_BATCH_DELAY_MS} ms（最多 10 秒）"
+        ));
+    }
+    Ok(delay)
+}
+
+/// Sleep `delay_ms` (also defensively capped at `MAX_BATCH_DELAY_MS`), returning
+/// `true` if cancelled and `false` if the delay elapsed. Uses `select!` on the
+/// cancel `Notify` plus at most 100ms timer slices so a cancel racing between
+/// the boolean check and `notified()` registration is still observed <=100ms.
+async fn cancellable_delay(cancel: &RunCancel, delay_ms: u64) -> bool {
+    if cancel.is_cancelled() {
+        return true;
+    }
+    let total_ms = delay_ms.min(MAX_BATCH_DELAY_MS);
+    if total_ms == 0 {
+        return false;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(total_ms);
+    loop {
+        if cancel.is_cancelled() {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let wake_at = (now + Duration::from_millis(CANCEL_POLL_SLICE_MS)).min(deadline);
+        tokio::select! {
+            _ = tokio::time::sleep_until(wake_at) => {}
+            _ = cancel.notify.notified() => {}
+        }
+    }
+}
+
+async fn wait_cancelled(cancel: &RunCancel) {
+    while !cancel.is_cancelled() {
+        tokio::select! {
+            _ = cancel.notify.notified() => {}
+            _ = tokio::time::sleep(Duration::from_millis(CANCEL_POLL_SLICE_MS)) => {}
+        }
+    }
+}
+
+/// RAII owner of one background tab created by `batch_crawl`. Each opened tab
+/// gets its own guard which lives in a child future's captured state across
+/// `.await` — so dropping/aborting that future (or panicking) drops the guard
+/// and schedules `close_tab_inner` automatically. Normal close calls
+/// `close_tab_inner` explicitly and disarms on completion (and on a definitive
+/// close error such as already-closed / last-tab refusal, logging a warning so
+/// Drop never loops retries).
+struct TabGuard {
+    app: AppHandle,
+    tab_id: String,
+    armed: bool,
+}
+
+/// Pure drop-disposition transition: an armed guard takes close responsibility
+/// exactly once and disarms itself; a disarmed guard never closes on drop.
+fn take_close_on_drop(armed: &mut bool) -> bool {
+    if *armed {
+        *armed = false;
+        true
+    } else {
+        false
+    }
+}
+
+impl TabGuard {
+    fn new(app: AppHandle, tab_id: String) -> Self {
+        Self {
+            app,
+            tab_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    async fn close(mut self) {
+        let result = {
+            let st = self.app.state::<WebviewManager>();
+            crate::webview_manager::close_tab_inner(&self.app, &st, &self.tab_id).await
+        };
+        self.disarm();
+        if let Err(e) = result {
+            // Explicit close action already ran; never retry endlessly from Drop.
+            log::warn!("batch_crawl failed to close tab {}: {}", self.tab_id, e);
+        }
+    }
+}
+
+impl Drop for TabGuard {
+    fn drop(&mut self) {
+        if !take_close_on_drop(&mut self.armed) {
+            return;
+        }
+        let app = self.app.clone();
+        let tab_id = self.tab_id.clone();
+        // Spawn through Tauri's runtime handle (not ambient tokio::spawn) so
+        // Drop on panic unwind or on a non-runtime thread still schedules close.
+        drop(tauri::async_runtime::handle().spawn(async move {
+            let result = {
+                let st = app.state::<WebviewManager>();
+                crate::webview_manager::close_tab_inner(&app, &st, &tab_id).await
+            };
+            if let Err(e) = result {
+                // Includes the last-tab protection when the user closed every
+                // other tab: best-effort only, no infinite retry.
+                log::warn!("batch_crawl RAII close for tab {} failed: {}", tab_id, e);
+            }
+        }));
     }
 }
 
@@ -53,7 +208,7 @@ pub struct BatchCrawlParams {
     /// How many tabs to run concurrently (default 3, capped at 6).
     #[serde(default)]
     pub concurrency: Option<usize>,
-    /// Delay (ms) between launching tabs, to be polite.
+    /// Delay (ms) between launching tabs, to be polite. Valid range 0..=10_000 ms.
     #[serde(default)]
     pub delay_ms: Option<u64>,
 }
@@ -89,12 +244,12 @@ pub async fn batch_crawl(
     params: BatchCrawlParams,
 ) -> Result<BatchCrawlOutput, String> {
     let concurrency = params.concurrency.unwrap_or(3).clamp(1, 6);
-    let delay = params.delay_ms.unwrap_or(400);
+    let delay = validate_delay_ms(params.delay_ms)?;
     let schema = serde_json::to_string(&params.schema).unwrap_or_else(|_| "{}".into());
 
-    // Register THIS run's cancel flag (per-run; see BATCH_RUNS).
+    // Register THIS run's cancel signal (per-run; see BATCH_RUNS).
     let run_id = format!("batch-{}", uuid::Uuid::new_v4());
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = Arc::new(RunCancel::new());
     BATCH_RUNS.lock().insert(run_id.clone(), cancel.clone());
     let _run_guard = BatchRunGuard { id: run_id };
 
@@ -105,54 +260,65 @@ pub async fn batch_crawl(
 
     // Process URLs in small windows of `concurrency` to bound memory.
     for chunk in params.urls.chunks(concurrency) {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             cancelled = true;
             break;
         }
-        // Open a background tab per URL in this chunk. An open failure is
-        // recorded per-URL (below) instead of aborting the whole crawl —
-        // one bad URL used to throw away the results of every chunk
-        // processed before it.
-        let mut tabs: Vec<(String, String)> = Vec::new(); // (url, tab_id)
+        // Open a background tab per URL in this chunk. Every tab is wrapped
+        // in its OWN `TabGuard` immediately on creation, and that guard is
+        // moved into its child future below — even tabs still sitting in the
+        // Vec during a launch delay are RAII-protected if this outer future
+        // is dropped or cancelled right here.
+        let mut tabs: Vec<(String, TabGuard)> = Vec::new();
         let mut open_errors: Vec<(String, String)> = Vec::new(); // (url, error)
         for url in chunk {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
                 cancelled = true;
                 break;
             }
             match open_background_tab(&app, url) {
                 Ok(id) => {
-                    tabs.push((url.clone(), id));
-                    if delay > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    tabs.push((url.clone(), TabGuard::new(app.clone(), id)));
+                    if delay > 0 && cancellable_delay(&cancel, delay).await {
+                        cancelled = true;
+                        break;
                     }
                 }
                 Err(e) => open_errors.push((url.clone(), e)),
             }
         }
 
-        // Extract this chunk's tabs CONCURRENTLY. The old loop kept N tabs
-        // open but extracted them one at a time (the doc comment's "bounded
-        // semaphore" was not what the code did). Each future waits for its
-        // page, extracts, and closes its own tab.
+        // Extract this chunk's tabs CONCURRENTLY. Each child future captures
+        // its own TabGuard BY VALUE at construction (not `tabs.drain(..)` of
+        // raw ids with manual close code inside), so dropping an unpolled OR
+        // suspended child future drops its guard and schedules tab closure.
         let state_ref: &WebviewManager = &state;
-        let app_ref = &app;
         let schema_ref = schema.as_str();
         let mut futs = Vec::with_capacity(tabs.len());
-        for (url, tab_id) in tabs.drain(..) {
+        for (url, guard) in tabs.into_iter() {
             let cancel_fut = cancel.clone();
             futs.push(async move {
-                if cancel_fut.load(Ordering::Relaxed) {
-                    let st = app_ref.state::<WebviewManager>();
-                    let _ = crate::webview_manager::close_tab_inner(app_ref, &st, &tab_id).await;
+                let guard = guard;
+                if cancel_fut.is_cancelled() {
+                    guard.close().await;
                     return None;
                 }
-                let outcome = extract_one(state_ref, &tab_id, schema_ref).await;
-                // Close the now-used tab. Must be awaited: dropping the future
-                // would never execute the close and leak the webview.
-                let st = app_ref.state::<WebviewManager>();
-                let _ = crate::webview_manager::close_tab_inner(app_ref, &st, &tab_id).await;
-                Some((url, outcome))
+                let outcome = tokio::select! {
+                    _ = wait_cancelled(&cancel_fut) => None,
+                    out = extract_one(state_ref, &guard.tab_id, schema_ref) => Some(out),
+                };
+                match outcome {
+                    Some(result) => {
+                        guard.close().await;
+                        Some((url, result))
+                    }
+                    None => {
+                        // Cancelled mid-extraction: close explicitly before
+                        // reporting cancellation.
+                        guard.close().await;
+                        None
+                    }
+                }
             });
         }
         for item in futures_util::future::join_all(futs).await {
@@ -180,7 +346,7 @@ pub async fn batch_crawl(
         }
         // A cancel that arrived while all futures were already running still
         // stops the next chunk (and is reported to the UI).
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             cancelled = true;
         }
         for (url, e) in open_errors {
@@ -242,19 +408,24 @@ async fn extract_one(
     )
     .await?;
     load_outcome(&waited, LOAD_TIMEOUT_MS)?;
-    // The JSON.stringify results come back double-encoded — unwrap one layer.
-    let bridge =
-        |fn_name: &str| format!("JSON.stringify(window.__xbr.{}({}))", fn_name, schema_json);
-    let list =
-        crate::webview_manager::unwrap_json_string(eval_webview(&wv, &bridge("extractAll")).await?);
+    // Return the JS value natively so WebView2's own serializer encodes it —
+    // never call the page's (possibly monkey-patched) JSON.stringify. Unwrap
+    // one layer defensively if a bridge method itself returned a JSON string.
+    let list = crate::webview_manager::unwrap_json_string(
+        eval_webview(&wv, &extract_expr("extractAll", schema_json)).await?,
+    );
     let single = if record_count(&list) == 0 {
         Some(crate::webview_manager::unwrap_json_string(
-            eval_webview(&wv, &bridge("extractStructured")).await?,
+            eval_webview(&wv, &extract_expr("extractStructured", schema_json)).await?,
         ))
     } else {
         None
     };
     pick_record(list, single)
+}
+
+fn extract_expr(fn_name: &str, schema_json: &str) -> String {
+    format!("window.__xbr.{}({})", fn_name, schema_json)
 }
 
 /// Interpret a settled `waitForLoad` result. Two failure shapes: the poll
@@ -339,6 +510,12 @@ fn pick_record(
 mod tests {
     use super::*;
 
+    /// The tests below share the process-wide `BATCH_RUNS`, and
+    /// `cancel_batch_crawl` cancels EVERY registered run. Tests run in
+    /// parallel threads, so a test holding a not-yet-cancelled entry must not
+    /// overlap the one that cancels them all (it failed that way under load).
+    static REGISTRY_TEST_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     /// The per-run cancel registry: the old single global flag let run B's
     /// start clear run A's pending stop. Now every run owns its flag, a
     /// cancel stops ALL active runs, and a finished run's flag is removed on
@@ -346,27 +523,105 @@ mod tests {
     /// nor leak registry entries.
     #[test]
     fn cancel_registry_is_per_run_and_self_cleaning() {
-        let a = Arc::new(AtomicBool::new(false));
-        let b = Arc::new(AtomicBool::new(false));
-        BATCH_RUNS.lock().insert("test-a".into(), a.clone());
-        let _guard = BatchRunGuard {
-            id: "test-b".into(),
-        };
-        BATCH_RUNS.lock().insert("test-b".into(), b.clone());
+        let _serial = REGISTRY_TEST_LOCK.lock();
+        let id_a = format!("test-a-{}", uuid::Uuid::new_v4());
+        let id_b = format!("test-b-{}", uuid::Uuid::new_v4());
+        let a = Arc::new(RunCancel::new());
+        let b = Arc::new(RunCancel::new());
+        BATCH_RUNS.lock().insert(id_a.clone(), a.clone());
+        let guard_b = BatchRunGuard { id: id_b.clone() };
+        BATCH_RUNS.lock().insert(id_b.clone(), b.clone());
 
         cancel_batch_crawl();
-        assert!(a.load(Ordering::Relaxed), "run A's flag must be set");
-        assert!(b.load(Ordering::Relaxed), "run B's flag must be set");
+        assert!(a.is_cancelled(), "run A's flag must be set");
+        assert!(b.is_cancelled(), "run B's flag must be set");
 
-        drop(_guard);
+        drop(guard_b);
         assert!(
-            !BATCH_RUNS.lock().contains_key("test-b"),
+            !BATCH_RUNS.lock().contains_key(&id_b),
             "guard must deregister"
         );
-        assert!(BATCH_RUNS.lock().contains_key("test-a"));
+        assert!(BATCH_RUNS.lock().contains_key(&id_a));
 
-        // Cleanup for "test-a" (a real run's guard does this on exit).
-        BATCH_RUNS.lock().remove("test-a");
+        BATCH_RUNS.lock().remove(&id_a);
+    }
+
+    #[test]
+    fn delay_ms_has_a_hard_0_to_10s_bound() {
+        assert_eq!(validate_delay_ms(None).unwrap(), DEFAULT_BATCH_DELAY_MS);
+        assert_eq!(validate_delay_ms(Some(0)).unwrap(), 0);
+        assert_eq!(validate_delay_ms(Some(MAX_BATCH_DELAY_MS)).unwrap(), 10_000);
+        for over in [MAX_BATCH_DELAY_MS + 1, 60_000, 3_600_000, u64::MAX] {
+            let err = validate_delay_ms(Some(over)).unwrap_err();
+            assert!(err.contains("10000"), "{err}");
+        }
+    }
+
+    #[test]
+    fn tab_guard_drop_responsibility_is_taken_once_and_disarm_prevents_it() {
+        // Normal path: close() disarmed the guard -> Drop schedules nothing.
+        let mut disarmed_after_close = false;
+        assert!(!take_close_on_drop(&mut disarmed_after_close));
+
+        // Drop/abort/unwind path while still armed: first Drop takes close
+        // responsibility once; a second observation never repeats it.
+        let mut armed_on_drop = true;
+        assert!(take_close_on_drop(&mut armed_on_drop));
+        assert!(!take_close_on_drop(&mut armed_on_drop));
+    }
+
+    #[tokio::test]
+    async fn cancellable_delay_wakes_promptly_on_cancel_and_bounds_long_delays() {
+        let cancel = Arc::new(RunCancel::new());
+        let c2 = cancel.clone();
+        // Request far above the cap: even without cancel it could never exceed
+        // 10s, and with cancel it must finish almost immediately.
+        let handle = tokio::spawn(async move { cancellable_delay(&c2, 3_600_000).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel.cancel();
+        let cancelled = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("cancelled delay must not stay asleep")
+            .expect("delay task must not panic");
+        assert!(cancelled, "delay should report cancellation");
+
+        // Lost-notification race simulation: boolean set WITHOUT notify_waiters.
+        // The <=100ms slice loop must still observe it.
+        let flag_only = RunCancel::new();
+        flag_only.cancelled.store(true, Ordering::Relaxed);
+        assert!(cancellable_delay(&flag_only, 5_000).await);
+
+        // A short delay without cancel completes normally and quickly.
+        let plain = RunCancel::new();
+        assert!(!cancellable_delay(&plain, 20).await);
+        assert!(!cancellable_delay(&plain, 0).await);
+    }
+
+    #[tokio::test]
+    async fn dropping_run_guard_cancels_its_signal_and_cleans_registry() {
+        let _serial = REGISTRY_TEST_LOCK.lock();
+        let id = format!("test-drop-{}", uuid::Uuid::new_v4());
+        let cancel = Arc::new(RunCancel::new());
+        BATCH_RUNS.lock().insert(id.clone(), cancel.clone());
+        {
+            let _guard = BatchRunGuard { id: id.clone() };
+            assert!(BATCH_RUNS.lock().contains_key(&id));
+            assert!(!cancel.is_cancelled());
+        }
+        assert!(!BATCH_RUNS.lock().contains_key(&id));
+        assert!(cancel.is_cancelled(), "guard drop signals lingering waits");
+    }
+
+    #[test]
+    fn extraction_script_never_calls_page_json_stringify() {
+        for name in ["extractAll", "extractStructured"] {
+            let expr = extract_expr(name, r#"{"selector":".item"}"#);
+            assert!(!expr.contains("JSON.stringify"), "{expr}");
+            assert_eq!(
+                expr,
+                format!(r#"window.__xbr.{}({{"selector":".item"}})"#, name)
+            );
+        }
     }
 
     /// A tab that never finished loading is a failure — the load result used

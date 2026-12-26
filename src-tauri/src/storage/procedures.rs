@@ -9,8 +9,6 @@
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
-use super::open_store;
-
 const KEY: &str = "procedures";
 const CAP: usize = 100;
 const STEPS_CAP: usize = 80;
@@ -53,13 +51,16 @@ fn load_checked(app: &AppHandle) -> Result<Vec<Procedure>, String> {
 }
 
 fn save(app: &AppHandle, items: &[Procedure]) -> Result<(), String> {
-    let store = open_store(app).ok_or("store unavailable")?;
     // A serialization failure must ABORT the save: storing Value::Null (the
     // old `unwrap_or_default`) and flushing it would make every later load
     // parse-fail → default → the next write wipes the whole list.
     let value = serde_json::to_value(items).map_err(|e| e.to_string())?;
-    store.set(KEY, value);
-    store.save().map_err(|e| e.to_string())
+    // Callers hold STORE_WRITE_LOCK around the whole read-modify-write cycle;
+    // commit through the locked atomic store transaction (never raw store.save).
+    crate::storage::update_store_atomically_locked(app, |map| {
+        map.insert(KEY.to_string(), value);
+        Ok(())
+    })
 }
 
 /// Whether `stored` is the procedure `next` replaces: same name AND same
@@ -232,9 +233,7 @@ const MIN_HIDDEN_CHARS: usize = 4;
 /// too short, `***` itself, or pure whitespace (never a needle that matches
 /// everywhere or only indentation).
 fn secret_needle(s: &str) -> Option<String> {
-    if s.chars().count() < MIN_HIDDEN_CHARS
-        || s == "***"
-        || !s.chars().any(|c| !c.is_whitespace())
+    if s.chars().count() < MIN_HIDDEN_CHARS || s == "***" || !s.chars().any(|c| !c.is_whitespace())
     {
         return None;
     }
@@ -457,7 +456,10 @@ fn scrub_result(result: &str, hidden: &[String]) -> String {
     for secret in hidden {
         line = line.replace(secret.as_str(), "***");
     }
-    scrub_url_secrets(&line).chars().take(RESULT_MAX_CHARS).collect()
+    scrub_url_secrets(&line)
+        .chars()
+        .take(RESULT_MAX_CHARS)
+        .collect()
 }
 
 /// Longest kept step result, in characters.
@@ -568,7 +570,14 @@ mod tests {
             "normal": "hello"
         });
         mask_args("curl", &mut args);
-        for k in ["Authorization", "Cookie", "Set-Cookie", "api-key", "X-Api-Key", "OTP"] {
+        for k in [
+            "Authorization",
+            "Cookie",
+            "Set-Cookie",
+            "api-key",
+            "X-Api-Key",
+            "OTP",
+        ] {
             assert_eq!(args["headers"][k], json!("***"), "{k} must be masked");
         }
         assert_eq!(args["normal"], json!("hello"));
@@ -601,7 +610,8 @@ mod tests {
 
     #[test]
     fn numeric_element_id_does_not_short_circuit_selector_for_fill_masking() {
-        let mut args = json!({"element_id": 7, "selector": "input#password", "value": "summer2024"});
+        let mut args =
+            json!({"element_id": 7, "selector": "input#password", "value": "summer2024"});
         mask_args("fill", &mut args);
         assert_eq!(args["value"], json!("***"));
     }
@@ -610,14 +620,16 @@ mod tests {
     fn string_element_id_does_not_short_circuit_selector_for_fill_masking() {
         // Opaque string id `"12"` is Some, so `element_id.or_else(selector)`
         // used to skip `selector` and leak a credential fill's value.
-        let mut args = json!({"element_id": "12", "selector": "input#password", "value": "summer2024"});
+        let mut args =
+            json!({"element_id": "12", "selector": "input#password", "value": "summer2024"});
         let hidden = mask_args("fill", &mut args);
         assert_eq!(args["value"], json!("***"));
         assert!(hidden.contains(&"summer2024".to_string()));
 
         // Either side naming a credential field is enough; neither naming one
         // leaves an ordinary value alone.
-        let mut by_id = json!({"element_id": "#login-passwd", "selector": "#search", "value": "summer2024"});
+        let mut by_id =
+            json!({"element_id": "#login-passwd", "selector": "#search", "value": "summer2024"});
         mask_args("fill", &mut by_id);
         assert_eq!(by_id["value"], json!("***"));
         let mut plain = json!({"element_id": "12", "selector": "#search", "value": "summer2024"});
@@ -632,7 +644,10 @@ mod tests {
         assert_eq!(args["auth"]["type"], json!("***"));
         assert_eq!(args["auth"]["user"], json!("***"));
         assert_eq!(args["auth"]["password"], json!("***"));
-        assert!(!hidden.iter().any(|h| h == "basic" || h == "u"), "{hidden:?}");
+        assert!(
+            !hidden.iter().any(|h| h == "basic" || h == "u"),
+            "{hidden:?}"
+        );
         assert!(hidden.contains(&"letmein2024".to_string()));
 
         let out = from_run_steps(&[json!({
@@ -657,7 +672,10 @@ mod tests {
             "result": "output failed for user u: must return a value"
         })]);
         assert_eq!(out[0].args["password"], json!("***"));
-        assert_eq!(out[0].result, "output failed for user u: must return a value");
+        assert_eq!(
+            out[0].result,
+            "output failed for user u: must return a value"
+        );
 
         // Non-secret-named leaves inside a sensitive container still reach
         // `hidden` when the value itself has real token shape.
@@ -672,7 +690,8 @@ mod tests {
 
     #[test]
     fn url_userinfo_and_extra_secret_params_are_scrubbed() {
-        let mut args = json!({"url": "https://alice:hunter2@x.test/path?api-key=abc&signature=xyz&page=2"});
+        let mut args =
+            json!({"url": "https://alice:hunter2@x.test/path?api-key=abc&signature=xyz&page=2"});
         mask_args("navigate", &mut args);
         assert_eq!(
             args["url"],
@@ -708,10 +727,7 @@ mod tests {
         // visible ("SECR***").
         let mut args = json!({"url": "https://x.test/?token=SECRET1&token=SECRET2"});
         mask_args("navigate", &mut args);
-        assert_eq!(
-            args["url"],
-            json!("https://x.test/?token=***&token=***")
-        );
+        assert_eq!(args["url"], json!("https://x.test/?token=***&token=***"));
     }
 
     // --- the result line mirrors what the args masking hid ------------------
@@ -819,7 +835,11 @@ mod tests {
         ];
         upsert_into(&mut items, procedure("a2", "login", "a.test")).expect("valid name");
         let ids: Vec<&str> = items.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, ["a2", "b", "c"], "newest first, only a's login replaced");
+        assert_eq!(
+            ids,
+            ["a2", "b", "c"],
+            "newest first, only a's login replaced"
+        );
 
         // Stored names may carry whitespace from before, and lookups are
         // trimmed: the comparison must be too, or " login " is a second one.
@@ -830,7 +850,10 @@ mod tests {
         upsert_into(&mut items, procedure("new", " login ", " A.TEST ")).expect("valid name");
         let ids: Vec<&str> = items.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, ["new", "b"]);
-        assert_eq!(items[0].name, "login", "stored trimmed, as read_procedure looks it up");
+        assert_eq!(
+            items[0].name, "login",
+            "stored trimmed, as read_procedure looks it up"
+        );
     }
 
     #[test]

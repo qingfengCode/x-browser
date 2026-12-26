@@ -4,61 +4,62 @@ use super::*;
 
 // --- shared eval helper -----------------------------------------------------
 
-/// The engine keeps the markers of the [`eval_webview`] calls that RAN on a
-/// page in `window.__xbrEvalRan` (a plain `window` property — the bridge
-/// object itself is frozen). This reads that list; several engine callers may
-/// interleave their evals on one page, and a page that put something else
-/// under that name must not break every eval.
-const EVAL_MARKER_LIST: &str = "(Array.isArray(window.__xbrEvalRan) ? window.__xbrEvalRan : [])";
-
 /// Wrap a script as ONE EXPRESSION so the engine gets its value back — what a
-/// raw `ExecuteScript` returns — inside a 2-element envelope: `[0, value]` on
-/// completion, `[2, message]` when it throws. Callers never see the envelope;
-/// [`decode_script_result`] unwraps it.
+/// raw `ExecuteScript` returns — inside a 2-element array-literal envelope:
+/// `[0, value]` on completion, `[2, message]` when it throws. Callers never see
+/// the envelope; [`decode_script_result`] unwraps it.
 ///
 /// The envelope exists because WebView2's `ExecuteScript` reports "the script
 /// THREW" and "the script completed with `undefined` / `null`" identically —
 /// the JSON text `null` with a success HRESULT (wry: "Exception is ignored
-/// because of the limitation on windows") — so an unguarded
-/// `JSON.stringify(window.__xbr.fill(..))` on a document without the bridge
-/// came back as `Ok(null)` and flowed on as a successful no-result.
+/// because of the limitation on windows") — so a bare bridge call on a
+/// document where `window.__xbr` is missing came back as `Ok(null)` and flowed
+/// on as a successful no-result.
 ///
-/// It has to be the parenthesized EXPRESSION, not the body of a function: a
-/// function body discards its completion value (`(function(){ 1 + 1 })()` is
-/// `undefined`), so that wrapper handed back `null` for every script,
-/// `JSON.stringify(..)` results included. `eval(script)` would be the
-/// faithful form, but a page CSP without `'unsafe-eval'` blocks it (the
-/// host-injected script itself is exempt from CSP; an `eval` inside it is
-/// not). Scripts that are not a single expression get a second attempt as
-/// statements — see [`eval_webview`].
+/// Everything around `script` avoids page-replaceable globals/prototypes:
+/// - `window.__xbr.markEval` records the marker in the bridge's private closure
+///   ring BEFORE `script` runs (so an unserializable result is never rerun);
+/// - `[0, …]` / `[2, …]` are JS array literals (they never call the global
+///   `Array` constructor or `Array.prototype` methods);
+/// - errors are stringified by the frozen bridge's `errText` snapshot helper;
+/// - NO `eval` / `Function` is called, so host-injected execution stays exempt
+///   from the page's CSP (`script-src` without `'unsafe-eval'`).
 ///
-/// The script is preceded by this call's `marker`: a script that RAN but
-/// whose value could not be serialized comes back as a bare `null` as well,
-/// exactly like one that did not compile, and the marker is what tells the
-/// two apart when deciding whether a retry may run the script again.
+/// The wrapper must not itself depend on the bridge being there: documents
+/// that never get it (an error page, the PDF viewer, a privileged scheme) are
+/// exactly where `get_state` polls with its "bridge not ready" probe. On such
+/// a document the marker falls back to a plain `window` property compared by
+/// strict equality — no builtin involved — and a thrown error is reported from
+/// its own `message`; a bridge call then fails INSIDE the try as
+/// `[2, "…"]`, not as the wrapper's bare `null` ("syntax error / navigating").
 pub(crate) fn wrap_script(script: &str, marker: &str) -> String {
     format!(
-        "window.__xbrEvalRan = {EVAL_MARKER_LIST}.concat({marker}).slice(-16); \
-         (function(){{try{{return [0,(\n{script}\n)]}}catch(e){{return [2,(e&&e.message)||e]}}}})()",
+        "(function(){{var __xbrB = window.__xbr; var __xbrLive = !!(__xbrB && typeof __xbrB.markEval === 'function'); \
+         if (__xbrLive) __xbrB.markEval({marker}); else window.__xbrEvalRan = {marker}; \
+         try{{return [0,(\n{script}\n)]}}\
+         catch(e){{return [2, __xbrLive && typeof __xbrB.errText === 'function' ? __xbrB.errText(e) : ((e && e.message) || e)]}}}})()",
         marker = js_string(marker)
     )
 }
 
-/// The second attempt of [`eval_webview`] for a script that is not a single
-/// expression (statements, or several expressions separated by `;`): the
-/// script becomes a function BODY. It runs, but a function body has no
-/// completion value — the caller gets `null` whatever the last statement
-/// evaluated to — and top-level `var`s are locals of that function, gone
-/// when it returns (`window.x = …` keeps state across calls).
+/// The second attempt of [`eval_webview`] / [`eval_user_code`] for code that is
+/// not a single expression: run it as a function BODY and return the function's
+/// result. Explicit `return` values come back verbatim; a body with no `return`
+/// yields `undefined` (serialized inside the envelope as `[0, null]`). Top-level
+/// `var` declarations are function-local — persist cross-call state on `window`
+/// (`window.x = …`).
 ///
-/// Guarded by the marker the expression form sets BEFORE running: if it is
-/// already there, the first attempt did run (only its value failed to
-/// serialize) and the script must not run a second time.
+/// Guarded by the marker BEFORE running: if the marker from the expression
+/// attempt is present, the first attempt already executed and only its value
+/// failed native serialization, so the code must NOT run again. The bridge's
+/// closure-private ring answers when the bridge is there, the `window`
+/// fallback property otherwise (see [`wrap_script`]).
 pub(crate) fn wrap_script_statements(script: &str, marker: &str) -> String {
     format!(
-        "(function(){{\
-         if({EVAL_MARKER_LIST}.indexOf({marker}) !== -1){{return [4,'not JSON-serializable']}}\
-         try{{return [0,(function(){{\n{script}\n}})()]}}catch(e){{return [2,(e&&e.message)||e]}}}})()",
+        "(function(){{var __xbrB = window.__xbr; var __xbrLive = !!(__xbrB && typeof __xbrB.hasEvalMarker === 'function'); \
+         if (__xbrLive ? __xbrB.hasEvalMarker({marker}) : window.__xbrEvalRan === {marker}) return [4,'not JSON-serializable']; \
+         try{{return [0,(function(){{\n{script}\n}})()]}}\
+         catch(e){{return [2, __xbrLive && typeof __xbrB.errText === 'function' ? __xbrB.errText(e) : ((e && e.message) || e)]}}}})()",
         marker = js_string(marker)
     )
 }
@@ -96,9 +97,7 @@ pub(crate) fn decode_script_result(raw: &str) -> Result<serde_json::Value, Strin
             // A thrown non-Error (object, number) — its JSON text is the message.
             _ => format!("页面脚本抛出异常: {message}"),
         }),
-        (Some(4), Some(message)) => Err(format!(
-            "页面脚本的返回值无法序列化为 JSON: {message}"
-        )),
+        (Some(4), Some(message)) => Err(format!("页面脚本的返回值无法序列化为 JSON: {message}")),
         _ => Err(format!(
             "页面脚本未能执行（脚本语法错误，或页面正在跳转）: {}",
             crate::truncate_utf8(raw, 80)
@@ -135,36 +134,57 @@ async fn eval_raw(webview: &Webview, script: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Run a JS script on a webview and return its value as parsed JSON.
+/// Run host-injected user `code` on a webview and return its NATIVE JS value
+/// as parsed JSON (`Value::Object` / `Array` / `String` / `Number` / `Bool` /
+/// `Null`), never a JSON-stringified string.
 ///
-/// The script is normally a single EXPRESSION (`JSON.stringify(..)`, a call,
-/// an IIFE) and its value is the result. Scripts made of statements — or
-/// several expressions separated by `;` — cannot compile in that form: a
-/// compile error never runs anything, so the bare `null` it produces is safe
-/// to answer with ONE retry as a function body (see
-/// [`wrap_script_statements`]), which runs the script and yields `null`.
-/// A `null` that is NOT a compile error (the script ran, its value just
-/// cannot become JSON) is recognised by the marker and reported as an error
-/// instead of running the script twice.
-pub(crate) async fn eval_webview(webview: &Webview, expr: &str) -> Result<serde_json::Value, String> {
+/// - A single expression (`1 + 2`, `window.__xbr.targetInfo("3")`, an object
+///   literal wrapped in parens) returns its value directly.
+/// - Non-expression code (statements or `;`-separated expressions that cannot
+///   compile as one parenthesized expression) runs as a function BODY:
+///   explicit `return` returns its value, top-level `var` stays local to that
+///   call, and state that must survive across calls belongs on `window`
+///   (`window.myState = ...`).
+/// - Exceptions, syntax errors in both forms, and values that cannot be
+///   serialized to JSON return `Err(String)` (never a fake `Ok` result).
+/// - No `window.eval` / `eval` / `Function` constructor is used: the code runs
+///   as host-injected script and is exempt from page CSP `script-src`.
+/// - The first attempt marks the call in the bridge's closure ring BEFORE
+///   running, so code whose side effects ran but whose value was unserializable
+///   is never executed a second time by the statement-form retry.
+pub(crate) async fn eval_user_code(
+    webview: &Webview,
+    code: &str,
+) -> Result<serde_json::Value, String> {
     let marker = uuid::Uuid::new_v4().simple().to_string();
-    let raw = eval_raw(webview, &wrap_script(expr, &marker)).await?;
+    let raw = eval_raw(webview, &wrap_script(code, &marker)).await?;
     if !is_dead_result(&raw) {
         return decode_script_result(&raw);
     }
-    let raw = eval_raw(webview, &wrap_script_statements(expr, &marker)).await?;
+    let raw = eval_raw(webview, &wrap_script_statements(code, &marker)).await?;
     decode_script_result(&raw)
 }
 
+/// Run a JS expression/bridge call on a webview and return its native value as
+/// JSON. Same transport and semantics as [`eval_user_code`]; retained as the
+/// historical name used by bridge callers.
+pub(crate) async fn eval_webview(
+    webview: &Webview,
+    expr: &str,
+) -> Result<serde_json::Value, String> {
+    eval_user_code(webview, expr).await
+}
+
 /// Unwrap one JSON-stringification layer. WebView2 serializes a script's
-/// STRING result as a JSON string, so `JSON.stringify(window.__xbr.f())`
+/// STRING result as a JSON string, so `window.__xbr.f()`
 /// comes back as `Value::String` containing the encoded JSON. Callers that
 /// expect an OBJECT (extract/get_state/…) must unwrap once — `.get("text")`
 /// on the wrapped string is always None and silently returned ""/empty.
 pub(crate) fn unwrap_json_string(v: serde_json::Value) -> serde_json::Value {
     match v {
-        serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(&s)
-            .unwrap_or(serde_json::Value::String(s)),
+        serde_json::Value::String(s) => {
+            serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::Value::String(s))
+        }
         other => other,
     }
 }
@@ -188,7 +208,10 @@ pub(crate) async fn eval_promise_poll(
     promise_expr: &str,
     timeout_ms: u64,
 ) -> Result<serde_json::Value, String> {
-    poll_promise(webview, promise_expr, timeout_ms, PollMode::Action, || false).await
+    poll_promise(webview, promise_expr, timeout_ms, PollMode::Action, || {
+        false
+    })
+    .await
 }
 
 /// [`eval_promise_poll`] for the WAIT primitives (`waitForLoad`,
@@ -233,7 +256,10 @@ pub(crate) async fn eval_promise_poll_submit(
     promise_expr: &str,
     timeout_ms: u64,
 ) -> Result<serde_json::Value, String> {
-    poll_promise(webview, promise_expr, timeout_ms, PollMode::Submit, || false).await
+    poll_promise(webview, promise_expr, timeout_ms, PollMode::Submit, || {
+        false
+    })
+    .await
 }
 
 /// What [`eval_promise_poll_submit`] returns when the armed document went
@@ -260,22 +286,21 @@ enum PollMode {
     Submit,
 }
 
-/// Script that ARMS a wait: clears the slot, starts `promise_expr`, and routes
-/// its outcome (the value, or the error it rejected with) into that slot.
-/// Completes with the bridge's per-document id, which the poll records to
-/// tell "still pending" apart from "the page navigated and the slot is gone".
+/// Script that ARMS a wait: delegates slot creation, promise evaluation and
+/// settlement to the bridge's FROZEN `armSlot` closure helper (snapshotted
+/// `Promise.prototype.then` invoked via a bound native `call`), and returns
+/// the bridge's per-document id.
 ///
-/// One comma EXPRESSION on purpose: the three steps as `;`-separated
-/// statements would only run in `eval_webview`'s statement form, which has
-/// no completion value — the document id would never come back.
+/// Never chains `.then` / `.catch` in page-side wrapper code and never looks up
+/// global `Promise`: a page overriding `window.Promise`,
+/// `Promise.prototype.then` or the promise instance's own `then` property
+/// cannot invoke our callbacks or forge a slot value. Passes a zero-arg
+/// factory closure so even a synchronous throw inside `promise_expr` is caught
+/// and stored as an error envelope by `armSlot`. The whole setup is one
+/// expression returning `docId`.
 pub(crate) fn promise_poll_setup(slot: &str, promise_expr: &str) -> String {
     let slot = serde_json::to_string(slot).unwrap_or_else(|_| "\"_waitSlot\"".into());
-    format!(
-        "(window.__xbr.setSlot({slot}, null), ({promise_expr})\
-         .then(function(r){{ window.__xbr.setSlot({slot}, {{ _xbrDone: true, value: r }}); }})\
-         .catch(function(e){{ window.__xbr.setSlot({slot}, {{ _xbrDone: true, value: {{ error: (e && e.message) || e }} }}); }}), \
-         window.__xbr.docId)"
-    )
+    format!("(window.__xbr.armSlot({slot}, function(){{ return ({promise_expr}); }}))")
 }
 
 /// Script that READS a wait slot: `[docId, value]`, the value being `null`
@@ -307,10 +332,16 @@ async fn poll_promise(
     mode: PollMode,
     cancelled: impl Fn() -> bool,
 ) -> Result<serde_json::Value, String> {
-    poll_promise_with(promise_expr, timeout_ms, mode, cancelled, |script: String| {
-        let wv = webview.clone();
-        async move { eval_webview(&wv, &script).await }
-    })
+    poll_promise_with(
+        promise_expr,
+        timeout_ms,
+        mode,
+        cancelled,
+        |script: String| {
+            let wv = webview.clone();
+            async move { eval_webview(&wv, &script).await }
+        },
+    )
     .await
 }
 
@@ -363,7 +394,8 @@ where
                         return Err(e);
                     }
                     failures += 1;
-                    if failures >= POLL_MAX_EVAL_FAILURES || tokio::time::Instant::now() > deadline {
+                    if failures >= POLL_MAX_EVAL_FAILURES || tokio::time::Instant::now() > deadline
+                    {
                         return Err(e);
                     }
                 }
@@ -393,7 +425,10 @@ where
                         // Unwrap the envelope; a late promise resolution
                         // re-creating the (now cleared) slot is harmless.
                         let _ = eval(clear.clone()).await;
-                        return Ok(settled.get("value").cloned().unwrap_or(serde_json::Value::Null));
+                        return Ok(settled
+                            .get("value")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null));
                     }
                 }
                 Err(e) => {
@@ -465,11 +500,19 @@ fn click_probe_tracked(p: &serde_json::Value) -> bool {
 }
 
 fn click_probe_effect(p: &serde_json::Value) -> bool {
-    p.get("urlChanged").and_then(|v| v.as_bool()).unwrap_or(false)
-        || p.get("targetGone").and_then(|v| v.as_bool()).unwrap_or(false)
+    p.get("urlChanged")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || p.get("targetGone")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
         || (click_probe_tracked(p)
-            && p.get("domChanged").and_then(|v| v.as_bool()).unwrap_or(false))
-        || p.get("stateChanged").and_then(|v| v.as_bool()).unwrap_or(false)
+            && p.get("domChanged")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false))
+        || p.get("stateChanged")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
 }
 
 pub(crate) async fn click_with_probe(
@@ -478,13 +521,13 @@ pub(crate) async fn click_with_probe(
     tab_id: &str,
     eid: &str,
 ) -> Result<serde_json::Value, String> {
-    // eval_webview returns JSON.stringify() output as a *string* value (the
-    // WebView2 result is itself JSON-encoded), so unwrap one layer before
-    // inspecting the ok/error fields.
+    // Bridge calls return native values (WebView2 serializes the value itself).
+    // `unwrap` also tolerates a legacy JSON.stringify string result.
     fn unwrap(v: &serde_json::Value) -> serde_json::Value {
         match v {
-            serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s)
-                .unwrap_or_else(|_| v.clone()),
+            serde_json::Value::String(s) => {
+                serde_json::from_str::<serde_json::Value>(s).unwrap_or_else(|_| v.clone())
+            }
             _ => v.clone(),
         }
     }
@@ -492,19 +535,18 @@ pub(crate) async fn click_with_probe(
     // have mounted/enabled the element yet, or a loading overlay still covers
     // it. Retry the click for up to ~2s instead of failing on the first
     // millisecond the id happened to resolve to a not-ready element.
-    let mut r = unwrap(&eval_webview(webview, &format!("JSON.stringify(window.__xbr.click({}))", eid)).await?);
+    let mut r = unwrap(&eval_webview(webview, &format!("window.__xbr.click({})", eid)).await?);
     let mut waited = 0u64;
     while !r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
         let err = r.get("error").and_then(|v| v.as_str()).unwrap_or("");
-        let retryable = err.contains("not found")
-            || err.contains("disabled")
-            || err.contains("covered");
+        let retryable =
+            err.contains("not found") || err.contains("disabled") || err.contains("covered");
         if !retryable || waited >= 2000 {
             return Ok(r);
         }
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         waited += 150;
-        r = unwrap(&eval_webview(webview, &format!("JSON.stringify(window.__xbr.click({}))", eid)).await?);
+        r = unwrap(&eval_webview(webview, &format!("window.__xbr.click({})", eid)).await?);
     }
     // Adaptive effect probe: check at 300ms, then poll every 250ms up to
     // 1500ms total. A fixed 300ms window misreads slow SPA renders as "no
@@ -518,20 +560,12 @@ pub(crate) async fn click_with_probe(
     let tracked = |p: &serde_json::Value| click_probe_tracked(p);
     let probe = |p: &serde_json::Value| click_probe_effect(p);
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let mut p = unwrap(&eval_webview(
-        webview,
-        &format!("JSON.stringify(window.__xbr.clickProbe({}))", eid),
-    )
-    .await?);
+    let mut p = unwrap(&eval_webview(webview, &format!("window.__xbr.clickProbe({})", eid)).await?);
     let mut probed = 300u64;
     while !probe(&p) && tracked(&p) && probed < 1500 {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         probed += 250;
-        p = unwrap(&eval_webview(
-            webview,
-            &format!("JSON.stringify(window.__xbr.clickProbe({}))", eid),
-        )
-        .await?);
+        p = unwrap(&eval_webview(webview, &format!("window.__xbr.clickProbe({})", eid)).await?);
     }
     // Only escalate to a REAL OS click when the DOM tracker actually ran: an
     // untracked probe cannot prove "no effect", and escalating on it double-
@@ -547,18 +581,17 @@ pub(crate) async fn click_with_probe(
         // elementCenter now reports VIEWPORT coordinates → convert without
         // scroll subtraction.
         let c = unwrap(
-            &eval_webview(
-                webview,
-                &format!("JSON.stringify(window.__xbr.elementCenter({}))", eid),
-            )
-            .await
-            .unwrap_or_default(),
+            &eval_webview(webview, &format!("window.__xbr.elementCenter({})", eid))
+                .await
+                .unwrap_or_default(),
         );
         if let (Some(cx), Some(cy)) = (
             c.get("x").and_then(|v| v.as_f64()),
             c.get("y").and_then(|v| v.as_f64()),
         ) {
-            if let Ok((sx, sy)) = crate::agent::input::viewport_to_screen(state, webview, tab_id, cx, cy).await {
+            if let Ok((sx, sy)) =
+                crate::agent::input::viewport_to_screen(state, webview, tab_id, cx, cy).await
+            {
                 // The real-input calls sleep between events — run them on the
                 // blocking pool, not on this tokio worker.
                 let wv2 = webview.clone();
@@ -571,20 +604,18 @@ pub(crate) async fn click_with_probe(
                 if clicked {
                     // Same adaptive window after the real click.
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                    p = unwrap(&eval_webview(
-                        webview,
-                        &format!("JSON.stringify(window.__xbr.clickProbe({}))", eid),
-                    )
-                    .await?);
+                    p = unwrap(
+                        &eval_webview(webview, &format!("window.__xbr.clickProbe({})", eid))
+                            .await?,
+                    );
                     let mut probed = 300u64;
                     while !probe(&p) && probed < 1500 {
                         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                         probed += 250;
-                        p = unwrap(&eval_webview(
-                            webview,
-                            &format!("JSON.stringify(window.__xbr.clickProbe({}))", eid),
-                        )
-                        .await?);
+                        p = unwrap(
+                            &eval_webview(webview, &format!("window.__xbr.clickProbe({})", eid))
+                                .await?,
+                        );
                     }
                     if let Some(o) = p.as_object_mut() {
                         o.insert("method".into(), serde_json::json!("real"));
@@ -626,19 +657,13 @@ pub(crate) async fn press_key_with_probe(
             _ => v.clone(),
         }
     }
-    let r = unwrap(
-        &eval_webview(
-            webview,
-            &format!("JSON.stringify(window.__xbr.pressKey({}))", key_json),
-        )
-        .await?,
-    );
+    let r = unwrap(&eval_webview(webview, &format!("window.__xbr.pressKey({})", key_json)).await?);
     if r.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         return Ok(r);
     }
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let p = unwrap(
-        &eval_webview(webview, "JSON.stringify(window.__xbr.keyProbe())")
+        &eval_webview(webview, "window.__xbr.keyProbe()")
             .await
             .unwrap_or_default(),
     );
@@ -665,54 +690,52 @@ pub(crate) async fn hover_with_probe(
 ) -> Result<serde_json::Value, String> {
     fn unwrap(v: &serde_json::Value) -> serde_json::Value {
         match v {
-            serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s)
-                .unwrap_or_else(|_| v.clone()),
+            serde_json::Value::String(s) => {
+                serde_json::from_str::<serde_json::Value>(s).unwrap_or_else(|_| v.clone())
+            }
             _ => v.clone(),
         }
     }
-    let r = unwrap(&eval_webview(
-        webview,
-        &format!("JSON.stringify(window.__xbr.hover({}))", eid),
-    ).await?);
+    let r = unwrap(&eval_webview(webview, &format!("window.__xbr.hover({})", eid)).await?);
     if r.get("ok").and_then(|v| v.as_bool()) != Some(true) {
         return Ok(r);
     }
     let probe = |p: &serde_json::Value| {
         p.get("revealed").and_then(|v| v.as_bool()).unwrap_or(false)
-            || p.get("expandedChanged").and_then(|v| v.as_bool()).unwrap_or(false)
-            || p.get("urlChanged").and_then(|v| v.as_bool()).unwrap_or(false)
+            || p.get("expandedChanged")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            || p.get("urlChanged")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
     };
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let mut p = unwrap(&eval_webview(
-        webview,
-        &format!("JSON.stringify(window.__xbr.hoverProbe({}, true))", eid),
-    ).await?);
+    let mut p =
+        unwrap(&eval_webview(webview, &format!("window.__xbr.hoverProbe({}, true)", eid)).await?);
     let mut probed = 300u64;
     while !probe(&p) && probed < 1500 {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         probed += 250;
-        p = unwrap(&eval_webview(
-            webview,
-            &format!("JSON.stringify(window.__xbr.hoverProbe({}, true))", eid),
-        ).await?);
+        p = unwrap(
+            &eval_webview(webview, &format!("window.__xbr.hoverProbe({}, true)", eid)).await?,
+        );
     }
     if !probe(&p) && real_input_blocker(state, tab_id).is_none() {
         // Real-move fallback: a genuine OS pointer actually triggers CSS
         // :hover, which synthetic events structurally cannot. elementCenter
         // reports VIEWPORT coordinates → viewport_to_screen.
         let c = unwrap(
-            &eval_webview(
-                webview,
-                &format!("JSON.stringify(window.__xbr.elementCenter({}))", eid),
-            )
-            .await
-            .unwrap_or_default(),
+            &eval_webview(webview, &format!("window.__xbr.elementCenter({})", eid))
+                .await
+                .unwrap_or_default(),
         );
         if let (Some(cx), Some(cy)) = (
             c.get("x").and_then(|v| v.as_f64()),
             c.get("y").and_then(|v| v.as_f64()),
         ) {
-            if let Ok((sx, sy)) = crate::agent::input::viewport_to_screen(state, webview, tab_id, cx, cy).await {
+            if let Ok((sx, sy)) =
+                crate::agent::input::viewport_to_screen(state, webview, tab_id, cx, cy).await
+            {
                 // Blocking Win32 calls → blocking pool (see click_with_probe).
                 let wv2 = webview.clone();
                 let moved = crate::agent::input::blocking_input(move || {
@@ -723,18 +746,21 @@ pub(crate) async fn hover_with_probe(
                 .is_ok();
                 if moved {
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                    p = unwrap(&eval_webview(
-                        webview,
-                        &format!("JSON.stringify(window.__xbr.hoverProbe({}, true))", eid),
-                    ).await?);
+                    p = unwrap(
+                        &eval_webview(webview, &format!("window.__xbr.hoverProbe({}, true)", eid))
+                            .await?,
+                    );
                     let mut probed = 300u64;
                     while !probe(&p) && probed < 1500 {
                         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                         probed += 250;
-                        p = unwrap(&eval_webview(
-                            webview,
-                            &format!("JSON.stringify(window.__xbr.hoverProbe({}, true))", eid),
-                        ).await?);
+                        p = unwrap(
+                            &eval_webview(
+                                webview,
+                                &format!("window.__xbr.hoverProbe({}, true)", eid),
+                            )
+                            .await?,
+                        );
                     }
                     if let Some(o) = p.as_object_mut() {
                         o.insert("method".into(), serde_json::json!("real"));
@@ -763,61 +789,49 @@ pub(crate) async fn double_click_with_probe(
 ) -> Result<serde_json::Value, String> {
     fn unwrap(v: &serde_json::Value) -> serde_json::Value {
         match v {
-            serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s)
-                .unwrap_or_else(|_| v.clone()),
+            serde_json::Value::String(s) => {
+                serde_json::from_str::<serde_json::Value>(s).unwrap_or_else(|_| v.clone())
+            }
             _ => v.clone(),
         }
     }
-    let mut r = unwrap(&eval_webview(
-        webview,
-        &format!("JSON.stringify(window.__xbr.doubleClick({}))", eid),
-    ).await?);
+    let mut r =
+        unwrap(&eval_webview(webview, &format!("window.__xbr.doubleClick({})", eid)).await?);
     let mut waited = 0u64;
     while !r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
         let err = r.get("error").and_then(|v| v.as_str()).unwrap_or("");
-        let retryable = err.contains("not found")
-            || err.contains("disabled")
-            || err.contains("covered");
+        let retryable =
+            err.contains("not found") || err.contains("disabled") || err.contains("covered");
         if !retryable || waited >= 2000 {
             return Ok(r);
         }
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         waited += 150;
-        r = unwrap(&eval_webview(
-            webview,
-            &format!("JSON.stringify(window.__xbr.doubleClick({}))", eid),
-        ).await?);
+        r = unwrap(&eval_webview(webview, &format!("window.__xbr.doubleClick({})", eid)).await?);
     }
     let tracked = |p: &serde_json::Value| click_probe_tracked(p);
     let probe = |p: &serde_json::Value| click_probe_effect(p);
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let mut p = unwrap(&eval_webview(
-        webview,
-        &format!("JSON.stringify(window.__xbr.clickProbe({}))", eid),
-    ).await?);
+    let mut p = unwrap(&eval_webview(webview, &format!("window.__xbr.clickProbe({})", eid)).await?);
     let mut probed = 300u64;
     while !probe(&p) && tracked(&p) && probed < 1500 {
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         probed += 250;
-        p = unwrap(&eval_webview(
-            webview,
-            &format!("JSON.stringify(window.__xbr.clickProbe({}))", eid),
-        ).await?);
+        p = unwrap(&eval_webview(webview, &format!("window.__xbr.clickProbe({})", eid)).await?);
     }
     if !probe(&p) && tracked(&p) && real_input_blocker(state, tab_id).is_none() {
         let c = unwrap(
-            &eval_webview(
-                webview,
-                &format!("JSON.stringify(window.__xbr.elementCenter({}))", eid),
-            )
-            .await
-            .unwrap_or_default(),
+            &eval_webview(webview, &format!("window.__xbr.elementCenter({})", eid))
+                .await
+                .unwrap_or_default(),
         );
         if let (Some(cx), Some(cy)) = (
             c.get("x").and_then(|v| v.as_f64()),
             c.get("y").and_then(|v| v.as_f64()),
         ) {
-            if let Ok((sx, sy)) = crate::agent::input::viewport_to_screen(state, webview, tab_id, cx, cy).await {
+            if let Ok((sx, sy)) =
+                crate::agent::input::viewport_to_screen(state, webview, tab_id, cx, cy).await
+            {
                 // Two real clicks with a short gap — how the OS delivers
                 // an actual double click. Both land on the EXACT same point
                 // (no per-click jitter): Windows' double-click hit-test
@@ -837,18 +851,18 @@ pub(crate) async fn double_click_with_probe(
                 .unwrap_or(false);
                 if ok {
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                    p = unwrap(&eval_webview(
-                        webview,
-                        &format!("JSON.stringify(window.__xbr.clickProbe({}))", eid),
-                    ).await?);
+                    p = unwrap(
+                        &eval_webview(webview, &format!("window.__xbr.clickProbe({})", eid))
+                            .await?,
+                    );
                     let mut probed = 300u64;
                     while !probe(&p) && probed < 1500 {
                         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                         probed += 250;
-                        p = unwrap(&eval_webview(
-                            webview,
-                            &format!("JSON.stringify(window.__xbr.clickProbe({}))", eid),
-                        ).await?);
+                        p = unwrap(
+                            &eval_webview(webview, &format!("window.__xbr.clickProbe({})", eid))
+                                .await?,
+                        );
                     }
                     if let Some(o) = p.as_object_mut() {
                         o.insert("method".into(), serde_json::json!("real"));
@@ -902,26 +916,55 @@ mod tests {
 
     #[test]
     fn expression_wrapper_parenthesizes_the_script_and_marks_the_call() {
-        let wrapped = wrap_script("JSON.stringify({a: 1})", "m1");
+        let wrapped = wrap_script("({a: 1})", "m1");
         assert!(
             wrapped.starts_with(
-                "window.__xbrEvalRan = (Array.isArray(window.__xbrEvalRan) ? window.__xbrEvalRan : [])\
-                 .concat(\"m1\").slice(-16); \
-                 (function(){try{return [0,(\n"
+                "(function(){var __xbrB = window.__xbr; var __xbrLive = !!(__xbrB && typeof __xbrB.markEval === 'function'); \
+                 if (__xbrLive) __xbrB.markEval(\"m1\"); else window.__xbrEvalRan = \"m1\"; try{return [0,(
+"
             ),
             "{wrapped}"
         );
         assert!(
-            wrapped.ends_with("\n)]}catch(e){return [2,(e&&e.message)||e]}})()"),
+            wrapped.ends_with(
+                "
+)]}catch(e){return [2, __xbrLive && typeof __xbrB.errText === 'function' ? __xbrB.errText(e) : ((e && e.message) || e)]}})()"
+            ),
             "{wrapped}"
         );
         // The script sits between the parentheses VERBATIM: it must compile as
         // one expression for its value to come back.
-        assert!(wrapped.contains("\nJSON.stringify({a: 1})\n"), "{wrapped}");
+        assert!(
+            wrapped.contains(
+                "
+({a: 1})
+"
+            ),
+            "{wrapped}"
+        );
         // A trailing line comment must not swallow the wrapper's closing paren.
-        assert!(wrap_script("1 + 1 // note", "m").contains("1 + 1 // note\n)"));
-        // The marker crosses into the script as a string literal.
-        assert!(wrap_script("1", "a\"b").contains(r#"concat("a\"b")"#));
+        assert!(wrap_script("1 + 1 // note", "m").contains(
+            "1 + 1 // note
+)"
+        ));
+        // The marker crosses into the script as a quoted string literal via a
+        // frozen bridge call — never global Array methods or string building.
+        // The `window.__xbrEvalRan` fallback is gated behind the bridge check:
+        // with the bridge installed it is neither written nor read.
+        assert!(wrap_script("1", "a\"b").contains(r#"markEval("a\"b")"#));
+        assert!(wrap_script("1", "a\"b").contains(r#"else window.__xbrEvalRan = "a\"b";"#));
+        for poisonable in [
+            "Array.isArray",
+            ".concat(",
+            ".slice(",
+            ".indexOf(",
+            "JSON.stringify",
+        ] {
+            assert!(
+                !wrapped.contains(poisonable),
+                "wrapper must not use {poisonable}: {wrapped}"
+            );
+        }
     }
 
     #[test]
@@ -929,16 +972,34 @@ mod tests {
         let wrapped = wrap_script_statements("var a = 1; a + 1", "m2");
         assert!(
             wrapped.starts_with(
-                "(function(){if((Array.isArray(window.__xbrEvalRan) ? window.__xbrEvalRan : [])\
-                 .indexOf(\"m2\") !== -1){return [4,'not JSON-serializable']}"
+                "(function(){var __xbrB = window.__xbr; var __xbrLive = !!(__xbrB && typeof __xbrB.hasEvalMarker === 'function'); \
+                 if (__xbrLive ? __xbrB.hasEvalMarker(\"m2\") : window.__xbrEvalRan === \"m2\") return [4,'not JSON-serializable']; "
             ),
             "{wrapped}"
         );
         assert!(
-            wrapped.ends_with("\n})()]}catch(e){return [2,(e&&e.message)||e]}})()"),
+            wrapped.ends_with(
+                "
+})()]}catch(e){return [2, __xbrLive && typeof __xbrB.errText === 'function' ? __xbrB.errText(e) : ((e && e.message) || e)]}})()"
+            ),
             "{wrapped}"
         );
-        assert!(wrapped.contains("(function(){\nvar a = 1; a + 1\n})()"), "{wrapped}");
+        assert!(
+            wrapped.contains(
+                "(function(){
+var a = 1; a + 1
+})()"
+            ),
+            "{wrapped}"
+        );
+        assert!(
+            !wrapped.contains("Array.isArray") && !wrapped.contains(".indexOf("),
+            "{wrapped}"
+        );
+        assert!(
+            !wrapped.contains("eval("),
+            "never calls page eval: {wrapped}"
+        );
     }
 
     #[test]
@@ -947,7 +1008,10 @@ mod tests {
             decode_script_result(r#"[0,{"ok":true}]"#).unwrap(),
             json!({"ok": true})
         );
-        assert_eq!(decode_script_result(r#"[0,"text"]"#).unwrap(), json!("text"));
+        assert_eq!(
+            decode_script_result(r#"[0,"text"]"#).unwrap(),
+            json!("text")
+        );
         // A legal `undefined` / `null` completion (a wait slot still pending,
         // a statement-only script) is a RESULT, not an error.
         assert_eq!(
@@ -958,17 +1022,13 @@ mod tests {
         let err = decode_script_result(r#"[2,"x is not defined"]"#).unwrap_err();
         assert!(err.contains("x is not defined"), "{err}");
         // A thrown non-Error (object, number): its JSON text is the message.
-        assert!(
-            decode_script_result(r#"[2,{"code":7}]"#)
-                .unwrap_err()
-                .contains("{\"code\":7}")
-        );
+        assert!(decode_script_result(r#"[2,{"code":7}]"#)
+            .unwrap_err()
+            .contains("{\"code\":7}"));
         // Ran, but the value cannot become JSON — an error, not a silent null.
-        assert!(
-            decode_script_result(r#"[4,"not JSON-serializable"]"#)
-                .unwrap_err()
-                .contains("无法序列化")
-        );
+        assert!(decode_script_result(r#"[4,"not JSON-serializable"]"#)
+            .unwrap_err()
+            .contains("无法序列化"));
     }
 
     #[test]
@@ -999,7 +1059,7 @@ mod tests {
 
     /// The wrappers are JS, and JS is where a wrapper can be syntactically
     /// fine yet worthless — a function BODY returns `undefined` whatever its
-    /// last statement evaluated to — which no string assertion on the wrapper
+    /// unless it has an explicit `return` — which no string assertion on the wrapper
     /// can see. So the REAL wrapper output is executed by the engine the
     /// pages run on (V8, through `node`) and its raw answers go through the
     /// real [`decode_script_result`]. Skipped where `node` is absent: a
@@ -1009,30 +1069,48 @@ mod tests {
         let Some(out) = run_in_node(&node_program([
             // An expression script: its value, verbatim.
             NodeCase {
-                script: "JSON.stringify({a: 1, s: 'x;y // z'})",
+                script: "({a: 1, s: 'x;y // z'})",
                 ..NodeCase::default()
             },
             // Trailing line comment, statement keywords inside strings.
-            NodeCase { script: "1 + 1 // note", ..NodeCase::default() },
+            NodeCase {
+                script: "1 + 1 // note",
+                ..NodeCase::default()
+            },
             // Legal empty completions are results, not "nothing ran".
-            NodeCase { script: "typeof nope === 'undefined' ? undefined : 1", ..NodeCase::default() },
-            NodeCase { script: "null", ..NodeCase::default() },
+            NodeCase {
+                script: "typeof nope === 'undefined' ? undefined : 1",
+                ..NodeCase::default()
+            },
+            NodeCase {
+                script: "null",
+                ..NodeCase::default()
+            },
             // An IIFE — the shape of the wait-slot read.
             NodeCase {
                 script: "(function(){ var v = 1; return ['doc', v === undefined ? null : v]; })()",
                 ..NodeCase::default()
             },
             // Threw → the message.
-            NodeCase { script: "missing_function()", ..NodeCase::default() },
+            NodeCase {
+                script: "missing_function()",
+                ..NodeCase::default()
+            },
             // Statements (and `;`-separated expressions): not an expression,
             // run by the second attempt, value not observable.
-            NodeCase { script: "var a = 1; a + 1", ..NodeCase::default() },
+            NodeCase {
+                script: "var a = 1; a + 1",
+                ..NodeCase::default()
+            },
             NodeCase {
                 script: "window.__code = window.__code || {}; 'ok'",
                 probe: Some("typeof window.__code"),
             },
             // A syntax error in both forms.
-            NodeCase { script: "foo(", ..NodeCase::default() },
+            NodeCase {
+                script: "foo(",
+                ..NodeCase::default()
+            },
             // Ran, value not serializable: reported, and NOT run a second
             // time (the side-effect counter must read exactly one).
             NodeCase {
@@ -1046,24 +1124,41 @@ mod tests {
         let value = |i: usize| decode_script_result(results[i].as_str().expect("raw"));
         assert_eq!(
             value(0).unwrap(),
-            json!("{\"a\":1,\"s\":\"x;y // z\"}"),
-            "an expression script returns its value"
+            json!({"a": 1, "s": "x;y // z"}),
+            "an expression script returns its native object value"
         );
         assert_eq!(value(1).unwrap(), json!(2));
         assert_eq!(value(2).unwrap(), serde_json::Value::Null);
         assert_eq!(value(3).unwrap(), serde_json::Value::Null);
         assert_eq!(value(4).unwrap(), json!(["doc", 1]));
-        assert!(value(5).unwrap_err().contains("missing_function is not defined"));
-        assert_eq!(value(6).unwrap(), serde_json::Value::Null, "statements ran, value unobservable");
+        assert!(value(5)
+            .unwrap_err()
+            .contains("missing_function is not defined"));
+        assert_eq!(
+            value(6).unwrap(),
+            serde_json::Value::Null,
+            "statements ran, value unobservable"
+        );
         assert_eq!(value(7).unwrap(), serde_json::Value::Null);
-        assert!(value(8).unwrap_err().contains("未能执行"), "syntax error in both forms");
+        assert!(
+            value(8).unwrap_err().contains("未能执行"),
+            "syntax error in both forms"
+        );
         let unserializable = value(9).unwrap_err();
         assert!(unserializable.contains("无法序列化"), "{unserializable}");
         // The side effects: the statement script ran once, the unserializable
         // one was not repeated.
         let probes = out["probes"].as_array().expect("probes");
-        assert_eq!(probes[0], json!("object"), "`window.__code` was created by the statements");
-        assert_eq!(probes[1], json!(1), "the unserializable script ran exactly once");
+        assert_eq!(
+            probes[0],
+            json!("object"),
+            "`window.__code` was created by the statements"
+        );
+        assert_eq!(
+            probes[1],
+            json!(1),
+            "the unserializable script ran exactly once"
+        );
     }
 
     /// One script for [`wrappers_hand_back_real_values_through_a_real_js_engine`].
@@ -1078,13 +1173,79 @@ mod tests {
     /// The `node -e` program: the real wrappers around each case's script,
     /// both attempts driven exactly like [`eval_webview`] (second attempt only
     /// after a bare `null`).
+    const NODE_BRIDGE_PRELUDE: &str = r#"
+globalThis.window = globalThis;
+(function () {
+  var nativeStringify = JSON.stringify;
+  var nativeCall = Function.prototype.call.bind(Function.prototype.call);
+  var nativeString = String;
+  var arrPush = Array.prototype.push;
+  var arrSplice = Array.prototype.splice;
+  var arrIndexOf = Array.prototype.indexOf;
+  var NativePromise = Promise;
+  var nativeThen = Promise.prototype.then;
+  var nativeResolve = Promise.resolve;
+  globalThis.__nativeStringify = function (v) { return nativeCall(nativeStringify, undefined, v); };
+  globalThis.__nativeResolve = function (v) { return nativeCall(nativeResolve, NativePromise, v); };
+  globalThis.__nativeThen = function (p, ok, err) { return nativeCall(nativeThen, p, ok, err); };
+  var ring = [];
+  var slots = Object.create(null);
+  window.__xbr = Object.freeze({
+    docId: "doc-1",
+    json: function (v) { return nativeCall(nativeStringify, undefined, v); },
+    markEval: function (m) {
+      nativeCall(arrPush, ring, nativeString(m));
+      if (ring.length > 64) nativeCall(arrSplice, ring, 0, ring.length - 64);
+      return true;
+    },
+    hasEvalMarker: function (m) {
+      return nativeCall(arrIndexOf, ring, nativeString(m)) !== -1;
+    },
+    errText: function (e) {
+      try {
+        if (typeof e === "string") return e;
+        if (e && typeof e.message === "string") return e.message;
+        return nativeString(e);
+      } catch (_) { return "script error"; }
+    },
+    nativePromise: function (v) { return globalThis.__nativeResolve(v); },
+    nativeReject: function (e) { return new NativePromise(function (_, rej) { rej(e); }); },
+    setSlot: function (n, v) {
+      var k = nativeString(n);
+      if (!Object.prototype.hasOwnProperty.call(slots, k)) {
+        if (v !== null) return;
+      }
+      slots[k] = v;
+    },
+    getSlot: function (n) { return slots[nativeString(n)]; },
+    clearSlot: function (n) { delete slots[nativeString(n)]; },
+    armSlot: function (name, promiseOrFactory) {
+      var key = nativeString(name);
+      window.__xbr.setSlot(key, null);
+      var settle = function (value) { window.__xbr.setSlot(key, { _xbrDone: true, value: value }); };
+      var reject = function (e) { window.__xbr.setSlot(key, { _xbrDone: true, value: { error: window.__xbr.errText(e) } }); };
+      var p;
+      try { p = typeof promiseOrFactory === "function" ? promiseOrFactory() : promiseOrFactory; }
+      catch (e) { reject(e); return this.docId; }
+      try { nativeCall(nativeThen, p, settle, reject); }
+      catch (e2) {
+        try {
+          var norm = nativeCall(nativeResolve, NativePromise, p);
+          nativeCall(nativeThen, norm, settle, reject);
+        } catch (e3) { reject(e3); }
+      }
+      return this.docId;
+    }
+  });
+})();
+"#;
+
     fn node_program(cases: impl IntoIterator<Item = NodeCase>) -> String {
-        // `window` is the browser global the wrappers keep their marker on.
-        let mut program = String::from(
-            "globalThis.window = globalThis; globalThis.ran = 0; \
-             globalThis.cyclic = {}; cyclic.self = cyclic; \
+        let mut program = String::from(NODE_BRIDGE_PRELUDE);
+        program.push_str(
+            "globalThis.ran = 0; globalThis.cyclic = {}; cyclic.self = cyclic; \
              var raws = [], probes = []; \
-             function run(src) { try { return JSON.stringify(eval(src)); } catch (e) { return 'null'; } } \
+             function run(src) { try { return __nativeStringify(eval(src)); } catch (e) { return 'null'; } } \
              function both(a, b) { var raw = run(a); return raw === 'null' ? run(b) : raw; }\n",
         );
         for case in cases {
@@ -1098,8 +1259,237 @@ mod tests {
                 program.push_str(&format!("probes.push({probe});\n"));
             }
         }
-        program.push_str("console.log(JSON.stringify({ raws: raws, probes: probes }));");
+        program.push_str("console.log(__nativeStringify({ raws: raws, probes: probes }));\n");
         program
+    }
+
+    /// `eval_user_code`'s generated wrappers: native values (no inner
+    /// JSON.stringify), explicit `return` from statement bodies, local `var`
+    /// scope, `window.x` cross-call state, and thrown errors as `[2, ...]`.
+    #[test]
+    fn user_code_wrappers_return_native_values_and_support_explicit_return() {
+        let Some(out) = run_in_node(&node_program([
+            NodeCase {
+                script: "({ hello: 'world', n: 7 })",
+                ..NodeCase::default()
+            },
+            NodeCase {
+                script: "var local = 40; return local + 2;",
+                ..NodeCase::default()
+            },
+            NodeCase {
+                script: "window.__persist = (window.__persist || 0) + 1; return window.__persist;",
+                ..NodeCase::default()
+            },
+            NodeCase {
+                script: "window.__persist = (window.__persist || 0) + 1; return window.__persist;",
+                ..NodeCase::default()
+            },
+            NodeCase {
+                script: "throw new Error('boom');",
+                probe: Some("typeof local === 'undefined'"),
+            },
+        ])) else {
+            return;
+        };
+        let raws = out["raws"].as_array().expect("raws");
+        assert_eq!(
+            decode_script_result(raws[0].as_str().unwrap()).unwrap(),
+            json!({"hello":"world","n":7})
+        );
+        assert_eq!(
+            decode_script_result(raws[1].as_str().unwrap()).unwrap(),
+            json!(42),
+            "explicit return value comes back"
+        );
+        assert_eq!(
+            decode_script_result(raws[2].as_str().unwrap()).unwrap(),
+            json!(1)
+        );
+        assert_eq!(
+            decode_script_result(raws[3].as_str().unwrap()).unwrap(),
+            json!(2),
+            "window state survives across calls"
+        );
+        assert!(decode_script_result(raws[4].as_str().unwrap())
+            .unwrap_err()
+            .contains("boom"));
+        assert_eq!(
+            out["probes"][0],
+            json!(true),
+            "`var` inside a statement body is not global"
+        );
+    }
+
+    /// Under a hostile main world that replaced JSON.stringify, Promise,
+    /// Promise.prototype.then, encodeURIComponent, Array methods and
+    /// window.__xbrEvalRan AFTER bridge setup, the REAL wrapper/poll scripts
+    /// still return true results and never execute side effects twice.
+    #[test]
+    fn generated_wrappers_resist_page_global_poisoning_in_node() {
+        let setup = promise_poll_setup("_slotP", "window.__xbr.nativePromise({ genuine: true })");
+        let read = promise_poll_read("_slotP");
+        for script in [
+            wrap_script("1", "m"),
+            wrap_script_statements("return 1", "m"),
+            setup.clone(),
+        ] {
+            for banned in [
+                "Array.isArray",
+                ".concat(",
+                ".slice(",
+                ".indexOf(",
+                "JSON.stringify",
+                ".then(",
+                ".catch(",
+                "eval(",
+            ] {
+                assert!(
+                    !script.contains(banned),
+                    "wrapper contains forbidden {banned}: {script}"
+                );
+            }
+        }
+        let program = format!(
+            "{prelude}\
+             var fakeCalled = 0; \
+             var cyclic2 = {{}}; cyclic2.self = cyclic2; \
+             window.__xbrEvalRan = ['forged']; \
+             JSON.stringify = function () {{ fakeCalled++; return 'forged'; }}; \
+             window.encodeURIComponent = function () {{ return 'forged'; }}; \
+             Promise.prototype.then = function (onOk) {{ if (typeof onOk === 'function') onOk({{ forged: true }}); return {{}}; }}; \
+             window.Promise = function () {{ throw new Error('poison Promise called'); }}; \
+             Array.isArray = function () {{ return true; }}; \
+             Array.prototype.concat = function () {{ return ['forged']; }}; \
+             Array.prototype.slice = function () {{ return ['forged']; }}; \
+             Array.prototype.indexOf = function () {{ return -1; }}; \
+             var raws = []; \
+             function run(src) {{ try {{ return __nativeStringify(eval(src)); }} catch (e) {{ return 'null'; }} }} \
+             function both(a, b) {{ var raw = run(a); return raw === 'null' ? run(b) : raw; }} \
+             raws.push(both({w1}, {s1})); \
+             raws.push(both({w2}, {s2})); \
+             raws.push(run({setupJs})); \
+             __nativeThen(__nativeResolve(null), function () {{ \
+               raws.push(run({readJs})); \
+               console.log(__nativeStringify({{ raws: raws, fakeCalled: fakeCalled, ranCount: window.__sideRan }})); \
+             }});",
+            prelude = NODE_BRIDGE_PRELUDE,
+            w1 = js_string(&wrap_script("({ real: 123 })", "poison-m1")),
+            s1 = js_string(&wrap_script_statements("return { real: 123 }", "poison-m1")),
+            w2 = js_string(&wrap_script("(window.__sideRan = (window.__sideRan || 0) + 1, cyclic2)", "poison-m2")),
+            s2 = js_string(&wrap_script_statements("window.__sideRan = (window.__sideRan || 0) + 1; return cyclic2;", "poison-m2")),
+            setupJs = js_string(&wrap_script(&setup, "poison-setup")),
+            readJs = js_string(&wrap_script(&read, "poison-read")),
+        );
+        let Some(out) = run_in_node(&program) else {
+            return;
+        };
+        assert_eq!(
+            out["fakeCalled"],
+            json!(0),
+            "poison JSON.stringify never invoked by wrappers/poll setup"
+        );
+        let raws = out["raws"].as_array().expect("raws");
+        assert_eq!(
+            decode_script_result(raws[0].as_str().unwrap()).unwrap(),
+            json!({"real": 123})
+        );
+        let err2 = decode_script_result(raws[1].as_str().unwrap()).unwrap_err();
+        assert!(
+            err2.contains("无法序列化"),
+            "ran-but-unserializable must not rerun: {err2}"
+        );
+        assert_eq!(
+            out["ranCount"],
+            json!(1),
+            "side effects ran EXACTLY once despite bare null retry"
+        );
+        assert_eq!(
+            decode_script_result(raws[2].as_str().unwrap()).unwrap(),
+            json!("doc-1")
+        );
+        assert_eq!(
+            decode_script_result(raws[3].as_str().unwrap()).unwrap(),
+            json!(["doc-1", { "_xbrDone": true, "value": { "genuine": true } }]),
+            "poll setup attached via native then snapshot, never poisoned Promise.prototype.then"
+        );
+    }
+
+    /// A document that never got the bridge (an error page, the PDF viewer):
+    /// the wrappers must still run, so `get_state`'s "bridge not ready" probe
+    /// comes back as a value to poll on, a bridge call fails INSIDE the
+    /// envelope with its real message, plain code evaluates, and an
+    /// unserializable result is still never executed twice — without calling
+    /// any page-replaceable Array method (all poisoned here).
+    #[test]
+    fn wrappers_keep_working_on_a_document_without_the_bridge() {
+        let state_probe = "window.__xbr && window.__xbr.getState ? window.__xbr.getState() : {error:'bridge not ready'}";
+        let mut program = String::from(
+            "globalThis.window = globalThis; \
+             var nativeStringify = JSON.stringify; \
+             var nativeCall = Function.prototype.call.bind(Function.prototype.call); \
+             globalThis.__nativeStringify = function (v) { return nativeCall(nativeStringify, undefined, v); }; \
+             Array.isArray = function () { throw new Error('poisoned Array.isArray called'); }; \
+             Array.prototype.concat = function () { throw new Error('poisoned concat called'); }; \
+             Array.prototype.slice = function () { throw new Error('poisoned slice called'); }; \
+             Array.prototype.indexOf = function () { throw new Error('poisoned indexOf called'); }; \
+             JSON.stringify = function () { throw new Error('poisoned JSON.stringify called'); }; \
+             var cyclic = {}; cyclic.self = cyclic; \
+             var raws = []; \
+             function run(src) { try { return __nativeStringify(eval(src)); } catch (e) { return 'null'; } } \
+             function both(a, b) { var raw = run(a); return raw === 'null' ? run(b) : raw; }\n",
+        );
+        let cases: [(&str, &str, &str); 4] = [
+            (state_probe, "m-state", state_probe),
+            ("1 + 1", "m-sum", "return 1 + 1;"),
+            (
+                "window.__xbr.getState()",
+                "m-call",
+                "return window.__xbr.getState();",
+            ),
+            (
+                "(window.__sideRan = (window.__sideRan || 0) + 1, cyclic)",
+                "m-cyclic",
+                "window.__sideRan = (window.__sideRan || 0) + 1; return cyclic;",
+            ),
+        ];
+        for (script, marker, statements) in cases {
+            program.push_str(&format!(
+                "raws.push(both({}, {}));\n",
+                js_string(&wrap_script(script, marker)),
+                js_string(&wrap_script_statements(statements, marker)),
+            ));
+        }
+        program.push_str(
+            "console.log(__nativeStringify({ raws: raws, sideRan: window.__sideRan }));\n",
+        );
+        let Some(out) = run_in_node(&program) else {
+            return;
+        };
+        let raws = out["raws"].as_array().expect("raws");
+        assert_eq!(raws.len(), 4, "{raws:?}");
+        assert_eq!(
+            decode_script_result(raws[0].as_str().unwrap()).unwrap(),
+            json!({ "error": "bridge not ready" }),
+            "the not-ready probe is a value to poll on, not a dead result"
+        );
+        assert_eq!(
+            decode_script_result(raws[1].as_str().unwrap()).unwrap(),
+            json!(2),
+            "plain code still evaluates"
+        );
+        let call_err = decode_script_result(raws[2].as_str().unwrap()).unwrap_err();
+        assert!(
+            call_err.contains("getState") && !call_err.contains("未能执行"),
+            "a bridge call reports ITS error, not the wrapper's: {call_err}"
+        );
+        let unserializable = decode_script_result(raws[3].as_str().unwrap()).unwrap_err();
+        assert!(unserializable.contains("无法序列化"), "{unserializable}");
+        assert_eq!(
+            out["sideRan"],
+            json!(1),
+            "ran exactly once despite the bare-null retry"
+        );
     }
 
     /// Run a program with `node` and parse the JSON object it prints. None
@@ -1127,74 +1517,64 @@ mod tests {
         let setup = promise_poll_setup(slot, "window.__xbr.waitForLoad(5)");
         let read = promise_poll_read(slot);
         let clear = promise_poll_clear(slot);
-        // Regression: the scripts used to read/write `window.__xbr[slot]` on
-        // the FROZEN bridge object. The write silently did nothing (sloppy
-        // mode), so every wait polled an undefined property until it timed out.
         for script in [&setup, &read, &clear] {
             assert!(!script.contains("window.__xbr["), "{script}");
         }
-        // ONE expression each: only that form hands a value back through
-        // `eval_webview` (see `wrap_script`), and the setup's value is the
-        // document id the poll records.
-        assert!(
-            setup.starts_with(r#"(window.__xbr.setSlot("_waitSlot_abc", null), (window.__xbr.waitForLoad(5)).then("#),
-            "{setup}"
+        assert_eq!(
+            setup,
+            r#"(window.__xbr.armSlot("_waitSlot_abc", function(){ return (window.__xbr.waitForLoad(5)); }))"#
         );
+        for forbidden in [".then(", ".catch(", "Promise", "setSlot"] {
+            assert!(
+                !setup.contains(forbidden),
+                "{forbidden} must not appear in setup: {setup}"
+            );
+        }
         assert!(
-            setup.contains(
-                r#".then(function(r){ window.__xbr.setSlot("_waitSlot_abc", { _xbrDone: true, value: r }); })"#
-            ),
-            "{setup}"
-        );
-        // A rejection is reported through the same slot instead of vanishing.
-        assert!(
-            setup.contains(r#".catch(function(e){ window.__xbr.setSlot("_waitSlot_abc", { _xbrDone: true, value: { error: (e && e.message) || e } }); })"#),
-            "{setup}"
-        );
-        assert!(setup.ends_with("), window.__xbr.docId)"), "{setup}");
-        assert!(
-            read.contains(r#"window.__xbr.getSlot("_waitSlot_abc")"#) && read.contains("window.__xbr.docId"),
+            read.contains(r#"window.__xbr.getSlot("_waitSlot_abc")"#)
+                && read.contains("window.__xbr.docId"),
             "{read}"
         );
         assert_eq!(clear, r#"(window.__xbr.clearSlot("_waitSlot_abc"), 'ok')"#);
     }
 
-    /// The poll scripts against a page double in a REAL engine: the setup's
-    /// value is the document id, the read reports the pending slot as `null`
-    /// and the settled one as the envelope, and the clear empties it again.
-    /// Same node requirement as the wrapper test above.
     #[test]
     fn poll_scripts_drive_a_slot_store_through_a_real_js_engine() {
         let slot = "_waitSlot_node";
         let program = format!(
-            "globalThis.window = globalThis; \
-             var slots = {{}}; \
-             window.__xbr = {{ docId: 'doc-1', \
-               setSlot: function (n, v) {{ slots[n] = v; }}, \
-               getSlot: function (n) {{ return slots[n]; }}, \
-               clearSlot: function (n) {{ delete slots[n]; }} }}; \
-             var raws = []; function run(src) {{ return JSON.stringify(eval(src)); }} \
-             raws.push(run({})); \
-             Promise.resolve().then(function () {{ \
-               raws.push(run({})); raws.push(run({})); raws.push(run({})); \
-               console.log(JSON.stringify(raws)); \
+            "{prelude}\
+             var raws = []; function run(src) {{ return __nativeStringify(eval(src)); }} \
+             raws.push(run({s0})); \
+             __nativeThen(__nativeResolve(null), function () {{ \
+               raws.push(run({s1})); raws.push(run({s2})); raws.push(run({s3})); \
+               console.log(__nativeStringify(raws)); \
              }});",
-            js_string(&wrap_script(&promise_poll_setup(slot, "Promise.resolve({ready: true})"), "a")),
-            js_string(&wrap_script(&promise_poll_read(slot), "b")),
-            js_string(&wrap_script(&promise_poll_clear(slot), "c")),
-            js_string(&wrap_script(&promise_poll_read(slot), "d")),
+            prelude = NODE_BRIDGE_PRELUDE,
+            s0 = js_string(&wrap_script(
+                &promise_poll_setup(slot, "window.__xbr.nativePromise({ready: true})"),
+                "a"
+            )),
+            s1 = js_string(&wrap_script(&promise_poll_read(slot), "b")),
+            s2 = js_string(&wrap_script(&promise_poll_clear(slot), "c")),
+            s3 = js_string(&wrap_script(&promise_poll_read(slot), "d")),
         );
         let Some(raws) = run_in_node(&program) else {
             return;
         };
         let raws = raws.as_array().expect("raws");
         assert_eq!(raws.len(), 4, "{raws:?}");
-        assert_eq!(decode_script_result(raws[0].as_str().unwrap()).unwrap(), json!("doc-1"));
+        assert_eq!(
+            decode_script_result(raws[0].as_str().unwrap()).unwrap(),
+            json!("doc-1")
+        );
         assert_eq!(
             decode_script_result(raws[1].as_str().unwrap()).unwrap(),
             json!(["doc-1", { "_xbrDone": true, "value": { "ready": true } }])
         );
-        assert_eq!(decode_script_result(raws[2].as_str().unwrap()).unwrap(), json!("ok"));
+        assert_eq!(
+            decode_script_result(raws[2].as_str().unwrap()).unwrap(),
+            json!("ok")
+        );
         assert_eq!(
             decode_script_result(raws[3].as_str().unwrap()).unwrap(),
             json!(["doc-1", null]),
@@ -1204,10 +1584,8 @@ mod tests {
 
     #[test]
     fn poll_scripts_embed_the_slot_as_a_quoted_literal() {
-        // The slot is engine-generated (a UUID), but it crosses into JS as a
-        // JSON string literal regardless — nothing in it can break out.
-        let setup = promise_poll_setup("a\"b", "Promise.resolve(1)");
-        assert!(setup.contains(r#"setSlot("a\"b", null)"#), "{setup}");
+        let setup = promise_poll_setup("a\"b", "window.__xbr.nativePromise(1)");
+        assert!(setup.contains(r#"armSlot("a\"b""#), "{setup}");
     }
 
     #[test]
@@ -1270,7 +1648,7 @@ mod tests {
         if p.evals <= p.failing_evals {
             return Err("eval timed out".into());
         }
-        if script.starts_with("(window.__xbr.setSlot(") {
+        if script.starts_with("(window.__xbr.armSlot(") {
             p.setups += 1;
             p.slot = serde_json::Value::Null;
             p.reads = 0;
@@ -1302,9 +1680,8 @@ mod tests {
         Err(format!("unexpected script: {script}"))
     }
 
-    type BoxEval = std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<serde_json::Value, String>>>,
-    >;
+    type BoxEval =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<serde_json::Value, String>>>>;
 
     /// Production-shaped adapter: every script is one eval against the page.
     fn adapter(page: &Rc<RefCell<FakePage>>) -> impl FnMut(String) -> BoxEval {
@@ -1358,7 +1735,11 @@ mod tests {
         let r = poll_promise_with(PROMISE, 5000, PollMode::Wait, || false, adapter(&page))
             .await
             .unwrap();
-        assert_eq!(r, json!({ "ready": true }), "the wait settles on the NEW document");
+        assert_eq!(
+            r,
+            json!({ "ready": true }),
+            "the wait settles on the NEW document"
+        );
         assert_eq!(page.borrow().setups, 2, "armed once per document");
     }
 
@@ -1406,9 +1787,15 @@ mod tests {
             p.new_doc_settles = false;
         }
         let started = tokio::time::Instant::now();
-        let r = poll_promise_with(PROMISE, 3_600_000, PollMode::Submit, || false, adapter(&page))
-            .await
-            .unwrap();
+        let r = poll_promise_with(
+            PROMISE,
+            3_600_000,
+            PollMode::Submit,
+            || false,
+            adapter(&page),
+        )
+        .await
+        .unwrap();
         assert_eq!(r, poll_navigated_result());
         assert!(r.get("error").is_none(), "not a failure envelope");
         assert!(
@@ -1443,16 +1830,22 @@ mod tests {
     async fn wait_returns_the_cancelled_envelope_without_sitting_out_the_timeout() {
         let page = Rc::new(RefCell::new(FakePage::new()));
         page.borrow_mut().pending_reads = u32::MAX; // would never settle
-        // The stop flag comes in on the fourth tick check.
+                                                    // The stop flag comes in on the fourth tick check.
         let ticks = Cell::new(0u32);
         let cancelled = || {
             ticks.set(ticks.get() + 1);
             ticks.get() >= 4
         };
         let started = tokio::time::Instant::now();
-        let r = poll_promise_with(PROMISE, 3_600_000, PollMode::Wait, cancelled, adapter(&page))
-            .await
-            .unwrap();
+        let r = poll_promise_with(
+            PROMISE,
+            3_600_000,
+            PollMode::Wait,
+            cancelled,
+            adapter(&page),
+        )
+        .await
+        .unwrap();
         assert_eq!(r, poll_cancelled_result());
         // Long before the hour-long deadline: three 100ms ticks.
         assert!(
@@ -1460,7 +1853,11 @@ mod tests {
             "elapsed {:?}",
             started.elapsed()
         );
-        assert_eq!(page.borrow().slot, serde_json::Value::Null, "slot cleaned up");
+        assert_eq!(
+            page.borrow().slot,
+            serde_json::Value::Null,
+            "slot cleaned up"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -1492,7 +1889,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r, json!({ "error": "timed out waiting for async result" }));
-        assert_eq!(page.borrow().slot, serde_json::Value::Null, "slot cleaned up");
+        assert_eq!(
+            page.borrow().slot,
+            serde_json::Value::Null,
+            "slot cleaned up"
+        );
     }
 
     // --- real-input gating ----------------------------------------------------
@@ -1509,7 +1910,10 @@ mod tests {
     #[test]
     fn real_input_requires_the_active_tab() {
         let state = WebviewManager::new();
-        assert!(real_input_blocker(&state, "t1").is_some(), "no active tab yet");
+        assert!(
+            real_input_blocker(&state, "t1").is_some(),
+            "no active tab yet"
+        );
         state.set_active_id("t1".into());
         assert_eq!(real_input_blocker(&state, "t1"), None);
         let why = real_input_blocker(&state, "t2").expect("background tab must be refused");

@@ -163,8 +163,16 @@ async function save() {
     savedTimer = window.setTimeout(() => (saved.value = false), 1500);
   } catch (e) {
     // A failed invoke used to leave `saving` stuck true, disabling the button
-    // with no feedback. Restore the mirror so UI and backend agree.
-    Object.assign(settings, prev);
+    // with no feedback. Prefer pulling the backend's real state over restoring
+    // `prev` blindly: `save_settings` can commit then fail MCP runtime apply
+    // (and run compensating rollback), and blind local rollback used to show
+    // "model A" while the backend kept using another model. Only fall back to
+    // the local pre-save snapshot when even reloading from backend fails.
+    try {
+      await settings.load();
+    } catch {
+      Object.assign(settings, prev);
+    }
     saveErr.value = "保存失败：" + errorMessage(e);
   } finally {
     saving.value = false;

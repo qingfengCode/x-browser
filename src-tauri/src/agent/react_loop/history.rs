@@ -50,7 +50,11 @@ pub(crate) const PRUNE_MARKER: &str = "…(中间省略)…";
 /// tokens of schemas: with a small `context_length` the loop never compacted
 /// while every request overflowed, and recovery rested entirely on the two
 /// force-compact retries.
-pub(crate) fn compact_messages(messages: &mut Vec<Message>, context_window: u32, tools_tokens: usize) {
+pub(crate) fn compact_messages(
+    messages: &mut Vec<Message>,
+    context_window: u32,
+    tools_tokens: usize,
+) {
     let window = effective_context_length(context_window) as usize;
     let total: usize = messages.iter().map(Message::est_tokens).sum::<usize>() + tools_tokens;
     if total <= window * COMPACT_PRESSURE_PCT / 100 {
@@ -68,7 +72,12 @@ pub(crate) fn force_compact(
     context_window: u32,
     tools_tokens: usize,
 ) -> bool {
-    compact_to_budget(messages, context_window, FORCE_COMPACT_TARGET_PCT, tools_tokens)
+    compact_to_budget(
+        messages,
+        context_window,
+        FORCE_COMPACT_TARGET_PCT,
+        tools_tokens,
+    )
 }
 
 /// Prune oversized messages first, then drop the oldest complete tool turns

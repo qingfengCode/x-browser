@@ -99,10 +99,7 @@ fn list_jobs_sync(app: &AppHandle, scene: Option<JobScene>) -> Result<Vec<Job>, 
 /// Get a single job by id. `None` = no such job; a database failure is an
 /// error (it used to read as "no such job").
 #[tauri::command]
-pub async fn get_job(
-    app: AppHandle,
-    id: String,
-) -> Result<Option<Job>, crate::error::AppError> {
+pub async fn get_job(app: AppHandle, id: String) -> Result<Option<Job>, crate::error::AppError> {
     tauri::async_runtime::spawn_blocking(move || get_job_sync(&app, &id))
         .await
         .map_err(crate::error::AppError::from)?
@@ -128,7 +125,10 @@ fn delete_job_sync(app: &AppHandle, id: &str) -> Result<(), String> {
 
 /// Clear all jobs (optionally for a scene only).
 #[tauri::command]
-pub async fn clear_jobs(app: AppHandle, scene: Option<JobScene>) -> Result<(), crate::error::AppError> {
+pub async fn clear_jobs(
+    app: AppHandle,
+    scene: Option<JobScene>,
+) -> Result<(), crate::error::AppError> {
     tauri::async_runtime::spawn_blocking(move || clear_jobs_sync(&app, scene))
         .await
         .map_err(crate::error::AppError::from)?

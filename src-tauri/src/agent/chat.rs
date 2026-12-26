@@ -39,6 +39,16 @@ const MAX_ROUNDS: u32 = 500;
 /// are dropped (with a note) so long conversations don't blow the context.
 const MAX_HISTORY: usize = 30;
 
+/// Longest step field (result / arg string) kept in `steps` at push time.
+/// Chat steps' ONLY consumer is `save_procedure` via `procedures::from_run_steps`,
+/// which reads only `action`, `args` and the first line (≤120 chars) of `result`
+/// of the first `STEPS_CAP` non-done steps — never `thought`.
+const STEP_FIELD_MAX_CHARS: usize = 500;
+/// Cap on non-done step records kept per chat turn (matches
+/// `procedures::STEPS_CAP`, the consumer's own cap, so `save_procedure` sees
+/// the exact same first 80 actions as an unbounded `steps` Vec would give it).
+const CHAT_STEPS_CAP: usize = 80;
+
 /// Parameters for one conversational agent turn (one user message).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -84,9 +94,20 @@ pub enum AgentChatEvent {
     /// they uniquely identify the action for the UI to match results to
     /// (two same-named calls in one round otherwise collide). Emitted BEFORE
     /// the tool runs so the UI can show a pending chip.
-    Action { round: u32, call: usize, name: String, args: serde_json::Value },
+    Action {
+        round: u32,
+        call: usize,
+        name: String,
+        args: serde_json::Value,
+    },
     /// The tool finished; `result` is what went back to the model.
-    ActionResult { round: u32, call: usize, name: String, result: String, ok: bool },
+    ActionResult {
+        round: u32,
+        call: usize,
+        name: String,
+        result: String,
+        ok: bool,
+    },
     /// The turn is complete. `text` is the final assistant reply (may be empty
     /// if the model only called tools, in which case the UI shows the actions).
     /// `usage` carries the turn's accumulated token usage when the provider
@@ -130,14 +151,8 @@ pub async fn agent_chat(
 ) -> Result<String, String> {
     // Resolve provider + scene spec (always the agent tool set / run config).
     let settings_state = app.state::<crate::storage::SettingsState>();
-    let active_id = settings_state
-        .0
-        .lock()
-        .active
-        .clone()
-        .unwrap_or_default();
-    let provider = provider_by_id(&app, &active_id)
-        .ok_or_else(|| "未配置 AI 模型".to_string())?;
+    let active_id = settings_state.0.lock().active.clone().unwrap_or_default();
+    let provider = provider_by_id(&app, &active_id).ok_or_else(|| "未配置 AI 模型".to_string())?;
 
     // Use the caller's task id when provided (the frontend generates it up
     // front so it can cancel mid-turn), else generate one. Created BEFORE the
@@ -208,7 +223,11 @@ pub async fn agent_chat(
             Err(reason) => {
                 if explicit_mcp {
                     let msg = format!("{}（请到 ⚙ 设置 → MCP 服务器 中配置）", reason);
-                    on_event.send(AgentChatEvent::Error { message: msg.clone() }).ok();
+                    on_event
+                        .send(AgentChatEvent::Error {
+                            message: msg.clone(),
+                        })
+                        .ok();
                     // Turn ends before the cancel check below — clear the flag so
                     // a stop arriving during classification can't poison a later
                     // turn that reuses this task id.
@@ -258,7 +277,7 @@ pub async fn agent_chat(
     let allowed_tools: Vec<&str> = tools.iter().map(|t| t.function.name.as_str()).collect();
     let system = format!("{}\n\n{}", mode_prompt, CHAT_CORE_RULES);
     let (_, _, mut cfg) = scene_spec(Scene::Agent, ""); // temperature / confirmation policy
-    // Chat turns follow the stored default execution mode (no per-turn picker).
+                                                        // Chat turns follow the stored default execution mode (no per-turn picker).
     crate::agent::exec_mode::apply_exec_mode(&app, &mut cfg, None);
     // The frontend can cancel BEFORE the first round — the mode classification
     // LLM call and the MCP connect above are both multi-second awaits. A stop
@@ -269,6 +288,9 @@ pub async fn agent_chat(
         on_event.send(cancel_terminal_event()).ok();
         return Ok(task_id);
     }
+
+    // Let `openai::send` read `SettingsState.proxy` per request via `client_for_request`.
+    crate::net::note_app_handle(&app);
 
     // Global "AI running" indicator for this turn; cleared on drop (v8).
     let mut _status = super::react_loop::StatusGuard::new(&app, task_id.clone(), mode.label());
@@ -338,6 +360,7 @@ pub async fn agent_chat(
     // the run's action trajectory — collect it in the same shape react_loop
     // uses so those tools work identically in chat mode.
     let mut steps: Vec<serde_json::Value> = Vec::new();
+    let mut non_done_steps: usize = 0;
     // Set once we've nudged an empty (textless + actionless) model response;
     // we retry at most once so a pathological model can't loop forever.
     let mut nudged = false;
@@ -363,8 +386,9 @@ pub async fn agent_chat(
     // Slot of the turn's single tool-screenshot attachment (same supersession
     // pattern; images may only ride in user messages on the OpenAI protocol).
     let mut chat_image_slot: Option<usize> = None;
-    // Token usage accumulated across this turn's LLM requests.
-    let mut usage_total = crate::llm::Usage::default();
+    // Token usage accumulated across this turn's LLM requests — stays `None`
+    // when the provider never reports usage (never a fake `0/0` total).
+    let mut usage_total: Option<crate::llm::Usage> = None;
 
     for round in 1..=max_rounds {
         last_round_started = round;
@@ -436,7 +460,9 @@ pub async fn agent_chat(
             Some(Err(e)) => {
                 _status.finish(&format!("error: {}", e), "error");
                 on_event
-                    .send(AgentChatEvent::Error { message: e.to_string() })
+                    .send(AgentChatEvent::Error {
+                        message: e.to_string(),
+                    })
                     .ok();
                 // Same leak fix as the other early returns: this turn is over,
                 // so its cancel flag must not survive into the next one.
@@ -445,11 +471,8 @@ pub async fn agent_chat(
             }
         };
 
-        // Accumulate the provider-reported token usage into the turn total.
-        if let Some(u) = resp.usage {
-            usage_total.prompt_tokens += u.prompt_tokens;
-            usage_total.completion_tokens += u.completion_tokens;
-        }
+        // Accumulate only provider-reported token usage into the turn total.
+        super::react_loop::accumulate_usage(&mut usage_total, resp.usage);
 
         // Output cut off at the token limit WITH tool calls attached: the
         // arguments JSON is likely incomplete, and executing it (with the
@@ -489,7 +512,11 @@ pub async fn agent_chat(
         // The visible text it produced alongside the calls was already
         // streamed out via Delta events.
         messages.push(Message::assistant(
-            if resp.content.is_empty() { None } else { Some(resp.content.clone()) },
+            if resp.content.is_empty() {
+                None
+            } else {
+                Some(resp.content.clone())
+            },
             resp.tool_calls.clone(),
         ));
 
@@ -586,15 +613,24 @@ pub async fn agent_chat(
             if tc.function.name == "done" {
                 let (summary, failed) = resolve_done_args(&args, &resp.content);
                 let success = !failed;
-                steps.push(json!({
-                    "index": round,
-                    "action": "done",
-                    "args": args,
-                    "result": summary,
-                    "thought": resp.content,
-                    "done": true,
-                }));
-                emit_step(&app, Some(&task_id), round, &json!({}), "done", &summary, true);
+                push_chat_step(
+                    &mut steps,
+                    &mut non_done_steps,
+                    round,
+                    "done",
+                    &args,
+                    &summary,
+                    true,
+                );
+                emit_step(
+                    &app,
+                    Some(&task_id),
+                    round,
+                    &json!({}),
+                    "done",
+                    &summary,
+                    true,
+                );
                 // The LAST `done` call in the turn supplies both the final text
                 // (`done_summary` below) and the status — not a sticky failure
                 // flag left over from an earlier sibling `done`.
@@ -649,14 +685,15 @@ pub async fn agent_chat(
                 Err(e) => (format!("error: {}", e), false),
             };
 
-            steps.push(json!({
-                "index": round,
-                "action": tc.function.name.clone(),
-                "args": args,
-                "result": result_text.clone(),
-                "thought": resp.content.clone(),
-                "done": false,
-            }));
+            push_chat_step(
+                &mut steps,
+                &mut non_done_steps,
+                round,
+                &tc.function.name,
+                &args,
+                &result_text,
+                false,
+            );
 
             on_event
                 .send(AgentChatEvent::ActionResult {
@@ -668,14 +705,26 @@ pub async fn agent_chat(
                 })
                 .ok();
             // Also emit a generic step so JobsView/history capture works.
-            emit_step(&app, Some(&task_id), round, &json!({}), &result_text, "", false);
+            emit_step(
+                &app,
+                Some(&task_id),
+                round,
+                &json!({}),
+                &result_text,
+                "",
+                false,
+            );
 
             messages.push(Message::tool_result(&tc.id, &result_text));
             round_images.extend(pending_images);
         }
         // Attach tool screenshots (superseded in place — never pile up).
         if !round_images.is_empty() {
-            super::react_loop::upsert_image_attachment(&mut messages, &mut chat_image_slot, round_images);
+            super::react_loop::upsert_image_attachment(
+                &mut messages,
+                &mut chat_image_slot,
+                round_images,
+            );
         }
         rounds = round;
         // The model reported completion via `done` — its summary is the turn's
@@ -683,7 +732,11 @@ pub async fn agent_chat(
         if let Some(summary) = done_summary {
             final_text = summary;
             if !final_text.is_empty() {
-                on_event.send(AgentChatEvent::Delta { text: final_text.clone() }).ok();
+                on_event
+                    .send(AgentChatEvent::Delta {
+                        text: final_text.clone(),
+                    })
+                    .ok();
             }
             break;
         }
@@ -713,7 +766,9 @@ pub async fn agent_chat(
         let msg = empty_reply_error(last_round_started >= max_rounds, max_rounds);
         _status.finish(&msg, "error");
         on_event
-            .send(AgentChatEvent::Error { message: msg.clone() })
+            .send(AgentChatEvent::Error {
+                message: msg.clone(),
+            })
             .ok();
         controller.clear_cancel(&task_id);
         return Err(msg);
@@ -725,7 +780,11 @@ pub async fn agent_chat(
         _status.finish(&final_text, "completed");
     }
     on_event
-        .send(AgentChatEvent::Done { text: final_text, rounds, usage: Some(usage_total) })
+        .send(AgentChatEvent::Done {
+            text: final_text,
+            rounds,
+            usage: usage_total,
+        })
         .ok();
     // The turn is over — drop its cancel flag so the entry doesn't accumulate
     // in the controller (each cancelled run used to leak one forever).
@@ -771,8 +830,8 @@ async fn stream_chat_turn(
     req: &ChatRequest,
     on_event: &tauri::ipc::Channel<AgentChatEvent>,
 ) -> Result<crate::llm::ChatResponse, crate::llm::LlmError> {
-    use std::sync::Arc;
     use parking_lot::Mutex;
+    use std::sync::Arc;
 
     // The stream callback is `Fn` (not FnMut) and `'static`, so the assembled
     // result travels through shared interior mutability.
@@ -781,38 +840,39 @@ async fn stream_chat_turn(
     let done: Arc<Mutex<Option<Result<crate::llm::ChatResponse, String>>>> =
         Arc::new(Mutex::new(None));
     let done_slot = done.clone();
-    crate::llm::chat_stream_with_provider(
-        provider,
-        req,
-        move |evt| match evt {
-            crate::llm::StreamEvent::Delta { text } => {
-                delta_ch.send(AgentChatEvent::Delta { text }).ok();
+    crate::llm::chat_stream_with_provider(provider, req, move |evt| match evt {
+        crate::llm::StreamEvent::Delta { text } => {
+            delta_ch.send(AgentChatEvent::Delta { text }).ok();
+        }
+        crate::llm::StreamEvent::Thinking { text } => {
+            thinking_ch.send(AgentChatEvent::Thinking { text }).ok();
+        }
+        crate::llm::StreamEvent::Done {
+            full,
+            tool_calls,
+            truncated,
+            usage,
+        } => {
+            *done_slot.lock() = Some(Ok(crate::llm::ChatResponse {
+                content: full,
+                // The reasoning already went out incrementally as
+                // Thinking events.
+                reasoning: None,
+                tool_calls,
+                truncated,
+                usage,
+            }));
+        }
+        crate::llm::StreamEvent::Error { message } => {
+            // The adapter normally fails the stream outright instead of
+            // emitting this — defensive only, and never overrides an
+            // assembled Done.
+            let mut slot = done_slot.lock();
+            if slot.is_none() {
+                *slot = Some(Err(message));
             }
-            crate::llm::StreamEvent::Thinking { text } => {
-                thinking_ch.send(AgentChatEvent::Thinking { text }).ok();
-            }
-            crate::llm::StreamEvent::Done { full, tool_calls, truncated, usage } => {
-                *done_slot.lock() = Some(Ok(crate::llm::ChatResponse {
-                    content: full,
-                    // The reasoning already went out incrementally as
-                    // Thinking events.
-                    reasoning: None,
-                    tool_calls,
-                    truncated,
-                    usage,
-                }));
-            }
-            crate::llm::StreamEvent::Error { message } => {
-                // The adapter normally fails the stream outright instead of
-                // emitting this — defensive only, and never overrides an
-                // assembled Done.
-                let mut slot = done_slot.lock();
-                if slot.is_none() {
-                    *slot = Some(Err(message));
-                }
-            }
-        },
-    )
+        }
+    })
     .await?;
     // Bind before returning: the MutexGuard temporary in the chain would
     // otherwise outlive `done` in the block's tail position.
@@ -883,7 +943,10 @@ fn resolve_done_args(args: &serde_json::Value, content: &str) -> (String, bool) 
             }
         })
         .to_string();
-    let success = args.get("success").and_then(|s| s.as_bool()).unwrap_or(true);
+    let success = args
+        .get("success")
+        .and_then(|s| s.as_bool())
+        .unwrap_or(true);
     let error = args.get("error").and_then(|e| e.as_str()).unwrap_or("");
     let text = if !success && !error.is_empty() {
         format!("{}\n原因: {}", summary, error)
@@ -905,12 +968,124 @@ fn empty_reply_error(round_limit_hit: bool, max_rounds: u32) -> String {
     }
 }
 
+/// Max serialized byte size of one summarized `args` value stored in a chat
+/// step (fallback keeps `args` a JSON object for `save_procedure` masking).
+const STEP_ARGS_MAX_BYTES: usize = 16 * 1024;
+
+/// UTF-8-safe truncation to at most `max_chars` characters (`…` sits INSIDE
+/// the budget, never half a codepoint).
+fn cap_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+fn summarize_step_value(v: &serde_json::Value, depth: usize) -> serde_json::Value {
+    use serde_json::Value;
+    const MAX_DEPTH: usize = 4;
+    const MAX_ITEMS: usize = 32;
+    if depth >= MAX_DEPTH {
+        return match v {
+            Value::String(s) => Value::String(cap_chars(s, STEP_FIELD_MAX_CHARS)),
+            Value::Object(_) | Value::Array(_) => Value::String("…".into()),
+            other => other.clone(),
+        };
+    }
+    match v {
+        Value::String(s) => Value::String(cap_chars(s, STEP_FIELD_MAX_CHARS)),
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .take(MAX_ITEMS)
+                .map(|x| summarize_step_value(x, depth + 1))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, val) in map.iter().take(MAX_ITEMS) {
+                out.insert(
+                    cap_chars(k, STEP_FIELD_MAX_CHARS),
+                    summarize_step_value(val, depth + 1),
+                );
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Bounded `args` summary that keeps object shape (and therefore `mask_args`
+/// / `save_procedure` field semantics) for ordinary-sized arguments.
+fn summarize_step_args(args: &serde_json::Value) -> serde_json::Value {
+    let v = summarize_step_value(args, 0);
+    let size = serde_json::to_string(&v)
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX);
+    if size > STEP_ARGS_MAX_BYTES {
+        json!({ "summary": cap_chars(&args.to_string(), STEP_FIELD_MAX_CHARS) })
+    } else {
+        v
+    }
+}
+
+/// Push one bounded step record into chat's `steps` Vec at the SOURCE.
+/// Non-done action steps stop at `CHAT_STEPS_CAP` (`from_run_steps` reads only
+/// the first 80 anyway), `done` markers are also capped, every string is cut to
+/// `STEP_FIELD_MAX_CHARS`, and `thought` (unread by `from_run_steps`) is never
+/// stored. Keeps `action`/`args`/`result`/`done` field names intact. Returns
+/// whether the step was recorded.
+fn push_chat_step(
+    steps: &mut Vec<serde_json::Value>,
+    non_done_count: &mut usize,
+    index: u32,
+    action: &str,
+    args: &serde_json::Value,
+    result: &str,
+    done: bool,
+) -> bool {
+    if !done {
+        if *non_done_count >= CHAT_STEPS_CAP {
+            return false;
+        }
+    } else if steps.len() >= CHAT_STEPS_CAP + 16 {
+        return false;
+    }
+    steps.push(json!({
+        "index": index,
+        "action": action,
+        "args": summarize_step_args(args),
+        "result": cap_chars(result, STEP_FIELD_MAX_CHARS),
+        "done": done,
+    }));
+    if !done {
+        *non_done_count += 1;
+    }
+    true
+}
+
+/// Pure gate for chat's automatic vision observation: returns `Some(note)`
+/// (meaning TEXT-ONLY `Message::user(text + note)`, NEVER a screenshot) when
+/// the target tab is not active or a chrome modal overlay / content-hidden
+/// blocker is present. Returns `None` (capture allowed) ONLY when the tab is
+/// active and no overlay blocks the content.
+fn vision_text_only_reason(is_active_tab: bool, blocker_present: bool) -> Option<&'static str> {
+    if !is_active_tab {
+        Some("\n（注意：该标签页当前不在前台，无法截图；以下元素列表仍然有效，请基于它继续操作，或先 switch_tab 切回。）")
+    } else if blocker_present {
+        Some("\n（注意：浏览器弹层正打开，页面内容被遮挡，本次不截图；以下元素列表仍然有效，请基于它继续操作。）")
+    } else {
+        None
+    }
+}
+
 /// Build one vision observation message: page state (element ids + coords) plus
 /// a screenshot. Returns None when the tab/bridge isn't ready.
-async fn build_vision_observation(
-    state: &WebviewManager,
-    tab_id: &str,
-) -> Option<Message> {
+async fn build_vision_observation(state: &WebviewManager, tab_id: &str) -> Option<Message> {
     let page_state = get_state(state, tab_id).await.ok()?;
     // Element-dense pages serialize to tens of KB; the state is capped by the
     // shared `cap_state_json` (react_loop's observation cap) so one snapshot
@@ -922,27 +1097,14 @@ async fn build_vision_observation(
             "…(page state truncated)"
         )
     );
-    // Only the ACTIVE tab captures reliably: a background tab's webview is
-    // parked off-screen and its "screenshot" is really the ACTIVE tab's
-    // pixels — grounding the vision model against a different page. Degrade
-    // to a text-only observation with a note (same guard as the autonomous
-    // loop and the screenshot tool).
-    if state.active_id().as_deref() != Some(tab_id) {
-        return Some(Message::user(format!(
-            "{}\n（注意：该标签页当前不在前台，无法截图；以下元素列表仍然有效，请基于它继续操作，或先 switch_tab 切回。）",
-            text
-        )));
-    }
-    // A chrome modal overlay (settings / library / about) parks every tab
-    // webview off-screen and paints itself over the content rect — the
-    // PrintWindow capture would be the dialog (settings shows the plaintext
-    // MCP token) and hand it to the remote model. Same guard as the ReAct /
-    // screenshot tool paths: degrade to a text-only observation.
-    if crate::webview_manager::content_hidden_blocker(state).is_some() {
-        return Some(Message::user(format!(
-            "{}\n（注意：浏览器弹层正打开，页面内容被遮挡，本次不截图；以下元素列表仍然有效，请基于它继续操作。）",
-            text
-        )));
+    // Degrade to text-only `Message::user` for non-active tabs (parked
+    // off-screen) OR any chrome modal overlay (`content_hidden_blocker` —
+    // settings shows the plaintext MCP token). Only sync calls sit between
+    // this blocker check and `capture_bytes` (no `.await` in between).
+    let is_active = state.active_id().as_deref() == Some(tab_id);
+    let has_blocker = crate::webview_manager::content_hidden_blocker(state).is_some();
+    if let Some(note) = vision_text_only_reason(is_active, has_blocker) {
+        return Some(Message::user(format!("{text}{note}")));
     }
     let wv = state.tab_webview(tab_id).ok()?;
     let rect = state
@@ -974,7 +1136,10 @@ mod history_tests {
         assert_eq!(v["kind"], "error");
         assert_eq!(v["message"], "已取消");
         let msg = v["message"].as_str().unwrap();
-        assert!(msg.contains("已取消"), "UI regex /已取消|cancelled/i matches channel stop");
+        assert!(
+            msg.contains("已取消"),
+            "UI regex /已取消|cancelled/i matches channel stop"
+        );
     }
 
     #[test]
@@ -1019,7 +1184,11 @@ mod history_tests {
         ] {
             assert!(result_is_refusal(refused), "{refused:?}");
         }
-        for ok in ["clicked #3", "some page text mentioning User declined", "ok"] {
+        for ok in [
+            "clicked #3",
+            "some page text mentioning User declined",
+            "ok",
+        ] {
             assert!(!result_is_refusal(ok), "{ok:?}");
         }
     }
@@ -1061,5 +1230,138 @@ mod history_tests {
             Message::tool_result("c2", "r2"),
         ];
         assert_eq!(history_window_start(&tools_only, 1), 2);
+    }
+}
+
+#[cfg(test)]
+mod l11_steps_tests {
+    use super::{
+        cap_chars, push_chat_step, summarize_step_args, vision_text_only_reason, CHAT_STEPS_CAP,
+        STEP_ARGS_MAX_BYTES, STEP_FIELD_MAX_CHARS,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn vision_gate_never_captures_with_overlay_or_inactive_tab() {
+        assert_eq!(
+            vision_text_only_reason(true, false),
+            None,
+            "only clean active tab may capture"
+        );
+        // H15: content_hidden / chrome modal open → always text-only, never screenshot.
+        assert!(vision_text_only_reason(true, true).is_some());
+        assert!(vision_text_only_reason(false, false).is_some());
+        assert!(vision_text_only_reason(false, true).is_some());
+        let note = vision_text_only_reason(true, true).unwrap();
+        assert!(note.contains("遮挡") && note.contains("不截图"), "{note}");
+    }
+
+    #[test]
+    fn cap_chars_truncates_on_char_boundaries_within_budget() {
+        assert_eq!(cap_chars("中文测试", 10), "中文测试");
+        assert_eq!(cap_chars("中文测试", 0), "");
+        let cjk = cap_chars(&"中".repeat(2_000), STEP_FIELD_MAX_CHARS);
+        assert_eq!(cjk.chars().count(), STEP_FIELD_MAX_CHARS);
+        assert!(cjk.ends_with('…'));
+        assert!(!cjk.contains('�'), "no replacement char from mid-UTF8 cut");
+        let emoji = cap_chars(&"🦀".repeat(900), 100);
+        assert_eq!(emoji.chars().count(), 100);
+    }
+
+    #[test]
+    fn chat_steps_are_capped_at_source_and_preserve_save_procedure_semantics() {
+        let mut capped = Vec::new();
+        let mut capped_non_done = 0usize;
+        let mut uncapped = Vec::new();
+
+        let big_result = format!(
+            "第一行操作成功完成（点击了元素 #12）。\n{}",
+            "详细输出".repeat(5_000)
+        );
+        for i in 0..150u32 {
+            let action = if i % 37 == 0 { "done" } else { "click" };
+            let args = if action == "done" {
+                json!({ "summary": format!("done {i}") })
+            } else {
+                json!({ "element_id": format!("{}", i + 1) })
+            };
+            let is_done = action == "done";
+            push_chat_step(
+                &mut capped,
+                &mut capped_non_done,
+                i + 1,
+                action,
+                &args,
+                &big_result,
+                is_done,
+            );
+            uncapped.push(json!({
+                "index": i + 1,
+                "action": action,
+                "args": args,
+                "result": big_result,
+                "thought": "ignored".repeat(10_000),
+                "done": is_done,
+            }));
+        }
+
+        let non_done_in_capped = capped
+            .iter()
+            .filter(|s| s.get("action").and_then(|a| a.as_str()) != Some("done"))
+            .count();
+        assert_eq!(
+            non_done_in_capped, CHAT_STEPS_CAP,
+            "exactly 80 non-done kept"
+        );
+        assert_eq!(capped_non_done, CHAT_STEPS_CAP);
+        assert!(capped.len() <= CHAT_STEPS_CAP + 16, "hard total ceiling");
+        assert!(
+            capped.iter().all(|s| s.get("thought").is_none()),
+            "thought never stored"
+        );
+        assert!(capped.iter().all(|s| {
+            s.get("result")
+                .and_then(|r| r.as_str())
+                .is_some_and(|r| r.chars().count() <= STEP_FIELD_MAX_CHARS)
+        }));
+
+        let from_capped = crate::storage::procedures::from_run_steps(&capped);
+        let from_uncapped = crate::storage::procedures::from_run_steps(&uncapped);
+        assert_eq!(from_capped.len(), CHAT_STEPS_CAP);
+        assert_eq!(from_capped.len(), from_uncapped.len());
+        for (a, b) in from_capped.iter().zip(from_uncapped.iter()) {
+            assert_eq!(a.action, b.action);
+            assert_eq!(a.args, b.args);
+            assert_eq!(a.result, b.result, "save_procedure result unchanged");
+        }
+        let capped_bytes = serde_json::to_vec(&capped).unwrap().len();
+        let uncapped_bytes = serde_json::to_vec(&uncapped).unwrap().len();
+        assert!(
+            capped_bytes * 100 < uncapped_bytes,
+            "{capped_bytes} vs {uncapped_bytes}"
+        );
+    }
+
+    #[test]
+    fn oversized_and_nested_args_are_bounded_and_keep_object_shape() {
+        let huge = json!({
+            "text": "长".repeat(500_000),
+            "list": (0..1_000).map(|i| format!("item-{i}-{}", "x".repeat(2000))).collect::<Vec<_>>(),
+            "nested": {"a": {"b": {"c": {"d": {"e": "deep"}}}}},
+            "ctrl\nkey": "line1\nline2"
+        });
+        let s = summarize_step_args(&huge);
+        assert!(s.is_object(), "args stays a JSON object for mask_args");
+        assert!(serde_json::to_string(&s).unwrap().len() <= STEP_ARGS_MAX_BYTES);
+
+        let many_keys = json!({
+            "map": (0..500).map(|i| (format!("k{i}"), serde_json::Value::String("值".repeat(10_000)))).collect::<serde_json::Map<String, serde_json::Value>>()
+        });
+        let s2 = summarize_step_args(&many_keys);
+        assert!(serde_json::to_string(&s2).unwrap().len() <= STEP_ARGS_MAX_BYTES);
+
+        // Non-object args never panic.
+        let s3 = summarize_step_args(&json!(vec!["x".repeat(100_000); 200]));
+        assert!(serde_json::to_string(&s3).unwrap().len() <= STEP_ARGS_MAX_BYTES);
     }
 }

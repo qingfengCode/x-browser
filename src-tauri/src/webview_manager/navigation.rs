@@ -15,10 +15,7 @@ pub async fn navigate(
     // `webview.navigate()` dispatches to the main thread and waits, and the
     // main thread (bridge reports / sync commands) may itself be waiting on
     // the tabs lock — holding it across the dispatch is a deadlock.
-    let engine_url_before = state
-        .tab_webview(&id)
-        .ok()
-        .and_then(|wv| wv.url().ok());
+    let engine_url_before = state.tab_webview(&id).ok().and_then(|wv| wv.url().ok());
     let (wv, _info, prev) = {
         let mut tabs = state.tabs.lock();
         let tab = tabs
@@ -125,32 +122,20 @@ pub async fn navigate(
     // cancel a newer one's spinner.
     let gen = {
         let tabs = state.tabs.lock();
-        tabs.iter().find(|t| t.id == id).map(|t| t.nav_gen).unwrap_or(0)
+        tabs.iter()
+            .find(|t| t.id == id)
+            .map(|t| t.nav_gen)
+            .unwrap_or(0)
     };
     if gen > 0 {
         schedule_loading_safety_net(&app, &id, gen);
     }
-    // The tab just left the new-tab state; if it's the active tab, bring its
-    // (now real) webview back into the content rect so the page is visible.
-    // Respects a per-tab viewport override (resize_viewport) and the modal
-    // overlay rule of activate_tab_inner: while `set_content_hidden(true)`
-    // parks every webview off-screen (a settings/library/about dialog paints
-    // over the content rect), an agent/MCP/script navigation of the active
-    // tab must not drag the page back on top of that dialog.
-    if state.active_id.lock().as_deref() == Some(&id) && !state.content_hidden() {
-        // Snapshot the geometry under the locks, then place OUTSIDE them:
-        // place() dispatches to the main thread, which may be waiting on the
-        // tabs lock for a bridge report — holding the lock across the
-        // dispatch is the documented deadlock (see geometry.rs).
-        let target = {
-            let rect = *state.content_rect.lock();
-            let tabs = state.tabs.lock();
-            tabs.iter().find(|t| t.id == id).map(|t| effective_rect(t, &rect))
-        };
-        if let Some((x, y, w, h)) = target {
-            place(&wv, x, y, w, h);
-        }
-    }
+    // The tab may just have left the new-tab state: re-place from the CURRENT
+    // ledger/active_id/content_hidden on the main thread (atomic `transition`),
+    // so an active real page comes back into the content rect (with any
+    // viewport override) while an overlay (`content_hidden`) keeps every page
+    // parked off-screen and a background navigation moves nothing on-screen.
+    refresh_placement(&state);
     state.emit_tabs(&app);
     Ok(())
 }
@@ -227,7 +212,10 @@ pub(crate) fn reload_tab_inner(
     // timer as navigate/page-driven navigations.
     let gen = {
         let tabs = state.tabs.lock();
-        tabs.iter().find(|t| t.id == id).map(|t| t.nav_gen).unwrap_or(0)
+        tabs.iter()
+            .find(|t| t.id == id)
+            .map(|t| t.nav_gen)
+            .unwrap_or(0)
     };
     if gen > 0 {
         schedule_loading_safety_net(app, id, gen);
@@ -235,108 +223,213 @@ pub(crate) fn reload_tab_inner(
     Ok(())
 }
 
-/// Go back / forward using injected history via the agent bridge. Tauri's webview
-/// doesn't expose go_back() directly across all backends, so we delegate to the
-/// injected `history.back()/forward()`. Async to keep webview.eval off the main
-/// thread. The back/forward flags derive from the tab's approximate history
-/// position (updated by navigate()/on_navigation) instead of optimistic
-/// one-way writes that never got reset.
+/// Outcome of a `go_back` / `go_forward` request, for MCP / agent / script
+/// callers that want a structured `moved` flag instead of an error string.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct HistoryMoveResult {
+    pub moved: bool,
+    pub reason: Option<String>,
+}
+
+/// Read WebView2's own `CanGoBack` / `CanGoForward` flag on the UI thread via
+/// `with_webview` (non-blocking COM call + `tokio::sync::oneshot`, bounded by a
+/// timeout so a closed tab can never hang the caller).
+#[cfg(windows)]
+async fn engine_can_go(wv: &Webview, back: bool) -> Result<bool, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<bool, String>>();
+    let wv = wv.clone();
+    wv.with_webview(move |platform| {
+        let res = (|| -> Result<bool, String> {
+            let core =
+                unsafe { platform.controller().CoreWebView2() }.map_err(|e| e.to_string())?;
+            let mut flag = windows_core::BOOL::default();
+            if back {
+                unsafe { core.CanGoBack(&mut flag) }.map_err(|e| e.to_string())?;
+            } else {
+                unsafe { core.CanGoForward(&mut flag) }.map_err(|e| e.to_string())?;
+            }
+            Ok(flag.as_bool())
+        })();
+        let _ = tx.send(res);
+    })
+    .map_err(|e| format!("with_webview dispatch failed: {e}"))?;
+    tokio::time::timeout(std::time::Duration::from_secs(3), rx)
+        .await
+        .map_err(|_| "query engine history flags timed out".to_string())?
+        .map_err(|_| "history flag task closed".to_string())?
+}
+
+#[cfg(not(windows))]
+async fn engine_can_go(_wv: &Webview, _back: bool) -> Result<bool, String> {
+    Err("engine history flags unavailable off Windows".into())
+}
+
+/// Shared history step for back (`delta = -1`) and forward (`delta = 1`).
+/// Ground truth for whether movement is possible is the engine's real
+/// `CanGoBack` / `CanGoForward` flag (falling back to the approximate ledger
+/// only when the COM query fails). At a boundary `moved` is `false` and NO
+/// script or ledger adjustment happens; if `wv.eval` fails we return `Err` and
+/// NEVER touch `history_pos` / `pending_history_move`.
+async fn go_history_inner(
+    state: &WebviewManager,
+    id: &str,
+    delta: i8,
+) -> Result<HistoryMoveResult, String> {
+    let wv = state.tab_webview(id).map_err(|e| e.to_string())?;
+    let ledger_can = {
+        let tabs = state.tabs.lock();
+        let t = tabs
+            .iter()
+            .find(|t| t.id == id)
+            .ok_or_else(|| format!("tab {} not found", id))?;
+        if delta < 0 {
+            t.history_pos > 0
+        } else {
+            t.history_pos < t.history_len - 1
+        }
+    };
+    let can_move = match engine_can_go(&wv, delta < 0).await {
+        Ok(flag) => flag,
+        Err(_) => ledger_can,
+    };
+    if !can_move {
+        let reason = if delta < 0 {
+            "已在历史最早一页，无法后退（moved=false）".to_string()
+        } else {
+            "已在历史最新一页，无法前进（moved=false）".to_string()
+        };
+        return Ok(HistoryMoveResult {
+            moved: false,
+            reason: Some(reason),
+        });
+    }
+    let script = if delta < 0 {
+        "history.back()"
+    } else {
+        "history.forward()"
+    };
+    wv.eval(script).map_err(|e| {
+        format!(
+            "历史{}脚本派发失败，未移动页面：{e}",
+            if delta < 0 { "后退" } else { "前进" }
+        )
+    })?;
+    {
+        let mut tabs = state.tabs.lock();
+        if let Some(t) = tabs.iter_mut().find(|t| t.id == id) {
+            if delta < 0 {
+                t.history_pos = (t.history_pos - 1).max(0);
+            } else {
+                t.history_pos = (t.history_pos + 1).min(t.history_len - 1).max(0);
+            }
+            // The position was adjusted NOW; the real back()/forward()
+            // navigation landing in record_real_navigation must APPLY this
+            // move instead of counting a new entry (`AppliedMove`).
+            t.pending_history_move = Some((delta, std::time::Instant::now(), epoch_ms()));
+        }
+    }
+    if let Some(app) = state.app_handle() {
+        state.emit_tabs(&app);
+    }
+    Ok(HistoryMoveResult {
+        moved: true,
+        reason: None,
+    })
+}
+
+/// Structured inner for agent/MCP/script callers that need `moved` directly.
+pub(crate) async fn go_back_inner(
+    state: &WebviewManager,
+    id: &str,
+) -> Result<HistoryMoveResult, String> {
+    go_history_inner(state, id, -1).await
+}
+
+/// Structured inner for agent/MCP/script callers — forward twin of
+/// [`go_back_inner`].
+pub(crate) async fn go_forward_inner(
+    state: &WebviewManager,
+    id: &str,
+) -> Result<HistoryMoveResult, String> {
+    go_history_inner(state, id, 1).await
+}
+
+/// Tauri command: go back one entry. Keeps the historical `Result<(), String>`
+/// wire shape (`Ok(())` ONLY when a move was actually dispatched, `Err` with a
+/// clear reason at a boundary or when `wv.eval` fails) so existing `Ok(())`
+/// matchers (`mcp/tools.rs`) and `invoke<void>` callers compile and never get
+/// a false `"Went back"`.
 #[tauri::command]
 pub async fn go_back(
     app: AppHandle,
     state: State<'_, WebviewManager>,
     id: String,
 ) -> Result<(), String> {
-    // `eval` dispatches to the main thread — run it outside the tabs lock
-    // (the main thread may be waiting on that lock for bridge reports).
-    // `moved` also reports whether the ledger was adjusted at all.
-    let (wv, moved) = {
-        let mut tabs = state.tabs.lock();
-        let tab = tabs
-            .iter_mut()
-            .find(|t| t.id == id)
-            .ok_or_else(|| format!("tab {} not found", id))?;
-        if tab.history_pos > 0 {
-            tab.history_pos -= 1;
-            // The position was adjusted NOW; the real back() navigation
-            // landing in record_real_navigation must APPLY this move (see
-            // pending_history_move) instead of counting a new entry — the old
-            // double-count left can_go_forward permanently false after a
-            // back() and can_go_back stuck on at the first page.
-            tab.pending_history_move = Some((-1, std::time::Instant::now(), epoch_ms()));
-            (tab.webview.clone(), true)
-        } else {
-            // Already at the first entry: driving the engine anyway used to
-            // land a real back() with NO pending flag, which the bookkeeping
-            // then counted as a NEW entry (truncating the forward ledger).
-            (tab.webview.clone(), false)
-        }
-    };
-    if !moved {
-        return Ok(());
+    state.cache_app_handle(&app);
+    let r = go_back_inner(&state, &id).await?;
+    if r.moved {
+        Ok(())
+    } else {
+        Err(r.reason.unwrap_or_else(|| "无法后退（未移动）".to_string()))
     }
-    if wv.eval("history.back()").is_err() {
-        // The dispatch failed — no navigation will land, so undo the ledger
-        // change (a dirty pending flag would corrupt the NEXT real
-        // navigation's bookkeeping). Same snapshot-rollback pattern as
-        // navigate()'s failure path.
-        if let Some(tab) = state.tabs.lock().iter_mut().find(|t| t.id == id) {
-            tab.history_pos += 1;
-            tab.pending_history_move = None;
-        }
-    }
-    state.emit_tabs(&app);
-    Ok(())
 }
 
+/// Tauri command: go forward one entry — same `Result<(), String>` contract
+/// as [`go_back`].
 #[tauri::command]
 pub async fn go_forward(
     app: AppHandle,
     state: State<'_, WebviewManager>,
     id: String,
 ) -> Result<(), String> {
-    // `eval` dispatches to the main thread — run it outside the tabs lock
-    // (the main thread may be waiting on that lock for bridge reports).
-    let (wv, moved) = {
-        let mut tabs = state.tabs.lock();
-        let tab = tabs
-            .iter_mut()
-            .find(|t| t.id == id)
-            .ok_or_else(|| format!("tab {} not found", id))?;
-        if tab.history_pos < tab.history_len - 1 {
-            tab.history_pos += 1;
-            // Mirror of go_back: apply (not double-count) when the real
-            // forward() navigation arrives via on_navigation.
-            tab.pending_history_move = Some((1, std::time::Instant::now(), epoch_ms()));
-            (tab.webview.clone(), true)
-        } else {
-            // At the newest entry — same guard as go_back.
-            (tab.webview.clone(), false)
-        }
-    };
-    if !moved {
-        return Ok(());
+    state.cache_app_handle(&app);
+    let r = go_forward_inner(&state, &id).await?;
+    if r.moved {
+        Ok(())
+    } else {
+        Err(r.reason.unwrap_or_else(|| "无法前进（未移动）".to_string()))
     }
-    if wv.eval("history.forward()").is_err() {
-        if let Some(tab) = state.tabs.lock().iter_mut().find(|t| t.id == id) {
-            tab.history_pos -= 1;
-            tab.pending_history_move = None;
-        }
-    }
-    state.emit_tabs(&app);
-    Ok(())
 }
 
 /// Return the current list of tabs for the frontend to sync with.
+/// Wire contract: plain `Vec<TabInfo>` (kept unchanged).
 #[tauri::command]
 pub fn list_tabs(state: State<'_, WebviewManager>) -> Vec<TabInfo> {
     state.list_info()
 }
 
-/// Return the active tab id (or null).
+/// Return the active tab id (or null). Wire contract kept unchanged.
 #[tauri::command]
 pub fn active_tab(state: State<'_, WebviewManager>) -> Option<String> {
     state.active_id.lock().clone()
+}
+
+/// Atomic tab list + active id + both monotonic revisions, read under ONE
+/// `transition` critical section (optional command — registered in `lib.rs`
+/// by the integration owner; `list_tabs` / `active_tab` remain unchanged).
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabsSnapshot {
+    pub rev: u64,
+    pub active_rev: u64,
+    pub tabs: Vec<TabInfo>,
+    pub active_id: Option<String>,
+}
+
+#[tauri::command]
+pub fn list_tabs_snapshot(state: State<'_, WebviewManager>) -> TabsSnapshot {
+    let tr = state.transition.lock();
+    let rev = state.tabs_rev.load(std::sync::atomic::Ordering::SeqCst);
+    // Canonical lock order: transition → tabs → active_id.
+    let tabs = state.tabs.lock();
+    let info = WebviewManager::list_info_locked(&tabs);
+    let active = state.active_id.lock().clone();
+    TabsSnapshot {
+        rev,
+        active_rev: tr.active_rev,
+        tabs: info,
+        active_id: active,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -411,10 +504,7 @@ pub(super) fn handle_bridge_report(app: &AppHandle, webview_label: &str, url: &u
                             .get("historyEventAt")
                             .and_then(|v| v.as_u64())
                             .unwrap_or(0),
-                        doc_seq: payload
-                            .get("docSeq")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0),
+                        doc_seq: payload.get("docSeq").and_then(|v| v.as_u64()).unwrap_or(0),
                         automation_on: flag("automationOn"),
                         linkage_on: flag("linkageOn"),
                     },
@@ -439,8 +529,7 @@ pub(super) fn handle_bridge_report(app: &AppHandle, webview_label: &str, url: &u
                 let tab_id = tab_id_of(webview_label);
                 let report_seq = payload.get("docSeq").and_then(|v| v.as_u64()).unwrap_or(0);
                 let mismatched = flag("leaving") != Some(true)
-                    && shortcuts::doc_seq_of(&state, &tab_id)
-                        .is_some_and(|cur| cur != report_seq);
+                    && shortcuts::doc_seq_of(&state, &tab_id).is_some_and(|cur| cur != report_seq);
                 if mismatched {
                     shortcuts::arm_current_document(&state, &tab_id);
                 } else if flag("needArm") == Some(true) {
@@ -466,7 +555,10 @@ pub(super) fn handle_bridge_report(app: &AppHandle, webview_label: &str, url: &u
             // and both are re-stated to the bridge in the same eval.
             if let Some(state) = app.try_state::<WebviewManager>() {
                 let tab_id = tab_id_of(webview_label);
-                let fresh = payload.get("fresh").and_then(|v| v.as_bool()).unwrap_or(false);
+                let fresh = payload
+                    .get("fresh")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 if fresh {
                     shortcuts::arm_new_document(&state, &tab_id);
                 } else {
@@ -806,9 +898,10 @@ fn report_meta_inner(
                     // Apply ordered SPA history ops whenever URL is trusted
                     // (NOT gated on `finished`: an early report with loading=true
                     // already reflects a real pushState that must be counted).
-                    let marker_before_event = t.pending_history_move.as_ref().is_none_or(|(_, _, ms)| {
-                        marker_predates_event(*ms, history_event_at)
-                    });
+                    let marker_before_event = t
+                        .pending_history_move
+                        .as_ref()
+                        .is_none_or(|(_, _, ms)| marker_predates_event(*ms, history_event_at));
                     if !history_ops.is_empty() && url.starts_with("http") {
                         let (pos, len) =
                             apply_spa_history_ops(t.history_pos, t.history_len, &history_ops);
@@ -824,20 +917,17 @@ fn report_meta_inner(
                             0
                         });
                         if pushes > 0 && url.starts_with("http") {
-                            let (pos, len) = spa_history_position(t.history_pos, t.history_len, pushes);
+                            let (pos, len) =
+                                spa_history_position(t.history_pos, t.history_len, pushes);
                             t.history_pos = pos;
                             t.history_len = len;
                         }
-                        if marker_before_event
-                            && (history.as_deref() == Some("pop") || pushes > 0)
+                        if marker_before_event && (history.as_deref() == Some("pop") || pushes > 0)
                         {
                             t.pending_history_move = None;
                         }
                     }
-                    if finished
-                        && url.starts_with("http")
-                        && url_is_new
-                    {
+                    if finished && url.starts_with("http") && url_is_new {
                         t.last_history_url = Some(url.clone());
                         record = Some((url.clone(), t.title.clone()));
                     }

@@ -35,8 +35,11 @@ pub fn run() {
         // target=_blank / ctrl+click links and sends them to the OS browser
         // (or errors when the URL scope denies them). We handle new windows
         // ourselves in webview_manager::on_new_window → in-app tab.
-        .plugin(tauri_plugin_opener::Builder::new().open_js_links_on_click(false).build())
-        .plugin(tauri_plugin_store::Builder::default().build())
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .manage(WebviewManager::new())
@@ -48,6 +51,12 @@ pub fn run() {
             agent::mcp_client::register(app.handle());
             // Load persisted LLM settings into memory.
             init_settings(app.handle());
+            // Backend HTTP (LLM, curl, download, MCP client) reads the proxy
+            // settings through this handle per request. Register it up front:
+            // the agent paths noted it on their first run, but sidebar chat,
+            // `analyze` and "test connection" run before any of them and fell
+            // back to the system proxy, ignoring a Manual / Off setting.
+            net::note_app_handle(app.handle());
             // Restore the persisted page↔AI linkage switch (settings → 划词问 AI).
             // Tabs opened later apply it when their page reports ready.
             if let Some(wvm) = app.try_state::<WebviewManager>() {
@@ -72,6 +81,7 @@ pub fn run() {
             webview_manager::go_back,
             webview_manager::go_forward,
             webview_manager::list_tabs,
+            webview_manager::list_tabs_snapshot,
             webview_manager::active_tab,
             // Agent control (Phase 2)
             webview_manager::get_tab_state,
@@ -171,6 +181,9 @@ pub fn run() {
             // Settings (Phase 3)
             storage::get_settings,
             storage::save_settings,
+            // User skill library (authoritative backend store for MCP skills)
+            storage::get_skill_library,
+            storage::save_skill_library,
             // History & bookmarks (Phase 6)
             storage::add_history,
             storage::list_history,
@@ -245,6 +258,10 @@ pub fn run() {
             // for a file.
             if let tauri::RunEvent::Exit = &event {
                 webview_manager::flush_session(app_handle);
+                // Drain queued audit appends before process teardown (the old
+                // tauri-plugin-store plugin is gone, so no plugin exit hook
+                // can rewrite settings.json with a raw fs::write anymore).
+                mcp::flush_blocking(app_handle);
             }
             // Open the tabs once the event loop is actually running. `add_child`
             // dispatches to the main thread and waits for it, so this must NOT

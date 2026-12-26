@@ -2,16 +2,43 @@
 //! (`prompts/list` + `prompts/get`) and via the `load_skill` tool.
 
 use rmcp::model::Prompt;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
-use crate::storage::{config::McpExposedSkill, SettingsState};
+use crate::storage::config::McpExposedSkill;
 
-/// Current exposed skills from settings. Read live on every request (like
-/// exec mode / audit settings), so changing the selection needs no restart.
+/// Current exposed skills, materialised against the live skill library on
+/// EVERY request so prompt/get and load_skill return the latest edited skill
+/// body rather than the snapshot saved in settings.json. Deduplicated and
+/// capped at the same 50 skills as the UI/backend validator.
 pub(super) fn current(app: &AppHandle) -> Vec<McpExposedSkill> {
-    app.try_state::<SettingsState>()
-        .map(|s| s.0.lock().mcp_server.exposed_skills.clone())
-        .unwrap_or_default()
+    dedupe_and_cap(crate::storage::exposed_skills_live(app))
+}
+
+/// Ordered prompt-name selection signature for `needs_restart`. Compares only
+/// the exposed prompt identities (not `content` snapshots): skill body edits
+/// are served live by prompts/get and load_skill and must not bounce the listener.
+pub(super) fn selection_key(skills: &[McpExposedSkill]) -> Vec<String> {
+    dedupe_and_cap(skills.to_vec())
+        .iter()
+        .enumerate()
+        .map(|(i, s)| prompt_name(i, s))
+        .collect()
+}
+
+fn dedupe_and_cap(raw: Vec<McpExposedSkill>) -> Vec<McpExposedSkill> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for skill in raw {
+        if out.len() >= 50 {
+            break;
+        }
+        let key = prompt_name(out.len(), &skill);
+        if key.trim().is_empty() || !seen.insert(key) {
+            continue;
+        }
+        out.push(skill);
+    }
+    out
 }
 
 /// Display name of a skill (`name` falls back to its id).
@@ -59,11 +86,7 @@ pub(super) fn to_prompts(skills: &[McpExposedSkill]) -> Vec<Prompt> {
         .map(|(index, skill)| {
             let name = prompt_name(index, skill);
             let title = display_name(skill);
-            let prompt = Prompt::new(
-                name.clone(),
-                Some(prompt_description(skill)),
-                None,
-            );
+            let prompt = Prompt::new(name.clone(), Some(prompt_description(skill)), None);
             if title.is_empty() {
                 prompt
             } else {
@@ -83,28 +106,35 @@ pub(super) fn find_for_prompt<'a>(
     if q.is_empty() {
         return None;
     }
-    skills
-        .iter()
-        .find(|s| s.id.trim() == q)
-        .or_else(|| find(skills, q))
+    find_index(skills, q).map(|i| &skills[i])
 }
 
-/// Find a skill by id or display name (case-insensitive fallback).
-pub(super) fn find<'a>(skills: &'a [McpExposedSkill], query: &str) -> Option<&'a McpExposedSkill> {
+/// Index of the skill found by prompt name (id), or display-name fallback.
+pub(super) fn find_index(skills: &[McpExposedSkill], query: &str) -> Option<usize> {
     let q = query.trim();
     if q.is_empty() {
         return None;
     }
-    if let Some(s) = skills.iter().find(|s| s.id.trim() == q) {
-        return Some(s);
+    if let Some(i) = skills
+        .iter()
+        .enumerate()
+        .position(|(i, s)| s.id.trim() == q || prompt_name(i, s) == q)
+    {
+        return Some(i);
     }
-    if let Some(s) = skills.iter().find(|s| s.name.trim() == q) {
-        return Some(s);
+    if let Some(i) = skills.iter().position(|s| s.name.trim() == q) {
+        return Some(i);
     }
     let ql = q.to_lowercase();
     skills
         .iter()
-        .find(|s| s.id.trim().to_lowercase() == ql || s.name.trim().to_lowercase() == ql)
+        .position(|s| s.id.trim().to_lowercase() == ql || s.name.trim().to_lowercase() == ql)
+}
+
+/// Find a skill by id or display name (case-insensitive fallback).
+#[cfg(test)]
+pub(super) fn find<'a>(skills: &'a [McpExposedSkill], query: &str) -> Option<&'a McpExposedSkill> {
+    find_index(skills, query).map(|i| &skills[i])
 }
 
 /// Prompt body sent to clients: same `【技能：名称】` framing the built-in
@@ -169,6 +199,19 @@ mod tests {
         assert!(find(&skills, "missing").is_none());
         assert!(find(&skills, "  ").is_none());
         assert_eq!(find_for_prompt(&skills, "skill-2").unwrap().content, "c2");
+    }
+
+    #[test]
+    fn dedupe_and_cap_rejects_duplicate_prompt_ids_and_limits_fifty() {
+        let mut raw = vec![skill("same", "A", "", "1"), skill("same", "B", "", "2")];
+        raw.extend((0..60).map(|i| skill(&format!("s{i}"), "N", "", "c")));
+        let out = dedupe_and_cap(raw);
+        assert_eq!(out.len(), 50);
+        assert_eq!(out[0].name, "A");
+        assert_eq!(out.iter().filter(|s| s.id == "same").count(), 1);
+        let prompts = to_prompts(&out);
+        let names: std::collections::HashSet<_> = prompts.iter().map(|p| p.name.clone()).collect();
+        assert_eq!(names.len(), prompts.len());
     }
 
     #[test]

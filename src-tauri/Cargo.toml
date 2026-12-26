@@ -23,7 +23,6 @@ tauri = { version = "2", features = ["unstable", "protocol-asset", "devtools"] }
 # (already in the tree via tauri; no extra compilation).
 tauri-runtime = "2"
 tauri-plugin-opener = "2"
-tauri-plugin-store = "2"
 # Update mechanism (About dialog → check → download → install) + relaunch
 # after an update is installed.
 tauri-plugin-updater = "2"
@@ -32,7 +31,18 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Async runtime + HTTP client for LLM calls
 tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.12", features = ["json", "stream"] }
+# Unified on reqwest 0.13 with the rustls ring provider (no native-tls / aws-lc-rs).
+# `system-proxy` keeps Windows/macOS OS proxy detection; `socks` enables SOCKS5
+# manual proxies (pure cfg flag in reqwest 0.13, pulls no extra crates).
+reqwest = { version = "0.13", default-features = false, features = [
+    "json",
+    "stream",
+    "rustls-no-provider",
+    "charset",
+    "http2",
+    "system-proxy",
+    "socks",
+] }
 futures-util = "0.3"
 # Error handling
 parking_lot = "0.12"
@@ -67,15 +77,7 @@ rmcp = { version = "3.1", features = [
     "client",
     "transport-streamable-http-client-reqwest",
 ] }
-# rmcp 3.1's client transport links reqwest 0.13 (the app's LLM layer uses
-# 0.12) — aliased so the MCP client shares the same 0.13 crate instance the
-# transport's `StreamableHttpClient` impl is defined for. TLS uses the ring
-# provider (aws-lc-rs fails to link on MSVC), enabled via rustls below.
-reqwest-mcp = { package = "reqwest", version = "0.13", default-features = false, features = [
-    "json",
-    "stream",
-    "rustls-no-provider",
-] }
+# rmcp's streamable-http client transport links this same reqwest 0.13 crate.
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 axum = "0.8"
 schemars = "1.0"

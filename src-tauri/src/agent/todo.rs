@@ -8,10 +8,10 @@
 //! `in_progress` item at a time. The result echoes the canonical list with
 //! counts so the model can verify its own bookkeeping.
 
+use parking_lot::Mutex;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::LazyLock;
-use parking_lot::Mutex;
 
 /// Per-task canonical checklist, keyed by task id. Whole-list replacement,
 /// last write wins; cleared when the run ends.
@@ -42,7 +42,9 @@ pub fn clear(task_id: &str) {
 }
 
 fn validate(items: &serde_json::Value) -> Result<Vec<serde_json::Value>, String> {
-    let arr = items.as_array().ok_or("todo_write: items must be an array")?;
+    let arr = items
+        .as_array()
+        .ok_or("todo_write: items must be an array")?;
     if arr.len() > MAX_ITEMS {
         return Err(format!("todo_write: too many items (max {})", MAX_ITEMS));
     }
@@ -50,7 +52,9 @@ fn validate(items: &serde_json::Value) -> Result<Vec<serde_json::Value>, String>
     let mut in_progress = 0usize;
     let mut out = Vec::with_capacity(arr.len());
     for it in arr {
-        let obj = it.as_object().ok_or("todo_write: each item must be an object")?;
+        let obj = it
+            .as_object()
+            .ok_or("todo_write: each item must be an object")?;
         let content = obj
             .get("content")
             .and_then(|v| v.as_str())
@@ -63,7 +67,10 @@ fn validate(items: &serde_json::Value) -> Result<Vec<serde_json::Value>, String>
         if !seen.insert(content.clone()) {
             return Err(format!("todo_write: duplicate item '{}'", content));
         }
-        let status = obj.get("status").and_then(|v| v.as_str()).unwrap_or("pending");
+        let status = obj
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("pending");
         if !matches!(status, "pending" | "in_progress" | "completed") {
             return Err(format!("todo_write: invalid status '{}'", status));
         }

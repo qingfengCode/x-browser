@@ -230,13 +230,21 @@ pub(crate) async fn execute_tool(
             interaction::run(&ctx, current_tab.as_str(), tc, &args).await
         }
         Some(registry::Group::Observe) => {
-            observe::run(&ctx, current_tab.as_str(), tc, &args, pending_images, screenshots).await
+            observe::run(
+                &ctx,
+                current_tab.as_str(),
+                tc,
+                &args,
+                pending_images,
+                screenshots,
+            )
+            .await
         }
         Some(registry::Group::Tabs) => tabs::run(&ctx, current_tab, tc, &args, agent_tabs).await,
         Some(registry::Group::Net) => net::run(&ctx, current_tab.as_str(), tc, &args).await,
         Some(registry::Group::Files) => files::run(&ctx, current_tab.as_str(), tc, &args).await,
         Some(registry::Group::Meta) => meta::run(&ctx, tc, &args).await,
-        // --- MCP mode: external server tools (`mcp_<server>_<tool>`) -----------
+        // --- MCP mode: external server tools (stable hashed `mcp_…` names) ----
         _ if name.starts_with(crate::agent::mcp_client::MCP_TOOL_PREFIX) => {
             // External tools have unknown side effects (send mail, delete a
             // file…) and the generic gate above only covers registry Scene
@@ -248,42 +256,72 @@ pub(crate) async fn execute_tool(
             // even in Auto mode: an unknown third-party server can send mail /
             // write files / run shell commands and its descriptions are
             // untrusted prompt-injection input. Only a HUMAN first-use
-            // approval is cached (keyed by server id + URL + real tool name),
-            // never a wire-name remap or automatic sessionAutoAllow verdict.
-            let approval_key = crate::agent::mcp_client::approval_key(app, name).await;
-            let already_approved = approval_key
-                .as_deref()
-                .is_some_and(crate::agent::mcp_client::is_tool_approved);
-            let first_use = !cfg.auto_approve.iter().any(|t| t == name) && !already_approved;
-            if let Some(reason) = mcp_gate_reason(cfg, name, already_approved) {
-                let was_auto = match util::maybe_confirm_with_auto(
-                    app,
-                    controller,
-                    task_id,
-                    current_tab.as_str(),
-                    step,
-                    tc_index,
-                    name,
-                    &format!("{} {}", name, crate::truncate_utf8(&args.to_string(), 160)),
-                    reason,
-                )
-                .await
-                {
-                    Ok(was_auto) => was_auto,
-                    Err(msg) => return Ok(msg),
-                };
-                if should_cache_mcp_approval(first_use, was_auto) {
-                    if let Some(key) = &approval_key {
-                        crate::agent::mcp_client::approve_tool(key);
+            // approval is cached (keyed by real server id + endpoint URL +
+            // credential fingerprint + real remote tool name via mcp_client's
+            // persistent binding table — never a bare wire name or remap),
+            // and sessionAutoAllow verdicts are never cached.
+            match crate::agent::mcp_client::approval_key(app, name).await {
+                None => Err(format!(
+                    "外部 MCP 工具 `{}` 未在本进程签发、所属服务器当前未连接或配置已变更，未执行。请只调用本轮工具列表中提供的 MCP 工具。",
+                    crate::truncate_utf8(name, 80)
+                )),
+                Some(approval_key) => {
+                    let already_approved =
+                        crate::agent::mcp_client::is_tool_approved(&approval_key);
+                    let first_use =
+                        !cfg.auto_approve.iter().any(|t| t == name) && !already_approved;
+                    if let Some(reason) = mcp_gate_reason(cfg, name, already_approved) {
+                        let was_auto = match util::maybe_confirm_with_auto(
+                            app,
+                            controller,
+                            task_id,
+                            current_tab.as_str(),
+                            step,
+                            tc_index,
+                            name,
+                            &format!(
+                                "{} {}",
+                                name,
+                                crate::truncate_utf8(&args.to_string(), 160)
+                            ),
+                            reason,
+                        )
+                        .await
+                        {
+                            Ok(was_auto) => was_auto,
+                            Err(msg) => return Ok(msg),
+                        };
+                        if should_cache_mcp_approval(first_use, was_auto) {
+                            crate::agent::mcp_client::approve_tool(&approval_key);
+                        }
+                    }
+                    // TOCTOU guard: the confirmation dialog can stay open for
+                    // minutes. If the endpoint/credential binding or binding
+                    // resolution changed while the user was deciding, do NOT
+                    // send the approved arguments to a different target.
+                    let key_now = crate::agent::mcp_client::approval_key(app, name).await;
+                    if key_now.as_deref() != Some(approval_key.as_str()) {
+                        Err(
+                            "MCP 服务器配置或连接在确认期间发生变化，本次外部工具调用已取消（未发送请求），请重新确认后再试。"
+                                .into(),
+                        )
+                    } else {
+                        // Single timeout layer: `mcp_client::call_tool` owns
+                        // the 60s budget AND on timeout sends rmcp
+                        // `notifications/cancelled` (cleaning rmcp's pending
+                        // responder map). Do NOT wrap it in another equal 60s
+                        // `util::with_timeout` here — two equal timers raced
+                        // and dropped the future without cancelling.
+                        // Compile-time check that the legacy dispatch constant
+                        // cannot silently drift from the owning timeout.
+                        const _: () = assert!(
+                            util::MCP_TOOL_TIMEOUT_SECS
+                                == crate::agent::mcp_client::MCP_CALL_TIMEOUT_SECS
+                        );
+                        crate::agent::mcp_client::call_tool(app, name, args.clone()).await
                     }
                 }
             }
-            util::with_timeout(
-                util::MCP_TOOL_TIMEOUT_SECS,
-                name,
-                crate::agent::mcp_client::call_tool(app, name, args.clone()),
-            )
-            .await
         }
         _ => Err(format!("unknown tool: {}", name)),
     };
@@ -496,7 +534,13 @@ fn confirm_label(name: &str, args: &serde_json::Value) -> String {
         "mouse_click" => format!("点击 ({}, {})", f("x"), f("y")),
         "mouse_wheel" => format!("在 ({}, {}) 滚动 {}", f("x"), f("y"), f("dy")),
         "mouse_drag" => {
-            format!("从 ({}, {}) 拖到 ({}, {})", f("x1"), f("y1"), f("x2"), f("y2"))
+            format!(
+                "从 ({}, {}) 拖到 ({}, {})",
+                f("x1"),
+                f("y1"),
+                f("x2"),
+                f("y2")
+            )
         }
         "type_text" => s("text").to_string(),
         _ => name.to_string(),
@@ -534,11 +578,28 @@ mod tests {
     #[test]
     fn parallel_safe_tools_are_pure_reads() {
         for name in [
-            "get_state", "extract", "extract_all", "extract_table", "locate_element",
-            "wait_for_load", "wait_for_selector", "wait", "get_console_messages",
-            "get_network_requests", "get_request_detail", "get_aria_snapshot", "get_attrs",
-            "list_tabs", "list_files", "read_file", "search_files", "read_procedure",
-            "list_procedures", "list_downloads", "assert", "zoom_region",
+            "get_state",
+            "extract",
+            "extract_all",
+            "extract_table",
+            "locate_element",
+            "wait_for_load",
+            "wait_for_selector",
+            "wait",
+            "get_console_messages",
+            "get_network_requests",
+            "get_request_detail",
+            "get_aria_snapshot",
+            "get_attrs",
+            "list_tabs",
+            "list_files",
+            "read_file",
+            "search_files",
+            "read_procedure",
+            "list_procedures",
+            "list_downloads",
+            "assert",
+            "zoom_region",
         ] {
             assert!(is_parallel_safe(name), "{name} should be parallel-safe");
         }
@@ -551,12 +612,36 @@ mod tests {
         // waits for lazy-loaded content, so it is not safe to run alongside
         // other observations (it changes what they see).
         for name in [
-            "click", "fill", "navigate", "scroll", "evaluate", "screenshot", "dismiss_overlay",
-            "search", "curl", "download", "clear_site_data", "upload_file", "switch_tab",
-            "new_tab", "close_tab", "remember_site", "save_procedure", "todo_write",
-            "ask_user_question", "enter_plan_mode", "exit_plan_mode", "get_goal",
-            "create_goal", "update_goal", "mcp_search_web", "done", "unknown_tool", "check",
-            "page_source", "find_element",
+            "click",
+            "fill",
+            "navigate",
+            "scroll",
+            "evaluate",
+            "screenshot",
+            "dismiss_overlay",
+            "search",
+            "curl",
+            "download",
+            "clear_site_data",
+            "upload_file",
+            "switch_tab",
+            "new_tab",
+            "close_tab",
+            "remember_site",
+            "save_procedure",
+            "todo_write",
+            "ask_user_question",
+            "enter_plan_mode",
+            "exit_plan_mode",
+            "get_goal",
+            "create_goal",
+            "update_goal",
+            "mcp_search_web",
+            "done",
+            "unknown_tool",
+            "check",
+            "page_source",
+            "find_element",
         ] {
             assert!(!is_parallel_safe(name), "{name} must NOT be parallel-safe");
         }
@@ -566,11 +651,31 @@ mod tests {
     fn confirm_policy_table_gates_state_changing_tools() {
         // Scene-gated under blanket confirmation.
         for name in [
-            "fill", "type", "scroll", "scroll_element", "select_option", "press_key",
-            "drag", "double_click", "focus_element", "evaluate", "search",
-            "dismiss_overlay", "go_back", "go_forward", "set_zoom", "resize_viewport",
-            "clear_site_data", "mouse_click", "mouse_move", "mouse_wheel", "mouse_drag",
-            "key_press", "type_text", "hover", "set_humanize",
+            "fill",
+            "type",
+            "scroll",
+            "scroll_element",
+            "select_option",
+            "press_key",
+            "drag",
+            "double_click",
+            "focus_element",
+            "evaluate",
+            "search",
+            "dismiss_overlay",
+            "go_back",
+            "go_forward",
+            "set_zoom",
+            "resize_viewport",
+            "clear_site_data",
+            "mouse_click",
+            "mouse_move",
+            "mouse_wheel",
+            "mouse_drag",
+            "key_press",
+            "type_text",
+            "hover",
+            "set_humanize",
             // `check` evaluates arbitrary JS with the page's full privileges —
             // exactly `evaluate`'s power, so it cannot stay read-only.
             "check",
@@ -582,7 +687,13 @@ mod tests {
         }
         // Bespoke in-arm gating.
         for name in [
-            "click", "navigate", "upload_file", "curl", "download", "switch_tab", "new_tab",
+            "click",
+            "navigate",
+            "upload_file",
+            "curl",
+            "download",
+            "switch_tab",
+            "new_tab",
             "close_tab",
             // `fill_secret` ALWAYS asks (it hands a vault secret to a page) and
             // refuses a host the credential doesn't belong to, so it owns its
@@ -590,7 +701,9 @@ mod tests {
             "fill_secret",
             // External MCP tools are unknown code with unknown side effects:
             // gated in the dispatch's MCP branch, never treated as a read.
-            "mcp_x_y", "mcp_web-search_search", "mcp_",
+            "mcp_x_y",
+            "mcp_web-search_search",
+            "mcp_",
         ] {
             assert!(
                 matches!(confirm_policy(name), registry::Confirm::Custom),
@@ -599,11 +712,17 @@ mod tests {
         }
         // Read-only / bookkeeping passes untouched.
         for name in [
-            "get_state", "extract", "screenshot", "wait", "list_tabs", "todo_write",
+            "get_state",
+            "extract",
+            "screenshot",
+            "wait",
+            "list_tabs",
+            "todo_write",
             // Names outside the catalog that are not MCP tools stay read-only
             // (chat's intercepted `update_plan`, a typo'd name that the
             // whitelist check refuses before dispatch).
-            "update_plan", "unknown_tool",
+            "update_plan",
+            "unknown_tool",
         ] {
             assert!(
                 matches!(confirm_policy(name), registry::Confirm::ReadOnly),
@@ -642,27 +761,56 @@ mod tests {
     fn plan_readonly_allowlist_defaults_to_deny() {
         // Observation / navigation / bookkeeping pass.
         for ok in [
-            "get_state", "extract", "screenshot", "navigate", "new_tab", "scroll",
-            "read_file", "list_files", "wait_for_selector", "todo_write",
-            "ask_user_question", "exit_plan_mode", "get_goal", "update_goal", "done",
+            "get_state",
+            "extract",
+            "screenshot",
+            "navigate",
+            "new_tab",
+            "scroll",
+            "read_file",
+            "list_files",
+            "wait_for_selector",
+            "todo_write",
+            "ask_user_question",
+            "exit_plan_mode",
+            "get_goal",
+            "update_goal",
+            "done",
         ] {
             assert!(is_plan_readonly_tool(ok), "{ok} should be allowed");
         }
         // Interactions, writes, external side effects — and anything
         // UNLISTED (allowlist semantics) — are blocked in plan mode.
         for blocked in [
-            "click", "fill", "type", "select_option", "press_key", "evaluate", "drag",
-            "upload_file", "download", "fill_secret", "curl", "hover", "double_click",
-            "focus_element", "remember_site", "save_procedure", "set_humanize",
+            "click",
+            "fill",
+            "type",
+            "select_option",
+            "press_key",
+            "evaluate",
+            "drag",
+            "upload_file",
+            "download",
+            "fill_secret",
+            "curl",
+            "hover",
+            "double_click",
+            "focus_element",
+            "remember_site",
+            "save_procedure",
+            "set_humanize",
             // `search` submits a query and `dismiss_overlay` clicks page
             // controls (possibly "accept all cookies") — page mutations even
             // though they look like research helpers; `check` is arbitrary JS.
-            "search", "dismiss_overlay", "check",
+            "search",
+            "dismiss_overlay",
+            "check",
             // `close_tab` closes a tab of the USER's browser (its own gate only
             // asks for tabs the agent did not open).
             "close_tab",
             // unknown / future tools default to denied:
-            "mcp_search_web", "some_future_tool",
+            "mcp_search_web",
+            "some_future_tool",
         ] {
             assert!(!is_plan_readonly_tool(blocked), "{blocked} must be blocked");
         }
@@ -681,17 +829,20 @@ mod tests {
             json!({ "direction": "down" })
         );
         for raw in [
-            "{\"element_id\": 12,",          // truncated JSON
-            "not json at all",               // prose
-            "[1,2]",                         // valid JSON, not an object
-            "\"click\"",                     // ditto
+            "{\"element_id\": 12,", // truncated JSON
+            "not json at all",      // prose
+            "[1,2]",                // valid JSON, not an object
+            "\"click\"",            // ditto
             "42",
             "null",
         ] {
             let err = parse_tool_args("click", raw).unwrap_err();
             assert!(err.contains("click"), "names the tool: {err}");
             assert!(err.contains("未执行"), "must say it did NOT run: {err}");
-            assert!(err.contains("重新调用"), "tells the model what to do: {err}");
+            assert!(
+                err.contains("重新调用"),
+                "tells the model what to do: {err}"
+            );
         }
     }
 
@@ -706,9 +857,9 @@ mod tests {
             "job-1732600000000",
             "chat-7f3e2d1c-0b9a-4c8d-9e6f-1a2b3c4d5e6f",
             "task-7f3e2d1c-0b9a-4c8d-9e6f-1a2b3c4d5e6f",
-            "mcp",           // prefix alone is not an entry point's id
-            "script",        // ditto
-            "mcpprefix-1",   // "mcp-" must match as a whole segment
+            "mcp",         // prefix alone is not an entry point's id
+            "script",      // ditto
+            "mcpprefix-1", // "mcp-" must match as a whole segment
             "",
         ] {
             assert!(!run_is_unattended(id), "{id} is interactive");
@@ -753,7 +904,22 @@ mod tests {
 
         // Caching policy: auto-resolved allow never cached.
         assert!(should_cache_mcp_approval(true, false));
-        assert!(!should_cache_mcp_approval(true, true), "auto approval must not be cached");
+        assert!(
+            !should_cache_mcp_approval(true, true),
+            "auto approval must not be cached"
+        );
         assert!(!should_cache_mcp_approval(false, false));
+    }
+
+    /// External MCP timeout budget is owned solely by `mcp_client::call_tool`
+    /// (60s, with rmcp `notifications/cancelled`); dispatch must not wrap it in
+    /// a second racing `util::with_timeout` of the same value.
+    #[test]
+    fn external_mcp_timeout_budget_has_single_owner() {
+        assert_eq!(
+            util::MCP_TOOL_TIMEOUT_SECS,
+            crate::agent::mcp_client::MCP_CALL_TIMEOUT_SECS
+        );
+        assert_eq!(crate::agent::mcp_client::MCP_CALL_TIMEOUT_SECS, 60);
     }
 }

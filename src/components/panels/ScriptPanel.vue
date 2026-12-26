@@ -57,12 +57,18 @@ export function canCreateScript(
 
 <script setup lang="ts">
 // Script panel: write JS scripts in a workspace folder and run them against
-// the browser. Scripts execute in this webview's own JS engine (no Node
-// needed) with an injected `xbr` object whose methods drive the browser via
-// the `script_action` backend command — the same logic the MCP server uses.
+// the browser. Each run executes inside a disposable ES-module Blob Web Worker
+// (no DOM, no Tauri IPC internals, hard-killable by terminate()) and reaches
+// the browser only through host-mediated, whitelisted xbr RPC calls.
 
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { errorMessage } from "../../lib/errors";
+import {
+  ScriptStoppedError,
+  ScriptTimeoutError,
+  startScriptWorkerSession,
+  type ScriptWorkerSession,
+} from "../../lib/scriptRunner";
 import * as api from "../../lib/tauri";
 import type { WorkspaceEntry } from "../../lib/tauri";
 
@@ -101,10 +107,14 @@ let confirmTimer = 0;
 
 const output = ref<{ kind: "log" | "info" | "warn" | "error" | "done"; text: string }[]>([]);
 const running = ref(false);
-const abortFlag = ref(false);
-// Backend run handle for Stop: lets the backend abort in-flight waits and
-// agentTask jobs instead of only flipping this frontend flag.
-let activeRunId: string | null = null;
+// Per-run lifecycle handle: `cancelled` covers Stop pressed during saveFile
+// (before the Worker exists); once started, `session` owns Worker termination
+// and backend cancel/finish calls keyed by this exact runId.
+let activeRun: {
+  runId: string;
+  cancelled: boolean;
+  session: ScriptWorkerSession | null;
+} | null = null;
 const outEl = ref<HTMLElement | null>(null);
 
 const shortPath = computed(() => {
@@ -128,22 +138,11 @@ function onNewFileEnter(e: KeyboardEvent) {
   void createFile();
 }
 
-function pushOut(kind: "log" | "info" | "warn" | "error" | "done", args: unknown[]) {
-  const text = args.map(fmtArg).join(" ");
+function pushText(kind: "log" | "info" | "warn" | "error" | "done", text: string) {
   output.value.push({ kind, text });
   void nextTick(() => {
     if (outEl.value) outEl.value.scrollTop = outEl.value.scrollHeight;
   });
-}
-
-function fmtArg(a: unknown): string {
-  if (typeof a === "string") return a;
-  if (a instanceof Error) return String(a.message || a);
-  try {
-    return JSON.stringify(a, null, 2);
-  } catch {
-    return String(a);
-  }
 }
 
 // --- workspace ---------------------------------------------------------------
@@ -313,171 +312,69 @@ async function refreshFilesAndSelect(select: string | null) {
 
 // --- run ---------------------------------------------------------------------
 
-/** The xbr API injected into scripts. Each browser method calls the backend
- *  `script_action` command (async) and rejects once the script is stopped. */
-function buildXbr(
-  runId: string,
-  isStopped: () => boolean,
-  inFlight: Set<Promise<unknown>>
-): Record<string, unknown> {
-  const act = async (action: string, params: Record<string, unknown> = {}) => {
-    if (isStopped()) throw new Error("脚本已停止");
-    const req = api.scriptAction(action, { ...params, runId });
-    inFlight.add(req);
-    try {
-      const result = await req;
-      if (isStopped()) throw new Error("脚本已停止");
-      return result;
-    } catch (e) {
-      throw new Error(errorMessage(e));
-    } finally {
-      inFlight.delete(req);
-    }
-  };
-  return {
-    // navigation & state
-    navigate: (url: string, tabId?: string) => act("navigate", { url, tabId }),
-    getState: (tabId?: string) => act("getState", { tabId }),
-    goBack: (tabId?: string) => act("goBack", { tabId }),
-    goForward: (tabId?: string) => act("goForward", { tabId }),
-    reload: (tabId?: string) => act("reload", { tabId }),
-    // interactions
-    click: (elementId: unknown, tabId?: string) => act("click", { elementId, tabId }),
-    fill: (elementId: unknown, value: string, tabId?: string) => act("fill", { elementId, value, tabId }),
-    scroll: (direction?: string, tabId?: string) => act("scroll", { direction, tabId }),
-    typeText: (text: string, tabId?: string) => act("typeText", { text, tabId }),
-    pressKey: (key: string, tabId?: string) => act("pressKey", { key, tabId }),
-    evaluate: (expression: string, tabId?: string) => act("evaluate", { expression, tabId }),
-    // extraction
-    extract: (tabId?: string) => act("extract", { tabId }),
-    extractAll: (opts?: { selector?: string; fields?: unknown }, tabId?: string) =>
-      act("extractAll", { ...opts, tabId }),
-    extractTable: (selector?: string, tabId?: string) => act("extractTable", { selector, tabId }),
-    extractLinks: (selector?: string, tabId?: string) => act("extractLinks", { selector, tabId }),
-    getAriaSnapshot: (maxNodes?: number, tabId?: string) => act("getAriaSnapshot", { maxNodes, tabId }),
-    getConsoleMessages: (opts?: { level?: string; limit?: number }, tabId?: string) =>
-      act("getConsoleMessages", { ...opts, tabId }),
-    getNetworkRequests: (opts?: { url?: string; status?: number; limit?: number }, tabId?: string) =>
-      act("getNetworkRequests", { ...opts, tabId }),
-    // waiting
-    // `wait` sleeps in the webview, so it has no backend call to check the
-    // stop flag on: slice it and poll, or `await xbr.wait(60000)` kept running
-    // to completion after the user hit 停止.
-    wait: (ms: number) =>
-      new Promise<void>((resolve, reject) => {
-        const end = Date.now() + Math.max(0, Number(ms) || 0);
-        const tick = () => {
-          if (isStopped()) {
-            reject(new Error("脚本已停止"));
-            return;
-          }
-          if (Date.now() >= end) resolve();
-          else setTimeout(tick, 100);
-        };
-        tick();
-      }),
-    waitForSelector: (selector: string, opts?: { timeout?: number; state?: string }, tabId?: string) =>
-      act("waitForSelector", { selector, ...opts, tabId }),
-    waitForLoad: (timeout?: number, tabId?: string) => act("waitForLoad", { timeout, tabId }),
-    waitForText: (text: string, timeout?: number, tabId?: string) =>
-      act("waitForText", { text, timeout, tabId }),
-    waitForNetworkIdle: (opts?: { timeout?: number; quietMs?: number }, tabId?: string) =>
-      act("waitForNetworkIdle", { ...opts, tabId }),
-    locateElement: (query: string, opts?: { by?: "text" | "role" | "selector"; limit?: number }, tabId?: string) =>
-      act("locateElement", { query, ...opts, tabId }),
-    // tabs
-    listTabs: () => act("listTabs", {}),
-    newTab: (url?: string) => act("newTab", { url }),
-    switchTab: (tabId: string) => act("switchTab", { tabId }),
-    closeTab: (tabId?: string) => act("closeTab", { tabId }),
-    // layout & observability
-    screenshot: (tabId?: string) => act("screenshot", { tabId }),
-    setZoom: (factor: number, tabId?: string) => act("setZoom", { factor, tabId }),
-    setViewport: (width: number, height: number, tabId?: string) => act("setViewport", { width, height, tabId }),
-    setAutomation: (on: boolean) => act("setAutomation", { on }),
-    // AI agent delegation
-    agentTask: (task: string, opts?: { scene?: string; tabId?: string }) =>
-      act("agentTask", { task, ...opts }),
-    // workspace files
-    readFile: (relPath: string) => api.workspaceRead(relPath),
-    writeFile: (relPath: string, content: string) => api.workspaceWrite(relPath, content),
-    listFiles: (relDir?: string) => api.workspaceList(relDir),
-    log: (...args: unknown[]) => pushOut("log", args),
-  };
-}
-
 async function run() {
   if (!workspaceDir.value || running.value) return;
-  // Set the running flag BEFORE the saveFile await: the save is a real
-  // backend round-trip, and a second "▶ 运行" click during it used to pass
-  // the still-false `running` guard and start a parallel run.
+  // Set the running flag BEFORE the saveFile await: a second click during the
+  // save round-trip must not start a parallel run.
   running.value = true;
-  abortFlag.value = false;
-  // Snapshot WHAT is running now: the editor stays editable during a long
-  // script, and switching files overwrites `script.value` — archiving from
-  // the refs in `finally` used to record the wrong code with this run's
-  // output (and loadSnapshot would then restore the wrong file's content).
+  output.value = [];
+  // Snapshot WHAT is running: the editor stays editable during a long run.
   const runFile = currentFile.value;
   const runCode = script.value;
-  const runId = "run-" + (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2));
-  activeRunId = runId;
-  const inFlight = new Set<Promise<unknown>>();
-  // Per-run stop scope: `abortFlag` alone is reset by the NEXT run, which used
-  // to let a detached timer from a finished run pass the frontend check and
-  // issue browser actions (the backend run tombstone refuses them as well).
-  let runClosed = false;
-  const isStopped = () => abortFlag.value || runClosed || activeRunId !== runId;
+  const runId =
+    "run-" +
+    (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : Math.random().toString(36).slice(2) + Date.now().toString(36));
+  const state: { runId: string; cancelled: boolean; session: ScriptWorkerSession | null } = {
+    runId,
+    cancelled: false,
+    session: null,
+  };
+  activeRun = state;
+  const isStopped = () => state.cancelled || activeRun !== state;
   try {
     if (currentFile.value) await saveFile(false);
-    if (isStopped()) throw new Error("脚本已停止");
-    output.value = [];
-    // `AsyncFunction` = the constructor of async functions; scripts get `xbr`
-    // + a sandbox console as parameters. NOTE: the Function constructor is an
-    // eval sink under CSP exactly like `eval` — direct vs. indirect makes no
-    // difference — so the app's `script-src` must carry `'unsafe-eval'`
-    // (tauri.conf.json) or every run dies with an EvalError in a packaged
-    // build. Dev mode is unaffected: the page comes from the Vite dev server,
-    // which serves no CSP header.
-    type AsyncFunctionCtor = new (...args: string[]) => (...args: unknown[]) => Promise<unknown>;
-    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as AsyncFunctionCtor;
-    const fn = new AsyncFunction(
-      "xbr",
-      "console",
-      "return (async () => {\n" + runCode + "\n})()"
-    );
-    const sandboxConsole = {
-      log: (...a: unknown[]) => pushOut("log", a),
-      info: (...a: unknown[]) => pushOut("info", a),
-      warn: (...a: unknown[]) => pushOut("warn", a),
-      error: (...a: unknown[]) => pushOut("error", a),
-    };
-    await fn(buildXbr(runId, isStopped, inFlight), sandboxConsole);
-    if (isStopped()) pushOut("warn", ["⏹ 脚本已停止"]);
-    else pushOut("done", ["✓ 脚本执行完成"]);
+    if (isStopped()) {
+      pushText("warn", "⏹ 脚本已停止");
+      return;
+    }
+    state.session = startScriptWorkerSession(runCode, {
+      runId,
+      io: {
+        scriptAction: api.scriptAction,
+        workspaceRead: api.workspaceRead,
+        workspaceWrite: api.workspaceWrite,
+        workspaceList: api.workspaceList,
+        cancelScriptRun: api.cancelScriptRun,
+        finishScriptRun: api.finishScriptRun,
+      },
+      onLog: (level, text) => pushText(level, text),
+    });
+    await state.session.done;
+    if (isStopped()) pushText("warn", "⏹ 脚本已停止");
+    else pushText("done", "✓ 脚本执行完成");
   } catch (e) {
-    const msg = e instanceof Error ? e.message : errorMessage(e);
-    if (isStopped()) pushOut("warn", ["⏹ 脚本已停止"]);
-    else pushOut("error", ["✗ " + msg]);
+    if (isStopped() || e instanceof ScriptStoppedError) {
+      pushText("warn", "⏹ 脚本已停止");
+    } else if (e instanceof ScriptTimeoutError) {
+      pushText("error", "✗ " + e.message);
+    } else {
+      const msg = e instanceof Error ? e.message : errorMessage(e);
+      pushText("error", "✗ " + msg);
+    }
   } finally {
-    // Close this run's closures FIRST so detached promises/timers cannot
-    // start fresh actions while we drain calls already dispatched.
-    runClosed = true;
-    if (inFlight.size > 0) {
-      // Bounded grace period for in-flight IPC to settle before marking the
-      // run finished on the backend; never wedges Run/Stop on a hung call.
-      await Promise.race([
-        Promise.allSettled([...inFlight]),
-        new Promise((resolve) => setTimeout(resolve, 1500)),
-      ]);
+    // Worker sessions run cancel/finish inside closeSession before `done`
+    // settles. Runs cancelled/failed BEFORE a Worker existed still get a
+    // backend tombstone here (cancelScriptRun was already sent by stop()).
+    if (!state.session) {
+      try {
+        await api.finishScriptRun(runId);
+      } catch (e) {
+        console.error("[script] finish run failed:", e);
+      }
     }
-    if (activeRunId === runId) activeRunId = null;
-    // Always finish with THIS run's id (even on Stop / early error), turning
-    // it into a backend tombstone so late detached script_action calls fail.
-    try {
-      await api.finishScriptRun(runId);
-    } catch (e) {
-      console.error("[script] finish run failed:", e);
-    }
+    if (activeRun === state) activeRun = null;
     running.value = false;
     // Archive this run into the sidebar's session history (last 200 lines of
     // output to keep the localStorage payload bounded).
@@ -490,16 +387,24 @@ async function run() {
   }
 }
 
+function stopActiveRun(announce: boolean) {
+  const r = activeRun;
+  if (!r || r.cancelled) return;
+  r.cancelled = true;
+  if (r.session) {
+    // Hard terminate Worker + reject pending RPC + cancel/finish backend run.
+    r.session.stop();
+  } else {
+    // Stop pressed during saveFile, before Worker creation: record the
+    // backend tombstone now so a delayed start can never act.
+    void api.cancelScriptRun(r.runId).catch((e) => console.error("[script] cancel failed:", e));
+  }
+  if (announce) pushText("warn", "⏹ 正在停止…");
+}
+
 function stop() {
   if (!running.value) return;
-  abortFlag.value = true;
-  const runId = activeRunId;
-  if (runId) {
-    // Backend records the cancelled runId even if its first script_action
-    // has not arrived on a tokio worker yet.
-    void api.cancelScriptRun(runId).catch((e) => console.error("[script] cancel failed:", e));
-  }
-  pushOut("warn", ["⏹ 正在停止…"]);
+  stopActiveRun(true);
 }
 
 /** Load a past run from the session history: code into the editor, output
@@ -539,17 +444,16 @@ onBeforeUnmount(() => {
   clearTimeout(savedTimer);
   clearTimeout(confirmTimer);
   // A run outliving its panel would otherwise keep driving the browser with
-  // nobody able to press Stop.
-  if (running.value && activeRunId) {
-    abortFlag.value = true;
-    void api.cancelScriptRun(activeRunId).catch(() => {});
-  }
+  // nobody able to press Stop. Terminate its Worker immediately.
+  stopActiveRun(false);
 });
 
 // --- demo script -------------------------------------------------------------
 
 const DEMO_SCRIPT = `// 演示脚本：导航 → 提取链接 → 截图 → 保存到工作区
-// xbr.* 方法均为 async，需要 await；console.log 输出到面板。
+// 脚本在一次性隔离 Web Worker 中运行，xbr.* 通过白名单调用浏览器；均为 async，需要 await。
+// xbr.evaluate(code) 在目标页面执行：单表达式直接返回值，多语句须显式 return；
+// 跨多次 evaluate 调用保留页面数据请写 window.x（不要用局部 var）。
 
 // 1. 打开一个页面
 await xbr.navigate("https://news.ycombinator.com");
@@ -589,7 +493,7 @@ console.log("截图已保存到工作区 screenshot.txt");
         v-model="script"
         class="editor"
         spellcheck="false"
-        placeholder="// 编写脚本，xbr.* 控制浏览器，console.log 输出到下方面板"
+        placeholder="// 隔离 Worker 中运行，xbr.* 控制浏览器，console.log 输出到面板。xbr.evaluate 多语句用 return，跨调用共享页面变量用 window.x"
       ></textarea>
 
       <!-- output -->
@@ -603,7 +507,8 @@ console.log("截图已保存到工作区 screenshot.txt");
 
     <div v-else class="ws-guide">
       设置一个工作区目录后，可在此编写并运行脚本控制浏览器：<br />
-      导航、点击、填表、提取、截图、多标签页、委托 Agent 等。<br /><br />
+      导航、点击、填表、提取、截图、多标签页、委托 Agent 等。<br />
+      脚本在隔离 Worker 中执行；xbr.evaluate 单表达式直接返回，多语句请用 return，跨调用共享页面数据用 window.x。<br /><br />
       在下方输入目录路径（需已存在）并点击「保存」。
     </div>
 
@@ -679,7 +584,7 @@ console.log("截图已保存到工作区 screenshot.txt");
         <slot name="picker" />
       </div>
       <div class="actions">
-        <button class="btn run" :disabled="running || !workspaceDir" @click="run">
+        <button class="btn run" :disabled="running || !workspaceDir" title="在隔离 Worker 中运行；xbr.evaluate 多语句用 return，跨调用状态用 window.x" @click="run">
           <svg viewBox="0 0 16 16" width="10" height="10" fill="currentColor">
             <path d="M5 3.2v9.6L13 8z" />
           </svg>

@@ -97,7 +97,8 @@ pub fn apply_exec_mode(
 /// Split a stored whitelist into (kept, ignored) by the tool catalog. Exact
 /// names — the settings UI submits the checklist's own identifiers.
 ///
-/// External MCP tools are the exception: their wire names (`mcp_<server>_<tool>`)
+/// External MCP tools are the exception: their wire names
+/// (`mcp_<server>_<hash>_<tool>_<hash>`, see `mcp_client::candidate_wire_name`)
 /// only exist while their server is connected, so the catalog can never
 /// vouch for one. They are kept by prefix — otherwise a whitelist could not
 /// approve any of them and every call would prompt. A mistyped name simply

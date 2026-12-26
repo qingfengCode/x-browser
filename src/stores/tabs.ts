@@ -14,6 +14,15 @@ interface State {
   activeId: string | null;
   /** Highest `rev` applied from `xbr://tab-updated` (see `applyTabs`). */
   lastTabsRev: number;
+  /** Highest `activeRev` applied from versioned `active-changed` / snapshot. */
+  lastActiveRev: number;
+  /** Monotonic local epoch bumped whenever an authoritative push (`applyTabs`,
+   *  `applyActive`, `applySnapshot`) or a new selection starts. Async actions
+   *  (`sync`, `select`) capture it before awaiting IPC and refuse to apply
+   *  their result if a newer event/select landed while they were in flight —
+   *  this protects even the legacy two-call fallback (`listTabs` + `activeTab`)
+   *  and raw `string` events that carry no backend revision. */
+  mutationEpoch: number;
   /** URLs of the tabs closed in this session, most recent last — what
    *  Ctrl+Shift+T brings back. Pages only: a start page has nothing to
    *  reopen. Not persisted: a new session starts with a clean slate. */
@@ -23,11 +32,16 @@ interface State {
 /** How many closed tabs stay reopenable. */
 const MAX_CLOSED = 30;
 
+/** Payload accepted by `applyActive`: versioned `{ id, rev }` or legacy string. */
+export type ActiveChangedInput = string | { id: string | null; rev?: number } | null;
+
 export const useTabsStore = defineStore("tabs", {
   state: (): State => ({
     tabs: [],
     activeId: null,
     lastTabsRev: 0,
+    lastActiveRev: 0,
+    mutationEpoch: 0,
     closed: [],
   }),
 
@@ -41,11 +55,40 @@ export const useTabsStore = defineStore("tabs", {
   },
 
   actions: {
-    /** Pull the authoritative tab list + active id from the backend. */
+    /** Pull the authoritative tab list + active id from the backend.
+     *  Prefers the single-lock `list_tabs_snapshot` (with `rev` + `activeRev`),
+     *  falling back to `list_tabs` + `active_tab` when that command is not yet
+     *  registered — both paths guarded by `mutationEpoch` so an event arriving
+     *  mid-flight can never be rolled back by the older IPC response. */
     async sync() {
+      const ticket = ++this.mutationEpoch;
       try {
-        this.tabs = await api.listTabs();
-        this.activeId = await api.activeTab();
+        const snap = await api.listTabsSnapshot().catch(() => null);
+        if (ticket !== this.mutationEpoch) return;
+        if (snap && Array.isArray(snap.tabs)) {
+          this.applySnapshot(snap);
+          return;
+        }
+        const [list, active] = await Promise.all([api.listTabs(), api.activeTab()]);
+        if (ticket !== this.mutationEpoch) return;
+        this.tabs = list;
+        for (const t of list) rememberIcon(t.url, t.icon);
+        // Never accept a non-null active id that is absent from `tabs`.
+        // `activeTab()` carries no revision: once versioned `active-changed`
+        // events have established a still-existing `activeId`, an unversioned
+        // IPC reply disagreeing with it may predate that commit — do not let
+        // the unversioned fallback roll back a versioned active state.
+        if (active === null || list.some((t) => t.id === active)) {
+          const currentStillExists =
+            this.activeId !== null && list.some((t) => t.id === this.activeId);
+          if (
+            active === this.activeId ||
+            this.lastActiveRev === 0 ||
+            !currentStillExists
+          ) {
+            this.activeId = active;
+          }
+        }
       } catch (e) {
         // Keep the previous mirror. sync() is called from catch blocks, so an
         // uncaught failure here would itself become an unhandled rejection.
@@ -66,15 +109,21 @@ export const useTabsStore = defineStore("tabs", {
     async select(id: string) {
       // On failure the backend returns Err BEFORE emitting active-changed —
       // setting activeId anyway left the mirror pointing at a tab that never
-      // activated, and the `active` getter returned undefined until an
-      // unrelated sync. Only move the mirror on success; the backend's
-      // active-changed event still resyncs it on the happy path.
+      // activated. Only move the mirror on success, and only if no newer
+      // `active-changed` event or selection superseded us while awaiting IPC.
+      const ticket = ++this.mutationEpoch;
       try {
         await api.activateTab(id);
-        this.activeId = id;
+        if (ticket !== this.mutationEpoch) return;
+        if (this.tabs.some((t) => t.id === id)) {
+          this.activeId = id;
+        } else {
+          // Backend activated it, so our `tabs` list is behind: pull fresh.
+          await this.sync();
+        }
       } catch (e) {
         console.error("[tabs] select failed:", e);
-        await this.sync();
+        if (ticket === this.mutationEpoch) await this.sync();
       }
     },
 
@@ -88,8 +137,10 @@ export const useTabsStore = defineStore("tabs", {
       } catch (e) {
         console.error("[tabs] close failed:", e);
       }
-      // Sync even on failure: closing the last tab is rejected by the
-      // backend, and the mirror must still reflect the truth.
+      // Sync even on failure (closing the last tab is rejected). `sync` is
+      // versioned + epoch-guarded, so it never overwrites a newer selection
+      // made while this close was in flight; `close` itself never writes
+      // `activeId` directly.
       await this.sync();
     },
 
@@ -160,9 +211,55 @@ export const useTabsStore = defineStore("tabs", {
       // What each page declares as its icon is worth keeping for its site:
       // history and bookmark rows know no address of their own.
       for (const t of p.tabs) rememberIcon(t.url, t.icon);
+      this.mutationEpoch++;
     },
-    applyActive(id: string | null) {
-      this.activeId = id;
+
+    /** Apply a versioned `{ id, rev }` or legacy `string | null` active change.
+     *  - Versioned payloads with `rev < lastActiveRev` are dropped.
+     *  - A non-null `id` absent from `this.tabs` is refused (unless `null`),
+     *    so `activeId` never dangles and Ctrl+W never closes a stale id.
+     *  - Applying bumps `mutationEpoch` so older in-flight IPC responses
+     *    cannot roll this state back. */
+    applyActive(p: ActiveChangedInput) {
+      if (p !== null && typeof p === "object") {
+        const rev = typeof p.rev === "number" ? p.rev : 0;
+        if (rev < this.lastActiveRev) return;
+        const id = p.id ?? null;
+        if (id !== null && !this.tabs.some((t) => t.id === id)) return;
+        this.lastActiveRev = Math.max(this.lastActiveRev, rev);
+        this.activeId = id;
+      } else {
+        const id = p ?? null;
+        if (id !== null && !this.tabs.some((t) => t.id === id)) return;
+        this.activeId = id;
+      }
+      this.mutationEpoch++;
+    },
+
+    /** Apply an atomic `{ rev, activeRev, tabs, activeId }` snapshot from the
+     *  backend (`list_tabs_snapshot`), keeping each half's monotonic guard. */
+    applySnapshot(snap: {
+      rev: number;
+      activeRev?: number;
+      tabs: TabInfo[];
+      activeId: string | null;
+    }) {
+      if (snap.rev >= this.lastTabsRev) {
+        this.lastTabsRev = snap.rev;
+        this.tabs = snap.tabs;
+        for (const t of snap.tabs) rememberIcon(t.url, t.icon);
+      }
+      const activeRev =
+        typeof snap.activeRev === "number" ? snap.activeRev : this.lastActiveRev;
+      const id = snap.activeId ?? null;
+      if (
+        activeRev >= this.lastActiveRev &&
+        (id === null || this.tabs.some((t) => t.id === id))
+      ) {
+        this.lastActiveRev = activeRev;
+        this.activeId = id;
+      }
+      this.mutationEpoch++;
     },
 
     async pin(id: string, pinned: boolean) {

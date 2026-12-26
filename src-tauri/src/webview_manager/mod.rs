@@ -10,12 +10,12 @@
 //! platforms, inactive tabs are nudged off-screen (x = -99999) and the active
 //! one is restored to the content-area rect.
 
-use std::collections::HashSet;
 use parking_lot::Mutex;
+use std::collections::HashSet;
 
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, Webview, WebviewUrl,
-    WebviewBuilder, webview::NewWindowResponse,
+    webview::NewWindowResponse, AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State,
+    Webview, WebviewBuilder, WebviewUrl,
 };
 
 /// Rectangle describing where tab content should be rendered, in logical pixels,
@@ -201,6 +201,22 @@ impl Tab {
     }
 }
 
+/// State protected by the lifecycle transition lock (`transition`).
+///
+/// `transition` is ONLY ever acquired ON the main thread (inline in a sync
+/// command or inside a `run_on_main_thread` closure), never on a worker thread
+/// that subsequently blocks waiting for the main thread. Within a critical
+/// section the lock order is:
+/// `transition` → `tabs` → `active_id` → `content_rect` → `content_hidden`
+/// (every inner guard may also be taken and dropped before the next; never
+/// nest in reverse order, and never acquire `transition` while holding one).
+#[derive(Debug, Default)]
+pub(crate) struct TransitionState {
+    /// Monotonic revision of `active_id` commits, bumped under `transition`
+    /// together with the `active_id` write and shipped in `active-changed`.
+    pub(crate) active_rev: u64,
+}
+
 /// Shared browser state managed by the app.
 pub struct WebviewManager {
     tabs: Mutex<Vec<Tab>>,
@@ -208,6 +224,16 @@ pub struct WebviewManager {
     /// [`Self::emit_tabs`]) so the frontend can drop an out-of-order snapshot.
     tabs_rev: std::sync::atomic::AtomicU64,
     active_id: Mutex<Option<String>>,
+    /// Lifecycle mutex serializing compound tab state migrations + placement.
+    /// See [`TransitionState`] for the lock-order and main-thread invariants.
+    transition: Mutex<TransitionState>,
+    /// Cached app handle so background worker threads can reach the main
+    /// thread (`run_on_main_thread`) without holding `&AppHandle` parameters.
+    app_handle: std::sync::OnceLock<AppHandle>,
+    /// OS thread id of the winit event-loop thread, used to run main-thread
+    /// transitions inline when already on the main thread (and only post +
+    /// wait with NO locks held when on a worker thread).
+    main_thread_id: Mutex<std::thread::ThreadId>,
     content_rect: Mutex<ContentRect>,
     /// While a chrome-rendered modal overlay (settings / library / about) is
     /// open, every tab webview is pushed off-screen: the main webview sits
@@ -250,8 +276,9 @@ pub struct WebviewManager {
     /// The main window's title as last set — "<page> - x-browser" — so it is
     /// only rewritten when the page (or its title) actually changes.
     window_title: Mutex<String>,
-    /// A write of the session file is already scheduled (see `session_changed`).
-    session_save_scheduled: std::sync::atomic::AtomicBool,
+    /// Dirty/saved generations and debounce-scheduled flag for `session.json`
+    /// (see `restore::SessionSaveState` and `WebviewManager::session_changed`).
+    session_save: Mutex<restore::SessionSaveState>,
     /// Whether the next start opens the previous session's tabs again. Read
     /// from the session file at startup; the 设置 → 启动 switch sets it.
     restore_enabled: std::sync::atomic::AtomicBool,
@@ -330,6 +357,9 @@ impl WebviewManager {
             tabs: Mutex::new(Vec::new()),
             tabs_rev: std::sync::atomic::AtomicU64::new(0),
             active_id: Mutex::new(None),
+            transition: Mutex::new(TransitionState::default()),
+            app_handle: std::sync::OnceLock::new(),
+            main_thread_id: Mutex::new(std::thread::current().id()),
             content_rect: Mutex::new(ContentRect::default()),
             content_hidden: Mutex::new(false),
             linkage_enabled: Mutex::new(false),
@@ -342,7 +372,7 @@ impl WebviewManager {
             downloads_rev: std::sync::atomic::AtomicU64::new(0),
             download_ticker: std::sync::atomic::AtomicBool::new(false),
             window_title: Mutex::new(APP_NAME.to_string()),
-            session_save_scheduled: std::sync::atomic::AtomicBool::new(false),
+            session_save: Mutex::new(restore::SessionSaveState::default()),
             restore_enabled: std::sync::atomic::AtomicBool::new(true),
             startup: Mutex::new(Startup::Pending),
             ask_where_to_save: std::sync::atomic::AtomicBool::new(false),
@@ -407,7 +437,9 @@ impl WebviewManager {
             let mut lease = self.script_lease.lock();
             let abandoned = lease.held
                 && lease.inflight == 0
-                && lease.last_active.is_some_and(|t| t.elapsed() >= SCRIPT_LEASE_IDLE);
+                && lease
+                    .last_active
+                    .is_some_and(|t| t.elapsed() >= SCRIPT_LEASE_IDLE);
             if abandoned {
                 lease.held = false;
             }
@@ -487,7 +519,9 @@ impl WebviewManager {
         let (rev, info) = {
             let tabs = self.tabs.lock();
             (
-                self.tabs_rev.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+                self.tabs_rev
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1,
                 Self::list_info_locked(&tabs),
             )
         };
@@ -546,9 +580,64 @@ impl WebviewManager {
             .ok_or_else(|| crate::error::AppError::not_found(format!("tab {} not found", id)))
     }
 
-    /// Set the active tab id (for agent/MCP reuse).
+    /// Set the active tab id through the main-thread activation state machine
+    /// (updates `active_id` AND placement together, emits versioned events).
+    /// Unknown ids in a non-empty ledger are refused so `active_id` never
+    /// points at a deleted tab. The empty-ledger branch only serves unit tests
+    /// on a bare `WebviewManager::new()` (no webviews, no AppHandle).
     pub(crate) fn set_active_id(&self, id: String) {
-        *self.active_id.lock() = Some(id);
+        {
+            let tabs = self.tabs.lock();
+            if tabs.is_empty() {
+                // Canonical order: tabs → active_id.
+                *self.active_id.lock() = Some(id);
+                return;
+            }
+            if !tabs.iter().any(|t| t.id == id) {
+                return;
+            }
+        }
+        let needs_switch = {
+            let active = self.active_id.lock();
+            active.as_deref() != Some(id.as_str())
+        };
+        if needs_switch {
+            let _ = activate_tab_inner(self, &id);
+        }
+    }
+
+    /// Remember the app's `AppHandle` so worker threads without one in hand can
+    /// still dispatch main-thread transitions (`activate_tab_inner`, etc.).
+    pub(crate) fn cache_app_handle(&self, app: &AppHandle) {
+        let _ = self.app_handle.set(app.clone());
+    }
+
+    /// The cached `AppHandle`, or one obtained from a live tab webview.
+    pub(crate) fn app_handle(&self) -> Option<AppHandle> {
+        if let Some(h) = self.app_handle.get() {
+            return Some(h.clone());
+        }
+        let found = self
+            .tabs
+            .lock()
+            .first()
+            .map(|t| t.webview.app_handle().clone());
+        if let Some(h) = &found {
+            let _ = self.app_handle.set(h.clone());
+        }
+        found
+    }
+
+    /// Record the current thread as the winit main thread (called from startup
+    /// setup and main-thread commands).
+    pub(crate) fn note_main_thread(&self) {
+        *self.main_thread_id.lock() = std::thread::current().id();
+    }
+
+    /// Whether the caller is already running on the winit event-loop thread.
+    pub(crate) fn is_main_thread(&self) -> bool {
+        let me = std::thread::current();
+        me.id() == *self.main_thread_id.lock() || me.name() == Some("main")
     }
 
     /// The content rectangle (where the active webview is placed, in logical
@@ -571,7 +660,12 @@ impl WebviewManager {
             .find(|t| t.id == id)
             .ok_or_else(|| format!("tab {} not found", id))?;
         let (x, y, w, h) = effective_rect(t, &rect);
-        Ok(ContentRect { x, y, width: w, height: h })
+        Ok(ContentRect {
+            x,
+            y,
+            width: w,
+            height: h,
+        })
     }
 
     /// Whether automation mode (console/network/dialog capture) should be
@@ -738,7 +832,12 @@ fn history_effect(pending_move: bool, previous_still_loading: bool) -> HistoryEf
 /// entry — the old code added a step on top of the command's own adjustment,
 /// which re-advanced the position on every back() and systematically broke
 /// both flags.
-fn record_real_navigation(app: &AppHandle, state: &WebviewManager, webview_label: &str, url: &url::Url) {
+fn record_real_navigation(
+    app: &AppHandle,
+    state: &WebviewManager,
+    webview_label: &str,
+    url: &url::Url,
+) {
     let id = webview_label.strip_prefix("tab-").unwrap_or(webview_label);
     let s = url.to_string();
     // Read the engine's pre-commit document URL BEFORE taking tabs lock (the
@@ -780,9 +879,10 @@ fn record_real_navigation(app: &AppHandle, state: &WebviewManager, webview_label
                 // as that move: the forward stack was no longer truncated and
                 // can_go_back / can_go_forward stayed wrong until a reload.
                 // Expire it — a real back()/forward() lands within a moment.
-                let pending = t.pending_history_move.take().is_some_and(|(_, at, _)| {
-                    at.elapsed() < std::time::Duration::from_secs(3)
-                });
+                let pending = t
+                    .pending_history_move
+                    .take()
+                    .is_some_and(|(_, at, _)| at.elapsed() < std::time::Duration::from_secs(3));
                 match history_effect(pending, t.loading) {
                     HistoryEffect::AppliedMove => {
                         // The back/forward command already adjusted history_pos
@@ -854,7 +954,10 @@ fn record_real_navigation(app: &AppHandle, state: &WebviewManager, webview_label
     state.emit_tabs(app);
     let gen = {
         let tabs = state.tabs.lock();
-        tabs.iter().find(|t| t.id == id).map(|t| t.nav_gen).unwrap_or(0)
+        tabs.iter()
+            .find(|t| t.id == id)
+            .map(|t| t.nav_gen)
+            .unwrap_or(0)
     };
     if gen > 0 {
         schedule_loading_safety_net(app, id, gen);
@@ -1039,14 +1142,10 @@ fn restore_after_download(app: &AppHandle, state: &WebviewManager, tab_id: &str)
     // A tab that just became a start page must leave the content rect, or its
     // blank webview covers the start-page overlay (which paints in the main
     // webview BELOW the tab webviews) — the rule every tab switch follows.
-    // The guards are dropped before placing: `place` dispatches to the main
-    // thread (inline here) and must never run under a held lock.
-    let shown = {
-        let active = state.active_id.lock();
-        active.as_deref() == Some(tab_id)
-    } && !state.content_hidden();
-    if placement && shown {
-        activate_tab_inner(state, tab_id);
+    // Re-place all tabs from the latest ledger/active/hidden state on the main
+    // thread (a no-op on `active_id` itself).
+    if placement {
+        refresh_placement(state);
     }
     if reapply {
         let automation = state.automation_active();
@@ -1130,7 +1229,10 @@ pub(crate) fn resolve_tab_ref(state: &WebviewManager, ref_: &str) -> Result<Stri
                 .join("; ")
         ));
     }
-    if let Some(t) = tabs.iter().find(|t| !t.title.is_empty() && t.title.starts_with(ref_)) {
+    if let Some(t) = tabs
+        .iter()
+        .find(|t| !t.title.is_empty() && t.title.starts_with(ref_))
+    {
         return Ok(t.id.clone());
     }
     if let Some(t) = tabs.iter().find(|t| t.url.starts_with(ref_)) {
@@ -1168,7 +1270,6 @@ fn window_title_for(tabs: &[TabInfo], active: Option<&str>) -> String {
     }
 }
 
-
 // --- module layout -----------------------------------------------------------
 // The manager grew past 2700 lines; it is split by concern, with everything
 // reachable under the historical `webview_manager::` paths via re-exports:
@@ -1183,21 +1284,21 @@ fn window_title_for(tabs: &[TabInfo], active: Option<&str>) -> String {
 //   shortcuts   browser shortcuts reported from a focused page
 //   native      WebView2 hooks Tauri does not expose (zoom mirror, downloads)
 //   restore     the previous session's tabs, saved and opened at startup
+mod downloads;
 mod geometry;
 mod input;
 mod interaction;
 mod lifecycle;
-mod navigation;
-mod probe;
-mod session;
-mod downloads;
 mod native;
-mod shortcuts;
-mod restore;
+mod navigation;
 mod prefs;
+mod probe;
+mod restore;
+mod session;
+mod shortcuts;
 
 // Shared helpers the sibling modules reach through their `use super::*`.
-use geometry::{effective_rect, place};
+use geometry::{effective_rect, refresh_placement};
 use navigation::handle_bridge_report;
 
 // Glob re-exports: `#[tauri::command]` also emits hidden `__cmd__*` items that
@@ -1205,23 +1306,26 @@ use navigation::handle_bridge_report;
 // via `*` rather than named lists.
 pub use downloads::*;
 pub use input::*;
+pub use interaction::*;
 pub use lifecycle::*;
 pub use navigation::*;
-pub use interaction::*;
+pub use prefs::*;
+pub use restore::*;
 pub use session::*;
 pub use shortcuts::*;
-pub use restore::*;
-pub use prefs::*;
 
 // Crate-internal helpers re-exported for the agent / MCP / script layers.
 // (create_tab_inner / close_tab_inner are `pub fn` — the glob above carries them.)
 pub(crate) use geometry::activate_tab_inner;
+pub(crate) use navigation::{go_back_inner, go_forward_inner};
 pub(crate) use probe::{
     as_number_or_string, click_with_probe, content_hidden_blocker, double_click_with_probe,
-    eval_promise_poll, eval_promise_poll_submit, eval_promise_poll_wait, eval_webview,
-    hover_with_probe, press_key_with_probe, real_input_blocker, unwrap_json_string,
+    eval_promise_poll, eval_promise_poll_submit, eval_promise_poll_wait, eval_user_code,
+    eval_webview, hover_with_probe, press_key_with_probe, real_input_blocker, unwrap_json_string,
 };
+pub(crate) use session::set_viewport_report;
 pub(crate) use session::{clear_site_data_inner, set_pinned_inner, set_tab_ua_inner};
+pub(crate) use session::fetch_cookies_for_url;
 
 #[cfg(test)]
 mod tests {
@@ -1233,12 +1337,24 @@ mod tests {
         let a2: url::Url = "https://a.example/p#two".parse().unwrap();
         let b: url::Url = "https://a.example/q".parse().unwrap();
         let same: url::Url = "https://a.example/p#one".parse().unwrap();
-        assert!(is_fragment_only_navigation(Some(&a1), &a2, "https://a.example/p#one"));
+        assert!(is_fragment_only_navigation(
+            Some(&a1),
+            &a2,
+            "https://a.example/p#one"
+        ));
         // Command navigate pre-updated ledger t.url to the target hash, while
         // engine URL still points at the old fragment: still fragment-only.
         assert!(is_fragment_only_navigation(Some(&a1), &a2, a2.as_str()));
-        assert!(!is_fragment_only_navigation(Some(&a1), &b, "https://a.example/p#one"));
-        assert!(!is_fragment_only_navigation(Some(&a1), &same, "https://a.example/p#one"));
+        assert!(!is_fragment_only_navigation(
+            Some(&a1),
+            &b,
+            "https://a.example/p#one"
+        ));
+        assert!(!is_fragment_only_navigation(
+            Some(&a1),
+            &same,
+            "https://a.example/p#one"
+        ));
     }
 
     // --- history ledger -------------------------------------------------------
@@ -1280,8 +1396,11 @@ mod tests {
         // A bare-domain → www → https chain from a page-driven link: ONE new
         // entry. (It used to be three, which made Back need three presses —
         // two of them dead.)
-        let chain: [&[&str]; 1] =
-            [&["https://t.cn/abc", "https://www.example.com/", "https://example.com/"]];
+        let chain: [&[&str]; 1] = [&[
+            "https://t.cn/abc",
+            "https://www.example.com/",
+            "https://example.com/",
+        ]];
         assert_eq!(ledger_after(&chain, false), (1, 2));
         // The same chain typed in the address bar: `navigate()` counts the
         // entry itself and marks the tab loading, so every hop is a hop.
@@ -1294,7 +1413,11 @@ mod tests {
         // A chain AFTER a finished page: one more entry, not three.
         let chain_after: [&[&str]; 2] = [
             &["https://start.example/"],
-            &["https://t.cn/abc", "https://www.example.com/", "https://example.com/"],
+            &[
+                "https://t.cn/abc",
+                "https://www.example.com/",
+                "https://example.com/",
+            ],
         ];
         assert_eq!(ledger_after(&chain_after, false), (2, 3));
     }
@@ -1307,11 +1430,23 @@ mod tests {
         // Repeated `on: true` takes ONE reference — the old refcount grew with
         // every call and leaked each one when the script ended.
         assert_eq!(state.script_automation_set(true), ScriptLeaseChange::Taken);
-        assert_eq!(state.script_automation_set(true), ScriptLeaseChange::Unchanged);
-        assert_eq!(state.script_automation_set(true), ScriptLeaseChange::Unchanged);
+        assert_eq!(
+            state.script_automation_set(true),
+            ScriptLeaseChange::Unchanged
+        );
+        assert_eq!(
+            state.script_automation_set(true),
+            ScriptLeaseChange::Unchanged
+        );
         assert_eq!(*state.automation_depth.lock(), 1);
-        assert_eq!(state.script_automation_set(false), ScriptLeaseChange::Released);
-        assert_eq!(state.script_automation_set(false), ScriptLeaseChange::Unchanged);
+        assert_eq!(
+            state.script_automation_set(false),
+            ScriptLeaseChange::Released
+        );
+        assert_eq!(
+            state.script_automation_set(false),
+            ScriptLeaseChange::Unchanged
+        );
         assert_eq!(*state.automation_depth.lock(), 0);
     }
 
@@ -1321,7 +1456,11 @@ mod tests {
         state.set_automation(true); // an agent run starts
         state.script_automation_set(true);
         state.script_automation_set(false); // the script ends cleanly
-        assert_eq!(*state.automation_depth.lock(), 1, "the agent run keeps capture on");
+        assert_eq!(
+            *state.automation_depth.lock(),
+            1,
+            "the agent run keeps capture on"
+        );
         assert!(state.automation_active());
     }
 
@@ -1333,9 +1472,15 @@ mod tests {
         state.script_action_finished();
 
         tokio::time::advance(SCRIPT_LEASE_IDLE - std::time::Duration::from_secs(1)).await;
-        assert!(!state.script_automation_expire(), "not idle long enough yet");
+        assert!(
+            !state.script_automation_expire(),
+            "not idle long enough yet"
+        );
         tokio::time::advance(std::time::Duration::from_secs(2)).await;
-        assert!(state.script_automation_expire(), "idle past the limit → released");
+        assert!(
+            state.script_automation_expire(),
+            "idle past the limit → released"
+        );
         assert!(!state.script_automation_held());
         assert_eq!(*state.automation_depth.lock(), 0);
         // Nothing left to release.
@@ -1349,7 +1494,10 @@ mod tests {
         state.script_automation_set(true);
         // An `agentTask` runs for a long time: the action is still in flight.
         tokio::time::advance(SCRIPT_LEASE_IDLE * 10).await;
-        assert!(!state.script_automation_expire(), "in-flight action ≠ abandoned script");
+        assert!(
+            !state.script_automation_expire(),
+            "in-flight action ≠ abandoned script"
+        );
         state.script_action_finished();
         tokio::time::advance(SCRIPT_LEASE_IDLE + std::time::Duration::from_secs(1)).await;
         assert!(state.script_automation_expire());
@@ -1396,10 +1544,17 @@ mod tests {
             || state.script_automation_held(),
         ));
         assert!(futures_util::poll!(sweeper.as_mut()).is_pending());
-        assert_eq!(state.script_automation_set(false), ScriptLeaseChange::Released);
+        assert_eq!(
+            state.script_automation_set(false),
+            ScriptLeaseChange::Released
+        );
         tokio::time::advance(SCRIPT_LEASE_IDLE * 4).await;
         assert!(futures_util::poll!(sweeper.as_mut()).is_ready());
-        assert_eq!(*state.automation_depth.lock(), 1, "the agent run keeps capture on");
+        assert_eq!(
+            *state.automation_depth.lock(),
+            1,
+            "the agent run keeps capture on"
+        );
     }
 
     // --- downloads vs. the tab ledger -----------------------------------------
@@ -1425,10 +1580,17 @@ mod tests {
         let page = url::Url::parse("https://a.example/page").unwrap();
         // "Save link as" on the page itself: ledger and engine already agree.
         assert_eq!(
-            after_download("https://a.example/page", Some(&page), Some(&snap("https://z.example/"))),
+            after_download(
+                "https://a.example/page",
+                Some(&page),
+                Some(&snap("https://z.example/"))
+            ),
             AfterDownload::Untouched
         );
-        assert_eq!(after_download("https://a.example/page", Some(&page), None), AfterDownload::Untouched);
+        assert_eq!(
+            after_download("https://a.example/page", Some(&page), None),
+            AfterDownload::Untouched
+        );
     }
 
     #[test]
@@ -1438,7 +1600,11 @@ mod tests {
         // A link click / an address-bar URL: the ledger shows the FILE, the
         // engine the page that is still on screen.
         assert_eq!(
-            after_download(file, Some(&page), Some(&snap("https://a.example/page?id=7"))),
+            after_download(
+                file,
+                Some(&page),
+                Some(&snap("https://a.example/page?id=7"))
+            ),
             AfterDownload::Restore
         );
         // No snapshot of that page (another navigation was still loading):
@@ -1447,7 +1613,10 @@ mod tests {
             after_download(file, Some(&page), Some(&snap("https://old.example/"))),
             AfterDownload::Repair
         );
-        assert_eq!(after_download(file, Some(&page), None), AfterDownload::Repair);
+        assert_eq!(
+            after_download(file, Some(&page), None),
+            AfterDownload::Repair
+        );
         // The engine could not be asked: trust a snapshot that predates the change.
         assert_eq!(
             after_download(file, None, Some(&snap("https://a.example/page?id=7"))),
@@ -1465,22 +1634,38 @@ mod tests {
         // …while a start page whose address bar was pointed at the file has a
         // snapshot of itself to go back to.
         assert_eq!(
-            after_download("https://a.example/setup.exe", Some(&blank), Some(&snap("about:blank"))),
+            after_download(
+                "https://a.example/setup.exe",
+                Some(&blank),
+                Some(&snap("about:blank"))
+            ),
             AfterDownload::Restore
         );
         // A blank page that did not move is left alone.
-        assert_eq!(after_download("about:blank", Some(&blank), None), AfterDownload::Untouched);
+        assert_eq!(
+            after_download("about:blank", Some(&blank), None),
+            AfterDownload::Untouched
+        );
     }
 
     #[test]
     fn a_page_is_itself_however_its_url_is_spelled() {
         let engine = url::Url::parse("https://a.example/%e4%bd%a0%e5%a5%BD?q=1").unwrap();
-        assert!(same_page("https://a.example/%e4%bd%a0%e5%a5%BD?q=1", &engine));
+        assert!(same_page(
+            "https://a.example/%e4%bd%a0%e5%a5%BD?q=1",
+            &engine
+        ));
         // What was typed in the address bar: host case, default port and the
         // case of a percent-encoded byte are not significant…
-        assert!(same_page("https://A.example:443/%E4%BD%A0%E5%A5%BD?q=1", &engine));
+        assert!(same_page(
+            "https://A.example:443/%E4%BD%A0%E5%A5%BD?q=1",
+            &engine
+        ));
         // …but path letters are: another page is another page.
-        assert!(!same_page("https://a.example/Report.pdf", &url::Url::parse("https://a.example/report.pdf").unwrap()));
+        assert!(!same_page(
+            "https://a.example/Report.pdf",
+            &url::Url::parse("https://a.example/report.pdf").unwrap()
+        ));
         assert!(!same_page("https://a.example/report.pdf", &engine));
     }
 
@@ -1505,14 +1690,23 @@ mod tests {
 
     #[test]
     fn the_window_carries_the_title_of_the_page_on_screen() {
-        let tabs = vec![info("a", "新标签页", true), info("b", "  Example Domain  ", false)];
-        assert_eq!(window_title_for(&tabs, Some("b")), "Example Domain - x-browser");
+        let tabs = vec![
+            info("a", "新标签页", true),
+            info("b", "  Example Domain  ", false),
+        ];
+        assert_eq!(
+            window_title_for(&tabs, Some("b")),
+            "Example Domain - x-browser"
+        );
         // A start page is not a page: the window is just the app again.
         assert_eq!(window_title_for(&tabs, Some("a")), "x-browser");
         // Nothing active (the last tab just closed), an unknown id, an
         // untitled page — none of them leaves a dangling " - x-browser".
         assert_eq!(window_title_for(&tabs, None), "x-browser");
         assert_eq!(window_title_for(&tabs, Some("gone")), "x-browser");
-        assert_eq!(window_title_for(&[info("c", "  ", false)], Some("c")), "x-browser");
+        assert_eq!(
+            window_title_for(&[info("c", "  ", false)], Some("c")),
+            "x-browser"
+        );
     }
 }

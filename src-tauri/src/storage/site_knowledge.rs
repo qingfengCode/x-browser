@@ -9,8 +9,6 @@
 use serde::{Deserialize, Serialize};
 use tauri::AppHandle;
 
-use super::open_store;
-
 const KEY: &str = "site_knowledge";
 const CAP: usize = 200;
 const NOTES_PER_HOST: usize = 30;
@@ -42,13 +40,16 @@ fn load(app: &AppHandle) -> Result<Vec<SiteKnowledge>, String> {
 }
 
 fn save(app: &AppHandle, items: &[SiteKnowledge]) -> Result<(), String> {
-    let store = open_store(app).ok_or("store unavailable")?;
     // Abort on serialization failure instead of storing Value::Null — a Null
     // here would make every later load parse-fail → default → next write
     // wipes the list (see procedures::save for the same reasoning).
     let value = serde_json::to_value(items).map_err(|e| e.to_string())?;
-    store.set(KEY, value);
-    store.save().map_err(|e| e.to_string())
+    // Callers hold STORE_WRITE_LOCK around the whole read-modify-write cycle;
+    // commit through the locked atomic store transaction (never raw store.save).
+    crate::storage::update_store_atomically_locked(app, |map| {
+        map.insert(KEY.to_string(), value);
+        Ok(())
+    })
 }
 
 /// All knowledge entries (UI listing). An unreadable list is reported rather
@@ -56,7 +57,9 @@ fn save(app: &AppHandle, items: &[SiteKnowledge]) -> Result<(), String> {
 /// Async + spawn_blocking: the store read/write must not run on the main
 /// thread (see `add_bookmark`).
 #[tauri::command]
-pub async fn list_site_knowledge(app: AppHandle) -> Result<Vec<SiteKnowledge>, crate::error::AppError> {
+pub async fn list_site_knowledge(
+    app: AppHandle,
+) -> Result<Vec<SiteKnowledge>, crate::error::AppError> {
     tauri::async_runtime::spawn_blocking(move || load(&app))
         .await
         .map_err(crate::error::AppError::from)?
@@ -67,7 +70,10 @@ pub async fn list_site_knowledge(app: AppHandle) -> Result<Vec<SiteKnowledge>, c
 /// unreadable — removing one host used to save the empty result of that
 /// failed read over every host's notes.
 #[tauri::command]
-pub async fn delete_site_knowledge(app: AppHandle, host: String) -> Result<(), crate::error::AppError> {
+pub async fn delete_site_knowledge(
+    app: AppHandle,
+    host: String,
+) -> Result<(), crate::error::AppError> {
     tauri::async_runtime::spawn_blocking(move || delete_site_knowledge_sync(&app, host))
         .await
         .map_err(crate::error::AppError::from)?
