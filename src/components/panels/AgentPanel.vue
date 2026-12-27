@@ -33,6 +33,28 @@ export interface Turn {
   cancelled?: boolean;
 }
 
+/** Backend `cancel_terminal_event()` sends the standalone exact text "已取消".
+ *  Substring matching /cancelled|已取消/ misclassified failed summaries like
+ *  "部分子订单已取消，整体任务失败" or "upstream request cancelled" as a Stop. */
+export function isAgentChatCancelMessage(message: string): boolean {
+  const m = (message || "").trim().toLowerCase();
+  return m === "已取消" || m === "用户已停止任务" || m === "cancelled" || m === "canceled";
+}
+
+/** Assistant reply text carried into the next turn's model history. Failed
+ *  `done(success=false)` reports arrive on the Error channel and live on
+ *  `turn.error`; include them so the model still sees its previous conclusion. */
+export function turnReplyForHistory(turn: { items: TurnItem[]; error?: string }): string {
+  const text = turn.items
+    .filter((i) => i.kind === "text")
+    .map((i) => i.text ?? "")
+    .join("")
+    .trim();
+  const err = (turn.error || "").trim();
+  if (!err) return text;
+  return text ? `${text}\n\n[任务未成功完成] ${err}` : `[任务未成功完成] ${err}`;
+}
+
 /** One step of the model-maintained task checklist (update_plan tool). */
 export interface PlanItem {
   content: string;
@@ -83,8 +105,8 @@ const openSettings = inject(OpenSettingsKey, () => {});
 const configured = computed(() => settings.loaded && !!settings.active);
 
 /** Active provider config (undefined until settings load). */
-const activeProvider = computed(
-  () => (settings.active ? settings.providers[settings.active] : undefined)
+const activeProvider = computed(() =>
+  settings.active ? settings.providers[settings.active] : undefined,
 );
 /** Text-only models can't see screenshots — vision modes are disabled. */
 const multimodal = computed(() => activeProvider.value?.multimodal !== false);
@@ -98,10 +120,20 @@ const modeOptions = computed<DropdownOption[]>(() => {
   const noVision = "（需多模态模型）";
   return [
     { value: "auto", label: "自动", title: "按任务自动选择具体操作方法" },
-    { value: "screenshot", label: "截图", title: "看截图 + 元素编号操作页面" + noVision, disabled: !multimodal.value },
+    {
+      value: "screenshot",
+      label: "截图",
+      title: "看截图 + 元素编号操作页面" + noVision,
+      disabled: !multimodal.value,
+    },
     { value: "code", label: "代码", title: "写 JavaScript（evaluate）驱动页面" },
     { value: "curl", label: "curl", title: "直接发 HTTP 请求（可带当前页 Cookie）" },
-    { value: "human", label: "仿人", title: "移动真实鼠标 / 键盘模拟人类操作" + noVision, disabled: !multimodal.value },
+    {
+      value: "human",
+      label: "仿人",
+      title: "移动真实鼠标 / 键盘模拟人类操作" + noVision,
+      disabled: !multimodal.value,
+    },
     { value: "mcp", label: "MCP", title: "外部 MCP 工具（联网搜索等）+ 页面阅读，不操作页面" },
     { value: "enhanced", label: "增强", title: "前后端源码联合分析后操作页面" },
   ];
@@ -234,7 +266,11 @@ function newTaskId() {
 function fmtUsage(u: api.TokenUsage | null | undefined): string {
   if (!u) return "";
   const fmt = (n: number) =>
-    n >= 10000 ? `${(n / 10000).toFixed(1)}万` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
+    n >= 10000
+      ? `${(n / 10000).toFixed(1)}万`
+      : n >= 1000
+        ? `${(n / 1000).toFixed(1)}k`
+        : String(n);
   return `${fmt(u.prompt_tokens)} ↑ / ${fmt(u.completion_tokens)} ↓ tokens`;
 }
 
@@ -305,7 +341,7 @@ function pickTab(id: string) {
 }
 
 const totalActions = computed(() =>
-  turns.value.reduce((n, t) => n + t.items.filter((i) => i.kind === "action").length, 0)
+  turns.value.reduce((n, t) => n + t.items.filter((i) => i.kind === "action").length, 0),
 );
 
 async function scrollBottom(force = false) {
@@ -325,13 +361,14 @@ async function send() {
   // Vision modes (截图/仿人) need a multimodal model — the backend enforces
   // this too, but fail fast with a readable notice instead of a confusing run.
   if (isVisionMode(mode.value) && !multimodal.value) {
-    modeNotice.value = "当前模型不支持多模态：截图/仿人模式不可用（可在 ⚙ 设置 → 模型 中开启多模态）";
+    modeNotice.value =
+      "当前模型不支持多模态：截图/仿人模式不可用（可在 ⚙ 设置 → 模型 中开启多模态）";
     return;
   }
   // Human-like mode drives the REAL mouse/keyboard — warn before injecting.
   if (mode.value === "human") {
     const ok = window.confirm(
-      "仿人模式将移动真实鼠标并模拟键盘输入，运行期间请勿手动操作电脑。\n\n继续？"
+      "仿人模式将移动真实鼠标并模拟键盘输入，运行期间请勿手动操作电脑。\n\n继续？",
     );
     if (!ok) return;
   }
@@ -357,7 +394,7 @@ async function send() {
   const history: AgentChatMessage[] = [];
   for (const t of turns.value.slice(0, -1)) {
     history.push({ role: "user", content: t.user });
-    const reply = aggregatedText(t);
+    const reply = turnReplyForHistory(t);
     if (reply) history.push({ role: "assistant", content: reply });
   }
 
@@ -396,67 +433,84 @@ async function send() {
     const jobId = newTaskId();
     currentJob.value = jobId;
     activeTurn.value = turn;
-    await api.agentChat(props.tabId, history, full, (e: AgentChatEvent) => {
-      // Ignore everything after the user hit stop (the backend may still push
-      // events from the in-flight provider request).
-      if (turn.cancelled) return;
-      if (e.kind === "mode") {
-        modeNotice.value = `已选择「${e.mode}」模式${e.note ? `（${e.note}）` : ""}`;
-      } else if (e.kind === "planupdate") {
-        // Full-list replacement; keep a snapshot on the turn for history save.
-        planItems.value = e.items;
-        turn.plan = e.items;
-        if (e.items.length) planOpen.value = true;
-      } else if (e.kind === "thinking") {
-        thinkingBuf += e.text;
-        queueFlush();
-      } else if (e.kind === "delta") {
-        // Append to the stream; tool actions stay interleaved at their position.
-        deltaBuf += e.text;
-        queueFlush();
-      } else if (e.kind === "action") {
-        // Flush pending text BEFORE the chip so the interleaving stays exact.
-        flushNow();
-        turn.items.push({ kind: "action", round: e.round, call: e.call, name: e.name, args: e.args, pending: true });
-        scrollBottom();
-      } else if (e.kind === "actionresult") {
-        // (round, call) uniquely identifies the action — matching on round +
-        // name alone left the SECOND same-named call in a round pending forever.
-        const a = turn.items.find(
-          (x) =>
-            x.kind === "action" && x.round === e.round && x.call === e.call && x.pending
-        );
-        if (a) {
-          a.result = e.result;
-          a.ok = e.ok;
-          a.pending = false;
+    await api.agentChat(
+      props.tabId,
+      history,
+      full,
+      (e: AgentChatEvent) => {
+        // Ignore everything after the user hit stop (the backend may still push
+        // events from the in-flight provider request).
+        if (turn.cancelled) return;
+        if (e.kind === "mode") {
+          modeNotice.value = `已选择「${e.mode}」模式${e.note ? `（${e.note}）` : ""}`;
+        } else if (e.kind === "planupdate") {
+          // Full-list replacement; keep a snapshot on the turn for history save.
+          planItems.value = e.items;
+          turn.plan = e.items;
+          if (e.items.length) planOpen.value = true;
+        } else if (e.kind === "thinking") {
+          thinkingBuf += e.text;
+          queueFlush();
+        } else if (e.kind === "delta") {
+          // Append to the stream; tool actions stay interleaved at their position.
+          deltaBuf += e.text;
+          queueFlush();
+        } else if (e.kind === "action") {
+          // Flush pending text BEFORE the chip so the interleaving stays exact.
+          flushNow();
+          turn.items.push({
+            kind: "action",
+            round: e.round,
+            call: e.call,
+            name: e.name,
+            args: e.args,
+            pending: true,
+          });
+          scrollBottom();
+        } else if (e.kind === "actionresult") {
+          // (round, call) uniquely identifies the action — matching on round +
+          // name alone left the SECOND same-named call in a round pending forever.
+          const a = turn.items.find(
+            (x) => x.kind === "action" && x.round === e.round && x.call === e.call && x.pending,
+          );
+          if (a) {
+            a.result = e.result;
+            a.ok = e.ok;
+            a.pending = false;
+          }
+          scrollBottom();
+        } else if (e.kind === "done") {
+          flushNow();
+          turn.pending = false;
+          turn.usage = e.usage ?? null;
+          // NOTE: the reply text already streamed in via delta events — do NOT
+          // append e.text again (it used to render the whole reply twice).
+          if (
+            !turn.cancelled &&
+            !aggregatedText(turn) &&
+            turn.items.some((i) => i.kind === "action")
+          ) {
+            // The model called tools but finished with an empty reply (truncated
+            // output / context overflow). Surface it instead of ending silently.
+            turn.items.push({ kind: "text", text: "（已完成操作，但模型未返回总结）" });
+          }
+        } else if (e.kind === "error") {
+          flushNow();
+          // A stop from the TAB BAR's global button cancels the backend task
+          // without going through cancelTask(), so it arrives as a terminal error
+          // event — render it as the stop it is instead of a failed turn.
+          if (isAgentChatCancelMessage(e.message || "")) {
+            turn.cancelled = true;
+            turn.error = undefined;
+          } else {
+            turn.error = friendlyError(e.message);
+          }
+          turn.pending = false;
         }
-        scrollBottom();
-      } else if (e.kind === "done") {
-        flushNow();
-        turn.pending = false;
-        turn.usage = e.usage ?? null;
-        // NOTE: the reply text already streamed in via delta events — do NOT
-        // append e.text again (it used to render the whole reply twice).
-        if (!turn.cancelled && !aggregatedText(turn) && turn.items.some((i) => i.kind === "action")) {
-          // The model called tools but finished with an empty reply (truncated
-          // output / context overflow). Surface it instead of ending silently.
-          turn.items.push({ kind: "text", text: "（已完成操作，但模型未返回总结）" });
-        }
-      } else if (e.kind === "error") {
-        flushNow();
-        // A stop from the TAB BAR's global button cancels the backend task
-        // without going through cancelTask(), so it arrives as a terminal error
-        // event — render it as the stop it is instead of a failed turn.
-        if (/已取消|cancelled/i.test(e.message || "")) {
-          turn.cancelled = true;
-          turn.error = undefined;
-        } else {
-          turn.error = friendlyError(e.message);
-        }
-        turn.pending = false;
-      }
-    }, mode.value, jobId);
+      },
+      mode.value,
+      jobId,
+    );
     flushNow();
     turn.pending = false;
     if (
@@ -472,7 +526,7 @@ async function send() {
     flushNow();
     // A user-initiated stop rejects the stream — don't paint it as an error
     // (the event handlers above already ignore events for cancelled turns).
-    if (/已取消|cancelled/i.test(errorMessage(e))) {
+    if (!turn.cancelled && isAgentChatCancelMessage(errorMessage(e))) {
       turn.cancelled = true;
       turn.error = undefined;
     } else if (!turn.cancelled) {
@@ -562,7 +616,7 @@ async function setupListeners() {
           return;
         }
       }
-    })
+    }),
   );
 }
 // Keep the setup promise: `listen()` resolves on an IPC round-trip, and a
@@ -611,21 +665,54 @@ onBeforeUnmount(() => {
 });
 
 const actionLabel: Record<string, string> = {
-
-  click: "点击", fill: "填写", scroll: "滚动", navigate: "导航", extract: "提取正文",
-  extract_all: "批量提取", extract_table: "提取表格", extract_links: "提取链接",
-  extract_structured: "结构化提取", hover: "悬停", get_attrs: "读取属性", get_state: "读取状态",
-  select_option: "选择", press_key: "按键", screenshot: "截图", evaluate: "执行JS",
-  wait_for_selector: "等待元素", wait_for_load: "等待加载", wait: "等待", wait_for_url: "等待URL",
-  switch_tab: "切换标签", new_tab: "新标签", done: "完成",
-  curl: "HTTP请求", list_tabs: "标签列表", check: "验证JS",
-  mouse_move: "移动鼠标", mouse_click: "鼠标点击", mouse_wheel: "滚轮",
-  key_press: "物理按键", type_text: "输入文字",
-  upload_file: "上传文件", drag: "拖拽", double_click: "双击", focus_element: "聚焦",
-  go_back: "后退", go_forward: "前进", set_zoom: "缩放", resize_viewport: "视口",
-  get_console_messages: "控制台日志", get_network_requests: "网络请求",
-  get_aria_snapshot: "无障碍树", check_accessibility: "无障碍审计", get_dialogs: "JS弹窗",
-  page_source: "页面源码", list_files: "文件列表", read_file: "读取文件", search_files: "搜索代码",
+  click: "点击",
+  fill: "填写",
+  scroll: "滚动",
+  navigate: "导航",
+  extract: "提取正文",
+  extract_all: "批量提取",
+  extract_table: "提取表格",
+  extract_links: "提取链接",
+  extract_structured: "结构化提取",
+  hover: "悬停",
+  get_attrs: "读取属性",
+  get_state: "读取状态",
+  select_option: "选择",
+  press_key: "按键",
+  screenshot: "截图",
+  evaluate: "执行JS",
+  wait_for_selector: "等待元素",
+  wait_for_load: "等待加载",
+  wait: "等待",
+  wait_for_url: "等待URL",
+  switch_tab: "切换标签",
+  new_tab: "新标签",
+  done: "完成",
+  curl: "HTTP请求",
+  list_tabs: "标签列表",
+  check: "验证JS",
+  mouse_move: "移动鼠标",
+  mouse_click: "鼠标点击",
+  mouse_wheel: "滚轮",
+  key_press: "物理按键",
+  type_text: "输入文字",
+  upload_file: "上传文件",
+  drag: "拖拽",
+  double_click: "双击",
+  focus_element: "聚焦",
+  go_back: "后退",
+  go_forward: "前进",
+  set_zoom: "缩放",
+  resize_viewport: "视口",
+  get_console_messages: "控制台日志",
+  get_network_requests: "网络请求",
+  get_aria_snapshot: "无障碍树",
+  check_accessibility: "无障碍审计",
+  get_dialogs: "JS弹窗",
+  page_source: "页面源码",
+  list_files: "文件列表",
+  read_file: "读取文件",
+  search_files: "搜索代码",
   update_plan: "更新计划",
 };
 function labelOf(name: string) {
@@ -633,7 +720,12 @@ function labelOf(name: string) {
 }
 function argsOf(a: TurnItem): string {
   const a2 = a.args || {};
-  if (a.name === "click" || a.name === "hover" || a.name === "get_attrs" || a.name === "select_option")
+  if (
+    a.name === "click" ||
+    a.name === "hover" ||
+    a.name === "get_attrs" ||
+    a.name === "select_option"
+  )
     return a2.element_id != null ? String(a2.element_id) : "";
   if (a.name === "fill") return `${a2.element_id ?? ""} ${a2.value ?? ""}`.trim();
   if (a.name === "navigate") return String(a2.input ?? "");
@@ -651,7 +743,11 @@ function argsOf(a: TurnItem): string {
   if (a.name === "search_files") return String(a2.query ?? "");
   if (a.name === "list_files") return String(a2.dir ?? "");
   if (a.name === "page_source") return a2.scripts ? "含脚本" : "";
-  try { return JSON.stringify(a2); } catch { return ""; }
+  try {
+    return JSON.stringify(a2);
+  } catch {
+    return "";
+  }
 }
 /** Stable key for one action's expanded result. `round` restarts at 1 for every
  *  user turn (see the backend's `for round in 1..=max_rounds`), so the turn
@@ -666,17 +762,17 @@ function toggleExpand(key: string) {
 }
 
 // --- Conversation lifecycle (driven by the sidebar's session history) -------
-// Turns are exported as plain JSON (pending/error/cancelled stripped) and
-// re-imported as reactive objects with only settled data.
+// Turns are exported as plain JSON (in-flight pending/cancelled flags settled)
+// and re-imported as reactive objects. Keep `error`: failed `done` conclusions
+// must survive session archive/restore just like normal reply text.
 function sanitizeTurn(t: Turn): Turn {
   return reactive({
     user: t.user,
-    items: t.items.map((i) =>
-      i.kind === "action" ? { ...i, pending: false } : { ...i }
-    ),
+    items: t.items.map((i) => (i.kind === "action" ? { ...i, pending: false } : { ...i })),
     plan: t.plan,
     reasoning: t.reasoning,
     usage: t.usage,
+    error: t.error,
     pending: false,
   });
 }
@@ -737,6 +833,7 @@ defineExpose({
       plan: t.plan,
       // Without it the per-turn token line vanished on a restored session.
       usage: t.usage,
+      error: t.error,
     }));
   },
   /** Toggle the skill chip above the task input (called by the sidebar's "+"
@@ -782,7 +879,9 @@ defineExpose({
             title="删除这条对话（任务及回复）"
             aria-label="删除这条对话"
             @click="removeTurn(i)"
-          ><Icon name="trash" :size="11" /></button>
+          >
+            <Icon name="trash" :size="11" />
+          </button>
           <div class="bubble">{{ t.user }}</div>
         </div>
 
@@ -806,21 +905,30 @@ defineExpose({
               :text="item.text ?? ''"
               :streaming="!!t.pending && j === t.items.length - 1"
             />
-            <div
-              v-else
-              class="action"
-              :class="{ ok: item.ok === true, fail: item.ok === false }"
-            >
+            <div v-else class="action" :class="{ ok: item.ok === true, fail: item.ok === false }">
               <div class="action-head" @click="toggleExpand(expandKey(i, item.round, j))">
-                <span class="action-icon"><Icon :name="item.pending ? 'clock' : item.ok === false ? 'alert' : 'check'" :size="11" /></span>
+                <span class="action-icon"
+                  ><Icon
+                    :name="item.pending ? 'clock' : item.ok === false ? 'alert' : 'check'"
+                    :size="11"
+                /></span>
                 <span class="action-name">{{ labelOf(item.name ?? "") }}</span>
                 <span v-if="argsOf(item)" class="action-args">{{ argsOf(item) }}</span>
-                <span v-if="item.result" class="action-expand"><Icon :name="expanded[expandKey(i, item.round, j)] ? 'chevron-down' : 'chevron-right'" :size="10" /></span>
+                <span v-if="item.result" class="action-expand"
+                  ><Icon
+                    :name="expanded[expandKey(i, item.round, j)] ? 'chevron-down' : 'chevron-right'"
+                    :size="10"
+                /></span>
               </div>
               <div v-if="item.shot" class="action-shot">
                 <img :src="convertFileSrc(item.shot)" />
               </div>
-              <div v-if="item.result && expanded[expandKey(i, item.round, j)]" class="action-result">{{ item.result }}</div>
+              <div
+                v-if="item.result && expanded[expandKey(i, item.round, j)]"
+                class="action-result"
+              >
+                {{ item.result }}
+              </div>
             </div>
           </template>
 
@@ -841,12 +949,16 @@ defineExpose({
       <span v-if="modeNotice" class="ctx-chip" :title="modeNotice">
         <span class="ic"><Icon name="target" :size="11" /></span>
         <span class="lbl">模式：{{ modeNoticeShort }}</span>
-        <span class="x" title="关闭提示" @click="modeNotice = ''"><Icon name="close" :size="9" /></span>
+        <span class="x" title="关闭提示" @click="modeNotice = ''"
+          ><Icon name="close" :size="9"
+        /></span>
       </span>
       <span v-if="selectedSkill" class="ctx-chip skill" :title="selectedSkill.name">
         <span class="ic"><Icon name="sparkles" :size="11" /></span>
         <span class="lbl">{{ selectedSkill.name }}</span>
-        <span class="x" title="移除技能" @click="selectedSkill = null"><Icon name="close" :size="9" /></span>
+        <span class="x" title="移除技能" @click="selectedSkill = null"
+          ><Icon name="close" :size="9"
+        /></span>
       </span>
     </div>
 
@@ -896,7 +1008,14 @@ defineExpose({
           >
             <!-- Stop square while streaming, arrow-up otherwise (SVG so the
                  icon renders crisp and centred at the button's small size). -->
-            <svg v-if="busy" class="ic" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+            <svg
+              v-if="busy"
+              class="ic"
+              viewBox="0 0 16 16"
+              width="12"
+              height="12"
+              aria-hidden="true"
+            >
               <rect x="3.5" y="3.5" width="9" height="9" rx="1.5" fill="currentColor" />
             </svg>
             <svg v-else class="ic" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
@@ -922,13 +1041,26 @@ defineExpose({
     <!-- Task checklist (update_plan tool) — top-right. Collapses to a small
          progress chip; hover the chip to preview, click to expand. -->
     <div v-if="planItems.length" class="plan-panel" :class="{ mini: !planOpen }">
-      <button v-if="!planOpen" class="plan-chip" @click="planOpen = true"
-        :title="planItems.map((p) => `${p.status === 'done' ? '✓' : p.status === 'in_progress' ? '◐' : '○'} ${p.content}`).join('\n')">
+      <button
+        v-if="!planOpen"
+        class="plan-chip"
+        @click="planOpen = true"
+        :title="
+          planItems
+            .map(
+              (p) =>
+                `${p.status === 'done' ? '✓' : p.status === 'in_progress' ? '◐' : '○'} ${p.content}`,
+            )
+            .join('\n')
+        "
+      >
         <Icon name="list" :size="11" /> {{ planDone }}/{{ planItems.length }}
       </button>
       <template v-else>
         <div class="plan-head">
-          <span class="plan-title"><Icon name="list" :size="12" /> 任务计划 {{ planDone }}/{{ planItems.length }}</span>
+          <span class="plan-title"
+            ><Icon name="list" :size="12" /> 任务计划 {{ planDone }}/{{ planItems.length }}</span
+          >
           <button class="plan-toggle" @click="planOpen = false">收起</button>
         </div>
         <div class="plan-list">
@@ -943,7 +1075,12 @@ defineExpose({
 
     <!-- Floating tab picker, top-right of the window. The agent operates on
          the browser's active tab; clicking a row activates that tab. -->
-    <div v-if="showTabs" ref="popEl" class="tabs-pop" :style="planItems.length ? { top: '104px' } : undefined">
+    <div
+      v-if="showTabs"
+      ref="popEl"
+      class="tabs-pop"
+      :style="planItems.length ? { top: '104px' } : undefined"
+    >
       <div class="pop-title">标签页 — 点击切换操作目标</div>
       <template v-if="tabs.count">
         <button
@@ -963,68 +1100,94 @@ defineExpose({
       <div v-else class="pop-empty">暂无标签页</div>
     </div>
 
-    <!-- Confirmation dialog for dangerous actions -->
-    <div v-if="pendingConfirm" class="confirm">
-      <div class="confirm-title"><Icon name="alert" :size="12" /> 需要确认</div>
-      <div class="confirm-body">智能体想要{{ pendingConfirm.action === "click" ? "点击" : pendingConfirm.action === "navigate" ? "导航到" : pendingConfirm.action === "upload" ? "上传本地文件" : "操作" }}「{{ pendingConfirm.label || pendingConfirm.elementId }}」</div>
-      <div v-if="pendingConfirm.reason" class="confirm-reason">
-        <Icon name="search" :size="12" />{{ pendingConfirm.reason }}
-      </div>
-      <label
-        v-if="!pendingConfirm.noAutoAllow"
-        class="confirm-remember"
-        title="勾选后点击「允许」，本次会话后续的确认请求将自动通过，不再逐条询问"
-      >
-        <input v-model="rememberAllow" type="checkbox" />
-        <span>本会话默认允许</span>
-      </label>
-      <div v-else class="confirm-reason">此类高风险操作每次都需要人工确认，不支持本会话默认允许</div>
-      <div class="confirm-actions">
-        <button class="danger" @click="answerConfirm(true)">允许</button>
-        <button class="ghost" @click="answerConfirm(false)">拒绝</button>
-      </div>
-    </div>
     <!-- Auto-allow armed for the session: no more dialogs will show — surface
          the state and give the user a one-click way to disarm it. -->
-    <div v-else-if="sessionAutoAllow" class="confirm-notice">
+    <div v-if="!pendingConfirm && sessionAutoAllow" class="confirm-notice">
       <Icon name="alert" :size="12" />
       <span>本会话已默认允许后续确认操作</span>
       <button class="ghost" @click="resetAutoAllow">撤销</button>
     </div>
 
-    <!-- ask_user_question dialog: the model asks the user (answers go back) -->
-    <div v-if="pendingAsk" class="confirm ask">
-      <div class="confirm-title"><Icon name="question" :size="12" /> 智能体提问</div>
-      <div v-for="(q, qi) in pendingAsk.questions" :key="qi" class="ask-item">
-        <div class="ask-question">
-          <span v-if="q.header" class="ask-header">{{ q.header }}</span>{{ q.question }}
-        </div>
-        <div v-if="q.options && q.options.length" class="ask-options">
-          <label v-for="(opt, oi) in q.options" :key="oi" class="ask-option">
-            <input
-              v-if="q.multi_select"
-              type="checkbox"
-              :checked="askState[qi] && askState[qi].selected.includes(opt.label)"
-              @change="toggleAsk(qi, opt.label)"
-            />
-            <input
-              v-else
-              type="radio"
-              :name="'ask-' + qi"
-              :checked="askState[qi] && askState[qi].selected[0] === opt.label"
-              @change="pickAsk(qi, opt.label)"
-            />
-            <span class="ask-option-label">{{ opt.label }}</span>
-            <span v-if="opt.description" class="ask-option-desc">{{ opt.description }}</span>
+    <!-- Confirm / ask cards: teleported to <body> at --z-overlay + 10 so a
+         JobsView 任务结果 overlay never covers them and strands the run. -->
+    <Teleport to="body">
+      <!-- Confirmation dialog for dangerous actions -->
+      <div v-if="pendingConfirm" class="agent-inline-dialog-overlay">
+        <div class="confirm agent-inline-dialog">
+          <div class="confirm-title"><Icon name="alert" :size="12" /> 需要确认</div>
+          <div class="confirm-body">
+            智能体想要{{
+              pendingConfirm.action === "click"
+                ? "点击"
+                : pendingConfirm.action === "navigate"
+                  ? "导航到"
+                  : pendingConfirm.action === "upload"
+                    ? "上传本地文件"
+                    : "操作"
+            }}「{{ pendingConfirm.label || pendingConfirm.elementId }}」
+          </div>
+          <div v-if="pendingConfirm.reason" class="confirm-reason">
+            <Icon name="search" :size="12" />{{ pendingConfirm.reason }}
+          </div>
+          <label
+            v-if="!pendingConfirm.noAutoAllow"
+            class="confirm-remember"
+            title="勾选后点击「允许」，本次会话后续的确认请求将自动通过，不再逐条询问"
+          >
+            <input v-model="rememberAllow" type="checkbox" />
+            <span>本会话默认允许</span>
           </label>
+          <div v-else class="confirm-reason">
+            此类高风险操作每次都需要人工确认，不支持本会话默认允许
+          </div>
+          <div class="confirm-actions">
+            <button class="danger" @click="answerConfirm(true)">允许</button>
+            <button class="ghost" @click="answerConfirm(false)">拒绝</button>
+            <button class="ghost" title="终止整个任务（不只是拒绝本次操作）" @click="cancelTask()">
+              终止任务
+            </button>
+          </div>
         </div>
-        <input v-model="askState[qi].custom" class="ask-custom" placeholder="或直接输入答案…" />
       </div>
-      <div class="confirm-actions">
-        <button class="primary" @click="submitAsk">提交</button>
-        <button class="ghost" @click="skipAsk">跳过</button>
+
+      <!-- ask_user_question dialog: the model asks the user (answers go back) -->
+      <div v-if="pendingAsk" class="agent-inline-dialog-overlay">
+        <div class="confirm ask agent-inline-dialog">
+          <div class="confirm-title"><Icon name="question" :size="12" /> 智能体提问</div>
+          <div v-for="(q, qi) in pendingAsk.questions" :key="qi" class="ask-item">
+            <div class="ask-question">
+              <span v-if="q.header" class="ask-header">{{ q.header }}</span
+              >{{ q.question }}
+            </div>
+            <div v-if="q.options && q.options.length" class="ask-options">
+              <label v-for="(opt, oi) in q.options" :key="oi" class="ask-option">
+                <input
+                  v-if="q.multi_select"
+                  type="checkbox"
+                  :checked="askState[qi] && askState[qi].selected.includes(opt.label)"
+                  @change="toggleAsk(qi, opt.label)"
+                />
+                <input
+                  v-else
+                  type="radio"
+                  :name="'ask-' + qi"
+                  :checked="askState[qi] && askState[qi].selected[0] === opt.label"
+                  @change="pickAsk(qi, opt.label)"
+                />
+                <span class="ask-option-label">{{ opt.label }}</span>
+                <span v-if="opt.description" class="ask-option-desc">{{ opt.description }}</span>
+              </label>
+            </div>
+            <input v-model="askState[qi].custom" class="ask-custom" placeholder="或直接输入答案…" />
+          </div>
+          <div class="confirm-actions">
+            <button class="primary" @click="submitAsk">提交</button>
+            <button class="ghost" @click="skipAsk">跳过</button>
+            <button class="ghost" title="终止整个任务" @click="cancelTask()">终止任务</button>
+          </div>
+        </div>
       </div>
-    </div>
+    </Teleport>
   </div>
 </template>
 
@@ -1095,11 +1258,21 @@ defineExpose({
   align-items: center;
   gap: 5px;
   margin-top: 6px;
-  background: transparent; border: none; color: var(--accent);
-  cursor: pointer; font-size: 12px; padding: 0;
+  background: transparent;
+  border: none;
+  color: var(--accent);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0;
 }
-.link-btn:hover { text-decoration: underline; }
-.turn { display: flex; flex-direction: column; gap: 4px; }
+.link-btn:hover {
+  text-decoration: underline;
+}
+.turn {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
 /* Message rows + user bubble base live in global.css (shared with ask mode). */
 .typing {
   display: flex;
@@ -1130,7 +1303,9 @@ defineExpose({
   opacity: 1;
 }
 @media (pointer: coarse) {
-  .turn-del { opacity: 0.6; }
+  .turn-del {
+    opacity: 0.6;
+  }
 }
 .turn-del:hover {
   background: rgba(var(--danger-rgb) / 0.18);
@@ -1173,7 +1348,9 @@ defineExpose({
   border-radius: var(--radius);
   font-size: 11px;
 }
-.action.ok { border-left-color: var(--success); }
+.action.ok {
+  border-left-color: var(--success);
+}
 .action.fail {
   border-color: rgba(var(--danger-rgb) / 0.35);
   border-left-color: var(--danger);
@@ -1186,15 +1363,24 @@ defineExpose({
   cursor: pointer;
   user-select: none;
 }
-.action-head:hover { background: var(--hover); }
+.action-head:hover {
+  background: var(--hover);
+}
 .action-icon {
   display: inline-flex;
   align-items: center;
   color: var(--accent);
 }
-.action.ok .action-icon { color: var(--success); }
-.action.fail .action-icon { color: var(--danger); }
-.action-name { color: var(--text); font-weight: 500; }
+.action.ok .action-icon {
+  color: var(--success);
+}
+.action.fail .action-icon {
+  color: var(--danger);
+}
+.action-name {
+  color: var(--text);
+  font-weight: 500;
+}
 .action-args {
   color: var(--text-faint);
   font-family: var(--font-mono);
@@ -1209,7 +1395,9 @@ defineExpose({
   margin-left: auto;
   color: var(--text-faint);
 }
-.action-shot { padding: 0 6px 4px; }
+.action-shot {
+  padding: 0 6px 4px;
+}
 .action-shot img {
   max-width: 100%;
   border-radius: var(--radius);
@@ -1226,9 +1414,39 @@ defineExpose({
   max-height: 120px;
   overflow-y: auto;
 }
-.err { color: var(--danger); font-size: 12px; padding: 2px 4px; }
-/* Confirm / ask dialogs live in global.css (shared with SceneRunner). */
-.usage { color: var(--text-faint); font-size: 11px; padding: 1px 4px 0; user-select: none; }
+.err {
+  color: var(--danger);
+  font-size: 12px;
+  padding: 2px 4px;
+}
+/* Confirm / ask card bodies live in global.css (shared with SceneRunner);
+   their Teleported overlay shell must sit above JobsView (--z-overlay). */
+.agent-inline-dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-overlay) + 10);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: var(--overlay);
+  backdrop-filter: blur(3px);
+}
+.agent-inline-dialog {
+  width: min(420px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  background: var(--chrome-bg-2);
+  color: var(--text);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-modal, 0 16px 48px rgba(0, 0, 0, 0.4));
+}
+.usage {
+  color: var(--text-faint);
+  font-size: 11px;
+  padding: 1px 4px 0;
+  user-select: none;
+}
 /* Input shell (unified with ask mode): the box, grip, textarea, tool rows and
    send button all live in global.css — only the agent composer's layout
    deltas stay here. */
@@ -1388,7 +1606,11 @@ defineExpose({
   animation: chip-spin 0.8s linear infinite;
   flex: 0 0 auto;
 }
-@keyframes chip-spin { to { transform: rotate(360deg); } }
+@keyframes chip-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
 /* Task checklist panel (update_plan) — anchored next to the tabs-pop spot. */
 .plan-panel {
   position: fixed;
@@ -1454,8 +1676,14 @@ defineExpose({
   cursor: pointer;
   padding: 0;
 }
-.plan-toggle:hover { color: var(--text); }
-.plan-list { display: flex; flex-direction: column; gap: 2px; }
+.plan-toggle:hover {
+  color: var(--text);
+}
+.plan-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
 .plan-item {
   display: flex;
   align-items: flex-start;
@@ -1468,9 +1696,26 @@ defineExpose({
   background: var(--accent-dim);
   color: var(--accent);
 }
-.plan-item.done { color: var(--text-faint); }
-.plan-item.done .plan-text { text-decoration: line-through; }
-.plan-mark { flex: 0 0 auto; font-size: 11px; line-height: 1.5; }
-.plan-spin { margin-top: 3px; border-color: var(--accent); border-top-color: transparent; }
-.plan-text { flex: 1; min-width: 0; word-break: break-word; line-height: 1.5; }
+.plan-item.done {
+  color: var(--text-faint);
+}
+.plan-item.done .plan-text {
+  text-decoration: line-through;
+}
+.plan-mark {
+  flex: 0 0 auto;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.plan-spin {
+  margin-top: 3px;
+  border-color: var(--accent);
+  border-top-color: transparent;
+}
+.plan-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+  line-height: 1.5;
+}
 </style>

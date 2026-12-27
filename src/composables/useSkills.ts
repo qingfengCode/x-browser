@@ -144,7 +144,12 @@ export function buildExposedSkillSnapshots(
   return capped.map((id) => {
     const lib = library.find((s) => s.id === id);
     if (lib) {
-      return { id: lib.id, name: lib.name || lib.id, description: lib.description || "", content: "" };
+      return {
+        id: lib.id,
+        name: lib.name || lib.id,
+        description: lib.description || "",
+        content: "",
+      };
     }
     const cur = current.find((s) => s.id === id);
     return {
@@ -329,11 +334,19 @@ function ensureListener() {
 }
 
 async function fetchAndApplyFromBackend(): Promise<boolean> {
-  for (;;) {
+  // Always let initial hydration / one-time migration finish first so a late
+  // pre-migration `[]` read can never overwrite a freshly migrated library.
+  // Safe from deadlocks because `ensureHydratedInternal` never calls back into
+  // `fetchAndApplyFromBackend` / `reloadSkillsFromBackend` (it only invokes IPC).
+  const ok = await ensureHydrated();
+  if (!ok || !hydrated) return false;
+
+  for (let attempt = 0; attempt < 3; attempt++) {
     const epochAtFetch = writeEpoch;
     const st = await invoke<SkillLibraryState>("get_skill_library_state");
     if (pendingWrites > 0) {
-      // Answered too late: apply it once the writes in flight have settled.
+      // Answered while a save or migration was in flight: apply a fresh read
+      // once the writes have settled instead.
       refreshAfterWrites = true;
       return false;
     }
@@ -343,6 +356,9 @@ async function fetchAndApplyFromBackend(): Promise<boolean> {
       // Read again instead of rolling the UI/revision back to a stale list.
       continue;
     }
+    // Reaching here means no write overlapped this read and no write is still
+    // in flight, so this is an authoritative backend read — including an
+    // externally deleted/reset file reporting `{ initialized:false, revision:0 }`.
     const lib = normalizeLibrarySkills(st?.items);
     committedSkills = lib;
     serverRevision = parseRevision(st?.revision, serverRevision);
@@ -351,65 +367,137 @@ async function fetchAndApplyFromBackend(): Promise<boolean> {
     hydrated = true;
     return true;
   }
+  return false;
+}
+
+/** One-time first-boot migration of the localStorage seed into an uninitialized
+ *  backend library. Tracked as a local write (`pendingWrites` + `writeEpoch`)
+ *  and CAS-checked (`expectedRevision: 0` for a non-existent backend file).
+ *  On `SKILL_REVISION_CONFLICT` never overwrites blindly: re-read backend state;
+ *  if another window already initialized it, adopt backend items/revision; if
+ *  still uninitialized (e.g. an existing file already at rev != 0), retry once
+ *  with the fresh revision, merging seed items missing by id without dupes. */
+async function migrateLocalSeed(seed: SavedSkill[]): Promise<boolean> {
+  pendingWrites += 1;
+  writeEpoch += 1;
+  let lastConflict: unknown = null;
+  try {
+    let expectedRev = 0;
+    let itemsToSave = seed;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const newRev = await invoke<number>("save_skill_library", {
+          items: itemsToSave.map(toWireItem),
+          expectedRevision: expectedRev,
+        });
+        committedSkills = itemsToSave;
+        serverRevision = parseRevision(newRev, expectedRev + 1);
+        sharedSkills.value = committedSkills;
+        writeLocalCache(committedSkills);
+        hydrated = true;
+        return true;
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e ?? "");
+        if (!msg.includes("SKILL_REVISION_CONFLICT")) throw e;
+        lastConflict = e;
+        const st = await invoke<SkillLibraryState>("get_skill_library_state");
+        const backendItems = normalizeLibrarySkills(st?.items);
+        const backendRev = parseRevision(st?.revision, expectedRev);
+        if (st?.initialized === true) {
+          // Another window migrated / initialized first: backend wins, no
+          // blind overwrite of its skills with our seed.
+          committedSkills = backendItems;
+          serverRevision = backendRev;
+          sharedSkills.value = backendItems;
+          writeLocalCache(backendItems);
+          hydrated = true;
+          console.warn(
+            "[skills] skill library was initialized by another window; adopted backend library",
+          );
+          try {
+            useToastStore().show("技能库已在其他窗口初始化，已采用后端技能库", "info");
+          } catch {
+            /* no active Pinia — console info is enough */
+          }
+          return true;
+        }
+        expectedRev = backendRev;
+        const seen = new Set(backendItems.map((s) => s.id));
+        const merged = [...backendItems];
+        for (const s of seed) {
+          if (seen.has(s.id)) continue;
+          seen.add(s.id);
+          merged.push(s);
+        }
+        itemsToSave = merged.slice(0, MAX_LIBRARY_SKILLS);
+      }
+    }
+    throw lastConflict ?? new Error("skill library migration conflicted twice");
+  } finally {
+    pendingWrites -= 1;
+    writeEpoch += 1;
+    if (pendingWrites === 0 && refreshAfterWrites) {
+      refreshAfterWrites = false;
+      void fetchAndApplyFromBackend().catch(notifyReloadError);
+    }
+  }
+}
+
+/** Inner hydration body — never calls reload/fetch so callers may safely await
+ *  `ensureHydrated()` before fetching without creating an await cycle. */
+async function ensureHydratedInternal(): Promise<boolean> {
+  try {
+    const st = await invoke<SkillLibraryState>("get_skill_library_state");
+    ensureListener();
+    const items = normalizeLibrarySkills(st?.items);
+    const rev = parseRevision(st?.revision, 0);
+    const initialized = st?.initialized === true;
+
+    if (!initialized && items.length === 0) {
+      // First-upgrade migration ONLY when backend file doesn't exist yet:
+      // push localStorage seed once. When initialized === true, backend
+      // `[]` is an authoritative EMPTY library (user deleted everything)
+      // and must NEVER be re-seeded from stale localStorage.
+      const local = loadSavedSkills();
+      if (local.length > 0) {
+        return await migrateLocalSeed(normalizeLibrarySkills(local));
+      }
+    }
+
+    if (!initialized && hydrated) return true;
+    committedSkills = items;
+    serverRevision = rev;
+    sharedSkills.value = items;
+    writeLocalCache(items);
+    hydrated = true;
+    return true;
+  } catch (e) {
+    notifyReloadError(e);
+    hydrated = false;
+    return false;
+  }
 }
 
 /** Initial load: resolves `true` only when the backend library is known and
  *  cached into `committedSkills`; `false` on any load/migration failure (so
  *  callers NEVER build a write from the localStorage seed alone). */
-async function ensureHydrated(): Promise<boolean> {
-  if (hydrated) return true;
-  if (hydratePromise) return hydratePromise;
-  hydratePromise = (async () => {
-    try {
-      const st = await invoke<SkillLibraryState>("get_skill_library_state");
-      ensureListener();
-      const items = normalizeLibrarySkills(st?.items);
-      const rev = parseRevision(st?.revision, 0);
-      const initialized = st?.initialized === true;
-
-      if (!initialized && items.length === 0) {
-        // First-upgrade migration ONLY when backend file doesn't exist yet:
-        // push localStorage seed once. When initialized === true, backend
-        // `[]` is an authoritative EMPTY library (user deleted everything)
-        // and must NEVER be re-seeded from stale localStorage.
-        const local = loadSavedSkills();
-        if (local.length > 0) {
-          const seed = normalizeLibrarySkills(local);
-          // Omit expectedRevision for the one-time migration write (explicitly
-          // allowed for unconditional initial migration).
-          const newRev = await invoke<number>("save_skill_library", {
-            items: seed.map(toWireItem),
-          });
-          committedSkills = seed;
-          serverRevision = parseRevision(newRev, rev + 1);
-          sharedSkills.value = seed;
-          writeLocalCache(seed);
-          hydrated = true;
-          hydratePromise = null;
-          return true;
-        }
-      }
-
-      committedSkills = items;
-      serverRevision = rev;
-      sharedSkills.value = items;
-      writeLocalCache(items);
-      hydrated = true;
-      hydratePromise = null;
-      return true;
-    } catch (e) {
-      notifyReloadError(e);
-      hydrated = false;
-      hydratePromise = null; // allow retry on next mount / manual reload
-      return false;
-    }
-  })();
+function ensureHydrated(): Promise<boolean> {
+  if (hydrated) return Promise.resolve(true);
+  if (!hydratePromise) {
+    const p = ensureHydratedInternal().finally(() => {
+      if (hydratePromise === p) hydratePromise = null;
+    });
+    hydratePromise = p;
+  }
   return hydratePromise;
 }
 
-/** Force-refresh from the backend after pending writes settle. Never throws. */
+/** Force-refresh from the backend after hydration and pending writes settle.
+ *  Never throws. */
 export async function reloadSkillsFromBackend(): Promise<void> {
   try {
+    const ok = await ensureHydrated();
+    if (!ok) return;
     await persistChain.catch(() => undefined);
     if (pendingWrites === 0) {
       await fetchAndApplyFromBackend();
@@ -437,13 +525,20 @@ async function runSkillOp(entry: { op: SkillOp }): Promise<boolean> {
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e ?? "");
       const isConflict = msg.includes("SKILL_REVISION_CONFLICT");
-      // Re-read authoritative items + revision so a failed op never rolls UI
-      // back to a stale pre-baked snapshot and conflicts can rebase cleanly.
+      // Authoritative CAS refetch issued by this serialized op. Unlike a
+      // background read, it MUST also accept `initialized:false, revision:0`
+      // (e.g. skills-library.json was deleted/reset) so CAS can rebase onto
+      // revision 0 instead of failing forever on a stale committed revision.
+      // `pendingOps` intents stay overlaid on top via `syncOptimisticUi()`.
       let refreshed = false;
       try {
         const st = await invoke<SkillLibraryState>("get_skill_library_state");
         committedSkills = normalizeLibrarySkills(st?.items);
-        serverRevision = parseRevision(st?.revision, serverRevision);
+        serverRevision = parseRevision(
+          st?.revision,
+          st?.initialized === false ? 0 : serverRevision,
+        );
+        syncOptimisticUi();
         refreshed = true;
       } catch (refetchErr) {
         notifyReloadError(refetchErr);

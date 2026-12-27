@@ -111,7 +111,7 @@ await xbr.writeFile("screenshot.txt", "data:image/png;base64," + (await xbr.scre
 
 ## 🚀 快速开始
 
-前置要求：Node.js 18+、Rust stable、WebView2 / WKWebView / WebKitGTK（系统通常已预装）。
+前置要求：Node.js `^22.22.2 || ^24.15.0 || >=26.0.0`（与 `package.json` 的 `engines` 一致；当前 Vite/Vitest/jsdom 不再支持 Node 18/20）、Rust stable、WebView2 / WKWebView / WebKitGTK（系统通常已预装）。
 
 ```bash
 npm install

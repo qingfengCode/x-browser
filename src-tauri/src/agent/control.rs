@@ -332,6 +332,17 @@ impl AgentController {
         self.cancelled.lock().contains_key(task_id)
     }
 
+    /// Atomically consume `task_id`'s cancellation flag (and purge expired
+    /// flags) under ONE lock acquisition. Loop startup must use this instead of
+    /// `is_cancelled()` followed by `clear_cancel()`: a Stop landing between
+    /// those two calls used to be wiped by the clear. Once this returns false,
+    /// any later `cancel` stays set and is observed by the loop's normal checks.
+    pub fn take_cancelled(&self, task_id: &str) -> bool {
+        let mut flags = self.cancelled.lock();
+        purge_expired(&mut flags, Instant::now());
+        flags.remove(task_id).is_some()
+    }
+
     /// Resolve once `task_id` is cancelled. Used with `tokio::select!` around
     /// long in-flight provider calls so Stop interrupts the HTTP request/retry
     /// immediately instead of waiting for the round-trip (or a retry sleep) to
@@ -628,5 +639,66 @@ mod run_registry_tests {
         c.clear_cancel("other-job");
         c.end_run("other-job");
         assert!(!c.is_cancelled("other-job"));
+    }
+
+    #[test]
+    fn take_cancelled_consumes_once_and_never_wipes_a_later_cancel() {
+        let c = AgentController::new();
+        assert!(!c.take_cancelled("job"), "nothing pending initially");
+        c.cancel("job");
+        assert!(c.take_cancelled("job"), "pre-start stop is consumed");
+        assert!(!c.take_cancelled("job"), "consumed exactly once");
+        assert!(!c.is_cancelled("job"));
+
+        // A NEW stop after the startup take must survive — startup performs no
+        // unconditional `clear_cancel` after `take_cancelled`.
+        c.cancel("job");
+        assert!(c.is_cancelled("job"));
+        assert!(c.take_cancelled("job"));
+        assert!(!c.is_cancelled("job"));
+
+        // Expired flags are purged and not reported as fresh cancellations.
+        c.cancel("expired");
+        *c.cancelled.lock().get_mut("expired").unwrap() =
+            Instant::now() - CANCEL_FLAG_TTL - Duration::from_secs(1);
+        assert!(!c.take_cancelled("expired"));
+        assert!(!c.is_cancelled("expired"));
+    }
+
+    #[test]
+    fn concurrent_take_cancelled_is_atomic_with_cancel() {
+        use std::sync::{Arc, Barrier};
+
+        for i in 0..200 {
+            let c = Arc::new(AgentController::new());
+            let key = format!("race-{i}");
+            let barrier = Arc::new(Barrier::new(3));
+            let c1 = Arc::clone(&c);
+            let b1 = Arc::clone(&barrier);
+            let key1 = key.clone();
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                c1.take_cancelled(&key1)
+            });
+            let c2 = Arc::clone(&c);
+            let b2 = Arc::clone(&barrier);
+            let key2 = key.clone();
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                c2.cancel(&key2);
+            });
+            barrier.wait();
+            let took = t1.join().unwrap();
+            t2.join().unwrap();
+
+            // If take ran first it saw nothing and returned false; the cancel
+            // must still be present afterwards (an unconditional clear after
+            // take used to wipe it). If take saw the flag it removed it and a
+            // later cancel is allowed to leave the slot set.
+            if !took {
+                assert!(c.is_cancelled(&key), "cancel after a false take was lost");
+            }
+            c.clear_cancel(&key);
+        }
     }
 }

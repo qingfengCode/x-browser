@@ -297,9 +297,13 @@ pub(crate) fn poll_cancelled_result() -> serde_json::Value {
 /// going away — `intentSearch`: a search form without page script is
 /// submitted natively (see `submitPlainForm` in agent_bridge.js), and the
 /// page leaves before the promise can settle. Armed once like an action
-/// (never re-run on the next page), but the document it was armed on
-/// disappearing is the outcome ([`poll_navigated_result`]) rather than
-/// `timeout_ms` of polling a slot that died with its document.
+/// (never re-run on the next page). Document change ALONE is NOT proof
+/// (R-058): only the FIRST observed document change is considered, and only
+/// when its URL matches the form `action` + expected GET query (`method=get`),
+/// POST action URL, or a same-origin POST 303 PRG result carrying the expected
+/// query token does it return [`poll_navigated_result`]. Once an
+/// unrelated/unproven document change occurs, later document changes never
+/// confirm the submit and the poll ends at the deadline with `Err`.
 pub(crate) async fn eval_promise_poll_submit(
     webview: &Webview,
     promise_expr: &str,
@@ -312,9 +316,299 @@ pub(crate) async fn eval_promise_poll_submit(
 }
 
 /// What [`eval_promise_poll_submit`] returns when the armed document went
-/// away: the action took effect as far as the engine can tell.
+/// away AND the new document's URL is proven to match the submitted form's
+/// action (R-058) — never merely because `docId` changed.
 pub(crate) fn poll_navigated_result() -> serde_json::Value {
     serde_json::json!({ "ok": true, "navigated": true })
+}
+
+/// One-shot pre-arm context for `PollMode::Submit` (R-058): the armed
+/// document's `href` and the search box's form `action` URL (using the EXACT
+/// same search-box selector priority, `visible` computed-style/rect rules and
+/// `isDisabled` + disabled-fieldset rules as bridge `intentSearch`'s
+/// `intentSearchFindBox`), plus `method` and `queryName`. Form `action` uses
+/// the `form.action` IDL getter (already resolved against `document.baseURI`
+/// including `<base href>`) and `form.method` IDL. Captured BEFORE
+/// `intentSearch` runs its 150ms timer and before native form submission.
+const SUBMIT_CONTEXT_SCRIPT: &str = r#"(function(){
+  var out = { href: "", actions: [], method: "get", queryName: "", boxId: "" };
+  try { out.href = String(location.href); } catch (e) {}
+  function styleHidden(st) {
+    if (!st) return true;
+    if (st.display === "none" || st.visibility === "hidden") return true;
+    var op = st.opacity;
+    return op !== "" && op !== undefined && op !== null && Number(op) === 0;
+  }
+  function isVisibleEl(el) {
+    if (!el || !el.isConnected) return false;
+    var rs = el.getBoundingClientRect();
+    if (rs.width === 0 || rs.height === 0) return false;
+    var w = el.ownerDocument.defaultView;
+    if (!w) return false;
+    if (styleHidden(w.getComputedStyle(el))) return false;
+    var p = el.parentElement || (el.getRootNode && el.getRootNode().host) || null;
+    while (p) {
+      var pw = p.ownerDocument && p.ownerDocument.defaultView ? p.ownerDocument.defaultView : w;
+      if (styleHidden(pw.getComputedStyle(p))) return false;
+      if (p === el.ownerDocument.documentElement) break;
+      p = p.parentElement || (p.getRootNode && p.getRootNode().host) || null;
+    }
+    var fr = w.frameElement;
+    while (fr) {
+      var frs = fr.getBoundingClientRect();
+      if (frs.width === 0 || frs.height === 0) return false;
+      var fw = fr.ownerDocument.defaultView;
+      if (styleHidden(fw.getComputedStyle(fr))) return false;
+      var fp = fr.parentElement;
+      while (fp) {
+        if (styleHidden(fw.getComputedStyle(fp))) return false;
+        if (fp === fr.ownerDocument.documentElement) break;
+        fp = fp.parentElement || (fp.getRootNode && fp.getRootNode().host) || null;
+      }
+      fr = fw.frameElement;
+    }
+    return true;
+  }
+  function inDisabledFieldset(el) {
+    var p = el && el.parentElement;
+    while (p) {
+      if (p.tagName === "FIELDSET" && (p.disabled || p.getAttribute("disabled") !== null)) {
+        var firstLegend = null;
+        for (var c = p.firstElementChild; c; c = c.nextElementSibling) {
+          if (c.tagName === "LEGEND") { firstLegend = c; break; }
+        }
+        var inLegend = false;
+        for (var a = el.parentElement; a && a !== p; a = a.parentElement) {
+          if (a === firstLegend) { inLegend = true; break; }
+        }
+        if (!inLegend) return true;
+      }
+      p = p.parentElement;
+    }
+    return false;
+  }
+  function isDisabledEl(el) {
+    if (!el || el.nodeType !== 1) return false;
+    var cssChecked = false;
+    try {
+      if (el.matches) {
+        cssChecked = true;
+        if (el.matches(":disabled")) return true;
+      }
+    } catch (e) {}
+    if (el.getAttribute("aria-disabled") === "true") return true;
+    if (inDisabledFieldset(el)) return true;
+    var tag = el.tagName;
+    if (tag === "OPTION") {
+      var op = el.parentElement;
+      if (op && op.tagName === "OPTGROUP" && (op.disabled || op.getAttribute("disabled") !== null)) return true;
+    }
+    if (!cssChecked) {
+      var q = el.parentElement;
+      while (q) {
+        if ((q.tagName === "OPTGROUP" || q.tagName === "FIELDSET") &&
+            (q.disabled || q.getAttribute("disabled") !== null)) return true;
+        q = q.parentElement;
+      }
+    }
+    return false;
+  }
+  var sels = [
+    'input[type="search"]',
+    '[role="searchbox"]',
+    'form[role="search"] input:not([type="hidden"])',
+    'input[name*="search" i]',
+    'input[id*="search" i]',
+    'input[placeholder*="search" i]',
+    'input[aria-label*="search" i]',
+    'input[placeholder*="搜索" i]',
+    'input[aria-label*="搜索" i]'
+  ];
+  var box = null;
+  for (var i = 0; i < sels.length && !box; i++) {
+    var nodes;
+    try { nodes = document.querySelectorAll(sels[i]); } catch (e) { continue; }
+    for (var j = 0; j < nodes.length; j++) {
+      var n = nodes[j];
+      try {
+        if (isVisibleEl(n) && !isDisabledEl(n)) { box = n; break; }
+      } catch (e) {}
+    }
+  }
+  if (box) {
+    try { out.queryName = String(box.getAttribute("name") || ""); } catch (e) {}
+    try { out.boxId = box.id ? String(box.id) : ""; } catch (e) {}
+    if (box.form) {
+      try { out.method = String(box.form.method || "get").toLowerCase(); } catch (e) {}
+      try {
+        // `form.action` IDL resolves against `document.baseURI` (<base href>).
+        var rawUrl = String(box.form.action || "");
+        var u = new URL(rawUrl || document.baseURI || location.href, document.baseURI || location.href);
+        if (u.protocol === "http:" || u.protocol === "https:") { out.actions.push(u.href); }
+      } catch (e) {}
+    }
+  }
+  return out;
+})()"#;
+
+/// Location-only probe evaluated on the NEW document when `docId` changed
+/// during `PollMode::Submit`. Exact string matched by test doubles.
+const SUBMIT_LOCATION_SCRIPT: &str = "location.href";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SubmitNavContext {
+    before_href: String,
+    expected_actions: Vec<String>,
+    /// `"get"` (default) or `"post"` from `form.method` IDL.
+    method: String,
+    /// `name` attribute of the chosen search box (form submission key).
+    query_name: String,
+    /// Expected query value, parsed from the `intentSearch(<q>)` argument by
+    /// the host (never from a page-controlled pre-fill DOM value).
+    query_value: Option<String>,
+}
+
+fn parse_submit_context(v: &serde_json::Value) -> Option<SubmitNavContext> {
+    let obj = v.as_object()?;
+    let before_href = obj.get("href")?.as_str()?.to_string();
+    if before_href.is_empty() {
+        return None;
+    }
+    let expected_actions = obj
+        .get("actions")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .take(16)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let method = obj
+        .get("method")
+        .and_then(|m| m.as_str())
+        .unwrap_or("get")
+        .trim()
+        .to_ascii_lowercase();
+    let method = if method.is_empty() {
+        "get".into()
+    } else {
+        method
+    };
+    let query_name = obj
+        .get("queryName")
+        .and_then(|q| q.as_str())
+        .unwrap_or("")
+        .to_string();
+    Some(SubmitNavContext {
+        before_href,
+        expected_actions,
+        method,
+        query_name,
+        query_value: None,
+    })
+}
+
+/// Extract `<query>` from `window.__xbr.intentSearch(<json-string>)` built by
+/// `search_page` (`interaction.rs`), so GET confirmation checks the ACTUAL
+/// submitted query token without re-slicing untrusted JS expressions.
+fn extract_intent_search_query(promise_expr: &str) -> Option<String> {
+    let trimmed = promise_expr.trim();
+    let inner = trimmed
+        .strip_prefix("window.__xbr.intentSearch(")?
+        .strip_suffix(")")?;
+    serde_json::from_str::<String>(inner.trim()).ok()
+}
+
+/// Expected search query parameter check on `after`:
+/// - named box (`query_name` non-empty): URL query must contain that key with a
+///   non-empty value matching `query_value` when known (decoded `query_pairs`
+///   handles `+` ↔ space and `%XX`), else any non-empty value;
+/// - nameless box: at least one non-empty query parameter must exist (a bare
+///   `/search` action path with no query can never prove a search).
+fn submit_query_matches(after: &url::Url, expected: &SubmitNavContext) -> bool {
+    if expected.query_name.is_empty() {
+        return after.query_pairs().any(|(_, v)| !v.is_empty());
+    }
+    // Compare against the UNTRIMMED submitted value when available: search for
+    // `" foo "` submits `" foo "` in query pairs, so do not silently trim away
+    // spaces that `query_pairs` decoded faithfully.
+    let exact_q = expected
+        .query_value
+        .as_deref()
+        .filter(|q| !q.trim().is_empty());
+    after.query_pairs().any(|(k, v)| {
+        if k != expected.query_name.as_str() {
+            return false;
+        }
+        match exact_q {
+            Some(qv) => v == qv,
+            None => !v.is_empty(),
+        }
+    })
+}
+
+/// Pure R-058 success criterion for a document disappearing mid-submit
+/// (`submit_navigation_matches`): the new URL must be http(s), and
+/// - GET (`method != "post"`): differ from `before_href`, match an expected form
+///   `action` origin+path, AND satisfy `submit_query_matches` (not merely
+///   origin+path — `?other=1` or missing query never proves the search).
+/// - POST: match an expected form `action` origin+path (POST fields travel in
+///   the request body, so the URL need not repeat them); `after == before` is
+///   allowed for self-posting forms because we are only consulted when the
+///   document id already changed (a new document committed).
+fn submit_navigation_matches(url: &str, expected: &SubmitNavContext) -> bool {
+    let (Ok(before), Ok(after)) = (url::Url::parse(&expected.before_href), url::Url::parse(url))
+    else {
+        return false;
+    };
+    if !matches!(after.scheme(), "http" | "https") {
+        return false;
+    }
+    let action_match = expected.expected_actions.iter().any(|action| {
+        url::Url::parse(action)
+            .ok()
+            .is_some_and(|u| u.origin() == after.origin() && u.path() == after.path())
+    });
+    if !action_match {
+        return false;
+    }
+    if expected.method == "post" {
+        return true;
+    }
+    after != before && submit_query_matches(&after, expected)
+}
+
+/// POST Post/Redirect/Get (303 PRG) target match for the FIRST observable
+/// document change after submission: server 303 responses never commit an
+/// intermediate document at `/do-search`, so the first document we observe is
+/// already `/results?q=...`. Require same origin as a form action AND the
+/// expected non-empty query token (`?q=...`) so an unrelated same-origin hop
+/// cannot masquerade as PRG. Later hops after an unrelated document change are
+/// NEVER evaluated (the caller locks out matching once `saw_unproven_doc_change`).
+fn submit_post_prg_matches(url: &str, expected: &SubmitNavContext) -> bool {
+    if expected.method != "post" {
+        return false;
+    }
+    let Ok(after) = url::Url::parse(url) else {
+        return false;
+    };
+    if !matches!(after.scheme(), "http" | "https") {
+        return false;
+    }
+    let origin_ok = expected.expected_actions.iter().any(|action| {
+        url::Url::parse(action)
+            .ok()
+            .is_some_and(|u| u.origin() == after.origin())
+    });
+    if !origin_ok {
+        return false;
+    }
+    if expected.query_name.is_empty() {
+        true
+    } else {
+        submit_query_matches(&after, expected)
+    }
 }
 
 /// Consecutive failed evals a wait rides out before giving up. During the
@@ -329,9 +623,10 @@ enum PollMode {
     Action,
     /// Re-armed across navigations, rides out eval failures, abortable.
     Wait,
-    /// Armed once like `Action`; the armed document disappearing is the
-    /// outcome. Rides out eval failures like `Wait` — the commit window of
-    /// the very navigation that spells success has no script context.
+    /// Armed once like `Action`; the armed document disappearing WITH a
+    /// URL proven to match the form action is the outcome (R-058). Rides out
+    /// eval failures like `Wait` — the commit window of a real navigation has
+    /// no script context.
     Submit,
 }
 
@@ -419,6 +714,23 @@ where
     let setup = promise_poll_setup(&slot, promise_expr);
     let read = promise_poll_read(&slot);
     let clear = promise_poll_clear(&slot);
+    // R-058: capture `before_href` and expected form action BEFORE arming
+    // `intentSearch`. If context capture fails, Submit still runs and can
+    // return the action's own settled promise value, but document-disappearance
+    // success can never be claimed without proven URL/action match (fail closed).
+    let submit_ctx: Option<SubmitNavContext> = if mode == PollMode::Submit {
+        let mut ctx = match eval(SUBMIT_CONTEXT_SCRIPT.to_string()).await {
+            Ok(v) => parse_submit_context(&v),
+            Err(_) => None,
+        };
+        if let Some(c) = ctx.as_mut() {
+            c.query_value = extract_intent_search_query(promise_expr);
+        }
+        ctx
+    } else {
+        None
+    };
+    let mut saw_unproven_doc_change = false;
     // tokio::time::Instant (not std) so tests can fast-forward the poll ticks.
     let deadline = tokio::time::Instant::now()
         + std::time::Duration::from_millis(timeout_ms.saturating_add(4000));
@@ -470,9 +782,42 @@ where
                             // The page navigated: the armed promise belongs to a
                             // document that no longer exists.
                             if mode == PollMode::Submit {
-                                // …which is this mode's success: nothing to
-                                // clear on the page that went away.
-                                return Ok(poll_navigated_result());
+                                // R-058 + Bug #5: ONLY the FIRST observed
+                                // document change can prove this submission
+                                // (its form-action + query, or a POST direct
+                                // target / first-hop 303 PRG with the query
+                                // token). Once an unrelated/unproven document
+                                // change was observed, NEVER accept any later
+                                // document (e.g. user clicking `/search`
+                                // links or later action-path URLs) for the
+                                // remaining timeout window.
+                                if !saw_unproven_doc_change {
+                                    match eval(SUBMIT_LOCATION_SCRIPT.to_string()).await {
+                                        Ok(loc_v) => {
+                                            let after_href = loc_v.as_str().unwrap_or("");
+                                            let proven = submit_ctx.as_ref().is_some_and(|ctx| {
+                                                submit_navigation_matches(after_href, ctx)
+                                                    || submit_post_prg_matches(after_href, ctx)
+                                            });
+                                            if proven {
+                                                return Ok(poll_navigated_result());
+                                            }
+                                            saw_unproven_doc_change = true;
+                                        }
+                                        Err(_) => {
+                                            // Commit window still has no script
+                                            // context: retry `location.href` on
+                                            // the next tick without marking this
+                                            // document unrelated yet.
+                                        }
+                                    }
+                                }
+                                // NEVER re-arm the action on the new page
+                                // (`armed_doc` stays Some(current)); reach the
+                                // shared paced sleep + deadline check, which
+                                // returns explicit unconfirmed Err when
+                                // `saw_unproven_doc_change` is set.
+                                break 'tick;
                             }
                             // Re-arm on the new document on the NEXT tick (Wait
                             // mode only — pure wait re-arm, never an action).
@@ -510,6 +855,14 @@ where
         // check and the shared 100ms sleep — no branch can `continue` past them.
         if tokio::time::Instant::now() > deadline {
             let _ = eval(clear.clone()).await;
+            if mode == PollMode::Submit && saw_unproven_doc_change {
+                // Explicit Err so Tauri `search_page` AND agent/MCP tool callers
+                // (`.await?`) both treat this unproven navigation as failure.
+                return Err(
+                    "搜索提交未确认（submit navigation unconfirmed）：页面离开了提交前文档，但当前 URL 未能与预期表单 action 匹配"
+                        .to_string(),
+                );
+            }
             return Ok(serde_json::json!({ "error": "timed out waiting for async result" }));
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -566,16 +919,26 @@ fn click_probe_tracked(p: &serde_json::Value) -> bool {
 }
 
 fn click_probe_effect(p: &serde_json::Value) -> bool {
+    // Bridge `clickProbe` returns `targetDomChanged` (target subtree + shallow
+    // sibling counter/menu mutations, excluding body/html/ancestor churn and
+    // other controls) alongside window-level `domChanged`. When present, ONLY
+    // `targetDomChanged` counts as DOM effect — unrelated window toasts/DOM
+    // churn must not suppress real-click fallback. Legacy payloads without
+    // `targetDomChanged` keep `domChanged` fallback. `tracked` gate unchanged.
+    let dom_effect = match p.get("targetDomChanged") {
+        Some(v) => v.as_bool().unwrap_or(false),
+        None => p
+            .get("domChanged")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    };
     p.get("urlChanged")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
         || p.get("targetGone")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
-        || (click_probe_tracked(p)
-            && p.get("domChanged")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false))
+        || (click_probe_tracked(p) && dom_effect)
         || p.get("stateChanged")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
@@ -757,12 +1120,70 @@ where
     Ok(r)
 }
 
+fn mark_key_probe_failed(obj: &mut serde_json::Map<String, serde_json::Value>, msg: String) {
+    obj.insert("tracked".into(), serde_json::Value::Bool(false));
+    obj.insert("probeError".into(), serde_json::Value::String(msg.clone()));
+    // Interop with `press_key_reaction_text`: the interaction layer treats a
+    // non-empty `error` as probe failure ("效果未知（探针失败…）"), so surface
+    // the failure there TOO unless `r` already carried a meaningful error —
+    // never overwrite an original non-empty error message.
+    let has_original_error = match obj.get("error") {
+        Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+        Some(serde_json::Value::Null) | None => false,
+        Some(_) => true,
+    };
+    if !has_original_error {
+        obj.insert("error".into(), serde_json::Value::String(msg));
+    }
+}
+
+/// Pure merge of `pressKey` result `r` and the `keyProbe` outcome (R-084).
+/// - `Err`: keep `r` intact and add `tracked:false` + `probeError` (and `error`
+///   when `r` had none) — never merge an empty `{}` that looks like no change;
+/// - `Ok(non-object)`: same explicit untracked/error handling;
+/// - `Ok(object)`: merge probe fields as before (`tracked` from bridge kept).
+fn merge_key_probe_result(
+    r: &serde_json::Value,
+    probe: Result<serde_json::Value, String>,
+) -> serde_json::Value {
+    let Some(mut obj) = r.as_object().cloned() else {
+        return r.clone();
+    };
+    match probe {
+        Err(msg) => mark_key_probe_failed(&mut obj, msg),
+        Ok(v) => match v.as_object() {
+            Some(p) => {
+                for (k, val) in p {
+                    obj.insert(k.clone(), val.clone());
+                }
+            }
+            None => {
+                let kind = match &v {
+                    serde_json::Value::Null => "null",
+                    serde_json::Value::Bool(_) => "boolean",
+                    serde_json::Value::Number(_) => "number",
+                    serde_json::Value::String(_) => "string",
+                    serde_json::Value::Array(_) => "array",
+                    serde_json::Value::Object(_) => "object",
+                };
+                mark_key_probe_failed(
+                    &mut obj,
+                    format!("keyProbe returned non-object result ({kind})"),
+                );
+            }
+        },
+    }
+    serde_json::Value::Object(obj)
+}
+
 /// Dispatch a key through the bridge, then probe what it observably changed.
 ///
 /// A synthetic key event only runs what the page LISTENS for, so "pressed X"
 /// was never evidence that anything happened — `press_key` used to report
 /// success unconditionally. The probe adds `urlChanged` / `domChanged` after a
-/// short window so callers can say "no visible change" instead.
+/// short window so callers can say "no visible change" instead; when the probe
+/// itself fails or returns junk, result says `tracked:false` + `probeError`
+/// instead (R-084).
 ///
 /// Deliberately NO real-input escalation (unlike click / hover): a key's
 /// effect is often invisible to the DOM (focus moves, caret and selection
@@ -786,18 +1207,11 @@ pub(crate) async fn press_key_with_probe(
         return Ok(r);
     }
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let p = unwrap(
-        &eval_webview(webview, "window.__xbr.keyProbe()")
-            .await
-            .unwrap_or_default(),
-    );
-    if let (Some(mut obj), Some(probe)) = (r.as_object().cloned(), p.as_object().cloned()) {
-        for (k, v) in probe {
-            obj.insert(k, v);
-        }
-        return Ok(serde_json::Value::Object(obj));
-    }
-    Ok(r)
+    let probe = eval_webview(webview, "window.__xbr.keyProbe()")
+        .await
+        .map(|v| unwrap(&v))
+        .map_err(|e| format!("keyProbe eval failed: {e}"));
+    Ok(merge_key_probe_result(&r, probe))
 }
 
 /// Hover an element and probe its effects (v9): the synthetic pointer/mouse
@@ -1034,6 +1448,28 @@ mod tests {
         // Missing field defaults to tracked for backward compatibility.
         let legacy = json!({ "domChanged": true });
         assert!(click_probe_effect(&legacy));
+
+        // targetDomChanged present (new bridge): ONLY it counts as DOM effect.
+        // Unrelated window-level domChanged=true must NOT count.
+        let unrelated_dom = json!({
+            "tracked": true,
+            "targetDomChanged": false,
+            "domChanged": true
+        });
+        assert!(!click_probe_effect(&unrelated_dom));
+        let target_dom = json!({
+            "tracked": true,
+            "targetDomChanged": true,
+            "domChanged": true
+        });
+        assert!(click_probe_effect(&target_dom));
+        // Tracked gate still applies to targetDomChanged; direct signals stay
+        // direct even when tracked is false or targetDomChanged is absent.
+        let untracked_target = json!({ "tracked": false, "targetDomChanged": true });
+        assert!(!click_probe_effect(&untracked_target));
+        assert!(click_probe_effect(&json!({
+            "tracked": true, "targetDomChanged": false, "urlChanged": true, "domChanged": true
+        })));
     }
 
     // --- eval envelope --------------------------------------------------------
@@ -1761,6 +2197,12 @@ globalThis.window = globalThis;
 
     struct FakePage {
         doc: &'static str,
+        /// Current `location.href` (changes to `new_doc_href` on navigate_at).
+        href: String,
+        new_doc_href: String,
+        form_actions: Vec<String>,
+        method: String,
+        query_name: String,
         slot: serde_json::Value,
         /// READS the promise stays pending for (u32::MAX = never).
         pending_reads: u32,
@@ -1784,6 +2226,11 @@ globalThis.window = globalThis;
         fn new() -> Self {
             Self {
                 doc: "doc-A",
+                href: "https://a.example/".to_string(),
+                new_doc_href: "https://a.example/search?q=test".to_string(),
+                form_actions: vec!["https://a.example/search".to_string()],
+                method: "get".to_string(),
+                query_name: "q".to_string(),
                 slot: serde_json::Value::Null,
                 pending_reads: 0,
                 result: json!({ "ready": true }),
@@ -1804,6 +2251,17 @@ globalThis.window = globalThis;
         if p.evals <= p.failing_evals {
             return Err("eval timed out".into());
         }
+        if script == SUBMIT_CONTEXT_SCRIPT {
+            return Ok(json!({
+                "href": p.href.clone(),
+                "actions": p.form_actions.clone(),
+                "method": p.method.clone(),
+                "queryName": p.query_name.clone()
+            }));
+        }
+        if script == SUBMIT_LOCATION_SCRIPT {
+            return Ok(json!(p.href.clone()));
+        }
         if script.starts_with("(window.__xbr.armSlot(") {
             p.setups += 1;
             p.slot = serde_json::Value::Null;
@@ -1818,6 +2276,7 @@ globalThis.window = globalThis;
             if let Some((at, new_doc)) = p.navigate_at {
                 if p.reads == at {
                     p.doc = new_doc;
+                    p.href = p.new_doc_href.clone();
                     p.slot = serde_json::Value::Null;
                     p.reads = 0;
                     p.pending_reads = if p.new_doc_settles { 0 } else { u32::MAX };
@@ -1916,6 +2375,353 @@ globalThis.window = globalThis;
             .unwrap();
         assert_eq!(r, json!({ "error": "timed out waiting for async result" }));
         assert_eq!(page.borrow().setups, 1);
+    }
+
+    #[test]
+    fn submit_navigation_matches_query_action_and_method_rules() {
+        let ctx = SubmitNavContext {
+            before_href: "https://a.example/".to_string(),
+            expected_actions: vec!["https://a.example/search".to_string()],
+            method: "get".to_string(),
+            query_name: "q".to_string(),
+            query_value: Some("rust".to_string()),
+        };
+        assert!(submit_navigation_matches(
+            "https://a.example/search?q=rust",
+            &ctx
+        ));
+        // Correct query field but non-matching value / missing query / ?other=1
+        // / different path / different origin / same URL / non-http -> all false.
+        for bad in [
+            "https://a.example/search",
+            "https://a.example/search?other=1",
+            "https://a.example/search?q=wrong",
+            "https://a.example/search?q=",
+            "https://a.example/account?q=rust",
+            "https://other.example/search?q=rust",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                !submit_navigation_matches(bad, &ctx),
+                "{bad} must not confirm"
+            );
+        }
+        // Percent/plus encoded submitted query decodes via `query_pairs`.
+        let ctx_space = SubmitNavContext {
+            query_value: Some("hello world".to_string()),
+            ..ctx.clone()
+        };
+        assert!(submit_navigation_matches(
+            "https://a.example/search?q=hello+world",
+            &ctx_space
+        ));
+        // Same-URL before_href is never confirmed for GET reload.
+        let ctx_same = SubmitNavContext {
+            before_href: "https://a.example/search?q=rust".to_string(),
+            ..ctx.clone()
+        };
+        assert!(!submit_navigation_matches(
+            "https://a.example/search?q=rust",
+            &ctx_same
+        ));
+        // Empty expected_actions or unparseable before -> false.
+        let ctx_empty = SubmitNavContext {
+            expected_actions: Vec::new(),
+            ..ctx.clone()
+        };
+        assert!(!submit_navigation_matches(
+            "https://a.example/search?q=rust",
+            &ctx_empty
+        ));
+
+        // POST direct action target needs origin+path (query in body, not URL).
+        let post = SubmitNavContext {
+            method: "post".to_string(),
+            expected_actions: vec!["https://a.example/do-search".to_string()],
+            ..ctx.clone()
+        };
+        assert!(submit_navigation_matches(
+            "https://a.example/do-search",
+            &post
+        ));
+        assert!(!submit_navigation_matches("https://a.example/other", &post));
+        // POST 303 PRG first result `/results?q=rust` carries query token → match;
+        // unrelated path without matching query or cross-origin → no match.
+        assert!(submit_post_prg_matches(
+            "https://a.example/results?q=rust",
+            &post
+        ));
+        assert!(!submit_post_prg_matches(
+            "https://a.example/results?other=1",
+            &post
+        ));
+        assert!(!submit_post_prg_matches(
+            "https://evil.example/results?q=rust",
+            &post
+        ));
+        // PRG rule never applies to GET.
+        assert!(!submit_post_prg_matches(
+            "https://a.example/results?q=rust",
+            &ctx
+        ));
+        // Promise-expression query token extraction.
+        assert_eq!(
+            extract_intent_search_query(r#"window.__xbr.intentSearch("hello \"world\"")"#),
+            Some("hello \"world\"".to_string())
+        );
+        assert_eq!(
+            extract_intent_search_query("window.__xbr.waitForLoad(5)"),
+            None
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_unrelated_document_change_is_not_counted_as_success() {
+        let page = Rc::new(RefCell::new(FakePage::new()));
+        {
+            let mut p = page.borrow_mut();
+            // Page navigates somewhere unrelated to the search form action.
+            p.new_doc_href = "https://unrelated.example/landing".to_string();
+            p.pending_reads = u32::MAX;
+            p.navigate_at = Some((1, "doc-B"));
+            p.new_doc_settles = false;
+        }
+        let started = tokio::time::Instant::now();
+        let r = poll_promise_with(PROMISE, 200, PollMode::Submit, || false, adapter(&page)).await;
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(4),
+            "did not immediately return success"
+        );
+        let err = r.expect_err("unproven unrelated navigation must return Err");
+        assert!(err.contains("submit navigation unconfirmed"), "{err}");
+        assert_eq!(
+            page.borrow().setups,
+            1,
+            "intentSearch must never be re-armed on the unrelated new page"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_matching_form_action_url_still_returns_navigated() {
+        let page = Rc::new(RefCell::new(FakePage::new()));
+        {
+            let mut p = page.borrow_mut();
+            p.pending_reads = u32::MAX;
+            p.navigate_at = Some((1, "doc-B"));
+            p.new_doc_settles = false;
+        }
+        let r = poll_promise_with(PROMISE, 5000, PollMode::Submit, || false, adapter(&page))
+            .await
+            .unwrap();
+        assert_eq!(r, poll_navigated_result());
+        assert_eq!(page.borrow().setups, 1);
+    }
+
+    /// Multi-hop submit page double: promise never settles into a slot; the
+    /// document + location change to the next `(at_total_read, doc, href)` entry
+    /// when the cumulative slot-read count reaches `at_total_read`. Returns the
+    /// poll result and total `armSlot` setups performed.
+    async fn run_multi_hop_submit(
+        hops: Vec<(u32, &'static str, &str)>,
+        before_href: &str,
+        actions: &[&str],
+        method: &str,
+        query_name: &str,
+        promise_expr: &str,
+    ) -> (Result<serde_json::Value, String>, u32) {
+        struct State {
+            doc: &'static str,
+            href: String,
+            next_hop: usize,
+            total_reads: u32,
+            setups: u32,
+        }
+        let st = Rc::new(RefCell::new(State {
+            doc: "doc-A",
+            href: before_href.to_string(),
+            next_hop: 0,
+            total_reads: 0,
+            setups: 0,
+        }));
+        let st_for_eval = Rc::clone(&st);
+        let hops = Rc::new(hops);
+        let before_owned = before_href.to_string();
+        let actions_owned: Vec<String> = actions.iter().map(|s| s.to_string()).collect();
+        let method_owned = method.to_string();
+        let query_name_owned = query_name.to_string();
+        let eval = move |script: String| {
+            let st = Rc::clone(&st_for_eval);
+            let hops = Rc::clone(&hops);
+            let before_owned = before_owned.clone();
+            let actions_owned = actions_owned.clone();
+            let method_owned = method_owned.clone();
+            let query_name_owned = query_name_owned.clone();
+            async move {
+                if script == SUBMIT_CONTEXT_SCRIPT {
+                    return Ok(json!({
+                        "href": before_owned,
+                        "actions": actions_owned,
+                        "method": method_owned,
+                        "queryName": query_name_owned,
+                    }));
+                }
+                if script == SUBMIT_LOCATION_SCRIPT {
+                    return Ok(json!(st.borrow().href.clone()));
+                }
+                if script.starts_with("(window.__xbr.armSlot(") {
+                    let mut s = st.borrow_mut();
+                    s.setups += 1;
+                    return Ok(json!(s.doc));
+                }
+                if script.starts_with("(function(){ var v = window.__xbr.getSlot(") {
+                    let mut s = st.borrow_mut();
+                    s.total_reads += 1;
+                    while s.next_hop < hops.len() {
+                        let (at, new_doc, new_href) = &hops[s.next_hop];
+                        if s.total_reads < *at {
+                            break;
+                        }
+                        s.doc = *new_doc;
+                        s.href = new_href.to_string();
+                        s.next_hop += 1;
+                    }
+                    // Slot never settles: only URL-proof navigation can succeed.
+                    return Ok(json!([s.doc, serde_json::Value::Null]));
+                }
+                if script.starts_with("(window.__xbr.clearSlot(") {
+                    return Ok(json!("ok"));
+                }
+                Err(format!("unexpected script: {script}"))
+            }
+        };
+        let r = poll_promise_with(promise_expr, 500, PollMode::Submit, || false, eval).await;
+        let setups = st.borrow().setups;
+        (r, setups)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_bug5_unrelated_first_hop_blocks_all_later_action_matches() {
+        // doc-A → 无关 doc-B → doc-C(action path with NO query / ?other=1 / even
+        // the exact query): after an unrelated first document change, NOTHING
+        // later may be claimed as this submission's success (Bug #5).
+        for hop2 in [
+            "https://a.example/search",
+            "https://a.example/search?other=1",
+            "https://a.example/search?q=rust",
+        ] {
+            let (r, setups) = run_multi_hop_submit(
+                vec![
+                    (2, "doc-B", "https://unrelated.example/landing"),
+                    (5, "doc-C", hop2),
+                ],
+                "https://a.example/",
+                &["https://a.example/search"],
+                "get",
+                "q",
+                r#"window.__xbr.intentSearch("rust")"#,
+            )
+            .await;
+            assert_ne!(
+                r.as_ref().ok(),
+                Some(&poll_navigated_result()),
+                "later doc-C {hop2} after unrelated doc-B must NEVER return poll_navigated_result"
+            );
+            let err = r.expect_err("unproven multi-hop sequence must end in Err");
+            assert!(err.contains("submit navigation unconfirmed"), "{err}");
+            assert_eq!(setups, 1, "intentSearch never re-armed on new pages");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_first_hop_wrong_or_missing_query_is_not_success() {
+        for bad_url in [
+            "https://a.example/search",
+            "https://a.example/search?other=1",
+        ] {
+            let (r, setups) = run_multi_hop_submit(
+                vec![(1, "doc-B", bad_url)],
+                "https://a.example/",
+                &["https://a.example/search"],
+                "get",
+                "q",
+                r#"window.__xbr.intentSearch("rust")"#,
+            )
+            .await;
+            assert!(r.is_err(), "wrong/missing query {bad_url} must fail: {r:?}");
+            assert_eq!(setups, 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_get_matching_query_and_post_prg_303_first_hop_succeed() {
+        // Correct GET query (`+` decoded to space) matches submitted query.
+        let (r, setups) = run_multi_hop_submit(
+            vec![(1, "doc-B", "https://a.example/search?q=hello+world")],
+            "https://a.example/",
+            &["https://a.example/search"],
+            "get",
+            "q",
+            r#"window.__xbr.intentSearch("hello world")"#,
+        )
+        .await;
+        assert_eq!(r.unwrap(), poll_navigated_result());
+        assert_eq!(setups, 1);
+
+        // POST `/do-search` 303 → `/results?q=...`: no intermediate document
+        // commits at `/do-search`; FIRST document is the PRG result URL with
+        // our query token → accepted on first observation, never times out.
+        let (r_post, setups_post) = run_multi_hop_submit(
+            vec![(1, "doc-B", "https://a.example/results?q=rust")],
+            "https://a.example/form",
+            &["https://a.example/do-search"],
+            "post",
+            "q",
+            r#"window.__xbr.intentSearch("rust")"#,
+        )
+        .await;
+        assert_eq!(r_post.unwrap(), poll_navigated_result());
+        assert_eq!(setups_post, 1);
+    }
+
+    #[test]
+    fn key_probe_failures_and_non_objects_mark_untracked_with_error() {
+        let r = json!({ "ok": true });
+        // Eval Err -> tracked:false + probeError + error (for interaction
+        // press_key_reaction_text), never an empty "unchanged" object.
+        let out = merge_key_probe_result(&r, Err("keyProbe eval failed: timeout".into()));
+        assert_eq!(out["tracked"], json!(false));
+        assert_eq!(out["probeError"], json!("keyProbe eval failed: timeout"));
+        assert_eq!(out["error"], json!("keyProbe eval failed: timeout"));
+        assert!(out.get("domChanged").is_none() && out.get("urlChanged").is_none());
+        assert_eq!(out["ok"], json!(true));
+
+        // Original non-empty error on r is NOT overwritten; probeError keeps
+        // the probe-specific diagnostic.
+        let r_with_err = json!({ "ok": true, "error": "original bridge error" });
+        let out_orig =
+            merge_key_probe_result(&r_with_err, Err("keyProbe eval failed: boom".into()));
+        assert_eq!(out_orig["error"], json!("original bridge error"));
+        assert_eq!(out_orig["probeError"], json!("keyProbe eval failed: boom"));
+        assert_eq!(out_orig["tracked"], json!(false));
+
+        // Non-object results (including null and JSON strings that aren't objects)
+        // also become explicit failures, never pass through unmarked.
+        for bad in [json!(null), json!("null"), json!(42), json!([true])] {
+            let out_bad = merge_key_probe_result(&r, Ok(bad));
+            assert_eq!(out_bad["tracked"], json!(false), "{out_bad}");
+            assert!(out_bad.get("probeError").and_then(|v| v.as_str()).is_some());
+            assert!(out_bad.get("error").and_then(|v| v.as_str()).is_some());
+        }
+
+        // Healthy probe object still merges normally (bridge's tracked flag kept).
+        let ok = merge_key_probe_result(
+            &r,
+            Ok(json!({ "urlChanged": false, "domChanged": true, "tracked": true })),
+        );
+        assert_eq!(ok["urlChanged"], json!(false));
+        assert_eq!(ok["domChanged"], json!(true));
+        assert_eq!(ok["tracked"], json!(true));
+        assert!(ok.get("probeError").is_none() && ok.get("error").is_none());
     }
 
     #[tokio::test(start_paused = true)]

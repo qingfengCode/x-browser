@@ -125,11 +125,9 @@ describe("useSkills pure helpers (L05, M42)", () => {
     expect(out.every((s) => s.content === "")).toBe(true);
     expect(out[0]).toMatchObject({ id: "s-0", name: "技能0", description: "描述0" });
 
-    const fallback = buildExposedSkillSnapshots(
-      ["missing-1"],
-      library,
-      [{ id: "missing-1", name: "旧名", description: "旧描述" }],
-    );
+    const fallback = buildExposedSkillSnapshots(["missing-1"], library, [
+      { id: "missing-1", name: "旧名", description: "旧描述" },
+    ]);
     expect(fallback).toEqual([
       { id: "missing-1", name: "旧名", description: "旧描述", content: "" },
     ]);
@@ -139,7 +137,14 @@ describe("useSkills pure helpers (L05, M42)", () => {
     const { normalizeLibrarySkills } = await importFresh();
     const text = "x".repeat(40_000) + "中文结尾";
     const norm = normalizeLibrarySkills([
-      { id: "big-1", name: "长".repeat(120), description: "d".repeat(500), content: text, source: "s", ts: 5 },
+      {
+        id: "big-1",
+        name: "长".repeat(120),
+        description: "d".repeat(500),
+        content: text,
+        source: "s",
+        ts: 5,
+      },
     ]);
     expect(norm).toHaveLength(1);
     expect(norm[0].content).toBe(text);
@@ -230,15 +235,25 @@ describe("useSkills backend persistence (L05, M42–M45)", () => {
     await addSkill({ name: "旧名", description: "旧描述", content: "旧内容" }, "来源");
     const id = skills.value[0].id;
 
-    expect(await updateSkill(id, { name: "新名", description: "新描述", content: "新内容" })).toBe(true);
-    expect(skills.value[0]).toMatchObject({ name: "新名", description: "新描述", content: "新内容" });
+    expect(await updateSkill(id, { name: "新名", description: "新描述", content: "新内容" })).toBe(
+      true,
+    );
+    expect(skills.value[0]).toMatchObject({
+      name: "新名",
+      description: "新描述",
+      content: "新内容",
+    });
     expect(backendItems[0]).toMatchObject({ name: "新名", content: "新内容" });
 
     // Partial patch only touches the given fields; 9000 chars fit well under 64 KiB now.
     await updateSkill(id, { content: "仅改内容" });
     await updateSkill(id, { name: "   " });
     expect(skills.value[0].name).toBe("新名");
-    await updateSkill(id, { name: "长".repeat(250), description: "d".repeat(2100), content: "c".repeat(9000) });
+    await updateSkill(id, {
+      name: "长".repeat(250),
+      description: "d".repeat(2100),
+      content: "c".repeat(9000),
+    });
     expect(skills.value[0].name.length).toBe(200);
     expect(skills.value[0].description.length).toBe(2000);
     expect(skills.value[0].content.length).toBe(9000);
@@ -267,10 +282,13 @@ describe("useSkills backend persistence (L05, M42–M45)", () => {
 
   it("addSkill rolls back on save_skill_library failure", async () => {
     backendInitialized = false;
+    backendRevision = 0;
     backendItems = [];
     localStorage.setItem(
       "xbr-skills",
-      JSON.stringify([{ id: "keep-1", name: "原有", description: "", content: "c", source: "", ts: 1 }]),
+      JSON.stringify([
+        { id: "keep-1", name: "原有", description: "", content: "c", source: "", ts: 1 },
+      ]),
     );
     const { useSkills } = await importFresh();
     const { skills, addSkill } = useSkills();
@@ -284,11 +302,15 @@ describe("useSkills backend persistence (L05, M42–M45)", () => {
   });
 
   it("M43: hydration failure aborts add/remove/update (no overwrite from localStorage seed) and later retry works", async () => {
-    const original = [{ id: "srv-1", name: "服务端原有", description: "", content: "重要正文", source: "", ts: 1 }];
+    const original = [
+      { id: "srv-1", name: "服务端原有", description: "", content: "重要正文", source: "", ts: 1 },
+    ];
     backendItems = original.map((x) => ({ ...x }));
     localStorage.setItem(
       "xbr-skills",
-      JSON.stringify([{ id: "stale-local", name: "陈旧缓存", description: "", content: "c", source: "", ts: 1 }]),
+      JSON.stringify([
+        { id: "stale-local", name: "陈旧缓存", description: "", content: "c", source: "", ts: 1 },
+      ]),
     );
     failLoadLibrary = true;
 
@@ -319,6 +341,7 @@ describe("useSkills backend persistence (L05, M42–M45)", () => {
     ];
     localStorage.setItem("xbr-skills", JSON.stringify(localSkills));
     backendInitialized = false;
+    backendRevision = 0;
     backendItems = [];
 
     const { useSkills } = await importFresh();
@@ -327,13 +350,20 @@ describe("useSkills backend persistence (L05, M42–M45)", () => {
 
     const saveCalls = invokeMock.mock.calls.filter(([cmd]) => cmd === "save_skill_library");
     expect(saveCalls.length).toBe(1);
-    expect(saveCalls[0][1]).not.toHaveProperty("expectedRevision"); // initial migration omits CAS
+    expect(saveCalls[0][1]).toMatchObject({ expectedRevision: 0 }); // CAS first-boot migration
     expect(backendItems.map((s) => s.id)).toEqual(["local-1"]);
     expect(skills.value.map((s) => s.id)).toEqual(["local-1"]);
 
     // Now backend is authoritative: another caller with non-empty backend gets backend items.
     backendItems = [
-      { id: "remote-1", name: "后端技能", description: "rd", content: "最新正文", source: "srv", ts: 456 },
+      {
+        id: "remote-1",
+        name: "后端技能",
+        description: "rd",
+        content: "最新正文",
+        source: "srv",
+        ts: 456,
+      },
     ];
     const fresh = await importFresh();
     const second = fresh.useSkills();
@@ -345,7 +375,9 @@ describe("useSkills backend persistence (L05, M42–M45)", () => {
   it("M45: initialized=true with empty items [] is authoritative — deleted skills are NEVER re-seeded from localStorage", async () => {
     localStorage.setItem(
       "xbr-skills",
-      JSON.stringify([{ id: "deleted-1", name: "已删除技能", description: "", content: "c", source: "", ts: 1 }]),
+      JSON.stringify([
+        { id: "deleted-1", name: "已删除技能", description: "", content: "c", source: "", ts: 1 },
+      ]),
     );
     backendInitialized = true;
     backendItems = [];
@@ -378,7 +410,9 @@ describe("useSkills backend persistence (L05, M42–M45)", () => {
     backendInitialized = false;
     localStorage.setItem(
       "xbr-skills",
-      JSON.stringify([{ id: "old-local", name: "旧缓存", description: "", content: "c", source: "", ts: 1 }]),
+      JSON.stringify([
+        { id: "old-local", name: "旧缓存", description: "", content: "c", source: "", ts: 1 },
+      ]),
     );
 
     const { useSkills } = await importFresh();
@@ -408,14 +442,18 @@ describe("useSkills backend persistence (L05, M42–M45)", () => {
     });
     localStorage.setItem(
       "xbr-skills",
-      JSON.stringify([{ id: "old-local", name: "旧缓存", description: "", content: "c", source: "", ts: 1 }]),
+      JSON.stringify([
+        { id: "old-local", name: "旧缓存", description: "", content: "c", source: "", ts: 1 },
+      ]),
     );
 
     const { useSkills } = await importFresh();
     const { skills, addSkill } = useSkills();
     const addPromise = addSkill({ name: "新编辑", description: "", content: "n" }, "s");
     releaseGet({
-      items: [{ id: "backend-only", name: "仅后端", description: "", content: "c", source: "", ts: 2 }],
+      items: [
+        { id: "backend-only", name: "仅后端", description: "", content: "c", source: "", ts: 2 },
+      ],
       revision: 1,
       initialized: true,
     });
@@ -561,8 +599,7 @@ describe("useSkills backend persistence (L05, M42–M45)", () => {
     expect(skills.value.map((s) => s.id)).toEqual(["a"]);
     const registrations = listenMock.mock.calls as unknown[][];
     const handler = registrations[registrations.length - 1]?.[1] as
-      | ((ev: unknown) => void)
-      | undefined;
+      ((ev: unknown) => void) | undefined;
     expect(typeof handler).toBe("function");
 
     const saving = addSkill({ name: "B", description: "", content: "c" }, "s");
@@ -577,7 +614,258 @@ describe("useSkills backend persistence (L05, M42–M45)", () => {
     expect(await saving).toBe(true);
     await flushAsync();
 
-    expect(getCalls, "the dropped event is retried after the save settles").toBeGreaterThan(callsAtEvent);
+    expect(getCalls, "the dropped event is retried after the save settles").toBeGreaterThan(
+      callsAtEvent,
+    );
     expect(skills.value.map((s) => s.id)).toEqual(["b"]);
+  });
+
+  it("CAS conflict refetch adopts reset initialized:false rev0 state and retries writes from rev0", async () => {
+    backendItems = [{ id: "a", name: "A", description: "", content: "body-a", source: "", ts: 1 }];
+    backendRevision = 3;
+    backendInitialized = true;
+
+    const { useSkills } = await importFresh();
+    const { skills, addSkill, updateSkill } = useSkills();
+    await flushAsync();
+    expect(skills.value.map((s) => s.id)).toEqual(["a"]);
+
+    // Backend library file is deleted/reset behind our cached rev3 mirror.
+    backendItems = [];
+    backendRevision = 0;
+    backendInitialized = false;
+    invokeMock.mockClear();
+
+    expect(await addSkill({ name: "B", description: "", content: "body-b" }, "s")).toBe(true);
+    await flushAsync();
+
+    const firstSaves = invokeMock.mock.calls.filter(([cmd]) => cmd === "save_skill_library");
+    expect(firstSaves).toHaveLength(2);
+    expect(firstSaves[0][1]).toMatchObject({ expectedRevision: 3 });
+    expect(firstSaves[1][1]).toMatchObject({ expectedRevision: 0 });
+    expect(backendRevision).toBe(1);
+    expect(backendInitialized).toBe(true);
+    expect(backendItems.map((s) => s.name)).toEqual(["B"]);
+    expect(skills.value.map((s) => s.name)).toEqual(["B"]);
+
+    // Subsequent CAS updates use the new committed revision and never stick at false.
+    const bId = skills.value[0].id;
+    invokeMock.mockClear();
+    expect(await updateSkill(bId, { name: "B-next", content: "next" })).toBe(true);
+    const nextSaves = invokeMock.mock.calls.filter(([cmd]) => cmd === "save_skill_library");
+    expect(nextSaves).toHaveLength(1);
+    expect(nextSaves[0][1]).toMatchObject({ expectedRevision: 1 });
+    expect(backendRevision).toBe(2);
+    expect(skills.value[0]).toMatchObject({ id: bId, name: "B-next", content: "next" });
+  });
+
+  it("authoritative reload without concurrent writes also accepts reset rev0 state", async () => {
+    backendItems = [{ id: "a", name: "A", description: "", content: "c", source: "", ts: 1 }];
+    backendRevision = 3;
+    backendInitialized = true;
+
+    const { useSkills } = await importFresh();
+    const { skills, addSkill, reloadSkills } = useSkills();
+    await flushAsync();
+    expect(skills.value.map((s) => s.id)).toEqual(["a"]);
+
+    backendItems = [];
+    backendRevision = 0;
+    backendInitialized = false;
+    await reloadSkills();
+    expect(skills.value).toEqual([]);
+
+    expect(await addSkill({ name: "B", description: "", content: "c" }, "s")).toBe(true);
+    expect(backendRevision).toBe(1);
+    expect(skills.value.map((s) => s.name)).toEqual(["B"]);
+  });
+
+  it("R-025: concurrent reloadSkillsFromBackend waits for slow migration and never clears seed with []", async () => {
+    localStorage.setItem(
+      "xbr-skills",
+      JSON.stringify([
+        { id: "seed-1", name: "迁移种子", description: "d", content: "body", source: "", ts: 1 },
+      ]),
+    );
+    backendInitialized = false;
+    backendRevision = 0;
+    backendItems = [];
+
+    let releaseFirstGet!: (st: unknown) => void;
+    let getCalls = 0;
+    invokeMock.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_skill_library_state") {
+        getCalls += 1;
+        if (getCalls === 1) {
+          return new Promise((res) => {
+            releaseFirstGet = res;
+          });
+        }
+        return defaultBackendMock(cmd, args);
+      }
+      return defaultBackendMock(cmd, args);
+    });
+
+    const { useSkills, reloadSkillsFromBackend } = await importFresh();
+    const { skills } = useSkills();
+    const pReload = reloadSkillsFromBackend();
+
+    // Let microtasks run: reload must wait for in-flight hydratePromise and
+    // NOT issue its own get_skill_library_state while hydration is pending.
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    expect(getCalls).toBe(1);
+    expect(skills.value.map((s) => s.id)).toEqual(["seed-1"]); // local seed placeholder
+
+    // Slow initial hydration read finally answers with stale uninitialized [].
+    releaseFirstGet({ items: [], revision: 0, initialized: false });
+    await pReload;
+    await flushAsync();
+
+    expect(backendItems.map((s) => s.id)).toEqual(["seed-1"]);
+    expect(skills.value.map((s) => s.id)).toEqual(["seed-1"]);
+    expect(JSON.parse(localStorage.getItem("xbr-skills")!)[0].id).toBe("seed-1");
+  });
+
+  it("R-025: change event during slow migration write is deferred by pendingWrites and refreshed after", async () => {
+    localStorage.setItem(
+      "xbr-skills",
+      JSON.stringify([
+        { id: "seed-1", name: "迁移种子", description: "", content: "c", source: "", ts: 1 },
+      ]),
+    );
+    backendInitialized = false;
+    backendRevision = 0;
+    backendItems = [];
+
+    let releaseMigrationSave!: () => void;
+    let saveStarted = false;
+    invokeMock.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "save_skill_library") {
+        if (!saveStarted) {
+          saveStarted = true;
+          return new Promise((res) => {
+            releaseMigrationSave = () => {
+              backendItems = (args?.items as Array<Record<string, unknown>>) ?? [];
+              backendRevision = 1;
+              backendInitialized = true;
+              res(1);
+            };
+          });
+        }
+        return defaultBackendMock(cmd, args);
+      }
+      return defaultBackendMock(cmd, args);
+    });
+
+    const { useSkills } = await importFresh();
+    const { skills } = useSkills();
+    await flushAsync();
+    expect(saveStarted).toBe(true);
+
+    // Simulate a backend change event arriving mid-migration: listener must
+    // treat migration as pendingWrites > 0 and defer instead of fetching [].
+    const handler = listenMock.mock.calls[0]?.[1] as ((ev: unknown) => void) | undefined;
+    expect(typeof handler).toBe("function");
+    const getsBeforeEvent = invokeMock.mock.calls.filter(
+      ([c]) => c === "get_skill_library_state",
+    ).length;
+    handler?.({});
+    await flushAsync();
+    const getsAfterEvent = invokeMock.mock.calls.filter(
+      ([c]) => c === "get_skill_library_state",
+    ).length;
+    expect(getsAfterEvent).toBe(getsBeforeEvent);
+
+    releaseMigrationSave();
+    await flushAsync();
+    expect(backendItems.map((s) => s.id)).toEqual(["seed-1"]);
+    expect(skills.value.map((s) => s.id)).toEqual(["seed-1"]);
+  });
+
+  it("R-025: two-window migration CAS conflict adopts backend initialized library without blind overwrite", async () => {
+    localStorage.setItem(
+      "xbr-skills",
+      JSON.stringify([
+        { id: "my-seed", name: "本窗口种子", description: "", content: "c", source: "", ts: 1 },
+      ]),
+    );
+    backendInitialized = false;
+    backendRevision = 0;
+    backendItems = [];
+
+    let saveCalls = 0;
+    invokeMock.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_skill_library_state") {
+        return Promise.resolve({
+          items: JSON.parse(JSON.stringify(backendItems)),
+          revision: backendRevision,
+          initialized: backendInitialized,
+        });
+      }
+      if (cmd === "save_skill_library") {
+        saveCalls += 1;
+        if (saveCalls === 1) {
+          // Another window's migration commits just before our CAS save lands.
+          backendItems = [
+            {
+              id: "other-window-skill",
+              name: "另一窗口技能",
+              description: "d",
+              content: "正文",
+              source: "srv",
+              ts: 2,
+            },
+          ];
+          backendRevision = 1;
+          backendInitialized = true;
+          return Promise.reject(new Error("SKILL_REVISION_CONFLICT: expected 0, current 1"));
+        }
+        return defaultBackendMock(cmd, args);
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const { useSkills } = await importFresh();
+    const { skills, addSkill } = useSkills();
+    await flushAsync();
+
+    expect(skills.value.map((s) => s.id)).toEqual(["other-window-skill"]);
+    expect(backendItems.map((s) => s.id)).toEqual(["other-window-skill"]);
+    expect(saveCalls).toBe(1); // did NOT overwrite the other window with local seed
+    const firstSaveArgs = invokeMock.mock.calls.find(
+      ([c]) => c === "save_skill_library",
+    )?.[1] as Record<string, unknown>;
+    expect(firstSaveArgs.expectedRevision).toBe(0);
+
+    // Subsequent mutations rebase on adopted backend items and revision.
+    expect(await addSkill({ name: "后续新增", description: "", content: "x" }, "s")).toBe(true);
+    expect(backendItems.map((s) => s.name)).toEqual(["后续新增", "另一窗口技能"]);
+  });
+
+  it("R-025: uninitialized file with non-zero revision retries once with fresh rev and merged seed", async () => {
+    localStorage.setItem(
+      "xbr-skills",
+      JSON.stringify([
+        { id: "seed-1", name: "种子", description: "", content: "c", source: "", ts: 1 },
+      ]),
+    );
+    // Simulated edge: file exists / rev already bumped by another writer, but
+    // initialized flag still false on first read.
+    backendInitialized = false;
+    backendRevision = 5;
+    backendItems = [];
+
+    const { useSkills } = await importFresh();
+    const { skills } = useSkills();
+    await flushAsync();
+
+    const saveCalls = invokeMock.mock.calls.filter(([cmd]) => cmd === "save_skill_library");
+    expect(saveCalls.length).toBe(2);
+    expect(saveCalls[0][1]).toMatchObject({ expectedRevision: 0 });
+    expect(saveCalls[1][1]).toMatchObject({ expectedRevision: 5 });
+    expect(skills.value.map((s) => s.id)).toEqual(["seed-1"]);
+    expect(backendItems.map((s) => s.id)).toEqual(["seed-1"]);
+    // No duplicate ids after merge.
+    expect(new Set(skills.value.map((s) => s.id)).size).toBe(skills.value.length);
   });
 });

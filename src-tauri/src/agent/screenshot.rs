@@ -836,9 +836,27 @@ fn window_pixels(
             }
         }
         if let Some(screen) = screen_pixels(hwnd, target_hwnd, rect, dpr, verify) {
+            // Screen grab succeeded: only accept it if IT is not near-black
+            // (occluded/minimized/black desktop fallback must not poison the
+            // model context or write evidence files, R-048).
+            if is_near_black_capture(non_black_ratio(&screen.2, screen.0, screen.1)) {
+                return Err(
+                    "截图捕获近黑/失败：PrintWindow 与屏幕抓取均只返回近黑画面，已拒绝输出黑图；请改用文本观察（get_state）"
+                        .to_string(),
+                );
+            }
             log::warn!("PrintWindow capture came back black — using screen grab instead");
             return Ok(screen);
         }
+    }
+    // Fallbacks all failed: the `bits` we would return here are still the
+    // original near-black PrintWindow buffer — never send that to a model or
+    // write it as evidence (R-048). Non-near-black normal buffers unchanged.
+    if is_near_black_capture(non_black_ratio(&bits, w, h)) {
+        return Err(
+            "截图捕获近黑/失败：PrintWindow 重试与屏幕抓取均未得到有效画面，已拒绝输出黑图；请改用文本观察（get_state）"
+                .to_string(),
+        );
     }
     verify()?;
     Ok((w, h, bits))
@@ -1351,10 +1369,16 @@ fn screen_pixels(
     }
 }
 
+/// Pure near-black capture gate (R-048): below 0.5% lit pixels is a capture
+/// failure, never evidence to hand to the model. Non-black ratios unchanged.
+fn is_near_black_capture(ratio: f64) -> bool {
+    ratio < 0.005
+}
+
 /// Fraction of sampled pixels with luma above 24 (i.e. not near-black).
 /// PrintWindow returns an all-black buffer in RDP/remote sessions; a cheap
 /// sample over the buffer detects that so we can switch to a screen grab.
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn non_black_ratio(bits: &[u8], w: u32, h: u32) -> f64 {
     if w == 0 || h == 0 {
         return 0.0;
@@ -1440,7 +1464,30 @@ fn write_png_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bmp_bytes, client_in_window, crop_bgra, ClientArea};
+    use super::{
+        bmp_bytes, client_in_window, crop_bgra, is_near_black_capture, non_black_ratio, ClientArea,
+    };
+
+    #[test]
+    fn near_black_fallback_is_rejected_but_normal_frames_pass() {
+        assert!(is_near_black_capture(0.0));
+        assert!(is_near_black_capture(0.0049));
+        assert!(!is_near_black_capture(0.005));
+        assert!(!is_near_black_capture(0.01));
+        // Pure pixel sampler: all-zero BGRA buffer has ratio 0; a mostly lit
+        // buffer (bright background with a tiny dark icon) is not near-black.
+        let (w, h) = (70u32, 70u32);
+        let black = vec![0u8; (w as usize * 4) * h as usize];
+        assert_eq!(non_black_ratio(&black, w, h), 0.0);
+        assert!(is_near_black_capture(non_black_ratio(&black, w, h)));
+        let mut light = vec![255u8; (w as usize * 4) * h as usize];
+        // Darken 1 out of 100 sampled pixels -> ratio 0.99 (well above 0.005).
+        light[0] = 0;
+        light[1] = 0;
+        light[2] = 0;
+        assert!(non_black_ratio(&light, w, h) >= 0.99);
+        assert!(!is_near_black_capture(non_black_ratio(&light, w, h)));
+    }
     use crate::webview_manager::ContentRect;
 
     /// `PrintWindow` draws the whole window rect, the invisible frame around a

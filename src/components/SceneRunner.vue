@@ -66,16 +66,18 @@ let foreignTaskId = "";
 let unlisten: UnlistenFn[] = [];
 
 /** A run triggered elsewhere (MCP / script / another panel) is live right now. */
-const foreignActive = computed(
-  () => agentStore.running && agentStore.taskId !== jobId.value
-);
+const foreignActive = computed(() => agentStore.running && agentStore.taskId !== jobId.value);
 
 const outcomeLabel = computed(() => {
   switch (outcome.value) {
-    case "completed": return "✓ 已完成";
-    case "cancelled": return "已取消";
-    case "error": return "✗ 执行出错";
-    default: return "";
+    case "completed":
+      return "✓ 已完成";
+    case "cancelled":
+      return "已取消";
+    case "error":
+      return "✗ 执行出错";
+    default:
+      return "";
   }
 });
 
@@ -130,16 +132,21 @@ watch(
       error.value = "";
       shots.value = {};
     }
-  }
+  },
 );
 
 const sceneLabel = computed(() => {
   switch (props.scene) {
-    case "test": return "AI 测试";
-    case "security": return "AI 安全扫描";
-    case "crawler": return "AI 爬虫";
-    case "analytics": return "AI 数据分析";
-    default: return "自动任务";
+    case "test":
+      return "AI 测试";
+    case "security":
+      return "AI 安全扫描";
+    case "crawler":
+      return "AI 爬虫";
+    case "analytics":
+      return "AI 数据分析";
+    default:
+      return "自动任务";
   }
 });
 
@@ -163,44 +170,60 @@ async function register<T>(
 }
 
 async function ensureList() {
-  await register(api.onAgentStep, (s) => {
-    // Ignore events from other runs. `taskId` may be absent on old builds.
-    if (!showRun(s.taskId)) return;
-    const ex = steps.value.find((x) => x.index === s.index);
-    if (ex) {
-      ex.result = s.result;
-      ex.thought = s.thought;
-      ex.done = s.done;
-    } else {
-      steps.value.push({ index: s.index, result: s.result, thought: s.thought, done: s.done });
-    }
-  }, "任务步骤");
-  await register(api.onAgentAction, (a) => {
-    if (!showRun(a.taskId)) return;
-    const ex = steps.value.find((x) => x.index === a.step);
-    if (ex) {
-      ex.action = a.name;
-      ex.args = a.args;
-    } else {
-      steps.value.push({ index: a.step, action: a.name, args: a.args });
-    }
-  }, "任务动作");
-  await register(api.onAgentScreenshot, (s) => {
-    if (!showRun(s.taskId)) return;
-    shots.value[s.step] = s.path;
-  }, "任务截图");
+  await register(
+    api.onAgentStep,
+    (s) => {
+      // Ignore events from other runs. `taskId` may be absent on old builds.
+      if (!showRun(s.taskId)) return;
+      const ex = steps.value.find((x) => x.index === s.index);
+      if (ex) {
+        ex.result = s.result;
+        ex.thought = s.thought;
+        ex.done = s.done;
+      } else {
+        steps.value.push({ index: s.index, result: s.result, thought: s.thought, done: s.done });
+      }
+    },
+    "任务步骤",
+  );
+  await register(
+    api.onAgentAction,
+    (a) => {
+      if (!showRun(a.taskId)) return;
+      const ex = steps.value.find((x) => x.index === a.step);
+      if (ex) {
+        ex.action = a.name;
+        ex.args = a.args;
+      } else {
+        steps.value.push({ index: a.step, action: a.name, args: a.args });
+      }
+    },
+    "任务动作",
+  );
+  await register(
+    api.onAgentScreenshot,
+    (s) => {
+      if (!showRun(s.taskId)) return;
+      shots.value[s.step] = s.path;
+    },
+    "任务截图",
+  );
   // confirm / ask dialogs are handled by useAgentDialogs (shared takeover
   // logic with AgentPanel — a newer request resolves the old one).
   // A displayed run ended without us starting it (MCP/script): the backend
   // already persisted the job — just surface the final summary + outcome.
   // Our own runs are handled by the run() return value.
-  await register(api.onAgentDone, (d) => {
-    if (d.taskId && d.taskId !== jobId.value && d.taskId === foreignTaskId) {
-      result.value = d.summary;
-      outcome.value = d.outcome;
-      foreignTaskId = "";
-    }
-  }, "任务结束");
+  await register(
+    api.onAgentDone,
+    (d) => {
+      if (d.taskId && d.taskId !== jobId.value && d.taskId === foreignTaskId) {
+        result.value = d.summary;
+        outcome.value = d.outcome;
+        foreignTaskId = "";
+      }
+    },
+    "任务结束",
+  );
 }
 // Keep the setup promise: `listen()` resolves on an IPC round-trip, and a
 // listener resolving AFTER this component unmounted used to leak forever
@@ -224,7 +247,10 @@ async function run() {
   // the confirmation dialogs by it, and now REJECTS a second run that reuses a
   // live id — `Date.now()` collided for two panels started in the same ms.
   jobId.value =
-    "job-" + (crypto.randomUUID ? crypto.randomUUID() : Date.now() + "-" + Math.random().toString(36).slice(2));
+    "job-" +
+    (crypto.randomUUID
+      ? crypto.randomUUID()
+      : Date.now() + "-" + Math.random().toString(36).slice(2));
   foreignTaskId = ""; // our own run takes over the panel
 
   try {
@@ -257,7 +283,16 @@ async function stop() {
   // backend entry is dismissed by the loop, so drop it from the UI too
   // (through the composable so its expiry timer + remember/ask state clear).
   clearPendingLocal();
-  await api.cancelAgentTask(jobId.value).catch(() => {});
+  try {
+    await api.cancelAgentTask(jobId.value);
+  } catch (e) {
+    // A failed cancel IPC used to be swallowed, leaving stopping=true (and
+    // the unmount guard skipping its retry) while the backend kept driving
+    // the browser. Surface it and re-arm Stop so the user can retry.
+    console.error("[runner] cancelAgentTask failed:", e);
+    toast.error("停止任务失败，请重试", e);
+    if (running.value) stopping.value = false;
+  }
 }
 
 /** Status pill. How the last run ENDED wins over "there is a summary" — an
@@ -267,10 +302,14 @@ const statusLabel = computed(() => {
   if (stopping.value) return "正在停止…";
   if (running.value) return "运行中…";
   switch (outcome.value) {
-    case "completed": return "已完成";
-    case "cancelled": return "已取消";
-    case "error": return "执行出错";
-    default: return "待运行";
+    case "completed":
+      return "已完成";
+    case "cancelled":
+      return "已取消";
+    case "error":
+      return "执行出错";
+    default:
+      return "待运行";
   }
 });
 
@@ -284,15 +323,16 @@ watch(
   (t) => {
     if (t) run();
   },
-  { immediate: true }
+  { immediate: true },
 );
 
 onBeforeUnmount(() => {
   // The panel unmounts when the sidebar switches mode/scene — the backend run
   // it started keeps driving the REAL browser, and its confirmation dialogs
-  // would have no listener left to answer them. Stop our own run; dialogs are
-  // resolved by useAgentDialogs' own unmount hook (dismissAll).
-  if (running.value && !stopping.value) {
+  // would have no listener left to answer them. Retry cancel whenever OUR run
+  // is still considered running — do not trust `!stopping`, since an earlier
+  // stop's IPC may have failed or be stuck (cancel_agent_task is idempotent).
+  if (running.value) {
     void api.cancelAgentTask(jobId.value).catch(() => {});
   }
   // Wait for any still-pending listener registration before draining the
@@ -342,10 +382,19 @@ defineExpose({ run });
       <div v-for="s in steps" :key="s.index" class="step">
         <div class="step-head">
           <span class="idx">#{{ s.index }}</span>
-          <span v-if="s.action" class="action">{{ s.action }}<span v-if="s.args" class="args"> {{ JSON.stringify(s.args) }}</span></span>
+          <span v-if="s.action" class="action"
+            >{{ s.action
+            }}<span v-if="s.args" class="args"> {{ JSON.stringify(s.args) }}</span></span
+          >
         </div>
         <div v-if="s.thought" class="thought">{{ s.thought }}</div>
-        <div v-if="s.result" class="result" :class="{ pass: /^PASS/i.test(s.result), fail: /^FAIL/i.test(s.result) }">{{ s.result }}</div>
+        <div
+          v-if="s.result"
+          class="result"
+          :class="{ pass: /^PASS/i.test(s.result), fail: /^FAIL/i.test(s.result) }"
+        >
+          {{ s.result }}
+        </div>
         <img v-if="shots[s.index]" :src="convertFileSrc(shots[s.index])" class="shot" />
       </div>
       <div v-if="!steps.length && (running || foreignActive)" class="muted">正在分析页面…</div>
@@ -357,65 +406,83 @@ defineExpose({ run });
     </div>
     <div v-if="error" class="err">{{ error }}</div>
 
-    <div v-if="pendingConfirm" class="confirm">
-      <div class="confirm-title"><Icon name="alert" :size="12" /> 需要确认</div>
-      <div class="confirm-body">AI 想要{{ pendingConfirm.action === "click" ? "点击" : "操作" }}「{{ pendingConfirm.label || pendingConfirm.elementId }}」</div>
-      <div v-if="pendingConfirm.reason" class="confirm-reason"><Icon name="search" :size="12" /> {{ pendingConfirm.reason }}</div>
-      <label
-        v-if="!pendingConfirm.noAutoAllow"
-        class="confirm-remember"
-        title="勾选后点击「允许」，本次会话后续的确认请求将自动通过，不再逐条询问"
-      >
-        <input v-model="rememberAllow" type="checkbox" />
-        <span>本会话默认允许</span>
-      </label>
-      <div v-else class="confirm-reason">此类高风险操作每次都需要人工确认，不支持本会话默认允许</div>
-      <div class="confirm-actions">
-        <button class="danger" @click="answerConfirm(true)">允许</button>
-        <button class="ghost" @click="answerConfirm(false)">拒绝</button>
-      </div>
-    </div>
     <!-- Auto-allow armed: no more dialogs will show during this scene run —
          surface the state with a one-click disarm. -->
-    <div v-else-if="sessionAutoAllow" class="confirm-notice">
+    <div v-if="!pendingConfirm && sessionAutoAllow" class="confirm-notice">
       <Icon name="alert" :size="12" />
       <span>本次任务已默认允许后续确认操作</span>
       <button class="ghost" @click="resetAutoAllow">撤销</button>
     </div>
 
-    <!-- ask_user_question dialog: the model asks the user (answers go back) -->
-    <div v-if="pendingAsk" class="confirm ask">
-      <div class="confirm-title"><Icon name="question" :size="12" /> 智能体提问</div>
-      <div v-for="(q, qi) in pendingAsk.questions" :key="qi" class="ask-item">
-        <div class="ask-question">
-          <span v-if="q.header" class="ask-header">{{ q.header }}</span>{{ q.question }}
-        </div>
-        <div v-if="q.options && q.options.length" class="ask-options">
-          <label v-for="(opt, oi) in q.options" :key="oi" class="ask-option">
-            <input
-              v-if="q.multi_select"
-              type="checkbox"
-              :checked="askState[qi] && askState[qi].selected.includes(opt.label)"
-              @change="toggleAsk(qi, opt.label)"
-            />
-            <input
-              v-else
-              type="radio"
-              :name="'ask-' + qi"
-              :checked="askState[qi] && askState[qi].selected[0] === opt.label"
-              @change="pickAsk(qi, opt.label)"
-            />
-            <span class="ask-option-label">{{ opt.label }}</span>
-            <span v-if="opt.description" class="ask-option-desc">{{ opt.description }}</span>
+    <!-- Confirm / ask dialogs: teleported above full-window overlays (JobsView
+         uses --z-overlay and used to cover inline cards until timeout). -->
+    <Teleport to="body">
+      <div v-if="pendingConfirm" class="agent-inline-dialog-overlay">
+        <div class="confirm agent-inline-dialog">
+          <div class="confirm-title"><Icon name="alert" :size="12" /> 需要确认</div>
+          <div class="confirm-body">
+            AI 想要{{ pendingConfirm.action === "click" ? "点击" : "操作" }}「{{
+              pendingConfirm.label || pendingConfirm.elementId
+            }}」
+          </div>
+          <div v-if="pendingConfirm.reason" class="confirm-reason">
+            <Icon name="search" :size="12" /> {{ pendingConfirm.reason }}
+          </div>
+          <label
+            v-if="!pendingConfirm.noAutoAllow"
+            class="confirm-remember"
+            title="勾选后点击「允许」，本次会话后续的确认请求将自动通过，不再逐条询问"
+          >
+            <input v-model="rememberAllow" type="checkbox" />
+            <span>本会话默认允许</span>
           </label>
+          <div v-else class="confirm-reason">
+            此类高风险操作每次都需要人工确认，不支持本会话默认允许
+          </div>
+          <div class="confirm-actions">
+            <button class="danger" @click="answerConfirm(true)">允许</button>
+            <button class="ghost" @click="answerConfirm(false)">拒绝</button>
+          </div>
         </div>
-        <input v-model="askState[qi].custom" class="ask-custom" placeholder="或直接输入答案…" />
       </div>
-      <div class="confirm-actions">
-        <button class="primary" @click="submitAsk">提交</button>
-        <button class="ghost" @click="skipAsk">跳过</button>
+
+      <!-- ask_user_question dialog: the model asks the user (answers go back) -->
+      <div v-if="pendingAsk" class="agent-inline-dialog-overlay">
+        <div class="confirm ask agent-inline-dialog">
+          <div class="confirm-title"><Icon name="question" :size="12" /> 智能体提问</div>
+          <div v-for="(q, qi) in pendingAsk.questions" :key="qi" class="ask-item">
+            <div class="ask-question">
+              <span v-if="q.header" class="ask-header">{{ q.header }}</span
+              >{{ q.question }}
+            </div>
+            <div v-if="q.options && q.options.length" class="ask-options">
+              <label v-for="(opt, oi) in q.options" :key="oi" class="ask-option">
+                <input
+                  v-if="q.multi_select"
+                  type="checkbox"
+                  :checked="askState[qi] && askState[qi].selected.includes(opt.label)"
+                  @change="toggleAsk(qi, opt.label)"
+                />
+                <input
+                  v-else
+                  type="radio"
+                  :name="'ask-' + qi"
+                  :checked="askState[qi] && askState[qi].selected[0] === opt.label"
+                  @change="pickAsk(qi, opt.label)"
+                />
+                <span class="ask-option-label">{{ opt.label }}</span>
+                <span v-if="opt.description" class="ask-option-desc">{{ opt.description }}</span>
+              </label>
+            </div>
+            <input v-model="askState[qi].custom" class="ask-custom" placeholder="或直接输入答案…" />
+          </div>
+          <div class="confirm-actions">
+            <button class="primary" @click="submitAsk">提交</button>
+            <button class="ghost" @click="skipAsk">跳过</button>
+          </div>
+        </div>
       </div>
-    </div>
+    </Teleport>
   </div>
 </template>
 
@@ -454,15 +521,26 @@ defineExpose({ run });
   border-radius: var(--radius);
   background: var(--hover);
 }
-.status.on { color: var(--accent); }
+.status.on {
+  color: var(--accent);
+}
 .outcome {
   font-size: var(--text-xs);
   padding: 1px 8px;
   border-radius: var(--radius);
 }
-.outcome.completed { color: var(--success); background: rgba(var(--success-rgb) / 0.12); }
-.outcome.error { color: var(--danger); background: rgba(var(--danger-rgb) / 0.12); }
-.outcome.cancelled { color: var(--text-dim); background: var(--hover); }
+.outcome.completed {
+  color: var(--success);
+  background: rgba(var(--success-rgb) / 0.12);
+}
+.outcome.error {
+  color: var(--danger);
+  background: rgba(var(--danger-rgb) / 0.12);
+}
+.outcome.cancelled {
+  color: var(--text-dim);
+  background: var(--hover);
+}
 .progress {
   font-size: var(--text-xs);
   color: var(--text-faint);
@@ -504,8 +582,12 @@ defineExpose({ run });
 }
 /* The stop button already pushes itself right; the old spacer would split the
    free space (two auto margins) and leave a gap before it. */
-.head .spacer { display: none; }
-.stop-btn:hover { opacity: 0.85; }
+.head .spacer {
+  display: none;
+}
+.stop-btn:hover {
+  opacity: 0.85;
+}
 .task {
   font-size: var(--text-sm);
   color: var(--accent);
@@ -537,18 +619,51 @@ defineExpose({ run });
   align-items: baseline;
   flex-wrap: wrap;
 }
-.idx { font-size: 11px; color: var(--text-faint); }
-.action { font-size: 12px; color: var(--text); font-weight: 500; }
-.args { color: var(--text-faint); font-family: var(--font-mono); font-size: 11px; }
-.thought { font-size: 12px; color: var(--text); line-height: 1.5; margin-top: 2px; white-space: pre-wrap; }
-.result {
-  font-size: 11px; color: var(--text-dim); margin-top: 2px;
-  font-family: var(--font-mono); white-space: pre-wrap; word-break: break-word;
+.idx {
+  font-size: 11px;
+  color: var(--text-faint);
 }
-.result.pass { color: var(--success); }
-.result.fail { color: var(--danger); }
-.shot { max-width: 100%; margin-top: 6px; border-radius: var(--radius); border: 1px solid var(--border); }
-.muted { color: var(--text-faint); font-size: 12px; }
+.action {
+  font-size: 12px;
+  color: var(--text);
+  font-weight: 500;
+}
+.args {
+  color: var(--text-faint);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.thought {
+  font-size: 12px;
+  color: var(--text);
+  line-height: 1.5;
+  margin-top: 2px;
+  white-space: pre-wrap;
+}
+.result {
+  font-size: 11px;
+  color: var(--text-dim);
+  margin-top: 2px;
+  font-family: var(--font-mono);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.result.pass {
+  color: var(--success);
+}
+.result.fail {
+  color: var(--danger);
+}
+.shot {
+  max-width: 100%;
+  margin-top: 6px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+}
+.muted {
+  color: var(--text-faint);
+  font-size: 12px;
+}
 .summary {
   background: var(--chrome-bg-2);
   border: 1px solid var(--border);
@@ -556,12 +671,50 @@ defineExpose({ run });
   padding: var(--space-2);
   font-size: 12px;
 }
-/* Confirm / ask dialogs live in global.css (shared with AgentPanel). */
-.need-config {
-  background: rgba(var(--warn-rgb) / 0.08); border: 1px solid rgba(var(--warn-rgb) / 0.4);
-  border-radius: var(--radius-lg); padding: var(--space-2); font-size: 12px; color: var(--text);
-  display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap;
+/* Confirm / ask card bodies live in global.css (shared with AgentPanel);
+   their Teleported overlay shell must sit above JobsView (--z-overlay). */
+.agent-inline-dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-overlay) + 10);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: var(--overlay);
+  backdrop-filter: blur(3px);
 }
-.link { background: transparent; border: none; color: var(--accent); cursor: pointer; font-size: 12px; padding: 0; }
-.link:hover { text-decoration: underline; }
+.agent-inline-dialog {
+  width: min(420px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  /* Solid surface: global .confirm is a translucent tint meant for --chrome-bg. */
+  background: var(--chrome-bg-2);
+  color: var(--text);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-modal, 0 16px 48px rgba(0, 0, 0, 0.4));
+}
+.need-config {
+  background: rgba(var(--warn-rgb) / 0.08);
+  border: 1px solid rgba(var(--warn-rgb) / 0.4);
+  border-radius: var(--radius-lg);
+  padding: var(--space-2);
+  font-size: 12px;
+  color: var(--text);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.link {
+  background: transparent;
+  border: none;
+  color: var(--accent);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0;
+}
+.link:hover {
+  text-decoration: underline;
+}
 </style>

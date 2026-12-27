@@ -131,6 +131,422 @@ pub(crate) fn backend_proxy_plan(
     }
 }
 
+/// Whether `resolve_to_addrs` DNS pinning constrains the IP a request actually
+/// connects to for a **fixed** plan. Only true for [`BackendProxyPlan::Direct`]:
+/// under `Manual` (HTTP CONNECT / SOCKS) or an intercepted `System` proxy, the
+/// target hostname is handed to the proxy, which resolves it independently.
+///
+/// `System` is a configured mode, not proof a proxy will be used: when the
+/// system/env proxy matcher does not intercept a URL the connection is direct.
+/// Per-target callers should use [`resolve_target_proxy`] (and its
+/// `client_plan` / `proxy_dns_unpinned`) rather than assuming `System` proxies.
+pub(crate) fn proxy_dns_pin_effective(plan: &BackendProxyPlan) -> bool {
+    matches!(plan, BackendProxyPlan::Direct)
+}
+
+/// System/env proxy rules matching reqwest 0.13 (`hyper-util` `Matcher::from_system`):
+/// `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (uppercase then lowercase), `NO_PROXY`,
+/// `REQUEST_METHOD` CGI opt-out, and on Windows `Internet Settings` registry values
+/// when no corresponding env value is set. reqwest's matcher does not execute PAC
+/// scripts, so neither do we.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SystemProxyMatcher {
+    http: Option<String>,
+    https: Option<String>,
+    all: Option<String>,
+    no: Vec<NoProxyEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoProxyEntry {
+    /// `"*"` — hyper-util matches this in its domain list (any domain name).
+    All,
+    Ip(std::net::IpAddr),
+    Cidr {
+        addr: std::net::IpAddr,
+        prefix: u8,
+    },
+    Domain(String),
+}
+
+impl SystemProxyMatcher {
+    /// Pure constructor from raw proxy/no-proxy strings (empty string = unset).
+    /// Never touches process env or the OS registry, so tests need no env lock.
+    pub(crate) fn from_parts(http: &str, https: &str, all: &str, no: &str, is_cgi: bool) -> Self {
+        if is_cgi {
+            // hyper-util `Builder::build` disables every proxy in CGI mode.
+            return Self::default();
+        }
+        Self {
+            http: parse_proxy_value(http),
+            https: parse_proxy_value(https),
+            all: parse_proxy_value(all),
+            no: parse_no_proxy(no),
+        }
+    }
+
+    /// Snapshot of current process env + OS system proxy settings. Built fresh
+    /// per use so a proxy toggle is reflected without waiting for client cache TTL.
+    pub(crate) fn from_system() -> Self {
+        let is_cgi = std::env::var_os("REQUEST_METHOD").is_some();
+        if is_cgi {
+            return Self::default();
+        }
+        let env_http = first_env(&["HTTP_PROXY", "http_proxy"]);
+        let env_https = first_env(&["HTTPS_PROXY", "https_proxy"]);
+        let env_all = first_env(&["ALL_PROXY", "all_proxy"]);
+        let env_no = first_env(&["NO_PROXY", "no_proxy"]);
+
+        #[cfg(windows)]
+        let (os_http, os_https, os_no) = read_windows_proxy();
+        #[cfg(not(windows))]
+        let (os_http, os_https, os_no): (Option<String>, Option<String>, Option<String>) =
+            (None, None, None);
+
+        Self::from_merged_env_and_os(
+            env_http.as_deref(),
+            env_https.as_deref(),
+            env_all.as_deref(),
+            env_no.as_deref(),
+            os_http.as_deref(),
+            os_https.as_deref(),
+            os_no.as_deref(),
+        )
+    }
+
+    /// hyper-util `win::with_system` precedence: OS values fill `http`/`https`
+    /// only when the corresponding env string is empty, `ProxyOverride` fills
+    /// `no` only when the `NO_PROXY` env string is empty, and `ALL_PROXY` is the
+    /// fallback for each scheme inside `from_parts`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_merged_env_and_os(
+        env_http: Option<&str>,
+        env_https: Option<&str>,
+        env_all: Option<&str>,
+        env_no: Option<&str>,
+        os_http: Option<&str>,
+        os_https: Option<&str>,
+        os_no: Option<&str>,
+    ) -> Self {
+        let pick = |env: Option<&str>, os: Option<&str>| -> String {
+            match env {
+                Some(s) if !s.is_empty() => s.to_string(),
+                _ => os.unwrap_or("").to_string(),
+            }
+        };
+        Self::from_parts(
+            &pick(env_http, os_http),
+            &pick(env_https, os_https),
+            env_all.unwrap_or(""),
+            &pick(env_no, os_no),
+            false,
+        )
+    }
+
+    /// Whether this matcher routes `url` through a proxy (after `NO_PROXY`).
+    pub(crate) fn intercepts(&self, url: &url::Url) -> bool {
+        let scheme = url.scheme();
+        if scheme != "http" && scheme != "https" {
+            return false;
+        }
+        let Some(raw_host) = url.host_str().filter(|h| !h.is_empty()) else {
+            return false;
+        };
+        let host_for_ip = raw_host.trim_matches(|c| c == '[' || c == ']');
+        if let Ok(ip) = host_for_ip.parse::<std::net::IpAddr>() {
+            // hyper-util `NoProxy::contains` checks only IP/CIDR rules for literal IPs.
+            let bypassed = self.no.iter().any(|entry| match entry {
+                NoProxyEntry::Ip(addr) => *addr == ip,
+                NoProxyEntry::Cidr { addr, prefix } => ip_in_cidr(ip, *addr, *prefix),
+                NoProxyEntry::All | NoProxyEntry::Domain(_) => false,
+            });
+            if bypassed {
+                return false;
+            }
+        } else {
+            let host_lower = raw_host.to_ascii_lowercase();
+            let bypassed = self.no.iter().any(|entry| match entry {
+                NoProxyEntry::All => true,
+                NoProxyEntry::Domain(d) => domain_matches_no_proxy(d, &host_lower),
+                NoProxyEntry::Ip(_) | NoProxyEntry::Cidr { .. } => false,
+            });
+            if bypassed {
+                return false;
+            }
+        }
+
+        let scheme_proxy = if scheme == "http" {
+            self.http.is_some()
+        } else {
+            self.https.is_some()
+        };
+        scheme_proxy || self.all.is_some()
+    }
+}
+
+/// Per-target resolution of a configured plan into the client plan to build and
+/// whether the proxy resolves the target's domain name itself (unpinned).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedProxyTarget {
+    /// Plan to build the HTTP client from. `System` with no matching proxy maps
+    /// to `Direct` on non-macOS so the client explicitly uses `.no_proxy()` and
+    /// its IP pins are guaranteed to constrain the connection (on macOS, where
+    /// SystemConfiguration proxies outside env are not read here, `System` is
+    /// kept for the client so OS proxy routing is never silently bypassed).
+    pub(crate) client_plan: BackendProxyPlan,
+    /// True when a proxy will resolve a domain target hostname independently of
+    /// local `resolve_to_addrs` pins. False for `Direct`, for literal IP targets
+    /// (no proxy DNS needed), and for `System` URLs no system/env proxy intercepts.
+    pub(crate) proxy_dns_unpinned: bool,
+}
+
+pub(crate) fn resolve_target_proxy(plan: &BackendProxyPlan, url: &url::Url) -> ResolvedProxyTarget {
+    resolve_target_proxy_with(plan, url, &SystemProxyMatcher::from_system())
+}
+
+fn resolve_target_proxy_with(
+    plan: &BackendProxyPlan,
+    url: &url::Url,
+    matcher: &SystemProxyMatcher,
+) -> ResolvedProxyTarget {
+    let domain_host = url
+        .host_str()
+        .map(|h| h.trim_matches(|c| c == '[' || c == ']'))
+        .is_none_or(|h| h.parse::<std::net::IpAddr>().is_err());
+    let system_hit = matches!(plan, BackendProxyPlan::System) && matcher.intercepts(url);
+    let proxy_dns_unpinned =
+        domain_host && (matches!(plan, BackendProxyPlan::Manual(_)) || system_hit);
+    let client_plan = match plan {
+        BackendProxyPlan::System if !system_hit && !cfg!(target_os = "macos") => {
+            BackendProxyPlan::Direct
+        }
+        other => other.clone(),
+    };
+    ResolvedProxyTarget {
+        client_plan,
+        proxy_dns_unpinned,
+    }
+}
+
+fn first_env(names: &[&str]) -> Option<String> {
+    for name in names {
+        if let Ok(val) = std::env::var(name) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn parse_proxy_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = url::Url::parse(&candidate).ok()?;
+    if !matches!(
+        parsed.scheme(),
+        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+    ) {
+        return None;
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn parse_no_proxy(raw: &str) -> Vec<NoProxyEntry> {
+    let mut out = Vec::new();
+    for part in raw.split(',').map(str::trim) {
+        if part.is_empty() {
+            continue;
+        }
+        if part == "*" {
+            out.push(NoProxyEntry::All);
+            continue;
+        }
+        if let Some((ip_raw, prefix_raw)) = part.split_once('/') {
+            if let (Ok(addr), Ok(prefix)) =
+                (ip_raw.parse::<std::net::IpAddr>(), prefix_raw.parse::<u8>())
+            {
+                let max_prefix = if addr.is_ipv4() { 32 } else { 128 };
+                if prefix <= max_prefix {
+                    out.push(NoProxyEntry::Cidr { addr, prefix });
+                }
+            }
+            // Invalid CIDR text is never treated as a hostname suffix.
+            continue;
+        }
+        if let Ok(ip) = part.parse::<std::net::IpAddr>() {
+            out.push(NoProxyEntry::Ip(ip));
+        } else {
+            out.push(NoProxyEntry::Domain(part.to_ascii_lowercase()));
+        }
+    }
+    out
+}
+
+fn domain_matches_no_proxy(entry: &str, host_lower: &str) -> bool {
+    let base = entry.strip_prefix('.').unwrap_or(entry);
+    if base.is_empty() {
+        return false;
+    }
+    host_lower == base
+        || host_lower
+            .strip_suffix(base)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn ip_in_cidr(addr: std::net::IpAddr, net: std::net::IpAddr, prefix: u8) -> bool {
+    match (addr, net) {
+        (std::net::IpAddr::V4(a), std::net::IpAddr::V4(n)) if prefix <= 32 => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - u32::from(prefix))
+            };
+            (u32::from(a) & mask) == (u32::from(n) & mask)
+        }
+        (std::net::IpAddr::V6(a), std::net::IpAddr::V6(n)) if prefix <= 128 => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - u32::from(prefix))
+            };
+            (u128::from(a) & mask) == (u128::from(n) & mask)
+        }
+        _ => false,
+    }
+}
+
+/// Pure conversion of Windows `Internet Settings` values into raw OS proxy
+/// `(http, https, no_proxy)` strings, matching hyper-util's `win::with_system`:
+/// `ProxyEnable == 0` disables OS proxy; `ProxyOverride` turns `;` into `,` and
+/// strips `*.` prefixes.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_os_proxy_parts(
+    proxy_enable: u32,
+    proxy_server: Option<String>,
+    proxy_override: Option<String>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    if proxy_enable == 0 {
+        return (None, None, None);
+    }
+    let server = proxy_server.filter(|s| !s.trim().is_empty());
+    let http = server.clone();
+    let https = server;
+    let no = proxy_override.map(|val| {
+        val.split(';')
+            .map(str::trim)
+            .collect::<Vec<&str>>()
+            .join(",")
+            .replace("*.", "")
+    });
+    (http, https, no)
+}
+
+#[cfg(windows)]
+fn read_windows_proxy() -> (Option<String>, Option<String>, Option<String>) {
+    use std::ffi::c_void;
+
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    // WinNT.h: HKEY_CURRENT_USER = (HKEY)(ULONG_PTR)((LONG)0x80000001)
+    let hkcu: *mut c_void = (0x8000_0001u32 as i32 as isize) as *mut c_void;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: *mut c_void,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    fn wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn reg_read_u32(hkey: *mut c_void, subkey: &str, value: &str) -> Option<u32> {
+        let sub = wide_null(subkey);
+        let name = wide_null(value);
+        let mut out: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let rc = unsafe {
+            RegGetValueW(
+                hkey,
+                sub.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_DWORD,
+                std::ptr::null_mut(),
+                &mut out as *mut u32 as *mut c_void,
+                &mut size,
+            )
+        };
+        if rc == 0 {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn reg_read_string(hkey: *mut c_void, subkey: &str, value: &str) -> Option<String> {
+        let sub = wide_null(subkey);
+        let name = wide_null(value);
+        let mut size: u32 = 0;
+        let rc = unsafe {
+            RegGetValueW(
+                hkey,
+                sub.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if rc != 0 || size == 0 || size > 1_048_576 {
+            return None;
+        }
+        let units = ((size as usize).saturating_add(1) / 2).max(1);
+        let mut buf = vec![0u16; units];
+        let mut cap = (buf.len() * 2) as u32;
+        let rc = unsafe {
+            RegGetValueW(
+                hkey,
+                sub.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr() as *mut c_void,
+                &mut cap,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        let valid_units = (cap as usize / 2).min(buf.len());
+        let slice = &buf[..valid_units];
+        let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        Some(String::from_utf16_lossy(&slice[..end]))
+    }
+
+    const SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
+    let enable = reg_read_u32(hkcu, SUBKEY, "ProxyEnable").unwrap_or(0);
+    let server = reg_read_string(hkcu, SUBKEY, "ProxyServer");
+    let over = reg_read_string(hkcu, SUBKEY, "ProxyOverride");
+    windows_os_proxy_parts(enable, server, over)
+}
+
 /// The feature flags wry passes by default; must be preserved when we supply
 /// our own browser arguments or those mitigations silently disappear.
 const DEFAULT_WRY_FEATURES: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
@@ -336,6 +752,185 @@ mod tests {
         ] {
             assert!(backend_proxy_plan(&bad, false).is_err());
         }
+    }
+
+    #[test]
+    fn proxy_dns_pin_effective_only_for_direct_plan() {
+        assert!(proxy_dns_pin_effective(&BackendProxyPlan::Direct));
+        assert!(!proxy_dns_pin_effective(&BackendProxyPlan::System));
+        assert!(!proxy_dns_pin_effective(&BackendProxyPlan::Manual(
+            "http://127.0.0.1:7890".into()
+        )));
+        assert!(!proxy_dns_pin_effective(&BackendProxyPlan::Manual(
+            "socks5://127.0.0.1:1080".into()
+        )));
+        // backend_proxy_plan maps loopback and Off to Direct (pin effective).
+        assert_eq!(
+            backend_proxy_plan(&proxy(ProxyMode::System, "http", "", 0), true)
+                .map(|p| proxy_dns_pin_effective(&p)),
+            Ok(true)
+        );
+    }
+
+    #[test]
+    fn system_proxy_no_hit_maps_to_direct_and_manual_domain_is_unpinned() {
+        // Pure matcher snapshot with NO env and NO OS proxy: process env and
+        // the machine's real registry are never touched by these tests.
+        let no_proxy = SystemProxyMatcher::from_parts("", "", "", "", false);
+        let https_domain = url::Url::parse("https://example.com/path").unwrap();
+        let http_domain = url::Url::parse("http://example.com/path").unwrap();
+        assert!(!no_proxy.intercepts(&https_domain));
+        assert!(!no_proxy.intercepts(&http_domain));
+
+        let resolved_sys =
+            resolve_target_proxy_with(&BackendProxyPlan::System, &https_domain, &no_proxy);
+        assert!(!resolved_sys.proxy_dns_unpinned);
+        if !cfg!(target_os = "macos") {
+            assert_eq!(resolved_sys.client_plan, BackendProxyPlan::Direct);
+            assert!(proxy_dns_pin_effective(&resolved_sys.client_plan));
+        }
+
+        // Manual explicit proxy is NOT treated as unpinned System even when the
+        // system matcher itself is empty.
+        let manual = BackendProxyPlan::Manual("http://127.0.0.1:7890".into());
+        let resolved_manual = resolve_target_proxy_with(&manual, &https_domain, &no_proxy);
+        assert_eq!(resolved_manual.client_plan, manual);
+        assert!(resolved_manual.proxy_dns_unpinned);
+        assert!(!proxy_dns_pin_effective(&resolved_manual.client_plan));
+
+        // Literal IP targets never require proxy-side DNS resolution.
+        for lit in [
+            "https://93.184.216.34/",
+            "https://[2606:2800:220:1:248:1893:25c8:1946]/",
+        ] {
+            let u = url::Url::parse(lit).unwrap();
+            for p in [
+                BackendProxyPlan::Direct,
+                BackendProxyPlan::System,
+                manual.clone(),
+            ] {
+                assert!(!resolve_target_proxy_with(&p, &u, &no_proxy).proxy_dns_unpinned);
+            }
+        }
+
+        // Intercepted System domain IS proxy-DNS resolved (unpinned), while an
+        // NO_PROXY-exempted domain routes Direct with effective pin.
+        let sys_proxy = SystemProxyMatcher::from_parts(
+            "http://127.0.0.1:7890",
+            "http://127.0.0.1:7890",
+            "",
+            "bypass.example.com",
+            false,
+        );
+        let intercepted =
+            resolve_target_proxy_with(&BackendProxyPlan::System, &https_domain, &sys_proxy);
+        assert_eq!(intercepted.client_plan, BackendProxyPlan::System);
+        assert!(intercepted.proxy_dns_unpinned);
+        let exempt_u = url::Url::parse("https://bypass.example.com/x").unwrap();
+        let exempt = resolve_target_proxy_with(&BackendProxyPlan::System, &exempt_u, &sys_proxy);
+        assert!(!exempt.proxy_dns_unpinned);
+        assert_eq!(exempt.client_plan, resolved_sys.client_plan);
+    }
+
+    #[test]
+    fn system_proxy_matcher_env_os_no_proxy_cidr_and_cgi_rules() {
+        // Env string present -> OS proxy does not override it; env https absent
+        // -> OS ProxyServer fills https (hyper-util `win::with_system` semantics).
+        let merged = SystemProxyMatcher::from_merged_env_and_os(
+            Some("http://env-http:8080"),
+            None,
+            None,
+            None,
+            Some("os-proxy:7890"),
+            Some("os-proxy:7890"),
+            Some("os-bypass.test"),
+        );
+        assert!(merged.intercepts(&url::Url::parse("http://anything.test/").unwrap()));
+        assert!(merged.intercepts(&url::Url::parse("https://anything.test/").unwrap()));
+        assert!(!merged.intercepts(&url::Url::parse("https://sub.os-bypass.test/").unwrap()));
+        // Suffix without a dot boundary is NOT bypassed (falls through to proxy).
+        assert!(merged.intercepts(&url::Url::parse("https://notos-bypass.test/").unwrap()));
+
+        // ALL_PROXY fallback covers both schemes; explicit scheme proxy wins.
+        let all = SystemProxyMatcher::from_parts(
+            "",
+            "socks5://127.0.0.1:1081",
+            "socks5://127.0.0.1:1080",
+            "",
+            false,
+        );
+        assert!(all.intercepts(&url::Url::parse("http://example.com/").unwrap()));
+        assert!(all.intercepts(&url::Url::parse("https://example.com/").unwrap()));
+        let only_http = SystemProxyMatcher::from_parts("127.0.0.1:8080", "", "", "", false);
+        assert!(only_http.intercepts(&url::Url::parse("http://example.com/").unwrap()));
+        assert!(!only_http.intercepts(&url::Url::parse("https://example.com/").unwrap()));
+
+        // NO_PROXY domain boundary, leading dot, `*`, IPv6 literal and CIDR.
+        let no = SystemProxyMatcher::from_parts(
+            "http://p:1",
+            "http://p:1",
+            "",
+            ".example.com, exact.test, 10.0.0.0/8, ::1, 2001:db8::/32",
+            false,
+        );
+        for bypass in [
+            "http://example.com/",
+            "http://a.b.example.com/",
+            "http://exact.test/",
+            "http://sub.exact.test/",
+            "http://10.1.2.3/",
+            "http://[::1]:8080/",
+            "http://[2001:db8::42]/",
+        ] {
+            assert!(
+                !no.intercepts(&url::Url::parse(bypass).unwrap()),
+                "{bypass} should bypass"
+            );
+        }
+        for intercepted in [
+            "http://badexample.com/",
+            "http://notexact.test/",
+            "http://11.0.0.1/",
+            "http://[2001:db9::1]/",
+        ] {
+            assert!(
+                no.intercepts(&url::Url::parse(intercepted).unwrap()),
+                "{intercepted} should use proxy"
+            );
+        }
+        let star = SystemProxyMatcher::from_parts("http://p:1", "http://p:1", "", "*", false);
+        assert!(!star.intercepts(&url::Url::parse("https://example.com/").unwrap()));
+
+        // CGI mode disables all proxies even when env values exist.
+        let cgi =
+            SystemProxyMatcher::from_parts("http://p:1", "http://p:1", "http://p:1", "", true);
+        assert!(!cgi.intercepts(&url::Url::parse("https://example.com/").unwrap()));
+
+        // Invalid proxy strings are ignored, not treated as a working proxy.
+        let invalid = SystemProxyMatcher::from_parts("not a url", "ftp://p:21", "", "", false);
+        assert!(!invalid.intercepts(&url::Url::parse("http://example.com/").unwrap()));
+        assert!(!invalid.intercepts(&url::Url::parse("https://example.com/").unwrap()));
+    }
+
+    #[test]
+    fn windows_os_proxy_parts_pure_rules() {
+        assert_eq!(
+            windows_os_proxy_parts(0, Some("p:1".into()), Some("a.test".into())),
+            (None, None, None)
+        );
+        assert_eq!(
+            windows_os_proxy_parts(
+                1,
+                Some("proxy.local:8080".into()),
+                Some("*.local; 10.0.0.0/8".into())
+            ),
+            (
+                Some("proxy.local:8080".into()),
+                Some("proxy.local:8080".into()),
+                Some("local,10.0.0.0/8".into())
+            )
+        );
+        assert_eq!(windows_os_proxy_parts(1, None, None), (None, None, None));
     }
 
     #[test]

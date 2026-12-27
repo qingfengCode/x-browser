@@ -81,11 +81,7 @@ export const useTabsStore = defineStore("tabs", {
         if (active === null || list.some((t) => t.id === active)) {
           const currentStillExists =
             this.activeId !== null && list.some((t) => t.id === this.activeId);
-          if (
-            active === this.activeId ||
-            this.lastActiveRev === 0 ||
-            !currentStillExists
-          ) {
+          if (active === this.activeId || this.lastActiveRev === 0 || !currentStillExists) {
             this.activeId = active;
           }
         }
@@ -249,13 +245,9 @@ export const useTabsStore = defineStore("tabs", {
         this.tabs = snap.tabs;
         for (const t of snap.tabs) rememberIcon(t.url, t.icon);
       }
-      const activeRev =
-        typeof snap.activeRev === "number" ? snap.activeRev : this.lastActiveRev;
+      const activeRev = typeof snap.activeRev === "number" ? snap.activeRev : this.lastActiveRev;
       const id = snap.activeId ?? null;
-      if (
-        activeRev >= this.lastActiveRev &&
-        (id === null || this.tabs.some((t) => t.id === id))
-      ) {
+      if (activeRev >= this.lastActiveRev && (id === null || this.tabs.some((t) => t.id === id))) {
         this.lastActiveRev = activeRev;
         this.activeId = id;
       }
@@ -292,15 +284,19 @@ export const useTabsStore = defineStore("tabs", {
     },
 
     async closeOthers(id: string) {
-      const others = this.tabs.filter((t) => t.id !== id && !t.pinned);
-      for (const other of others) {
+      const otherIds = this.tabs.filter((t) => t.id !== id && !t.pinned).map((t) => t.id);
+      for (const otherId of otherIds) {
+        // Re-read from live `this.tabs` before EACH close: a tab may have been
+        // pinned (or already closed) while an earlier `closeTab` was in flight.
+        const current = this.tabs.find((t) => t.id === otherId);
+        if (!current || current.id === id || current.pinned) continue;
         try {
-          await api.closeTab(other.id);
-          this.rememberClosed(other);
+          await api.closeTab(current.id);
+          this.rememberClosed(current);
         } catch (e) {
           // One failing close (e.g. the tab already vanished) must not abort
           // the rest, and must not skip the final sync.
-          console.error("[tabs] closeOthers failed for", other.id, e);
+          console.error("[tabs] closeOthers failed for", current.id, e);
         }
       }
       await this.sync();

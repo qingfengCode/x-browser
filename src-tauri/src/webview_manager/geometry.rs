@@ -373,14 +373,25 @@ pub(crate) fn activate_tab_inner(state: &WebviewManager, id: &str) -> bool {
     activate_tab_checked(state, id).unwrap_or(false)
 }
 
+/// Fallible placement refresh (R-059): surfaces main-thread dispatch/timeout
+/// failures to callers that must not report a viewport/size as applied when
+/// placement never completed.
+pub(crate) fn try_refresh_placement(state: &WebviewManager) -> Result<(), String> {
+    run_on_main_transition(state, |_tr, st| {
+        apply_all_bounds_now(st);
+        ((), Vec::new())
+    })
+}
+
 /// Re-place all live tabs from current `active_id` / `content_hidden` /
 /// `content_rect` without changing `active_id` itself (viewport override,
 /// mobile letterbox, `navigate` leaving `newtab`, content rect change).
+/// Compatibility wrapper for callers that do not return a size result: logs
+/// failures instead of silently dropping them (R-059).
 pub(crate) fn refresh_placement(state: &WebviewManager) {
-    let _ = run_on_main_transition(state, |_tr, st| {
-        apply_all_bounds_now(st);
-        ((), Vec::new())
-    });
+    if let Err(e) = try_refresh_placement(state) {
+        log::warn!("refresh_placement failed: {e}");
+    }
 }
 
 #[cfg(test)]

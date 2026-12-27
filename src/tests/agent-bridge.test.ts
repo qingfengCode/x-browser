@@ -21,6 +21,9 @@ import { beforeEach, describe, it, expect } from "vitest";
 import "../../src-tauri/src/injection/agent_bridge.js";
 // … and as TEXT, for installing it a second time into a fresh document.
 import bridgeSource from "../../src-tauri/src/injection/agent_bridge.js?raw";
+// Rust submit-context pre-arm script source (R-058): parity-tested against
+// bridge `intentSearch` so box heuristics / form action / method cannot drift.
+import probeSource from "../../src-tauri/src/webview_manager/probe.rs?raw";
 
 interface BridgeFillResult {
   ok: boolean;
@@ -50,14 +53,45 @@ interface EngineBridge {
   reportMeta: (opts?: { leaving?: boolean; allowEarly?: boolean }) => void;
   armShortcuts: (tickets: string[], seq?: number) => void;
   armDocument: (seq: number, tickets: string[]) => void;
-  clickProbe: (id: string | number) => { tracked: boolean; domChanged: boolean; [k: string]: unknown };
-  selectOption: (id: string | number, value: string | null, label?: string | null) => { ok: boolean; selectedMatched?: boolean; [k: string]: unknown };
-  uploadFile: (id: string | number, name: string, base64: string, mime?: string) => { ok: boolean; count?: number; name?: string; error?: string };
+  clickProbe: (id: string | number) => {
+    tracked: boolean;
+    domChanged: boolean;
+    [k: string]: unknown;
+  };
+  getAttrs: (
+    id: string | number,
+    attrs: string[],
+  ) => { ok: boolean; attrs: Record<string, string | null>; error?: string };
+  selectOption: (
+    id: string | number,
+    value: string | null,
+    label?: string | null,
+  ) => { ok: boolean; selectedMatched?: boolean; [k: string]: unknown };
+  uploadFile: (
+    id: string | number,
+    name: string,
+    base64: string,
+    mime?: string,
+  ) => { ok: boolean; count?: number; name?: string; error?: string };
   targetInfo: (id: string | number) => [string, string, boolean];
   elementInfoAt: (x: number | null, y: number | null) => [string, string, boolean];
   focusElement: (id: string | number) => { ok: boolean; focused?: boolean; error?: string };
-  dismissOverlay: () => Promise<{ dismissed: boolean; remaining: number; clicked: Array<{ label: string; ok: boolean }> }>;
-  waitForNetworkIdle: (timeout?: number, quietMs?: number, leaseId?: string | number) => Promise<{ idle: boolean; pending?: number; tracked?: boolean; cancelled?: boolean; error?: string }>;
+  dismissOverlay: () => Promise<{
+    dismissed: boolean;
+    remaining: number;
+    clicked: Array<{ label: string; ok: boolean }>;
+  }>;
+  waitForNetworkIdle: (
+    timeout?: number,
+    quietMs?: number,
+    leaseId?: string | number,
+  ) => Promise<{
+    idle: boolean;
+    pending?: number;
+    tracked?: boolean;
+    cancelled?: boolean;
+    error?: string;
+  }>;
   cancelNetworkIdleWait: (leaseId: string | number) => { cancelled: boolean };
   intentSearch: (query: string) => Promise<unknown>;
   setSlot: (name: string, value: unknown) => void;
@@ -95,8 +129,7 @@ const ENGINE_SETUP = (slot: string, promise: string) =>
 const ENGINE_READ = (slot: string) =>
   `(function(){ var v = window.__xbr.getSlot(${JSON.stringify(slot)}); ` +
   `return [window.__xbr.docId, v === undefined ? null : v]; })()`;
-const ENGINE_CLEAR = (slot: string) =>
-  `(window.__xbr.clearSlot(${JSON.stringify(slot)}), 'ok')`;
+const ENGINE_CLEAR = (slot: string) => `(window.__xbr.clearSlot(${JSON.stringify(slot)}), 'ok')`;
 
 /** Run an engine script the way WebView2 does: globally, in SLOPPY mode — a
  *  rejected write to a frozen object fails silently there instead of
@@ -113,7 +146,17 @@ const flushMicrotasks = async () => {
 
 function stubRect(el: Element) {
   (el as HTMLElement).getBoundingClientRect = () =>
-    ({ left: 10, top: 10, right: 110, bottom: 40, width: 100, height: 30, x: 10, y: 10, toJSON: () => ({}) }) as DOMRect;
+    ({
+      left: 10,
+      top: 10,
+      right: 110,
+      bottom: 40,
+      width: 100,
+      height: 30,
+      x: 10,
+      y: 10,
+      toJSON: () => ({}),
+    }) as DOMRect;
 }
 
 function stubRects(win: FreshWindow, selector: string) {
@@ -168,7 +211,6 @@ async function bareBridge(
     },
   };
 }
-
 
 /** The slice of jsdom the "load never comes" test uses (the package ships no
  *  type declarations). */
@@ -329,7 +371,9 @@ describe("agent bridge (production file, jsdom)", () => {
     const b = bridge();
     const slot = "_waitSlot_vitest";
     // Arming completes with the document id …
-    expect(runEngineScript<string>(ENGINE_SETUP(slot, "Promise.resolve({ ready: true })"))).toBe(b.docId);
+    expect(runEngineScript<string>(ENGINE_SETUP(slot, "Promise.resolve({ ready: true })"))).toBe(
+      b.docId,
+    );
     // … and the slot stays pending until the promise's callback ran.
     expect(runEngineScript(ENGINE_READ(slot))).toEqual([b.docId, null]);
     await flushMicrotasks();
@@ -356,7 +400,9 @@ describe("agent bridge (production file, jsdom)", () => {
     // Use a fresh bridge with its pre-injection encoder hook: production send()
     // uses the init-time encodeURIComponent snapshot (hostile page scripts
     // overriding it later cannot observe or corrupt meta payloads).
-    const page = await bareBridge("<!doctype html><title>Bridge</title><body></body>", { ready: "loading" });
+    const page = await bareBridge("<!doctype html><title>Bridge</title><body></body>", {
+      ready: "loading",
+    });
     const b = page.win.__xbr!;
     const payloads = page.reports;
     try {
@@ -372,7 +418,11 @@ describe("agent bridge (production file, jsdom)", () => {
       // The stuck-document fallbacks DO report: the DOM is parsed and
       // usable (`ready`), but subresources are still coming (`loading`).
       b.reportMeta({ allowEarly: true });
-      expect(payloads[payloads.length - 1]).toMatchObject({ loading: true, ready: true, leaving: false });
+      expect(payloads[payloads.length - 1]).toMatchObject({
+        loading: true,
+        ready: true,
+        leaving: false,
+      });
       b.reportMeta({ leaving: true, allowEarly: true });
       expect(payloads[payloads.length - 1]).toMatchObject({ leaving: true });
       // Once an early report is out, later ones (title changes) are not held
@@ -383,7 +433,11 @@ describe("agent bridge (production file, jsdom)", () => {
       // A finished document reports exactly that.
       page.setReady("complete");
       b.reportMeta();
-      expect(payloads[payloads.length - 1]).toMatchObject({ loading: false, ready: true, leaving: false });
+      expect(payloads[payloads.length - 1]).toMatchObject({
+        loading: false,
+        ready: true,
+        leaving: false,
+      });
     } finally {
       page.win.close();
     }
@@ -485,6 +539,11 @@ describe("agent bridge (production file, jsdom)", () => {
   it("submits a plain HTML search form — and only a plain one", async () => {
     const b = bridge();
     const rect = { width: 120, height: 20, top: 0, left: 0, right: 120, bottom: 20 } as DOMRect;
+    // intentSearch resolves after its internal waitForNetworkIdle lease ends;
+    // keep every promise so the test can drain them before finishing (a
+    // lingering lease keeps the network-capture wrapper installed and would
+    // leak into the next test's fetch check).
+    const searches: Array<Promise<unknown>> = [];
     /** A page with nothing but a search form, plus the `wire` script the
      *  page adds to it. Returns how often the form was submitted natively. */
     const searchPage = (wire: (form: HTMLFormElement, box: HTMLInputElement) => void) => {
@@ -497,7 +556,7 @@ describe("agent bridge (production file, jsdom)", () => {
         submits += 1;
       };
       wire(form, box);
-      void b.intentSearch("hello");
+      searches.push(b.intentSearch("hello"));
       return () => submits;
     };
     // The fallback waits for the page to react before it gives up on it: the
@@ -544,6 +603,11 @@ describe("agent bridge (production file, jsdom)", () => {
       setTimeout(() => form.appendChild(document.createElement("p")), 250);
     });
     await settlesTo(0, reacting);
+
+    // Drain the pending intents (their bounded network-idle waits settle in
+    // under a second on a page with no network activity) so no capture lease
+    // outlives this test.
+    await Promise.allSettled(searches);
   });
 
   // --- password echo ---------------------------------------------------------
@@ -570,6 +634,11 @@ describe("agent bridge (production file, jsdom)", () => {
     // The element list shows a mask instead of the credential.
     const listed = b.getState().elements?.find((el) => String(el.id) === secretId);
     expect(listed?.value).toBe("••••••");
+    // Generic attribute reads must not bypass password masking either (R-011).
+    const attrs = b.getAttrs(secretId as string, ["value", "type"]);
+    expect(attrs.ok).toBe(true);
+    expect(attrs.attrs.type).toBe("password");
+    expect(attrs.attrs.value).not.toContain("hunter2");
 
     // An ordinary input still reads its value back.
     const plain = addVisibleInput("plain-target");
@@ -579,6 +648,28 @@ describe("agent bridge (production file, jsdom)", () => {
       valueNow: "visible-value",
       valueMatched: true,
     });
+  });
+
+  // --- DOM change tracker detail (pushOf regression) -------------------------
+
+  it("reports element-level mutation details without throwing in the observer", async () => {
+    const b = bridge();
+    try {
+      b.setAutomation(true);
+      const btn = document.createElement("button");
+      btn.textContent = "Save";
+      document.body.appendChild(btn);
+      await flushMicrotasks();
+      btn.setAttribute("aria-label", "Delete");
+      await flushMicrotasks();
+      const state = b.getState() as {
+        changes?: { changedElements?: Array<{ tag: string; attr: string }> };
+      };
+      const changed = state.changes?.changedElements ?? [];
+      expect(changed.some((e) => e.attr === "aria-label" && e.tag === "button")).toBe(true);
+    } finally {
+      b.setAutomation(false);
+    }
   });
 
   // --- network capture filter ------------------------------------------------
@@ -597,10 +688,13 @@ describe("agent bridge (production file, jsdom)", () => {
           } as unknown as Response)) as typeof fetch;
     try {
       b.setAutomation(true);
-      await Promise.allSettled([fetch("/api/good"), fetch("/api/bad")]);
+      await Promise.allSettled([window.fetch("/api/good"), window.fetch("/api/bad")]);
       await flushMicrotasks();
 
-      expect(b.getNetworkRequests({}).requests.map((r) => r.url)).toEqual(["/api/good", "/api/bad"]);
+      expect(b.getNetworkRequests({}).requests.map((r) => r.url)).toEqual([
+        "/api/good",
+        "/api/bad",
+      ]);
       // The documented "failed / unfinished" filter.
       expect(b.getNetworkRequests({ failed: true }).requests.map((r) => r.url)).toEqual([
         "/api/bad",
@@ -648,11 +742,9 @@ describe("agent bridge (production file, jsdom)", () => {
       const realEncode = win.encodeURIComponent;
 
       win.encodeURIComponent = (value) => {
-
         if (value.startsWith("{")) reports.push(JSON.parse(value) as Record<string, unknown>);
 
         return realEncode(value);
-
       };
 
       // Installed BEFORE bridge eval: send() uses the init-time snapshot.
@@ -673,9 +765,7 @@ describe("agent bridge (production file, jsdom)", () => {
     try {
       // The bridge arrived while the document was `loading`: the fallback is
       // armed on DOMContentLoaded, one engine-give-up interval (20s) later.
-      stuck.win.document.dispatchEvent(
-        new stuck.win.Event("DOMContentLoaded", { bubbles: true }),
-      );
+      stuck.win.document.dispatchEvent(new stuck.win.Event("DOMContentLoaded", { bubbles: true }));
       expect(stuck.timers.map((t) => t.ms)).toEqual([20000]);
       stuck.setReadyState("interactive");
       // A subresource still downloading: slow, not stuck — look again later.
@@ -753,11 +843,9 @@ describe("agent bridge (production file, jsdom)", () => {
     const realEncode = win.encodeURIComponent;
 
     win.encodeURIComponent = (value) => {
-
       if (value.startsWith("{")) reports.push(JSON.parse(value) as Record<string, unknown>);
 
       return realEncode(value);
-
     };
 
     // Installed BEFORE bridge eval: send() uses the init-time snapshot.
@@ -780,16 +868,17 @@ describe("agent bridge (production file, jsdom)", () => {
       win.eval("window.__xbr.reportMeta()");
       expect(reports).toEqual([]);
 
-      // Loaded: the same state changes are reported (automation off; linkage
-      // off), which is what lets the engine re-apply capture it still wants.
+      // Loaded: BOTH automation directions and linkage-off report their state
+      // so the engine can reconcile whichever side the page changed (R-038).
       setReadyState("complete");
       win.eval("window.__xbr.setAutomation(true)");
       win.eval("window.__xbr.setAutomation(false)");
       win.eval("window.__xbr.enableLinkage()");
       win.eval("window.__xbr.disableLinkage()");
-      expect(reports).toHaveLength(2);
-      expect(reports[0]).toMatchObject({ automationOn: false, linkageOn: false });
+      expect(reports).toHaveLength(3);
+      expect(reports[0]).toMatchObject({ automationOn: true, linkageOn: false });
       expect(reports[1]).toMatchObject({ automationOn: false, linkageOn: false });
+      expect(reports[2]).toMatchObject({ automationOn: false, linkageOn: false });
     } finally {
       win.close();
     }
@@ -875,6 +964,7 @@ describe("agent bridge (production file, jsdom)", () => {
     const pressers: Array<(e: FakeKeydown) => void> = [];
     const pointers: Array<(e: FakePointer) => void> = [];
     const listened: string[] = [];
+    let documentKeydownListeners = 0;
     const doc = win.document as unknown as {
       addEventListener: (
         type: string,
@@ -882,14 +972,26 @@ describe("agent bridge (production file, jsdom)", () => {
         options?: unknown,
       ) => void;
     };
-    const realAdd = doc.addEventListener.bind(doc);
+    const realDocAdd = doc.addEventListener.bind(doc);
     doc.addEventListener = (type, fn, options) => {
-      listened.push(type);
-      if (options === true) {
-        if (type === "keydown") pressers.push(fn as (e: FakeKeydown) => void);
-        if (type === "mouseover" || type === "mouseout") pointers.push(fn as (e: FakePointer) => void);
+      if (type === "keydown") documentKeydownListeners++;
+      if (options === true && (type === "mouseover" || type === "mouseout")) {
+        listened.push(type);
+        pointers.push(fn as (e: FakePointer) => void);
       }
-      realAdd(type, fn, options);
+      realDocAdd(type, fn, options);
+    };
+    // Browser shortcuts live on WINDOW capture (R-039), not document.
+    const winTarget = win as unknown as {
+      addEventListener: (type: string, fn: (e: FakeKeydown) => void, options?: unknown) => void;
+    };
+    const realWinAdd = winTarget.addEventListener.bind(winTarget);
+    winTarget.addEventListener = (type, fn, options) => {
+      if (type === "keydown" && options === true) {
+        listened.push(type);
+        pressers.push(fn);
+      }
+      realWinAdd(type, fn, options);
     };
     const reports: Array<Record<string, unknown>> = [];
     const reportTasks: number[] = [];
@@ -897,14 +999,12 @@ describe("agent bridge (production file, jsdom)", () => {
     const realEncode = win.encodeURIComponent;
 
     win.encodeURIComponent = (value) => {
-
       if (value.startsWith("{")) {
         reports.push(JSON.parse(value) as Record<string, unknown>);
         reportTasks.push(currentTask);
       }
 
       return realEncode(value);
-
     };
 
     // Installed BEFORE bridge eval: send() uses the init-time snapshot.
@@ -928,6 +1028,7 @@ describe("agent bridge (production file, jsdom)", () => {
       },
       pointer: pointers,
       listened,
+      documentKeydownListeners,
       reports,
       reportTasks,
       runTimers(ms: number) {
@@ -1031,7 +1132,10 @@ describe("agent bridge (production file, jsdom)", () => {
       expect(page.reports[0]).toEqual({ c: "f11", t: "a" });
       // Ctrl+Shift+T: the tab that was closed last.
       page.press(keydown({ code: "KeyT", key: "T", ctrlKey: true, shiftKey: true }));
-      expect(page.reports).toEqual([{ c: "f11", t: "a" }, { c: "ctrl+shift+t", t: "b" }]);
+      expect(page.reports).toEqual([
+        { c: "f11", t: "a" },
+        { c: "ctrl+shift+t", t: "b" },
+      ]);
     } finally {
       page.win.close();
     }
@@ -1161,11 +1265,9 @@ describe("agent bridge (production file, jsdom)", () => {
       const realEncode = win.encodeURIComponent;
 
       win.encodeURIComponent = (value) => {
-
         if (value.startsWith("{")) reports.push(JSON.parse(value) as Record<string, unknown>);
 
         return realEncode(value);
-
       };
 
       // Installed BEFORE bridge eval: send() uses the init-time snapshot.
@@ -1304,12 +1406,14 @@ describe("agent bridge (production file, jsdom)", () => {
   });
 
   it("danger target info never leaks password values or form action onto plain buttons", async () => {
-    const page = await bareBridge("<!doctype html><title>Form</title><body><form action=\"/checkout/confirm\">" +
-      "<button type=\"button\" aria-label=\"取消操作\">取消</button>" +
-      "<button type=\"submit\" formaction=\"/pay/now\" aria-label=\"支付提交\">提交</button>" +
-      "<input type=\"password\" aria-label=\"pwd-field\" value=\"topsecretdelete99\" />" +
-      "<input type=\"submit\" aria-label=\"submit-delete\" value=\"删除订单\" />" +
-      "</form></body>");
+    const page = await bareBridge(
+      '<!doctype html><title>Form</title><body><form action="/checkout/confirm">' +
+        '<button type="button" aria-label="取消操作">取消</button>' +
+        '<button type="submit" formaction="/pay/now" aria-label="支付提交">提交</button>' +
+        '<input type="password" aria-label="pwd-field" value="topsecretdelete99" />' +
+        '<input type="submit" aria-label="submit-delete" value="删除订单" />' +
+        "</form></body>",
+    );
     try {
       stubRects(page.win, "button, input");
       const st = page.win.__xbr!.getState();
@@ -1326,7 +1430,9 @@ describe("agent bridge (production file, jsdom)", () => {
       const pw = page.win.document.querySelector('input[type="password"]') as HTMLInputElement;
       pw.focus();
       expect(page.win.__xbr!.elementInfoAt(null, null)[0]).not.toContain("topsecretdelete99");
-      const cancelEl = page.win.document.querySelector('button[type="button"]') as HTMLButtonElement;
+      const cancelEl = page.win.document.querySelector(
+        'button[type="button"]',
+      ) as HTMLButtonElement;
       cancelEl.focus();
       expect(page.win.__xbr!.elementInfoAt(null, null)[1]).toBe("");
     } finally {
@@ -1406,7 +1512,9 @@ describe("agent bridge (production file, jsdom)", () => {
     sel.append(o1, o2);
     stubRect(sel);
     sel.addEventListener("change", () => {
-      window.setTimeout(() => { sel.value = "a"; }, 20);
+      window.setTimeout(() => {
+        sel.value = "a";
+      }, 20);
     });
     document.body.appendChild(sel);
     const st = bridge().getState();
@@ -1416,27 +1524,48 @@ describe("agent bridge (production file, jsdom)", () => {
     expect(r.ok).toBe(true);
     expect(r.selectedMatched).toBe(true);
     await new Promise((resolve) => window.setTimeout(resolve, 60));
-    const probe = bridge().actionProbe("select", item!.id, "b") as { selectedMatched?: boolean; selected?: string };
+    const probe = bridge().actionProbe("select", item!.id, "b") as {
+      selectedMatched?: boolean;
+      selected?: string;
+    };
     expect(probe.selected).toBe("a");
     expect(probe.selectedMatched).toBe(false);
   });
 
   it("uploadFile re-reads files after change and fails when page cleared them", async () => {
-    const page = await bareBridge('<!doctype html><title>Up</title><input type="file" id="f1" aria-label="rejected-file-input" />', { manualTimers: true });
+    const page = await bareBridge(
+      '<!doctype html><title>Up</title><input type="file" id="f1" aria-label="rejected-file-input" />',
+      { manualTimers: true },
+    );
     try {
       const win = page.win;
       const store = new WeakMap<object, unknown[]>();
-      Object.defineProperty((win as unknown as { HTMLInputElement: { prototype: object } }).HTMLInputElement.prototype, "files", {
-        configurable: true,
-        get(this: object) { return store.get(this) ?? []; },
-        set(this: object, value: unknown) {
-          store.set(this, Array.isArray(value) ? value : value ? Array.from(value as ArrayLike<unknown>) : []);
+      Object.defineProperty(
+        (win as unknown as { HTMLInputElement: { prototype: object } }).HTMLInputElement.prototype,
+        "files",
+        {
+          configurable: true,
+          get(this: object) {
+            return store.get(this) ?? [];
+          },
+          set(this: object, value: unknown) {
+            store.set(
+              this,
+              Array.isArray(value) ? value : value ? Array.from(value as ArrayLike<unknown>) : [],
+            );
+          },
         },
-      });
+      );
       (win as unknown as { DataTransfer: unknown }).DataTransfer = class {
         private list: unknown[] = [];
-        items = { add: (f: unknown) => { this.list.push(f); } };
-        get files() { return this.list; }
+        items = {
+          add: (f: unknown) => {
+            this.list.push(f);
+          },
+        };
+        get files() {
+          return this.list;
+        }
       };
       const input = win.document.getElementById("f1") as HTMLInputElement;
       stubRect(input);
@@ -1470,16 +1599,41 @@ describe("agent bridge (production file, jsdom)", () => {
   });
 
   it("dismissOverlay ignores hidden leftovers and never re-clicks a no-op button 4 times", async () => {
-    const page = await bareBridge("<!doctype html><title>Overlay</title><div id=\"ov\" aria-modal=\"true\" style=\"position:fixed;z-index:999\"><button id=\"cb\" aria-label=\"关闭\">关闭</button></div>");
+    const page = await bareBridge(
+      '<!doctype html><title>Overlay</title><div id="ov" aria-modal="true" style="position:fixed;z-index:999"><button id="cb" aria-label="关闭">关闭</button></div>',
+    );
     try {
       const win = page.win;
       const doc = win.document;
       const ov = doc.getElementById("ov") as HTMLDivElement;
       const btn = doc.getElementById("cb") as HTMLButtonElement;
-      ov.getBoundingClientRect = () => ({ left: 10, top: 10, right: 810, bottom: 610, width: 800, height: 600, x: 10, y: 10, toJSON: () => ({}) }) as DOMRect;
-      btn.getBoundingClientRect = () => ({ left: 20, top: 20, right: 80, bottom: 40, width: 60, height: 20, x: 20, y: 20, toJSON: () => ({}) }) as DOMRect;
-      (doc as unknown as { elementFromPoint: (x: number, y: number) => Element | null }).elementFromPoint = (x, y) =>
-        x >= 20 && x <= 80 && y >= 20 && y <= 40 ? btn : ov;
+      ov.getBoundingClientRect = () =>
+        ({
+          left: 10,
+          top: 10,
+          right: 810,
+          bottom: 610,
+          width: 800,
+          height: 600,
+          x: 10,
+          y: 10,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      btn.getBoundingClientRect = () =>
+        ({
+          left: 20,
+          top: 20,
+          right: 80,
+          bottom: 40,
+          width: 60,
+          height: 20,
+          x: 20,
+          y: 20,
+          toJSON: () => ({}),
+        }) as DOMRect;
+      (
+        doc as unknown as { elementFromPoint: (x: number, y: number) => Element | null }
+      ).elementFromPoint = (x, y) => (x >= 20 && x <= 80 && y >= 20 && y <= 40 ? btn : ov);
 
       let clicks = 0;
       let shouldHide = true;
@@ -1516,10 +1670,16 @@ describe("agent bridge (production file, jsdom)", () => {
     try {
       const win = page.win as FreshWindow & { fetch: (url: string) => Promise<unknown> };
       const pendingResolvers: Array<(r: unknown) => void> = [];
-      const mockFetch = () => new Promise<unknown>((resolve) => { pendingResolvers.push(resolve); });
+      const mockFetch = () =>
+        new Promise<unknown>((resolve) => {
+          pendingResolvers.push(resolve);
+        });
       win.fetch = mockFetch;
       let settled = false;
-      const idleP = page.win.__xbr!.waitForNetworkIdle(3000, 60).then((r) => { settled = true; return r; });
+      const idleP = page.win.__xbr!.waitForNetworkIdle(3000, 60).then((r) => {
+        settled = true;
+        return r;
+      });
       expect(win.fetch).not.toBe(mockFetch); // network-only wrappers installed on demand
       expect(pendingResolvers.length).toBe(0);
       void win.fetch("https://net.example/a");
@@ -1541,7 +1701,10 @@ describe("agent bridge (production file, jsdom)", () => {
     try {
       const win = page.win as FreshWindow & { fetch: (url: string) => Promise<unknown> };
       let resolveFetch: (r: unknown) => void = () => {};
-      const mockFetch = () => new Promise<unknown>((resolve) => { resolveFetch = resolve; });
+      const mockFetch = () =>
+        new Promise<unknown>((resolve) => {
+          resolveFetch = resolve;
+        });
       win.fetch = mockFetch;
       const idleP = page.win.__xbr!.waitForNetworkIdle(30000, 50, 42);
       void win.fetch("https://net.example/hang");
@@ -1565,7 +1728,10 @@ describe("agent bridge (production file, jsdom)", () => {
     try {
       const win = page.win as FreshWindow & { fetch: (url: string) => Promise<unknown> };
       const pendingResolvers: Array<(r: unknown) => void> = [];
-      const mockFetch = () => new Promise<unknown>((resolve) => { pendingResolvers.push(resolve); });
+      const mockFetch = () =>
+        new Promise<unknown>((resolve) => {
+          pendingResolvers.push(resolve);
+        });
       win.fetch = mockFetch;
       page.win.__xbr!.setAutomation(true);
       void win.fetch("https://net.example/old");
@@ -1574,7 +1740,10 @@ describe("agent bridge (production file, jsdom)", () => {
       expect(win.fetch).not.toBe(mockFetch);
 
       let settled = false;
-      const idleP = page.win.__xbr!.waitForNetworkIdle(3000, 50).then((r) => { settled = true; return r; });
+      const idleP = page.win.__xbr!.waitForNetworkIdle(3000, 50).then((r) => {
+        settled = true;
+        return r;
+      });
       void win.fetch("https://net.example/new");
       const resp = { status: 200, ok: true, headers: { get: () => null } };
       // F1 started before this lease finishes: it must still be tracked and
@@ -1606,7 +1775,9 @@ describe("agent bridge (production file, jsdom)", () => {
       // native browser history changes URL back to /start without calling JS pushState.
       two.reports.length = 0;
       two.win.history.pushState({}, "", "/x");
-      const proto = Object.getPrototypeOf(two.win.history) as { pushState: (...args: unknown[]) => void };
+      const proto = Object.getPrototypeOf(two.win.history) as {
+        pushState: (...args: unknown[]) => void;
+      };
       proto.pushState.call(two.win.history, {}, "", "/start");
       two.win.dispatchEvent(new two.win.Event("popstate"));
       two.runTimers(300);
@@ -1618,7 +1789,10 @@ describe("agent bridge (production file, jsdom)", () => {
       two.win.close();
     }
 
-    const early = await bareBridge("<!doctype html><title>Early SPA</title>", { ready: "loading", manualTimers: true });
+    const early = await bareBridge("<!doctype html><title>Early SPA</title>", {
+      ready: "loading",
+      manualTimers: true,
+    });
     try {
       early.win.history.pushState({}, "", "/early");
       early.runTimers(300);
@@ -1631,5 +1805,126 @@ describe("agent bridge (production file, jsdom)", () => {
       early.win.close();
     }
   });
+});
 
+// --- R-058 submit context vs bridge intentSearch parity ---------------------
+
+function submitContextScriptSource(): string {
+  const tag = 'const SUBMIT_CONTEXT_SCRIPT: &str = r#"';
+  const start = probeSource.indexOf(tag);
+  if (start < 0) throw new Error("SUBMIT_CONTEXT_SCRIPT not found in probe.rs");
+  const bodyStart = start + tag.length;
+  const end = probeSource.indexOf('"#;', bodyStart);
+  if (end < 0) throw new Error("SUBMIT_CONTEXT_SCRIPT terminator not found");
+  return probeSource.slice(bodyStart, end);
+}
+
+describe("intentSearch vs SUBMIT_CONTEXT_SCRIPT parity (R-058)", () => {
+  interface SubmitCtx {
+    href: string;
+    actions: string[];
+    method: string;
+    queryName: string;
+    boxId: string;
+  }
+  interface BridgeSubmitInfo {
+    boxId: string;
+    formAction: string;
+    method: string;
+    queryName: string;
+    queryValue: string;
+  }
+
+  it("skips visibility/opacity/aria/fieldset decoys and resolves <base href> action identically", async () => {
+    const html =
+      '<!doctype html><html><head><base href="https://shop.example/base/"></head><body>' +
+      '<form id="decoy-form" action="https://decoy.example/search">' +
+      '<input type="search" id="decoy-hidden" name="q" style="visibility: hidden">' +
+      '<input type="search" id="decoy-opacity" name="q" style="opacity: 0">' +
+      '<input type="search" id="decoy-aria" name="q" aria-disabled="true">' +
+      '<fieldset disabled><input type="search" id="decoy-fieldset" name="q"></fieldset>' +
+      "</form>" +
+      '<form id="real-form" action="do-search" method="get">' +
+      '<input type="search" id="real-box" name="q" placeholder="Search site">' +
+      "</form></body></html>";
+    const page = await bareBridge(html, { manualTimers: true });
+    try {
+      stubRects(page.win, "input");
+      const ctx = page.win.eval(submitContextScriptSource()) as SubmitCtx;
+      expect(ctx.boxId).toBe("real-box");
+      expect(ctx.queryName).toBe("q");
+      expect(ctx.method).toBe("get");
+      expect(ctx.actions).toEqual(["https://shop.example/base/do-search"]);
+
+      const realForm = page.win.document.getElementById("real-form") as HTMLFormElement;
+      let submits = 0;
+      realForm.requestSubmit = () => {
+        submits += 1;
+      };
+      const pending = page.win.__xbr!.intentSearch("hello world");
+      void pending; // resolves cleanly on its own; window closed in finally
+
+      const bridgeInfo = page.win.eval(
+        "window.__xbrLastIntentSearchSubmit",
+      ) as BridgeSubmitInfo;
+      expect(bridgeInfo).toMatchObject({
+        boxId: "real-box",
+        formAction: "https://shop.example/base/do-search",
+        method: "get",
+        queryName: "q",
+        queryValue: "hello world",
+      });
+      // Context and bridge agree on chosen action + method + box.
+      expect(bridgeInfo.formAction).toBe(ctx.actions[0]);
+      expect(bridgeInfo.method).toBe(ctx.method);
+      expect(bridgeInfo.queryName).toBe(ctx.queryName);
+
+      // Bridge actually filled `real-box`, none of the decoys.
+      const realBox = page.win.document.getElementById("real-box") as HTMLInputElement;
+      expect(realBox.value).toBe("hello world");
+      for (const id of ["decoy-hidden", "decoy-opacity", "decoy-aria", "decoy-fieldset"]) {
+        const decoy = page.win.document.getElementById(id) as HTMLInputElement;
+        expect(decoy.value, `${id} decoy must not be filled`).toBe("");
+      }
+
+      // Drive the 150ms Enter/fallback timer and 400ms plain-form reaction
+      // timer deterministically (manualTimers).
+      page.runTimers(150);
+      page.runTimers(400);
+      expect(submits).toBe(1);
+    } finally {
+      page.win.close();
+    }
+  });
+
+  it("agrees on POST form.method and leading-slash action with name=wd box", async () => {
+    const html =
+      '<!doctype html><html><head><base href="https://shop.example/app/pages/"></head><body>' +
+      '<form id="post-form" action="/do-search" method="post">' +
+      '<input type="text" id="wd-box" name="wd" placeholder="搜索">' +
+      "</form></body></html>";
+    const page = await bareBridge(html, { manualTimers: true });
+    try {
+      stubRects(page.win, "input");
+      const ctx = page.win.eval(submitContextScriptSource()) as SubmitCtx;
+      expect(ctx).toMatchObject({
+        boxId: "wd-box",
+        queryName: "wd",
+        method: "post",
+        actions: ["https://shop.example/do-search"],
+      });
+
+      const pending = page.win.__xbr!.intentSearch("rust 指南");
+      void pending;
+      const bridgeInfo = page.win.eval(
+        "window.__xbrLastIntentSearchSubmit",
+      ) as BridgeSubmitInfo;
+      expect(bridgeInfo.formAction).toBe(ctx.actions[0]);
+      expect(bridgeInfo.method).toBe("post");
+      expect(bridgeInfo.queryName).toBe("wd");
+      expect(bridgeInfo.boxId).toBe("wd-box");
+    } finally {
+      page.win.close();
+    }
+  });
 });

@@ -102,6 +102,38 @@ fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Keep the newest `max_records` entries where possible WITHOUT ever evicting
+/// an `InProgress` record (R-057). Only the oldest FINISHED records are dropped;
+/// when active downloads alone exceed the cap the list stays longer.
+/// `list` is newest-first, so iterating in reverse visits the oldest first.
+fn prune_download_records(list: &mut Vec<DownloadInfo>, max_records: usize) {
+    let excess = list.len().saturating_sub(max_records);
+    if excess == 0 {
+        return;
+    }
+    let mut remove_indices: Vec<usize> = Vec::with_capacity(excess);
+    for (idx, info) in list.iter().enumerate().rev() {
+        if remove_indices.len() == excess {
+            break;
+        }
+        if info.state != DownloadState::InProgress {
+            remove_indices.push(idx);
+        }
+    }
+    // Indices were collected in strictly descending order.
+    for idx in remove_indices {
+        list.remove(idx);
+    }
+}
+
+/// Clear the running-ticker flag and return the ticker's "no more work" value.
+fn stop_download_ticker(state: &WebviewManager) -> bool {
+    state
+        .download_ticker
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    false
+}
+
 /// The ledger of downloads, as the chrome sees it. Every change emits a full
 /// snapshot with a monotonic revision (the same out-of-order guard the tab
 /// mirror uses), so a late snapshot can never roll the list back.
@@ -127,16 +159,24 @@ impl WebviewManager {
         );
     }
 
-    /// Open the record of a download that just started, and make sure its
-    /// progress is read.
-    fn download_started(&self, app: &AppHandle, info: DownloadInfo) {
-        {
-            let mut list = self.downloads.lock();
-            list.insert(0, info);
-            list.truncate(MAX_RECORDS);
-        }
+    /// Insert a freshly taken-over download into the ledger WITHOUT emitting
+    /// yet (R-056: `DownloadStarting` registers the record + COM handle before
+    /// `SetHandled(true)` and only publishes once the engine accepted takeover).
+    fn insert_download_record(&self, info: DownloadInfo) {
+        let mut list = self.downloads.lock();
+        list.insert(0, info);
+        prune_download_records(&mut list, MAX_RECORDS);
+    }
+
+    /// Publish the ledger and start progress polling once takeover is live.
+    fn publish_downloads(&self, app: &AppHandle) {
         self.emit_downloads(app);
         self.ensure_download_ticker(app);
+    }
+
+    /// Roll back an uncommitted record when `SetHandled(true)` failed (R-056).
+    fn discard_download_record(&self, id: &str) {
+        self.downloads.lock().retain(|d| d.id != id);
     }
 
     /// Start the progress ticker unless one is running. The flag is only ever
@@ -231,6 +271,9 @@ async fn download_ticker(app: AppHandle) {
         // next download starts a fresh ticker.
         match (dispatched, rx.await) {
             (_, Ok(true)) => {}
+            // `tick` itself cleared the flag ON THE MAIN THREAD before returning
+            // false. Do NOT clear it again from this worker: a new download may
+            // already have set the flag and spawned a fresh ticker meanwhile.
             (true, Ok(false)) => break,
             _ => {
                 if let Some(state) = app.try_state::<WebviewManager>() {
@@ -755,11 +798,22 @@ pub(super) fn download_starting(
                 match ask_where_to_save(main_window_handle(app), &dir, &name) {
                     Some(path) => path,
                     None => {
-                        // Backed out: there is no download — not one that
-                        // failed, and nothing for the chrome to list.
-                        unsafe {
-                            let _ = args.SetCancel(true);
-                            let _ = args.SetHandled(true);
+                        // Backed out: cancel the download. Never report Ok when
+                        // cancellation itself could not be established (R-056):
+                        // if SetCancel fails leave `Handled` false so the
+                        // engine's default UI still governs the operation, also
+                        // try Cancel on the operation, and return Err.
+                        if let Err(e) = unsafe { args.SetCancel(true) } {
+                            let op_cancel = unsafe { op.Cancel() };
+                            log::warn!(
+                                "Save As cancel failed (SetCancel): {e}; op.Cancel result: {op_cancel:?}"
+                            );
+                            return Err(e);
+                        }
+                        if let Err(e) = unsafe { args.SetHandled(true) } {
+                            let _ = unsafe { op.Cancel() };
+                            log::warn!("Save As cancel failed (SetHandled after SetCancel): {e}");
+                            return Err(e);
                         }
                         return Ok(());
                     }
@@ -769,49 +823,68 @@ pub(super) fn download_starting(
         None => PathBuf::from(&suggested),
     };
     let wide = windows_core::HSTRING::from(path.to_string_lossy().to_string());
-    unsafe {
-        args.SetResultFilePath(&wide)?;
-        // From here on the download is ours: no WebView2 flyout, no prompt.
-        args.SetHandled(true)?;
-    }
-
     let id = uuid::Uuid::new_v4().to_string();
     // The end of a download is learned from its own event, so it is settled
     // at once; the bytes in between are read by the ticker (this event also
     // fires for intermediate steps).
     let app2 = app.clone();
     let id2 = id.clone();
-    unsafe {
+    let mut event_token = 0i64;
+    // All fallible setup happens BEFORE `SetHandled(true)` (R-056). Until
+    // `SetHandled(true)` succeeds we never suppress the engine's default UI.
+    if let Err(e) = unsafe {
         op.add_StateChanged(
             &StateChangedEventHandler::create(Box::new(move |_, _| {
                 state_changed(&app2, &id2);
                 Ok(())
             })),
-            &mut 0,
-        )?;
+            &mut event_token,
+        )
+    } {
+        log::warn!("download StateChanged subscription failed; leaving download to WebView2: {e}");
+        return Err(e);
     }
-    LIVE_OPERATIONS.with(|m| m.borrow_mut().insert(id.clone(), op));
-    state.download_started(
-        app,
-        DownloadInfo {
-            id,
-            tab_id: tab_id.to_string(),
-            url: display_url(&url),
-            state: DownloadState::InProgress,
-            file_name: path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
-            path: path.to_string_lossy().into_owned(),
-            received: 0,
-            total: 0,
-            paused: false,
-            started_at: unix_ms(),
-            finished_at: None,
-            error: None,
-            cancel_requested: false,
-        },
-    );
+    if let Err(e) = unsafe { args.SetResultFilePath(&wide) } {
+        let _ = unsafe { op.remove_StateChanged(event_token) };
+        log::warn!("download SetResultFilePath failed; leaving download to WebView2: {e}");
+        return Err(e);
+    }
+
+    // Pre-register record + engine handle adjacently on the main thread before
+    // `SetHandled(true)` so a synchronous `StateChanged` from SetHandled/Cancel
+    // always sees BOTH halves (never a half-registered download).
+    state.insert_download_record(DownloadInfo {
+        id: id.clone(),
+        tab_id: tab_id.to_string(),
+        url: display_url(&url),
+        state: DownloadState::InProgress,
+        file_name: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        path: path.to_string_lossy().into_owned(),
+        received: 0,
+        total: 0,
+        paused: false,
+        started_at: unix_ms(),
+        finished_at: None,
+        error: None,
+        cancel_requested: false,
+    });
+    LIVE_OPERATIONS.with(|m| m.borrow_mut().insert(id.clone(), op.clone()));
+
+    if let Err(e) = unsafe { args.SetHandled(true) } {
+        // Roll back both halves BEFORE Cancel() so the Cancel-induced
+        // StateChanged is a no-op, and nothing half-registered survives.
+        state.discard_download_record(&id);
+        forget_operations(std::slice::from_ref(&id));
+        let _ = unsafe { op.Cancel() };
+        let _ = unsafe { op.remove_StateChanged(event_token) };
+        log::warn!("download SetHandled failed; rolled back record and handle: {e}");
+        return Err(e);
+    }
+
+    state.publish_downloads(app);
     Ok(())
 }
 
@@ -940,6 +1013,9 @@ fn state_changed(app: &AppHandle, id: &str) {
         return;
     };
     if !state.download_in_progress(id) {
+        // Already settled (or record removed): make sure a finished download's
+        // COM handle never stays in LIVE_OPERATIONS (R-057).
+        forget_operations(&[id.to_string()]);
         return;
     }
     let changed = poll_download(&state, id);
@@ -981,12 +1057,21 @@ fn tick(app: &AppHandle) -> bool {
         state.emit_downloads(app);
     }
     if !state.downloads_active() {
-        state
-            .download_ticker
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        return false;
+        return stop_download_ticker(&state);
     }
     true
+}
+
+/// Non-Windows has no WebView2 `DownloadOperation` to poll. Keep `tick`
+/// compilable for the cross-platform `download_ticker` loop: clear the running
+/// flag and immediately stop (`false`) so the ticker never spins or wedges the
+/// flag set (R-018).
+#[cfg(not(windows))]
+fn tick(app: &AppHandle) -> bool {
+    match app.try_state::<WebviewManager>() {
+        Some(state) => stop_download_ticker(&state),
+        None => false,
+    }
 }
 
 /// Let go of the engine handles of downloads that are over.
@@ -1042,6 +1127,111 @@ fn set_engine_paused(_id: &str, _paused: bool) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_download(id: &str, state: DownloadState) -> DownloadInfo {
+        DownloadInfo {
+            id: id.into(),
+            tab_id: "t".into(),
+            url: "https://a.example/f".into(),
+            state,
+            path: format!("C:/dl/{id}"),
+            file_name: id.into(),
+            received: 0,
+            total: 100,
+            paused: false,
+            started_at: 1,
+            finished_at: if state == DownloadState::InProgress {
+                None
+            } else {
+                Some(2)
+            },
+            error: None,
+            cancel_requested: false,
+        }
+    }
+
+    #[test]
+    fn cap_evicts_only_oldest_finished_and_never_in_progress() {
+        // 5 active items interleaved among MAX_RECORDS finished items: excess
+        // is 5, so the 5 OLDEST finished items go and every active item stays.
+        let mut list = Vec::new();
+        // Newest-first: done-(MAX-1) at front, done-0 (oldest) at the back.
+        for i in (0..MAX_RECORDS).rev() {
+            list.push(test_download(
+                &format!("done-{i}"),
+                DownloadState::Completed,
+            ));
+        }
+        for a in 0..5 {
+            list.insert(
+                a * 20,
+                test_download(&format!("live-{a}"), DownloadState::InProgress),
+            );
+        }
+        assert_eq!(list.len(), MAX_RECORDS + 5);
+        prune_download_records(&mut list, MAX_RECORDS);
+        assert_eq!(list.len(), MAX_RECORDS);
+        for a in 0..5 {
+            let id = format!("live-{a}");
+            assert!(list.iter().any(|d| d.id == id), "{id} must survive cap");
+        }
+        // done-0..done-4 (oldest at the back) were the ones evicted.
+        for i in 0..5 {
+            let id = format!("done-{i}");
+            assert!(
+                !list.iter().any(|d| d.id == id),
+                "oldest finished {id} evicted"
+            );
+        }
+        assert!(list
+            .iter()
+            .any(|d| d.id == format!("done-{}", MAX_RECORDS - 1)));
+
+        // Active downloads ALONE exceeding MAX_RECORDS stay over the cap.
+        let mut over = Vec::new();
+        for i in 0..(MAX_RECORDS + 7) {
+            over.push(test_download(
+                &format!("run-{i}"),
+                DownloadState::InProgress,
+            ));
+        }
+        for i in 0..30 {
+            over.push(test_download(&format!("old-{i}"), DownloadState::Cancelled));
+        }
+        let active_ids: Vec<String> = over[..MAX_RECORDS + 7]
+            .iter()
+            .map(|d| d.id.clone())
+            .collect();
+        prune_download_records(&mut over, MAX_RECORDS);
+        assert_eq!(over.len(), MAX_RECORDS + 7);
+        assert!(over.iter().all(|d| d.state == DownloadState::InProgress));
+        assert_eq!(
+            over.iter().map(|d| d.id.clone()).collect::<Vec<_>>(),
+            active_ids,
+            "every active record and its order are preserved"
+        );
+    }
+
+    #[test]
+    fn stopping_ticker_clears_flag_and_reports_no_more_work() {
+        let state = WebviewManager::new();
+        state
+            .download_ticker
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!stop_download_ticker(&state));
+        assert!(!state
+            .download_ticker
+            .load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_tick_symbol_is_not_cfg_windows_only() {
+        // Compile-time proof `tick` resolves without `cfg(windows)`; behavior
+        // with an AppHandle is covered by `stop_download_ticker` above.
+        let f: fn(&AppHandle) -> bool = tick;
+        let _ = f;
+    }
 
     #[test]
     fn ticker_restart_decision_matches_progress_needs() {

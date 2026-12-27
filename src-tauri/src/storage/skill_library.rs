@@ -136,6 +136,92 @@ fn skill_library_path(app: &AppHandle) -> Result<PathBuf, String> {
 
 static SKILL_LIBRARY_IO_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
+/// Cross-process CAS lock timing: active saves hold an OS file lock on
+/// `<skills>.lock` only for a few local file operations (milliseconds). The
+/// kernel releases the lock when the owning handle closes or a process dies /
+/// is killed, so no mtime lease or stale-file unlink is needed or safe.
+const SKILL_LIBRARY_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const SKILL_LIBRARY_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// `<skills-library.json>` → `<skills-library.json.lock>` (append `.lock`, not
+/// replace extension). Shared by every process using the same app data file.
+fn skill_library_lock_path(path: &Path) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| SKILL_LIBRARY_FILE.into());
+    name.push(".lock");
+    path.with_file_name(name)
+}
+
+/// OS-backed cross-process lock guard. Keeps the open `File` handle for the
+/// whole critical section; never unlinks `lock_path` on drop or stale-reclaim.
+/// Unlinking by path is fundamentally racy (a delayed reclaimer/old owner can
+/// delete a replacement holder's fresh lock file); locking a persistent inode
+/// with `File::try_lock` lets the OS release on process crash and prevents two
+/// owners from ever believing they hold the same lock simultaneously.
+#[derive(Debug)]
+struct SkillLibraryFileLock {
+    file: std::fs::File,
+}
+
+impl Drop for SkillLibraryFileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Acquire the OS exclusive non-blocking lock on `<skills>.lock`, retrying up
+/// to `timeout` (default 5s at the save call site) before returning `Err`.
+fn acquire_skill_library_file_lock(
+    lock_path: &Path,
+    timeout: std::time::Duration,
+) -> Result<SkillLibraryFileLock, String> {
+    // A fresh install may not have written any other app-data file yet.
+    if let Some(parent) = lock_path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return Err(format!("创建技能库目录失败 ({})：{e}", parent.display()));
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .map_err(|e| {
+            format!(
+                "创建技能库跨进程锁文件失败 ({})，已拒绝无锁写入: {e}",
+                lock_path.display()
+            )
+        })?;
+    let start = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(SkillLibraryFileLock { file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let elapsed = start.elapsed();
+                if elapsed >= timeout {
+                    return Err(format!(
+                        "获取技能库跨进程写锁超时（已等待 {:.1}s，上限 {}s）：另一实例正在写入技能库，请稍后重试 ({})",
+                        elapsed.as_secs_f64(),
+                        timeout.as_secs_f64(),
+                        lock_path.display()
+                    ));
+                }
+                let remaining = timeout.saturating_sub(elapsed);
+                std::thread::sleep(SKILL_LIBRARY_LOCK_POLL.min(remaining));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!(
+                    "获取技能库跨进程写锁失败 ({})，已拒绝无锁写入: {e}",
+                    lock_path.display()
+                ));
+            }
+        }
+    }
+}
+
 /// Backward-compatible file formats: legacy bare array `[...]` (revision 0)
 /// and current versioned object `{ "revision": n, "items": [...] }`.
 #[derive(Debug, Deserialize)]
@@ -446,17 +532,35 @@ pub async fn get_skill_library_state(app: AppHandle) -> Result<SkillLibraryState
     .map_err(|e| format!("技能库状态读取任务失败: {e}"))?
 }
 
-/// CAS-checked save core (`SKILL_LIBRARY_IO_LOCK` covers read-rev + conflict
-/// check + `.bak` backup + atomic replace + cache warm — no TOCTOU between two
-/// concurrent saves). Corrupt/unreadable existing files are REFUSED outright.
-/// Emits nothing; callers emit after this returns (lock released).
+/// CAS-checked save core. Lock order is ALWAYS process-local
+/// `SKILL_LIBRARY_IO_LOCK` first, then the cross-process `<skills>.lock` file
+/// (dropped in reverse order on return). Both locks span read-rev + conflict
+/// check + `.bak` backup + atomic replace + cache warm, so two PROCESSES cannot
+/// both pass CAS at revision N (R-028). Corrupt/unreadable existing files are
+/// REFUSED outright. Emits nothing; callers emit after locks are released.
 fn save_skill_library_at_path(
     path: &Path,
     items: Vec<SkillLibraryItem>,
     expected_revision: Option<u64>,
 ) -> Result<u64, String> {
+    save_skill_library_at_path_with_lock_timeout(
+        path,
+        items,
+        expected_revision,
+        SKILL_LIBRARY_LOCK_TIMEOUT,
+    )
+}
+
+fn save_skill_library_at_path_with_lock_timeout(
+    path: &Path,
+    items: Vec<SkillLibraryItem>,
+    expected_revision: Option<u64>,
+    lock_timeout: std::time::Duration,
+) -> Result<u64, String> {
     let normalized = normalize_skill_library(items)?;
     let _io_guard = SKILL_LIBRARY_IO_LOCK.lock();
+    let _cross_process_lock =
+        acquire_skill_library_file_lock(&skill_library_lock_path(path), lock_timeout)?;
 
     let existing_raw = match std::fs::read(path) {
         Ok(bytes) => Some(bytes),
@@ -835,6 +939,136 @@ mod tests {
         let (cached, initialized) = cached_library_for_path(&path);
         assert!(initialized);
         assert_eq!(cached.as_slice(), final_state.items.as_slice());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_process_lock_file_blocks_contenders_reclaims_stale_and_checks_token() {
+        let dir = std::env::temp_dir().join(format!(
+            "xbrowser-skill-xlock-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SKILL_LIBRARY_FILE);
+        let lock_path = skill_library_lock_path(&path);
+        assert_eq!(
+            lock_path.file_name().unwrap().to_string_lossy(),
+            "skills-library.json.lock"
+        );
+
+        // Holder A owns lock; contender B (no process mutex involved) times out.
+        let guard_a =
+            acquire_skill_library_file_lock(&lock_path, std::time::Duration::from_secs(1)).unwrap();
+        assert!(lock_path.exists());
+        let err =
+            acquire_skill_library_file_lock(&lock_path, std::time::Duration::from_millis(120))
+                .unwrap_err();
+        assert!(err.contains("超时"), "{err}");
+        assert!(
+            lock_path.exists(),
+            "contender timeout must not remove holder lock"
+        );
+        drop(guard_a);
+        // OS handle lock is released on drop even though the inode persists.
+        assert!(lock_path.exists(), "lock inode persists; ownership is OS-level");
+        let reclaimed =
+            acquire_skill_library_file_lock(&lock_path, std::time::Duration::from_millis(500))
+                .expect("released OS lock must be immediately reacquirable");
+        drop(reclaimed);
+
+        // An old-mtime leftover file with NO open OS lock is never reclaimed by
+        // unlinking (and never blocks acquisition) — crash cleanup is automatic.
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        drop(f);
+        let after_old =
+            acquire_skill_library_file_lock(&lock_path, std::time::Duration::from_millis(500))
+                .expect("unheld lock file with old mtime must acquire without unlink");
+        drop(after_old);
+        assert!(lock_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_fails_while_cross_process_lock_held_without_overwriting_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "xbrowser-skill-held-lock-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SKILL_LIBRARY_FILE);
+        save_skill_library_at_path(&path, vec![item("orig", "original")], None).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        // Simulate another OS process holding the lock file via its OS handle.
+        let lock_path = skill_library_lock_path(&path);
+        let external_guard =
+            acquire_skill_library_file_lock(&lock_path, std::time::Duration::from_secs(1)).unwrap();
+        let err = save_skill_library_at_path_with_lock_timeout(
+            &path,
+            vec![item("intruder", "must not land")],
+            Some(1),
+            std::time::Duration::from_millis(150),
+        )
+        .unwrap_err();
+        assert!(err.contains("锁") && err.contains("超时"), "{err}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "file not overwritten"
+        );
+
+        // Once external lock is released, expected revision 1 still succeeds.
+        drop(external_guard);
+        let new_rev =
+            save_skill_library_at_path(&path, vec![item("next", "allowed")], Some(1)).unwrap();
+        assert_eq!(new_rev, 2);
+        assert!(
+            lock_path.exists(),
+            "persistent lock inode is reused, never unlinked underneath contenders"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn simulated_instances_at_revision_n_exactly_one_cas_advances_to_n_plus_1() {
+        let dir = std::env::temp_dir().join(format!(
+            "xbrowser-skill-two-inst-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(SKILL_LIBRARY_FILE);
+        let n = 7u64;
+        write_skill_library_with_rev(&path, &[item("base", "v7")], n).unwrap();
+
+        // Instance A and instance B both read revision N before either writes.
+        let rev_seen_a = read_skill_library_with_rev(&path).unwrap().1;
+        let rev_seen_b = read_skill_library_with_rev(&path).unwrap().1;
+        assert_eq!((rev_seen_a, rev_seen_b), (n, n));
+
+        let rev_a =
+            save_skill_library_at_path(&path, vec![item("inst-a", "from A")], Some(rev_seen_a))
+                .unwrap();
+        assert_eq!(rev_a, n + 1);
+        let err_b =
+            save_skill_library_at_path(&path, vec![item("inst-b", "from B")], Some(rev_seen_b))
+                .unwrap_err();
+        assert!(err_b.contains("SKILL_REVISION_CONFLICT"), "{err_b}");
+        let (on_disk, disk_rev) = read_skill_library_with_rev(&path).unwrap();
+        assert_eq!(disk_rev, n + 1);
+        assert_eq!(on_disk[0].id, "inst-a", "loser never overwrote winner");
+        assert!(
+            skill_library_lock_path(&path).exists(),
+            "persistent lock inode remains for OS-handle locking"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

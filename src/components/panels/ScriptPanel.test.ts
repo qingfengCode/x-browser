@@ -38,16 +38,13 @@ vi.mock("../../lib/tauri", () => ({
   finishScriptRun,
 }));
 
-import ScriptPanel, {
-  normalizeNewScriptPath,
-  canCreateScript,
-} from "./ScriptPanel.vue";
+import ScriptPanel, { normalizeNewScriptPath, canCreateScript } from "./ScriptPanel.vue";
 
 interface VmLike {
   runInNewContext(
     code: string,
     sandbox: Record<string, unknown>,
-    options?: { timeout?: number }
+    options?: { timeout?: number },
   ): unknown;
 }
 
@@ -158,8 +155,16 @@ function installWorkerEnvironment() {
     return url;
   });
   const revokeUrl = vi.fn();
-  Object.defineProperty(URL, "createObjectURL", { value: createUrl, configurable: true, writable: true });
-  Object.defineProperty(URL, "revokeObjectURL", { value: revokeUrl, configurable: true, writable: true });
+  Object.defineProperty(URL, "createObjectURL", {
+    value: createUrl,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(URL, "revokeObjectURL", {
+    value: revokeUrl,
+    configurable: true,
+    writable: true,
+  });
   return { createUrl, revokeUrl };
 }
 
@@ -231,9 +236,14 @@ describe("canCreateScript", () => {
 
 describe("ScriptPanel component guards and run lifecycle", () => {
   let urlHooks: { createUrl: ReturnType<typeof vi.fn>; revokeUrl: ReturnType<typeof vi.fn> };
+  let nativeConfirmSpy: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
     vi.clearAllMocks();
+    nativeConfirmSpy = vi.fn(() => {
+      throw new Error("native window.confirm must never be called");
+    });
+    vi.stubGlobal("confirm", nativeConfirmSpy);
     urlHooks = installWorkerEnvironment();
     getWorkspaceDir.mockResolvedValue("D:/scripts");
     workspaceList.mockResolvedValue([...entries]);
@@ -306,7 +316,12 @@ describe("ScriptPanel component guards and run lifecycle", () => {
     const wrapper = await mountPanel();
     await (
       wrapper.vm as unknown as {
-        loadSnapshot: (s: { file: string | null; code: string; output: never[]; ts: number }) => Promise<void>;
+        loadSnapshot: (s: {
+          file: string | null;
+          code: string;
+          output: never[];
+          ts: number;
+        }) => Promise<void>;
       }
     ).loadSnapshot({ file: "dir.js", code: "// snap", output: [], ts: 1 });
     await flushPromises();
@@ -383,7 +398,7 @@ describe("ScriptPanel component guards and run lifecycle", () => {
     await vi.waitFor(() => expect(finishScriptRun).toHaveBeenCalledWith(runId));
     expect(order).toEqual(["cancel", "finish"]);
     await vi.waitFor(() =>
-      expect(wrapper.find("button.btn.run").attributes("disabled")).toBeUndefined()
+      expect(wrapper.find("button.btn.run").attributes("disabled")).toBeUndefined(),
     );
     expect(wrapper.find("button.btn.stop").attributes("disabled")).toBeDefined();
     expect(finishScriptRun).toHaveBeenCalledTimes(1);
@@ -490,7 +505,7 @@ describe("ScriptPanel component guards and run lifecycle", () => {
       () =>
         new Promise<void>((resolve) => {
           releaseCancel = resolve;
-        })
+        }),
     );
 
     const wrapper = await mountPanel();
@@ -532,7 +547,7 @@ describe("ScriptPanel component guards and run lifecycle", () => {
     expect(lines).toEqual(["snapshot B output"]);
     expect(wrapper.text()).not.toContain("脚本已停止");
     expect((wrapper.find("textarea.editor").element as HTMLTextAreaElement).value).toBe(
-      "// snapshot B code"
+      "// snapshot B code",
     );
     // Running state cleanly reset and not stuck.
     expect(wrapper.find("button.btn.run").attributes("disabled")).toBeUndefined();
@@ -555,6 +570,319 @@ describe("ScriptPanel component guards and run lifecycle", () => {
     expect(totalChars).toBeLessThanOrEqual(64_000);
     expect(totalChars).toBeGreaterThan(0);
     expect(snap.output.some((l) => l.text.startsWith("line99-"))).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("R-017: running script forbids saveWorkspace, keeps editor and disables workspace controls", async () => {
+    scriptAction.mockImplementationOnce(() => new Promise(() => {}));
+    workspaceRead.mockResolvedValue("// task on disk\n");
+    const wrapper = await mountPanel();
+
+    await wrapper.find("select.file-select").setValue("task.js");
+    await flushPromises();
+    // Enter workspace edit mode BEFORE the run so input + save button render.
+    await wrapper.find('button[title="更改工作区"]').trigger("click");
+    await wrapper.find("input.ws-input").setValue("D:/other-workspace");
+    await wrapper.find("textarea.editor").setValue("await xbr.listTabs();");
+
+    await wrapper.find("button.btn.run").trigger("click");
+    await vi.waitFor(() => expect(scriptAction).toHaveBeenCalledTimes(1));
+    await wrapper.vm.$nextTick();
+
+    const input = wrapper.find("input.ws-input");
+    const saveWsBtn = wrapper.find(".ws-row button.primary");
+    expect((input.element as HTMLInputElement).disabled).toBe(true);
+    expect((saveWsBtn.element as HTMLButtonElement).disabled).toBe(true);
+
+    setWorkspaceDir.mockClear();
+    // Call the component method directly (disabled controls don't fire native
+    // UI events, which is intentional) to prove saveWorkspace's own guard runs.
+    await (wrapper.vm as unknown as { saveWorkspace: () => Promise<void> }).saveWorkspace();
+    await flushPromises();
+
+    expect(setWorkspaceDir).not.toHaveBeenCalled();
+    expect(wrapper.find(".ws-error").text()).toContain("脚本运行中，不能切换工作区");
+    expect((wrapper.find("textarea.editor").element as HTMLTextAreaElement).value).toBe(
+      "await xbr.listTabs();",
+    );
+
+    // After stopping and finally cleanup, controls are enabled again.
+    await wrapper.find("button.btn.stop").trigger("click");
+    await vi.waitFor(() =>
+      expect((wrapper.find("button.btn.run").element as HTMLButtonElement).disabled).toBe(false),
+    );
+    expect((wrapper.find("input.ws-input").element as HTMLInputElement).disabled).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("R-088: in-app dialog cancel keeps draft/currentFile, never calls window.confirm, saving clears dirty", async () => {
+    workspaceRead.mockImplementation(async (p: string) =>
+      p === "task.js" ? "// task content\n" : "// inner content\n",
+    );
+    const wrapper = await mountPanel();
+    await wrapper.find("select.file-select").setValue("task.js");
+    await flushPromises();
+    expect((wrapper.find("textarea.editor").element as HTMLTextAreaElement).value).toBe(
+      "// task content\n",
+    );
+
+    await wrapper.find("textarea.editor").setValue("// unsaved draft");
+    workspaceRead.mockClear();
+
+    // Dirty switch opens the in-app dialog; native window.confirm is untouched.
+    await wrapper.find("select.file-select").setValue("sub/inner.js");
+    await flushPromises();
+    const overlay = wrapper.find(".script-confirm-overlay");
+    expect(overlay.exists()).toBe(true);
+    expect(overlay.find(".script-confirm-card").exists()).toBe(true);
+    expect(overlay.find('[data-test="discard-confirm"]').text()).toBe("放弃修改并继续");
+    expect(overlay.find('[data-test="discard-cancel"]').text()).toBe("取消");
+    expect(nativeConfirmSpy).not.toHaveBeenCalled();
+
+    // While the dialog is open the draft is NOT dropped and the target is NOT read.
+    expect((wrapper.find("textarea.editor").element as HTMLTextAreaElement).value).toBe(
+      "// unsaved draft",
+    );
+    expect(workspaceRead).not.toHaveBeenCalledWith("sub/inner.js");
+
+    // A second switch attempt while the dialog is open does not stack dialogs
+    // or replace the pending switch.
+    await wrapper.find("select.file-select").setValue("sub/inner.js");
+    await flushPromises();
+    expect(wrapper.findAll(".script-confirm-overlay")).toHaveLength(1);
+    expect(nativeConfirmSpy).not.toHaveBeenCalled();
+
+    // Cancel: dropdown reverts to task.js, draft stays, target never read.
+    await wrapper.find('[data-test="discard-cancel"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".script-confirm-overlay").exists()).toBe(false);
+    expect((wrapper.find("select.file-select").element as HTMLSelectElement).value).toBe("task.js");
+    expect((wrapper.find("textarea.editor").element as HTMLTextAreaElement).value).toBe(
+      "// unsaved draft",
+    );
+    expect(workspaceRead).not.toHaveBeenCalledWith("sub/inner.js");
+    expect(nativeConfirmSpy).not.toHaveBeenCalled();
+
+    // Save updates baseline: switching afterwards must NOT open the dialog.
+    workspaceWrite.mockClear();
+    const bottomSave = wrapper.findAll("button.btn").find((b) => b.text().trim() === "保存")!;
+    await bottomSave.trigger("click");
+    await flushPromises();
+    expect(workspaceWrite).toHaveBeenCalledWith("task.js", "// unsaved draft");
+
+    await wrapper.find("select.file-select").setValue("sub/inner.js");
+    await flushPromises();
+    expect(wrapper.find(".script-confirm-overlay").exists()).toBe(false);
+    expect(nativeConfirmSpy).not.toHaveBeenCalled();
+    expect(workspaceRead).toHaveBeenCalledWith("sub/inner.js");
+    expect((wrapper.find("textarea.editor").element as HTMLTextAreaElement).value).toBe(
+      "// inner content\n",
+    );
+    expect((wrapper.find("select.file-select").element as HTMLSelectElement).value).toBe(
+      "sub/inner.js",
+    );
+
+    // Dirty + user clicks 放弃修改并继续: switch proceeds and loads new file.
+    await wrapper.find("textarea.editor").setValue("// second draft");
+    await wrapper.find("select.file-select").setValue("task.js");
+    await flushPromises();
+    expect(wrapper.find(".script-confirm-overlay").exists()).toBe(true);
+    await wrapper.find('[data-test="discard-confirm"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".script-confirm-overlay").exists()).toBe(false);
+    expect((wrapper.find("textarea.editor").element as HTMLTextAreaElement).value).toBe(
+      "// task content\n",
+    );
+    expect((wrapper.find("select.file-select").element as HTMLSelectElement).value).toBe("task.js");
+    expect(nativeConfirmSpy).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("dirty workspace prompt disables Run and Save buttons and blocks re-entrant saveWorkspace", async () => {
+    workspaceRead.mockResolvedValue("// task on disk\n");
+    const wrapper = await mountPanel();
+    await wrapper.find("select.file-select").setValue("task.js");
+    await flushPromises();
+    await wrapper.find("textarea.editor").setValue("// unsaved workspace draft");
+
+    await wrapper.find('button[title="更改工作区"]').trigger("click");
+    await wrapper.find("input.ws-input[placeholder]").setValue("D:/w2");
+    await wrapper.find(".ws-row button.primary").trigger("click");
+    await flushPromises();
+
+    const overlay = wrapper.find('[data-test="script-confirm-overlay"]');
+    expect(overlay.exists()).toBe(true);
+    const runBtn = wrapper.find("button.btn.run").element as HTMLButtonElement;
+    const saveWsBtn = wrapper.find(".ws-row button.primary").element as HTMLButtonElement;
+    expect(runBtn.disabled).toBe(true);
+    expect(saveWsBtn.disabled).toBe(true);
+
+    // Re-entrant saveWorkspace call while prompt is pending is a no-op.
+    await (wrapper.vm as unknown as { saveWorkspace: () => Promise<void> }).saveWorkspace();
+    await flushPromises();
+    expect(wrapper.findAll('[data-test="script-confirm-overlay"]')).toHaveLength(1);
+    expect(setWorkspaceDir).not.toHaveBeenCalled();
+
+    // Cancel restores controls and workspaceInput; draft is preserved.
+    await wrapper.find('[data-test="discard-cancel"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.find('[data-test="script-confirm-overlay"]').exists()).toBe(false);
+    expect(runBtn.disabled).toBe(false);
+    expect(saveWsBtn.disabled).toBe(false);
+    expect(setWorkspaceDir).not.toHaveBeenCalled();
+    expect((wrapper.find("textarea.editor").element as HTMLTextAreaElement).value).toBe(
+      "// unsaved workspace draft",
+    );
+    wrapper.unmount();
+  });
+
+  it("dirty prompt hanging → run() starts → confirm discard rechecks running and never calls setWorkspaceDir", async () => {
+    scriptAction.mockImplementation(() => new Promise(() => {}));
+    workspaceRead.mockResolvedValue("// task on disk\n");
+    const wrapper = await mountPanel();
+
+    await wrapper.find("select.file-select").setValue("task.js");
+    await flushPromises();
+    await wrapper.find('button[title="更改工作区"]').trigger("click");
+    await wrapper.find("input.ws-input[placeholder]").setValue("D:/w2");
+    await wrapper
+      .find("textarea.editor")
+      .setValue("await xbr.listTabs(); // dirty draft");
+
+    setWorkspaceDir.mockClear();
+    // 1) Start dirty workspace switch: in-app discard prompt hangs open.
+    await wrapper.find(".ws-row button.primary").trigger("click");
+    await flushPromises();
+    expect(wrapper.find('[data-test="script-confirm-overlay"]').exists()).toBe(true);
+    expect(setWorkspaceDir).not.toHaveBeenCalled();
+    // Template Run button is disabled while the prompt is open.
+    expect(
+      (wrapper.find("button.btn.run").element as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    // 2) A background / programmatic run starts while the prompt is open
+    // (bypassing the disabled button via keyboard shortcut or exposed API).
+    const exposed = wrapper.vm as unknown as {
+      run: () => Promise<void>;
+      stop: () => void;
+    };
+    void exposed.run();
+    await vi.waitFor(() => expect(scriptAction).toHaveBeenCalledTimes(1));
+    await flushPromises();
+    expect(wrapper.text()).toContain("运行中…");
+
+    // 3) User confirms discard: confirmDiscard resolves true, then saveWorkspace
+    // must re-check running state and abort before api.setWorkspaceDir.
+    await wrapper.find('[data-test="discard-confirm"]').trigger("click");
+    await flushPromises();
+
+    expect(setWorkspaceDir).not.toHaveBeenCalled();
+    expect(wrapper.find('[data-test="script-confirm-overlay"]').exists()).toBe(false);
+    expect(wrapper.find(".ws-error").text()).toContain("脚本运行中，不能切换工作区");
+    expect(getWorkspaceDir).toHaveBeenCalledTimes(1); // only initial mount load
+
+    // Cleanup: stop the still-running script so Worker + timers are released.
+    exposed.stop();
+    await flushPromises();
+    wrapper.unmount();
+  });
+
+  it("R-088: cancelling dirty workspace switch restores workspaceInput without dropping draft", async () => {
+    workspaceRead.mockResolvedValue("// original task\n");
+    const wrapper = await mountPanel();
+    await wrapper.find("select.file-select").setValue("task.js");
+    await flushPromises();
+    await wrapper.find("textarea.editor").setValue("// workspace draft");
+
+    await wrapper.find('button[title="更改工作区"]').trigger("click");
+    const inputSel = "input.ws-input[placeholder]";
+    await wrapper.find(inputSel).setValue("D:/w2");
+    setWorkspaceDir.mockClear();
+
+    await wrapper.find(".ws-row button.primary").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".script-confirm-overlay").exists()).toBe(true);
+    expect(setWorkspaceDir).not.toHaveBeenCalled();
+    expect(nativeConfirmSpy).not.toHaveBeenCalled();
+    // Draft and pending workspace input are still intact while prompt is open.
+    expect((wrapper.find(inputSel).element as HTMLInputElement).value).toBe("D:/w2");
+    expect((wrapper.find("textarea.editor").element as HTMLTextAreaElement).value).toBe(
+      "// workspace draft",
+    );
+
+    await wrapper.find('[data-test="discard-cancel"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".script-confirm-overlay").exists()).toBe(false);
+    expect(setWorkspaceDir).not.toHaveBeenCalled();
+    expect((wrapper.find(inputSel).element as HTMLInputElement).value).toBe("D:/scripts");
+    expect((wrapper.find("textarea.editor").element as HTMLTextAreaElement).value).toBe(
+      "// workspace draft",
+    );
+    expect((wrapper.find("select.file-select").element as HTMLSelectElement).value).toBe("task.js");
+
+    // Confirm discard → workspace switch goes through.
+    getWorkspaceDir.mockResolvedValue("D:/w2");
+    await wrapper.find(inputSel).setValue("D:/w2");
+    await wrapper.find(".ws-row button.primary").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".script-confirm-overlay").exists()).toBe(true);
+    await wrapper.find('[data-test="discard-confirm"]').trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".script-confirm-overlay").exists()).toBe(false);
+    expect(setWorkspaceDir).toHaveBeenCalledWith("D:/w2");
+    expect((wrapper.find("textarea.editor").element as HTMLTextAreaElement).value).toBe("");
+    expect(nativeConfirmSpy).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("R-088: never falls back to discard when window.confirm is unavailable; unmount cancels pending switch", async () => {
+    workspaceRead.mockResolvedValue("// disk content\n");
+    const wrapper = await mountPanel();
+    await wrapper.find("select.file-select").setValue("task.js");
+    await flushPromises();
+    await wrapper.find("textarea.editor").setValue("// precious unsaved draft");
+    workspaceRead.mockClear();
+
+    vi.stubGlobal("confirm", undefined);
+    const select = wrapper.find("select.file-select");
+    (select.element as HTMLSelectElement).value = "sub/inner.js";
+    await select.trigger("change");
+    await flushPromises();
+
+    // Unavailable native confirm must NOT default to true: dialog opens and draft stays.
+    expect(wrapper.find(".script-confirm-overlay").exists()).toBe(true);
+    expect((wrapper.find("textarea.editor").element as HTMLTextAreaElement).value).toBe(
+      "// precious unsaved draft",
+    );
+    expect(workspaceRead).not.toHaveBeenCalledWith("sub/inner.js");
+
+    // Unmount while pending resolves false and cleans up without switching.
+    wrapper.unmount();
+    await flushPromises();
+    expect(workspaceRead).not.toHaveBeenCalledWith("sub/inner.js");
+  });
+
+  it("R-088: run auto saveFile(false) updates baseline and does not cause false dirty prompt", async () => {
+    workspaceRead.mockImplementation(async (p: string) =>
+      p === "task.js" ? "// task v1\n" : "// inner v1\n",
+    );
+    const wrapper = await mountPanel();
+    await wrapper.find("select.file-select").setValue("task.js");
+    await flushPromises();
+
+    await wrapper.find("textarea.editor").setValue("console.log('auto-saved by run');");
+    await wrapper.find("button.btn.run").trigger("click");
+    await vi.waitFor(() => expect(wrapper.emitted("run-finished")?.length).toBe(1));
+    await flushPromises();
+    expect(workspaceWrite).toHaveBeenCalledWith("task.js", "console.log('auto-saved by run');");
+
+    await wrapper.find("select.file-select").setValue("sub/inner.js");
+    await flushPromises();
+    expect(wrapper.find(".script-confirm-overlay").exists()).toBe(false);
+    expect(nativeConfirmSpy).not.toHaveBeenCalled();
+    expect((wrapper.find("textarea.editor").element as HTMLTextAreaElement).value).toBe(
+      "// inner v1\n",
+    );
     wrapper.unmount();
   });
 });

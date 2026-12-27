@@ -11,6 +11,54 @@ use super::util::{
 };
 use super::ToolCtx;
 use crate::llm::ToolCall;
+use crate::net::{proxy_dns_pin_effective, proxy_plan_for_request};
+use crate::proxy::{resolve_target_proxy, BackendProxyPlan};
+use crate::webview_manager::CookieEntry;
+
+/// Uniform tool-facing cancellation text (matches `dialog_refusal_message`
+/// `DialogVerdict::Cancelled` and `DownloadOutcome::Cancelled` rendering).
+const TOOL_CANCELLED_TEXT: &str = "用户已停止任务。";
+
+/// Race `fut` against task cancellation via `AgentController::wait_cancelled`.
+/// `biased;` plus an up-front `is_cancelled` check ensure an already-cancelled
+/// task never starts new I/O and a pending cancel wins over a simultaneously
+/// ready future. `None` means cancelled; dropping `fut` aborts any in-flight
+/// reqwest connect/send/body-stream or `lookup_host` future.
+async fn or_cancel<F>(
+    controller: &crate::agent::AgentController,
+    task_id: &str,
+    fut: F,
+) -> Option<F::Output>
+where
+    F: std::future::Future,
+{
+    or_cancel_opt(Some(controller), task_id, fut).await
+}
+
+/// `Option<&AgentController>` variant for helpers shared by agent runs
+/// (`Some(controller)`) and non-cancellable callers like MCP (`None`).
+async fn or_cancel_opt<F>(
+    controller: Option<&crate::agent::AgentController>,
+    task_id: &str,
+    fut: F,
+) -> Option<F::Output>
+where
+    F: std::future::Future,
+{
+    match controller {
+        Some(c) => {
+            if c.is_cancelled(task_id) {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                _ = c.wait_cancelled(task_id) => None,
+                out = fut => Some(out),
+            }
+        }
+        None => Some(fut.await),
+    }
+}
 
 pub(super) async fn run(
     ctx: &ToolCtx<'_>,
@@ -38,33 +86,72 @@ pub(super) async fn run(
             if url.trim().is_empty() {
                 return Err("download: url is required".into());
             }
+            if controller.is_cancelled(task_id) {
+                return Ok(TOOL_CANCELLED_TEXT.into());
+            }
             // SSRF pre-check (scheme + literal host + DNS-resolved IPs) before
             // any prompt or network send. Non-http(s) / unresolvable targets
-            // fail closed here.
-            let precheck = inspect_fetch_target(&url)
-                .await
-                .map_err(|e| format!("download: {e}"))?;
+            // fail closed here, and the await itself is Stop-cancellable.
+            let Some(precheck_res) =
+                or_cancel(controller, task_id, inspect_fetch_target(&url)).await
+            else {
+                return Ok(TOOL_CANCELLED_TEXT.into());
+            };
+            let precheck = precheck_res.map_err(|e| format!("download: {e}"))?;
             let is_internal = precheck.is_internal;
             let initial_origin = origin_of(&precheck.url);
-            // The download carries the tab's cookies to the target URL (same
-            // channel curl's use_cookies opens), so it asks like a dangerous
-            // navigation does (see `download_needs_confirm`). Even a benign
-            // URL carrying the user's session cookies — or pointing at an
-            // internal/local address — asks in EVERY mode, including Auto.
+            // Configured proxy plan for this URL; `proxy_dns_unpinned` here is the
+            // STANDING initial risk (Manual unpinned domain). Default System mode
+            // without a matching OS/env proxy resolves to Direct (pin effective)
+            // and never reports unpinned; intercepted System public non-internal
+            // targets follow per-hop policy instead of standing prompts.
+            let proxy_plan = proxy_plan_for_request(Some(*app), precheck.url.as_str())
+                .map_err(|e| format!("download: {e}"))?;
+            let proxy_dns_unpinned =
+                proxy_dns_unpinned_standing_for_target(&proxy_plan, &precheck.url);
+            // R-092: read jar cookies ONCE before confirmation. The confirm
+            // decision (`has_cookies`) and the hop-0 `Cookie` header passed into
+            // `download_url_inner` come from THIS single read — a failed read
+            // maps to `has_cookies = true` (ask user) and sends no hop-0 cookie.
+            let Some(cookie_preflight) = or_cancel(
+                controller,
+                task_id,
+                read_jar_cookie_header(state, tab_id, &precheck.url),
+            )
+            .await
+            else {
+                return Ok(TOOL_CANCELLED_TEXT.into());
+            };
+            let has_cookies = cookie_preflight_has_cookies(&cookie_preflight);
+            let initial_cookie = cookie_from_preflight(&cookie_preflight);
+            // The download carries the tab's cookies to the target URL, so it
+            // asks like a dangerous navigation does (see `download_needs_confirm`).
             let dangerous = is_dangerous_url(&url);
             let gate = cfg.gate_required("download");
-            let has_cookies = download_would_send_cookies(state, tab_id, &url).await;
             let mut initial_internal_confirmed = false;
-            if download_needs_confirm(dangerous, gate, has_cookies, is_internal) {
-                let no_auto_allow = dangerous || has_cookies || is_internal;
+            let mut initial_proxy_unpinned_approved = false;
+            if download_needs_confirm(
+                dangerous,
+                gate,
+                has_cookies,
+                is_internal,
+                proxy_dns_unpinned,
+            ) {
+                let no_auto_allow = dangerous || has_cookies || is_internal || proxy_dns_unpinned;
                 let req_id = format!("{}-{}-{}-dl-{}", task_id, tab_id, step, tc_index);
-                let reason = download_confirm_reason(
+                let mut reason = download_confirm_reason(
                     dangerous,
                     gate,
                     has_cookies,
                     is_internal,
+                    proxy_dns_unpinned,
                     &initial_origin,
                 );
+                if cookie_preflight.is_err() {
+                    reason.push_str(
+                        "；Cookie 预读失败（状态未知，已保守要求确认），首跳将不附带 Cookie",
+                    );
+                }
                 let label = if is_internal {
                     format!("{}（内网/本机地址）", url)
                 } else {
@@ -84,7 +171,13 @@ pub(super) async fn run(
                 if let Some(msg) = dialog_refusal_message(verdict, no_auto_allow, "download") {
                     return Ok(msg);
                 }
+                if proxy_dns_unpinned && verdict == DialogVerdict::HumanApproved {
+                    initial_proxy_unpinned_approved = true;
+                }
                 initial_internal_confirmed = is_internal;
+            }
+            if controller.is_cancelled(task_id) {
+                return Ok(TOOL_CANCELLED_TEXT.into());
             }
             match download_url_inner(
                 app,
@@ -95,6 +188,9 @@ pub(super) async fn run(
                 Some(controller),
                 task_id,
                 initial_internal_confirmed,
+                initial_proxy_unpinned_approved,
+                precheck,
+                initial_cookie,
             )
             .await?
             {
@@ -142,16 +238,28 @@ pub(super) async fn run(
                     headers.push((k.clone(), value));
                 }
             }
+            if controller.is_cancelled(task_id) {
+                return Ok(TOOL_CANCELLED_TEXT.into());
+            }
             // Resolve the target (literal + DNS IPs) BEFORE deciding whether to
             // confirm so DNS-based internal names (e.g. 127.0.0.1.nip.io) also
-            // trigger the internal-target standing gate.
-            let precheck = inspect_fetch_target(&url)
-                .await
-                .map_err(|e| format!("curl: {e}"))?;
+            // trigger the internal-target standing gate. DNS await is cancellable.
+            let Some(precheck_res) =
+                or_cancel(controller, task_id, inspect_fetch_target(&url)).await
+            else {
+                return Ok(TOOL_CANCELLED_TEXT.into());
+            };
+            let precheck = precheck_res.map_err(|e| format!("curl: {e}"))?;
             let initial_origin = origin_of(&precheck.url);
-            // Confirm in EVERY exec mode for non-GET/HEAD, non-empty body,
-            // internal targets, credentials/cookies — or the blanket gate.
-            let carries_credentials = headers.iter().any(|(k, _)| is_credential_header(k));
+            // Configured proxy plan for this URL (fail closed on bad Manual).
+            // Standing unpinned confirmation applies to Manual explicit proxy
+            // domain targets; default System (no proxy hit) has effective pins.
+            let proxy_plan = proxy_plan_for_request(Some(*app), precheck.url.as_str())
+                .map_err(|e| format!("curl: {e}"))?;
+            let proxy_dns_unpinned =
+                proxy_dns_unpinned_standing_for_target(&proxy_plan, &precheck.url);
+            // Unified sensitive-header classification shared with `headers_for_hop`.
+            let carries_credentials = headers.iter().any(|(k, _)| is_sensitive_header(k));
             let flags = CurlConfirmFlags {
                 use_cookies,
                 carries_credentials,
@@ -159,7 +267,9 @@ pub(super) async fn run(
                 non_get_head: method != reqwest::Method::GET && method != reqwest::Method::HEAD,
                 has_body: !body.is_empty(),
                 is_internal: precheck.is_internal,
+                proxy_dns_unpinned,
             };
+            let mut initial_proxy_dns_approved = false;
             if curl_needs_confirm(flags) {
                 let standing = flags.is_standing_danger();
                 let req_id = format!("{}-{}-{}-curl-{}", task_id, tab_id, step, tc_index);
@@ -178,43 +288,71 @@ pub(super) async fn run(
                 if let Some(msg) = dialog_refusal_message(verdict, standing, "curl") {
                     return Ok(msg);
                 }
-            }
-            // Browser-jar cookies are bound to the INITIAL origin and only sent
-            // to that origin (never to a cross-origin redirect target).
-            let mut jar_cookie: Option<String> = None;
-            let mut jar_count = 0usize;
-            let initial_host = precheck
-                .url
-                .host_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| "?".into());
-            if use_cookies {
-                // The browser's REAL cookie jar for the initial URL (HttpOnly
-                // and Secure included) — not `document.cookie`.
-                let wv = state.tab_webview(tab_id)?;
-                let cookies = crate::webview_manager::fetch_cookies_for_url(&wv, &precheck.url)
-                    .await
-                    .map_err(|e| format!("curl: reading cookies: {e}"))?;
-                jar_count = cookies.len();
-                if jar_count > 0 {
-                    let jar: Vec<String> = cookies
-                        .iter()
-                        .map(|c| format!("{}={}", c.name, c.value))
-                        .collect();
-                    jar_cookie = Some(jar.join("; "));
+                if proxy_dns_unpinned && verdict == DialogVerdict::HumanApproved {
+                    initial_proxy_dns_approved = true;
                 }
             }
-            // Manual per-hop redirect loop (max CURL_MAX_REDIRECTS). Every hop
-            // gets a fresh DNS/SSRF check and a fail-closed no-redirect client
-            // with recomputed proxy plan + pinned verified IPs.
-            let approved_internal_origins: Vec<String> = if precheck.is_internal {
-                vec![initial_origin.clone()]
-            } else {
-                Vec::new()
-            };
+            if controller.is_cancelled(task_id) {
+                return Ok(TOOL_CANCELLED_TEXT.into());
+            }
+            // Whole-transfer budget starts AFTER the human confirmation dialog
+            // so dialog think time never eats transfer budget, while hop-0
+            // cookie read, redirect DNS, sends and body reads all share it.
             let deadline = tokio::time::Instant::now()
                 + std::time::Duration::from_secs(CURL_TOTAL_BUDGET_SECS);
+            // Browser-jar cookies are queried for THIS hop's URL (platform URL
+            // filter + local Path/Secure check, host-only scoping from platform)
+            // and never sent cross-origin. User-supplied `Cookie` and jar
+            // cookies merge into at most ONE `Cookie` header.
+            let cookie_wv = if use_cookies {
+                Some(state.tab_webview(tab_id)?)
+            } else {
+                None
+            };
+            let initial_jar_cookie = if let Some(wv) = &cookie_wv {
+                let Some(cookies_res) = or_cancel(
+                    controller,
+                    task_id,
+                    tokio::time::timeout_at(
+                        deadline,
+                        crate::webview_manager::fetch_cookies_for_url(wv, &precheck.url),
+                    ),
+                )
+                .await
+                else {
+                    return Ok(TOOL_CANCELLED_TEXT.into());
+                };
+                let cookies = match cookies_res {
+                    Ok(c) => c.map_err(|e| format!("curl: reading cookies: {e}"))?,
+                    Err(_) => return Err(curl_total_timeout_message(0)),
+                };
+                jar_cookie_header_for_url(&cookies, &precheck.url)
+            } else {
+                None
+            };
+            // Bind confirmed internal origins to their approved IP set so a
+            // Direct hop pins ONLY those approved IPs.
+            let mut approved_internal_origins: Vec<String> = Vec::new();
+            let mut approved_ip_sets: Vec<(String, Vec<std::net::IpAddr>)> = Vec::new();
+            if precheck.is_internal {
+                approved_internal_origins.push(initial_origin.clone());
+                approved_ip_sets.push((initial_origin.clone(), target_ips(&precheck)));
+            }
+            // Hosts whose proxy-side DNS resolution risk was explicitly approved
+            // by a human click on a dialog that named that risk. Later redirect
+            // hosts are NEVER added implicitly.
+            let mut approved_proxy_dns_hosts: Vec<String> = Vec::new();
+            if initial_proxy_dns_approved && proxy_dns_unpinned {
+                approved_proxy_dns_hosts.push(precheck.host.clone());
+            }
+            // Manual per-hop redirect loop (max CURL_MAX_REDIRECTS). Every hop
+            // re-checks target DNS/SSRF, internal policy AND this hop's proxy
+            // plan (`proxy_dns_unpinned`) before building its client/sending.
             let mut current = precheck.url.to_string();
+            // Reuse the pre-confirmed hop-0 inspection so hop 0 pins the exact
+            // addrs verified before the dialog (no second DNS lookup window).
+            let mut first_target: Option<FetchTarget> = Some(precheck);
+            let mut initial_jar_cookie_slot = Some(initial_jar_cookie);
             let mut cur_method = method;
             let mut cur_body = body;
             let mut hops = 0usize;
@@ -223,17 +361,35 @@ pub(super) async fn run(
             // redirect actually removed the body. On hop 0 an empty body may
             // still legitimately carry them (e.g. POST/GET with Content-Type).
             let mut content_headers_dropped = false;
+            let mut cookie_fetch_note = "";
             loop {
+                if controller.is_cancelled(task_id) {
+                    return Ok(TOOL_CANCELLED_TEXT.into());
+                }
                 let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if left.is_zero() {
-                    return Ok(format!(
-                        "curl: 请求总超时（{}s，含重定向）已触发；已跟随 {} 次重定向，未完成最终读取",
-                        CURL_TOTAL_BUDGET_SECS, hops
-                    ));
+                    return Err(curl_total_timeout_message(hops));
                 }
-                let target = inspect_fetch_target(&current)
+                let target = if let Some(t) = first_target.take() {
+                    t
+                } else {
+                    // Anchor slow redirect DNS to the overall deadline (outer
+                    // cap over inspect's 10s DNS timeout) AND keep cancel.
+                    let Some(res) = or_cancel(
+                        controller,
+                        task_id,
+                        tokio::time::timeout_at(deadline, inspect_fetch_target(&current)),
+                    )
                     .await
-                    .map_err(|e| format!("curl: {e}"))?;
+                    else {
+                        return Ok(TOOL_CANCELLED_TEXT.into());
+                    };
+                    match res {
+                        Ok(Ok(t)) => t,
+                        Ok(Err(e)) => return Err(format!("curl: {e}")),
+                        Err(_) => return Err(curl_total_timeout_message(hops)),
+                    }
+                };
                 if !internal_hop_allowed(
                     target.is_internal,
                     &approved_internal_origins,
@@ -251,36 +407,133 @@ pub(super) async fn run(
                         )
                     });
                 }
-                let per_req_timeout = left.min(std::time::Duration::from_secs(CURL_TIMEOUT_SECS));
-                let client = per_hop_no_redirect_client(Some(*app), &target, per_req_timeout)
-                    .map_err(|e| format!("curl: {e}"))?;
+                // Direct pins to approved IPs (or this hop's verified IPs) below,
+                // so round-robin DNS subsets are never rejected by set equality
+                // and proxy hops never do a local set-equality gate.
                 let cross_origin = origin_of(&target.url) != initial_origin;
                 if hops > 0 && cross_origin {
                     cross_origin_redirected = true;
                 }
+                if cross_origin
+                    && (!cur_body.is_empty()
+                        || (cur_method != reqwest::Method::GET
+                            && cur_method != reqwest::Method::HEAD))
+                {
+                    return Ok(format!(
+                        "curl: 跨源跳转（{} → {}）将携带非 GET/HEAD 方法（{}）或非空 body（{} 字节），初始 origin 的确认不覆盖下一 origin，已阻止跨源发送（未向该目标发送请求）。如需向该地址发送，请单独显式请求该 URL",
+                        initial_origin,
+                        origin_of(&target.url),
+                        cur_method.as_str(),
+                        cur_body.len()
+                    ));
+                }
+
+                // Fresh remaining budget BEFORE cookie query (DNS above may
+                // have consumed seconds of the budget).
+                let cookie_left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if cookie_left.is_zero() {
+                    return Err(curl_total_timeout_message(hops));
+                }
+
+                // Per-hop jar cookie selection (never cross-origin). Hop 0 reuses
+                // the pre-read jar; later same-origin hops re-query the jar for
+                // THIS hop's URL so Path=/admin cookies never leak to /public.
+                // A failed re-query fails closed (no jar cookie on that hop).
+                let (hop_jar_cookie, hop_jar_count): (Option<String>, usize) = if !use_cookies
+                    || cross_origin
+                {
+                    (None, 0)
+                } else if hops == 0 {
+                    let c = initial_jar_cookie_slot.take().flatten();
+                    let n = count_cookie_pairs(c.as_deref());
+                    (c, n)
+                } else if let Some(wv) = &cookie_wv {
+                    let cookie_deadline = (tokio::time::Instant::now()
+                        + cookie_left.min(std::time::Duration::from_secs(5)))
+                    .min(deadline);
+                    let Some(got) = or_cancel(controller, task_id, async {
+                        tokio::time::timeout_at(
+                            cookie_deadline,
+                            crate::webview_manager::fetch_cookies_for_url(wv, &target.url),
+                        )
+                        .await
+                    })
+                    .await
+                    else {
+                        return Ok(TOOL_CANCELLED_TEXT.into());
+                    };
+                    match got {
+                        Ok(Ok(cookies)) => {
+                            let n = select_jar_cookies(&cookies, &target.url).len();
+                            (jar_cookie_header_for_url(&cookies, &target.url), n)
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            cookie_fetch_note = " · cookie query failed on a redirect hop; no jar cookies were attached there";
+                            (None, 0)
+                        }
+                    }
+                } else {
+                    (None, 0)
+                };
+
+                // Recompute budget AFTER DNS and Cookie query: an exhausted
+                // budget NEVER sends another request with a stale per_req_timeout.
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    return Err(curl_total_timeout_message(hops));
+                }
+                // Per-hop proxy plan + unpinned DNS check for THIS hop's URL.
+                let configured_plan = proxy_plan_for_request(Some(*app), target.url.as_str())
+                    .map_err(|e| format!("curl: {e}"))?;
+                let client_plan =
+                    hop_client_plan(&configured_plan, &target, hops, &approved_proxy_dns_hosts)
+                        .map_err(|e| format!("curl: {e}"))?;
+                let per_req_timeout = left.min(std::time::Duration::from_secs(CURL_TIMEOUT_SECS));
+                let client = per_hop_no_redirect_client(
+                    &client_plan,
+                    &target,
+                    per_req_timeout,
+                    &approved_ip_sets,
+                )
+                .map_err(|e| format!("curl: {e}"))?;
+
                 let hop_headers = headers_for_hop(&headers, cross_origin, content_headers_dropped);
+                let user_cookie = hop_headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                    .map(|(_, v)| v.as_str());
+                let cookie_cv =
+                    merge_cookie_header(user_cookie, hop_jar_cookie.as_deref(), cross_origin);
                 let mut req = client
                     .request(cur_method.clone(), target.url.as_str())
                     .timeout(per_req_timeout);
                 for (k, v) in &hop_headers {
-                    if use_cookies && jar_cookie.is_some() && k.eq_ignore_ascii_case("cookie") {
-                        // Superseded by jar_cookie (attached on initial origin only below).
+                    if k.eq_ignore_ascii_case("cookie") {
+                        // Cookie is attached exclusively once below.
                         continue;
                     }
                     req = req.header(k.as_str(), v.as_str());
                 }
-                if !cross_origin {
-                    if let Some(cv) = &jar_cookie {
-                        req = req.header(reqwest::header::COOKIE, cv.as_str());
-                    }
+                if let Some(cv) = &cookie_cv {
+                    req = req.header(reqwest::header::COOKIE, cv.as_str());
                 }
                 if !cur_body.is_empty() {
                     req = req.body(cur_body.clone());
                 }
-                let resp = req
-                    .send()
-                    .await
-                    .map_err(|e| format!("curl {}: {}", current, e))?;
+                let send_deadline = (tokio::time::Instant::now() + per_req_timeout).min(deadline);
+                let Some(resp) = curl_send_until(
+                    controller,
+                    task_id,
+                    req,
+                    send_deadline,
+                    deadline,
+                    target.url.as_str(),
+                    hops,
+                )
+                .await?
+                else {
+                    return Ok(TOOL_CANCELLED_TEXT.into());
+                };
                 let location = resp
                     .headers()
                     .get(reqwest::header::LOCATION)
@@ -301,7 +554,19 @@ pub(super) async fn run(
                             .map(|(k, v)| format!("{}: {}", k, v.to_str().unwrap_or("?")))
                             .collect::<Vec<_>>()
                             .join("\n");
-                        let text = read_body_capped(resp, 2 * 1024 * 1024).await;
+                        // Body read anchored to the shared total deadline; on
+                        // timeout return Err (never green Ok) WITH already-read
+                        // partial content inside the error message.
+                        let Some((text, completed)) = or_cancel(
+                            controller,
+                            task_id,
+                            read_body_capped_until(resp, 2 * 1024 * 1024, Some(deadline)),
+                        )
+                        .await
+                        else {
+                            return Ok(TOOL_CANCELLED_TEXT.into());
+                        };
+                        let text = curl_finish_body_read(text, completed, hops)?;
                         let body_part = if text.len() > 12000 {
                             format!("{}…(body truncated)", crate::truncate_utf8(&text, 12000))
                         } else {
@@ -309,14 +574,14 @@ pub(super) async fn run(
                         };
                         let cookie_note = if use_cookies {
                             format!(
-                                " · sent {} cookie(s) from the browser jar for {} (initial origin only)",
-                                jar_count, initial_host
+                                " · sent {} cookie(s) from the browser jar (URL-matched per hop, same-origin only){}",
+                                hop_jar_count, cookie_fetch_note
                             )
                         } else {
                             String::new()
                         };
                         let strip_note = if cross_origin_redirected {
-                            " · cross-origin redirect: Cookie/Authorization/API-key headers stripped"
+                            " · cross-origin redirect: Cookie/Authorization/token/key headers stripped"
                         } else {
                             ""
                         };
@@ -331,9 +596,26 @@ pub(super) async fn run(
                         ));
                     }
                     PageSourceHop::Follow(next) => {
+                        if controller.is_cancelled(task_id) {
+                            return Ok(TOOL_CANCELLED_TEXT.into());
+                        }
                         let had_body = !cur_body.is_empty();
                         let (next_method, next_body) =
                             redirect_method_body(resp.status().as_u16(), &cur_method, &cur_body);
+                        if let Ok(next_u) = url::Url::parse(&next) {
+                            if let Some(reason) = cross_origin_body_block_reason(
+                                &target.url,
+                                &next_u,
+                                &next_method,
+                                &next_body,
+                            ) {
+                                drop(resp);
+                                return Ok(format!(
+                                    "curl: {}（已停止跟随，未向该重定向目标发送请求）",
+                                    reason
+                                ));
+                            }
+                        }
                         if had_body && next_body.is_empty() {
                             content_headers_dropped = true;
                         }
@@ -359,13 +641,23 @@ pub(super) async fn run(
                 .get("scripts")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            // Return a NATIVE object (serialized by WebView2 outside page JS):
-            // no page `JSON.stringify`. Bound `scripts`/`styles` arrays (32 each)
-            // and cap HTML at 50,000 UTF-16 code units IN PAGE JS before the
-            // value ever crosses IPC, so a multi-MB DOM never moves over the
-            // bridge just to be thrown away here.
-            let expr = "(function(){var s=[],t=[];var a=document.querySelectorAll('script[src]');for(var i=0;i<a.length&&s.length<32;i++){s[s.length]=a[i].src;}var b=document.querySelectorAll('link[rel=\"stylesheet\"]');for(var j=0;j<b.length&&t.length<32;j++){t[t.length]=b[j].href;}var html=String(document.documentElement.outerHTML||\"\").slice(0,50000);return {url:location.href,title:document.title,html:html,scripts:s,styles:t};})()";
-            let mut r = crate::webview_manager::eval_webview(&wv, expr).await?;
+            if controller.is_cancelled(task_id) {
+                return Ok(TOOL_CANCELLED_TEXT.into());
+            }
+            // Native object result, bounded in page JS (no global `String`,
+            // literal caps on URL length / count / HTML length), then a hard
+            // IPC byte cap in Rust BEFORE any Value clone/parse/serialization.
+            let Some(eval_res) = or_cancel(
+                controller,
+                task_id,
+                crate::webview_manager::eval_webview(&wv, PAGE_SOURCE_EVAL_EXPR),
+            )
+            .await
+            else {
+                return Ok(TOOL_CANCELLED_TEXT.into());
+            };
+            let mut r = eval_res?;
+            check_page_source_ipc_size(&r)?;
             // Defensive byte cap only for non-native fallback paths: 50,000
             // UTF-16 code units are at most 150,000 UTF-8 bytes, so text already
             // sliced in JS is never re-cut here (50k chars stays 50k chars).
@@ -399,22 +691,24 @@ pub(super) async fn run(
             // Optionally pull the external scripts/styles server-side: the page
             // itself can't fetch cross-origin resources (CORS), the engine can.
             if with_scripts {
-                let mut urls: Vec<String> = Vec::new();
-                for key in ["scripts", "styles"] {
-                    if let Some(arr) = meta.get(key).and_then(|v| v.as_array()) {
-                        urls.extend(arr.iter().filter_map(|u| u.as_str()).map(String::from));
-                    }
-                }
-                // Only inspect/fetch the resources we will actually fetch —
-                // a hostile page can list thousands of script URLs.
-                urls.truncate(PAGE_SOURCE_MAX_RESOURCES);
+                // Rust-side length (<=2048), count (<=6), http(s)-scheme and
+                // relative-to-base resolution checks on EVERY resource URL.
+                let urls = resolve_resource_urls(
+                    meta,
+                    PAGE_SOURCE_MAX_RESOURCES,
+                    PAGE_SOURCE_MAX_RESOURCE_URL_LEN,
+                );
                 // DNS-resolving internal check on every initial resource URL
-                // (concurrently, bounded at <=6 URLs): catches both
-                // single-label/.local hosts and DNS names resolving to
-                // loopback/RFC1918/link-local/CGNAT (e.g. 127.0.0.1.nip.io).
-                let prechecks =
-                    futures_util::future::join_all(urls.iter().map(|u| inspect_fetch_target(u)))
-                        .await;
+                // (concurrently, bounded at <=6 URLs and Stop-cancellable).
+                let Some(prechecks) = or_cancel(
+                    controller,
+                    task_id,
+                    futures_util::future::join_all(urls.iter().map(|u| inspect_fetch_target(u))),
+                )
+                .await
+                else {
+                    return Ok(TOOL_CANCELLED_TEXT.into());
+                };
                 let mut internal = false;
                 let mut internal_details: Vec<String> = Vec::new();
                 for (raw_url, chk) in urls.iter().zip(prechecks.iter()) {
@@ -435,17 +729,47 @@ pub(super) async fn run(
                         internal_details.push(format!("{raw_url} (literal internal host)"));
                     }
                 }
+                // Standing proxy DNS-pin gap: Manual explicit proxy domain
+                // targets. System without a matching proxy routes Direct with
+                // effective pins; System proxy hits on public non-internal
+                // targets are handled per hop without standing prompts.
+                let mut any_proxy_unpinned = false;
+                let mut unpinned_origins: Vec<String> = Vec::new();
+                let mut unpinned_hosts: Vec<String> = Vec::new();
+                for t in prechecks.iter().filter_map(|r| r.as_ref().ok()) {
+                    if let Ok(plan) = proxy_plan_for_request(Some(*app), t.url.as_str()) {
+                        if proxy_dns_unpinned_standing_for_target(&plan, &t.url) {
+                            any_proxy_unpinned = true;
+                            let o = origin_of(&t.url);
+                            if !unpinned_origins.contains(&o) {
+                                unpinned_origins.push(o);
+                            }
+                            if !unpinned_hosts.contains(&t.host) {
+                                unpinned_hosts.push(t.host.clone());
+                            }
+                        }
+                    }
+                }
                 let gate = cfg.gate_required("page_source");
                 let mut approved_internal_origins: Vec<String> = Vec::new();
-                if page_source_needs_confirm(with_scripts, gate, internal) {
+                let mut approved_ip_sets: Vec<(String, Vec<std::net::IpAddr>)> = Vec::new();
+                let mut approved_unpinned_hosts: Vec<String> = Vec::new();
+                if page_source_needs_confirm(with_scripts, gate, internal, any_proxy_unpinned) {
                     let req_id = format!(
                         "{}-{}-{}-{}-{}",
                         task_id, tab_id, step, "page_source", tc_index
                     );
+                    const PROXY_DNS_REASON: &str =
+                        "代理会独立解析目标主机，无法固定已验证 IP；仍存在解析到内网风险";
                     let (label, reason) = if internal {
                         let label = format!(
-                            "由引擎抓取内网/本机脚本与样式（{} 个内网目标）",
-                            internal_details.len()
+                            "由引擎抓取内网/本机脚本与样式（{} 个内网目标）{}",
+                            internal_details.len(),
+                            if any_proxy_unpinned {
+                                "（亦经代理解析）"
+                            } else {
+                                ""
+                            }
                         );
                         let mut reason = format!(
                             "将从引擎进程请求内网/本机（internal/local）地址资源，存在 SSRF 风险。实际目标 host 与解析 IP：{}",
@@ -454,7 +778,23 @@ pub(super) async fn run(
                         if gate {
                             reason.push_str("；场景/执行模式亦要求确认");
                         }
+                        if any_proxy_unpinned {
+                            reason.push_str(&format!(
+                                "；{PROXY_DNS_REASON}（涉及 origin：{}）",
+                                unpinned_origins.join("、")
+                            ));
+                        }
                         (label, reason)
+                    } else if any_proxy_unpinned {
+                        (
+                            "由引擎经代理抓取外部脚本/样式（代理解析 DNS 风险）".to_string(),
+                            format!(
+                                "将从引擎进程发起外部网络请求（最多 {} 个 URL）。{PROXY_DNS_REASON}；涉及 origin：{}{}",
+                                PAGE_SOURCE_MAX_RESOURCES,
+                                unpinned_origins.join("、"),
+                                if gate { "；场景/执行模式亦要求确认" } else { "" }
+                            ),
+                        )
                     } else {
                         (
                             "由引擎抓取页面引用的外部脚本/样式内容".to_string(),
@@ -462,6 +802,9 @@ pub(super) async fn run(
                                 .to_string(),
                         )
                     };
+                    // Internal targets AND proxy-unpinned DNS carry SSRF risk
+                    // that sessionAutoAllow must never silently approve.
+                    let standing = internal || any_proxy_unpinned;
                     let verdict = run_confirm_dialog(
                         app,
                         controller,
@@ -470,27 +813,42 @@ pub(super) async fn run(
                         "page_source",
                         &label,
                         &reason,
-                        internal, // internal targets are never sessionAutoAllow-able
+                        standing,
                     )
                     .await;
-                    if let Some(msg) = dialog_refusal_message(verdict, internal, "page_source") {
+                    if let Some(msg) = dialog_refusal_message(verdict, standing, "page_source") {
                         return Ok(msg);
                     }
-                    if internal {
-                        // Only the explicitly human-confirmed initial internal
-                        // origins may be connected to (and same-origin hops).
-                        for t in prechecks.iter().filter_map(|r| r.as_ref().ok()) {
-                            if t.is_internal {
-                                let o = origin_of(&t.url);
-                                if !approved_internal_origins.contains(&o) {
-                                    approved_internal_origins.push(o);
-                                }
+                    if verdict == DialogVerdict::HumanApproved {
+                        approved_unpinned_hosts = unpinned_hosts;
+                    }
+                    // Only the explicitly human-confirmed initial internal
+                    // origins (bound to their approved IP sets) may be connected.
+                    for t in prechecks.iter().filter_map(|r| r.as_ref().ok()) {
+                        if t.is_internal {
+                            let o = origin_of(&t.url);
+                            if !approved_internal_origins.contains(&o) {
+                                approved_internal_origins.push(o.clone());
+                                approved_ip_sets.push((o, target_ips(t)));
                             }
                         }
                     }
                 }
+                if controller.is_cancelled(task_id) {
+                    return Ok(TOOL_CANCELLED_TEXT.into());
+                }
                 text.push_str(
-                    &fetch_page_resources(&urls, Some(*app), &approved_internal_origins).await,
+                    &fetch_page_resources(
+                        &urls,
+                        Some(*app),
+                        &approved_internal_origins,
+                        &approved_ip_sets,
+                        &approved_unpinned_hosts,
+                        &prechecks,
+                        Some(*controller),
+                        task_id,
+                    )
+                    .await,
                 );
             }
             Ok(truncate_json(&text, 90000))
@@ -925,17 +1283,69 @@ impl Drop for PartFileGuard {
 ///   CGNAT/unspecified/broadcast ranges;
 /// - redirects are followed MANUALLY (max `DOWNLOAD_MAX_REDIRECTS` hops, each
 ///   hop re-checked and given a fresh fail-closed no-redirect client with
-///   recomputed proxy plan and pinned verified IPs);
+///   recomputed proxy plan and (when Direct) pinned verified IPs);
 /// - an internal initial URL requires an explicit human confirmation here via
 ///   `controller` (`no_auto_allow: true`, sessionAutoAllow verdicts rejected) or
 ///   is refused outright when `controller` is `None` (MCP `download`);
-/// - redirects to unconfirmed internal origins are NEVER followed; cookies
-///   collected for the initial URL are NEVER sent to a cross-origin hop.
+/// - redirects to unconfirmed internal origins are NEVER followed; cookies are
+///   read ONCE before internal confirmation for hop 0 and re-queried for THAT
+///   hop's URL (platform URL filter + Path/Secure check, same-origin only) on
+///   later hops — NEVER sent to a cross-origin hop. Every hop also checks this
+///   hop's `proxy_dns_unpinned` before sending: uncovered unpinned Manual proxy
+///   hops are refused (`Err`), and uncovered unpinned System proxy redirect hops
+///   are sent Direct pinned to verified/approved IPs (pin effective).
 ///
 /// `controller`/`task_id` enable cooperative cancellation for agent runs; MCP
 /// calls pass `None` and `"mcp"` — MCP cancellation still cleans up via
 /// `PartFileGuard` when the MCP future is dropped by the transport.
-pub(crate) async fn download_url(
+/// Result of the single pre-send target/cookie read, kept so confirmation and
+/// hop-0 execution share the exact same Cookie snapshot (R-092 for MCP).
+pub(crate) struct DownloadPreflight {
+    initial_target: FetchTarget,
+    initial_cookie: Option<String>,
+    cookies_present: bool,
+    proxy_dns_unpinned: bool,
+}
+
+impl DownloadPreflight {
+    pub(crate) fn has_cookies(&self) -> bool {
+        self.cookies_present
+    }
+
+    /// True when initial proxy-side DNS resolution is a standing confirmation
+    /// risk (Manual explicit proxy domain). System mode with no matching OS/env
+    /// proxy is Direct (pin effective) and false; System proxy hits on public
+    /// non-internal targets are handled per hop rather than standing-gated.
+    pub(crate) fn proxy_dns_unpinned(&self) -> bool {
+        self.proxy_dns_unpinned
+    }
+}
+
+pub(crate) async fn preflight_download_url(
+    state: &crate::webview_manager::WebviewManager,
+    tab_id: &str,
+    url: &str,
+) -> Result<DownloadPreflight, String> {
+    let initial_target = inspect_fetch_target(url)
+        .await
+        .map_err(|e| format!("download: {e}"))?;
+    let app_handle = state.app_handle();
+    let proxy_plan =
+        crate::net::proxy_plan_for_request(app_handle.as_ref(), initial_target.url.as_str())
+            .map_err(|e| format!("download: {e}"))?;
+    let proxy_dns_unpinned =
+        proxy_dns_unpinned_standing_for_target(&proxy_plan, &initial_target.url);
+    let cookie_read = read_jar_cookie_header(state, tab_id, &initial_target.url).await;
+    Ok(DownloadPreflight {
+        initial_target,
+        initial_cookie: cookie_from_preflight(&cookie_read),
+        cookies_present: cookie_preflight_has_cookies(&cookie_read),
+        proxy_dns_unpinned,
+    })
+}
+
+#[allow(clippy::too_many_arguments)] // shared preflight entry mirrors download_url_inner arguments
+pub(crate) async fn download_url_with_preflight(
     app: &tauri::AppHandle,
     state: &crate::webview_manager::WebviewManager,
     tab_id: &str,
@@ -943,9 +1353,28 @@ pub(crate) async fn download_url(
     filename: &str,
     controller: Option<&crate::agent::AgentController>,
     task_id: &str,
+    preflight: DownloadPreflight,
 ) -> Result<DownloadOutcome, String> {
+    if controller.is_some_and(|c| c.is_cancelled(task_id)) {
+        return Ok(DownloadOutcome::Cancelled);
+    }
+    // The MCP caller (`mcp::tools`) always runs `ask_user` whenever
+    // `preflight.proxy_dns_unpinned()` is true (either the dangerous-URL branch
+    // or the explicit proxy-DNS branch), so an unpinned hop-0 target here was
+    // explicitly confirmed by the user. Redirect hosts are re-checked per hop.
+    let initial_proxy_unpinned_approved = preflight.proxy_dns_unpinned;
     download_url_inner(
-        app, state, tab_id, url, filename, controller, task_id, false,
+        app,
+        state,
+        tab_id,
+        url,
+        filename,
+        controller,
+        task_id,
+        false,
+        initial_proxy_unpinned_approved,
+        preflight.initial_target,
+        preflight.initial_cookie,
     )
     .await
 }
@@ -960,11 +1389,13 @@ async fn download_url_inner(
     controller: Option<&crate::agent::AgentController>,
     task_id: &str,
     initial_internal_confirmed: bool,
+    initial_proxy_unpinned_approved: bool,
+    initial_target: FetchTarget,
+    initial_cookie: Option<String>,
 ) -> Result<DownloadOutcome, String> {
-    // Independent SSRF check on the initial URL (never trusts callers alone).
-    let initial_target = inspect_fetch_target(url)
-        .await
-        .map_err(|e| format!("download: {e}"))?;
+    // `initial_target` was inspected (DNS/SSRF-checked) by the caller's single
+    // preflight; `initial_cookie` is the pre-read cookie header that hop 0 uses
+    // verbatim (no second cookie lookup between confirm and send).
     let initial_origin = origin_of(&initial_target.url);
     let initial_url_str = initial_target.url.to_string();
 
@@ -978,18 +1409,24 @@ async fn download_url_inner(
                 uuid::Uuid::new_v4().simple()
             );
             let label = format!("{}（内网/本机地址）", initial_url_str);
-            let reason = format!(
+            let mut reason = format!(
                 "下载目标是内网/本机（internal/local）地址（SSRF 风险）。目标 host：{}，解析 IP：[{}]。目标 origin：{}",
                 initial_target.host,
                 format_addrs_brief(&initial_target.addrs),
                 initial_origin
             );
+            if initial_cookie.is_some() {
+                reason.push_str("；下载请求还将携带当前标签页的 Cookie（登录会话将发送到该地址）");
+            }
             let verdict = run_confirm_dialog(
                 app, ctrl, task_id, &req_id, "download", &label, &reason, true,
             )
             .await;
             if let Some(msg) = dialog_refusal_message(verdict, true, "download") {
                 return Err(msg);
+            }
+            if ctrl.is_cancelled(task_id) {
+                return Ok(DownloadOutcome::Cancelled);
             }
             internal_approved = true;
         } else {
@@ -999,30 +1436,30 @@ async fn download_url_inner(
             ));
         }
     }
-    let approved_internal_origins: Vec<String> = if internal_approved {
-        vec![initial_origin.clone()]
+    if controller.is_some_and(|c| c.is_cancelled(task_id)) {
+        return Ok(DownloadOutcome::Cancelled);
+    }
+    let (approved_internal_origins, approved_ip_sets): (
+        Vec<String>,
+        Vec<(String, Vec<std::net::IpAddr>)>,
+    ) = if internal_approved {
+        (
+            vec![initial_origin.clone()],
+            vec![(initial_origin.clone(), target_ips(&initial_target))],
+        )
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
 
-    // Attach the CURRENT TAB's cookies for the INITIAL URL only (never sent to
-    // a cross-origin redirect hop). Cookie store is disabled in reqwest, so
-    // cookies only travel when we explicitly attach this header below.
-    let mut cookie_value: Option<String> = None;
-    if let Ok(wv) = state.tab_webview(tab_id) {
-        if let Ok(cookies) =
-            crate::webview_manager::fetch_cookies_for_url(&wv, &initial_target.url).await
-        {
-            let jar: Vec<String> = cookies
-                .iter()
-                .map(|c| format!("{}={}", c.name, c.value))
-                .collect();
-            if !jar.is_empty() {
-                cookie_value = Some(jar.join("; "));
-            }
-        }
+    let mut approved_proxy_dns_hosts: Vec<String> = Vec::new();
+    if initial_proxy_unpinned_approved {
+        approved_proxy_dns_hosts.push(initial_target.host.clone());
     }
-
+    let mut first_target: Option<FetchTarget> = Some(initial_target);
+    let mut initial_cookie_slot = Some(initial_cookie);
+    // Network transfer deadline starts AFTER human confirmation (dialog think
+    // time never eats download budget); initial DNS precheck was already
+    // bounded by SSRF_DNS_TIMEOUT_SECS and Stop cancellation by the caller.
     let deadline =
         tokio::time::Instant::now() + std::time::Duration::from_secs(DOWNLOAD_TIMEOUT_SECS);
     let mut current = initial_url_str;
@@ -1031,6 +1468,9 @@ async fn download_url_inner(
     // Manual per-hop redirect loop: send NO request to any hop before its
     // scheme/DNS/IP + internal-origin check and proxy plan have passed.
     let (mut resp, status) = loop {
+        if controller.is_some_and(|c| c.is_cancelled(task_id)) {
+            return Ok(DownloadOutcome::Cancelled);
+        }
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
             return Err(format!(
@@ -1038,9 +1478,16 @@ async fn download_url_inner(
                 DOWNLOAD_TIMEOUT_SECS
             ));
         }
-        let target = inspect_fetch_target(&current)
-            .await
-            .map_err(|e| format!("download: {e}"))?;
+        let target = if let Some(t) = first_target.take() {
+            t
+        } else {
+            let Some(res) =
+                or_cancel_opt(controller, task_id, inspect_fetch_target(&current)).await
+            else {
+                return Ok(DownloadOutcome::Cancelled);
+            };
+            res.map_err(|e| format!("download: {e}"))?
+        };
         if !internal_hop_allowed(target.is_internal, &approved_internal_origins, &target.url) {
             return Err(if hops == 0 {
                 format!(
@@ -1054,19 +1501,77 @@ async fn download_url_inner(
                 )
             });
         }
-        let client = per_hop_no_redirect_client(Some(app), &target, left)
-            .map_err(|e| format!("download: {e}"))?;
+        // Direct hops pin to approved IPs (not set-equality gated); proxy hops
+        // never use local IP-set equality as a gate.
         let cross_origin = origin_of(&target.url) != initial_origin;
-        let mut rb = client.get(target.url.as_str()).timeout(left);
-        if !cross_origin {
-            if let Some(cv) = &cookie_value {
-                rb = rb.header(reqwest::header::COOKIE, cv.as_str());
+        // Cookies per hop on same-origin only: hop 0 uses the single pre-read
+        // `initial_cookie`, later hops query the jar for `target.url` (platform
+        // URL filter + Path/Secure, fail closed to no cookie on error).
+        let cookie_left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let hop_jar_cookie: Option<String> = if cross_origin {
+            None
+        } else if hops == 0 {
+            initial_cookie_slot.take().flatten()
+        } else {
+            match state.tab_webview(tab_id) {
+                Ok(wv) => {
+                    let Some(res) = or_cancel_opt(controller, task_id, async {
+                        tokio::time::timeout(
+                            cookie_left.min(std::time::Duration::from_secs(5)),
+                            crate::webview_manager::fetch_cookies_for_url(&wv, &target.url),
+                        )
+                        .await
+                    })
+                    .await
+                    else {
+                        return Ok(DownloadOutcome::Cancelled);
+                    };
+                    match res {
+                        Ok(Ok(cookies)) => jar_cookie_header_for_url(&cookies, &target.url),
+                        Ok(Err(_)) | Err(_) => None,
+                    }
+                }
+                Err(_) => None,
             }
+        };
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return Err(format!(
+                "download: 下载超时（{}s，含重定向与响应读取），已中止",
+                DOWNLOAD_TIMEOUT_SECS
+            ));
         }
-        let resp = rb
-            .send()
-            .await
-            .map_err(|e| format!("download {current}: {e}"))?;
+        // Per-hop proxy plan + unpinned check on THIS hop's target URL.
+        let configured_plan = proxy_plan_for_request(Some(app), target.url.as_str())
+            .map_err(|e| format!("download: {e}"))?;
+        let client_plan =
+            hop_client_plan(&configured_plan, &target, hops, &approved_proxy_dns_hosts)
+                .map_err(|e| format!("download: {e}"))?;
+        let client = per_hop_no_redirect_client(&client_plan, &target, left, &approved_ip_sets)
+            .map_err(|e| format!("download: {e}"))?;
+        let mut rb = client.get(target.url.as_str()).timeout(left);
+        if let Some(cv) = merge_cookie_header(None, hop_jar_cookie.as_deref(), cross_origin) {
+            rb = rb.header(reqwest::header::COOKIE, cv);
+        }
+        // Covers connect, request send and response header wait — not only the
+        // body chunk loop — via cancel select AND the total deadline.
+        let Some(send_outcome) = or_cancel_opt(controller, task_id, async {
+            tokio::time::timeout_at(deadline, rb.send()).await
+        })
+        .await
+        else {
+            return Ok(DownloadOutcome::Cancelled);
+        };
+        let resp = match send_outcome {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return Err(format!("download {current}: {e}")),
+            Err(_) => {
+                return Err(format!(
+                    "download: 下载超时（{}s，含重定向与响应读取），已中止",
+                    DOWNLOAD_TIMEOUT_SECS
+                ));
+            }
+        };
         let location = resp
             .headers()
             .get(reqwest::header::LOCATION)
@@ -1087,6 +1592,9 @@ async fn download_url_inner(
                 break (resp, status);
             }
             PageSourceHop::Follow(next) => {
+                if controller.is_some_and(|c| c.is_cancelled(task_id)) {
+                    return Ok(DownloadOutcome::Cancelled);
+                }
                 drop(resp);
                 current = next;
                 hops += 1;
@@ -1126,26 +1634,26 @@ async fn download_url_inner(
 
     let mut total: u64 = 0;
     loop {
-        // "stop" must reach a download in progress. The check rides on a
-        // timer, not on the stream: a stalled server leaves `chunk()` pending
-        // until timeout. Dropping this future (cancel/disconnect) also drops
+        // Each chunk await races Stop cancellation (`wait_cancelled`) directly
+        // and the overall `deadline` (`timeout_at`), so a stalled server cannot
+        // delay Stop. Dropping this future (cancel/disconnect) also drops
         // `writer` and `_part_guard`, cleaning `.part` without any signal.
-        let chunk = tokio::select! {
-            chunk = resp.chunk() => chunk,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
-                if controller.is_some_and(|c| c.is_cancelled(task_id)) {
-                    return Ok(DownloadOutcome::Cancelled);
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    return Err("download: 下载超时（120s），已中止".into());
-                }
-                continue;
-            }
+        let Some(chunk_res) = or_cancel_opt(controller, task_id, async {
+            tokio::time::timeout_at(deadline, resp.chunk()).await
+        })
+        .await
+        else {
+            return Ok(DownloadOutcome::Cancelled);
         };
-        let chunk = match chunk {
-            Ok(Some(c)) => c,
-            Ok(None) => break,
-            Err(e) => return Err(format!("下载中断: {e}")),
+        let chunk = match chunk_res {
+            Err(_) => {
+                return Err(format!(
+                    "download: 下载超时（{DOWNLOAD_TIMEOUT_SECS}s），已中止"
+                ));
+            }
+            Ok(Ok(Some(c))) => c,
+            Ok(Ok(None)) => break,
+            Ok(Err(e)) => return Err(format!("下载中断: {e}")),
         };
         total = total.saturating_add(chunk.len() as u64);
         if total > 512 * 1024 * 1024 {
@@ -1154,6 +1662,9 @@ async fn download_url_inner(
         tokio::io::AsyncWriteExt::write_all(&mut writer, &chunk)
             .await
             .map_err(|e| format!("write: {e}"))?;
+    }
+    if controller.is_some_and(|c| c.is_cancelled(task_id)) {
+        return Ok(DownloadOutcome::Cancelled);
     }
     tokio::io::AsyncWriteExt::flush(&mut writer)
         .await
@@ -1352,37 +1863,191 @@ const PAGE_SOURCE_RESOURCE_MAX_BYTES: usize = 64 * 1024;
 const PAGE_SOURCE_RESOURCE_MAX_CHARS: usize = 15_000;
 /// Maximum redirects followed per resource URL in `page_source`.
 const PAGE_SOURCE_MAX_REDIRECTS: usize = 5;
+/// Maximum bytes per script/style URL (both in page JS `.slice` and Rust side).
+const PAGE_SOURCE_MAX_RESOURCE_URL_LEN: usize = 2048;
+/// Hard upper bound on total `page_source` IPC result bytes checked in Rust
+/// immediately after `eval_webview` returns (before JSON string parse / copies).
+/// Legit page-side caps (50k HTML UTF-16 units + 12 URLs of 2048 chars + 500-char
+/// title) serialize to < 500 KiB even under worst-case JSON `\uXXXX` escaping.
+const PAGE_SOURCE_MAX_IPC_BYTES: usize = 1024 * 1024;
+
+/// `page_source` page-side collection expression.
+///
+/// Threat model notes (R-093): never calls global `String` (nor `"" + x`
+/// coercion which invokes page-controlled `valueOf`); uses literal ES5 loops
+/// over `getElementsByTagName`, index assignment `s[s.length] = …` (no
+/// `Array.prototype.push`), `getAttribute` for script/style URLs (`rel` checked
+/// for `stylesheet`), `typeof x === "string"` (language operator, not a
+/// replaceable global) before calling `.slice(...)`, and slices URL / count /
+/// HTML / title to literal bounds IN PAGE JS. Relative `getAttribute` URLs are
+/// resolved against `url` in Rust (`resolve_resource_urls`) where URL parsing
+/// cannot be monkey-patched by the page. Remaining prototype-level tampering
+/// (`.slice`/`String.prototype`) requires the frozen bridge helper (separate
+/// `agent_bridge.js` change).
+const PAGE_SOURCE_EVAL_EXPR: &str = "(function(){var MAX_URL=2048,MAX_RES=6,MAX_HTML=50000,MAX_TITLE=500;var s=[],t=[];var sc=document.getElementsByTagName(\"script\");for(var i=0;i<sc.length&&s.length<MAX_RES;i++){var e=sc[i];var v=e&&e.getAttribute?e.getAttribute(\"src\"):null;if(typeof v===\"string\"&&v.length>0){s[s.length]=v.slice(0,MAX_URL);}}var ln=document.getElementsByTagName(\"link\");for(var j=0;j<ln.length&&t.length<MAX_RES;j++){var k=ln[j];var rel=k&&k.getAttribute?k.getAttribute(\"rel\"):null;var href=k&&k.getAttribute?k.getAttribute(\"href\"):null;if(typeof rel===\"string\"&&typeof href===\"string\"&&href.length>0&&rel.toLowerCase().indexOf(\"stylesheet\")>=0){t[t.length]=href.slice(0,MAX_URL);}}var bs=document.getElementsByTagName(\"base\");var base=\"\";for(var bi=0;bi<bs.length;bi++){var bv=bs[bi]&&bs[bi].getAttribute?bs[bi].getAttribute(\"href\"):null;if(typeof bv===\"string\"&&bv.length>0){base=bv.slice(0,MAX_URL);break;}}var de=document.documentElement;var oh=de?de.outerHTML:null;var html=typeof oh===\"string\"?oh.slice(0,MAX_HTML):\"\";var lh=location.href;var url=typeof lh===\"string\"?lh.slice(0,MAX_URL):\"\";var dt=document.title;var title=typeof dt===\"string\"?dt.slice(0,MAX_TITLE):\"\";return {url:url,base:base,title:title,html:html,scripts:s,styles:t};})()";
+
+/// Pure Rust-side URL list sanitizer for `page_source` resources: caps count
+/// and array iteration work, enforces `max_url_len` on raw and resolved URLs,
+/// resolves relative `getAttribute` values against `meta.url` (`Url::join`),
+/// keeps only http(s), and deduplicates.
+fn resolve_resource_urls(
+    meta: &serde_json::Value,
+    max_count: usize,
+    max_url_len: usize,
+) -> Vec<String> {
+    if max_count == 0 {
+        return Vec::new();
+    }
+    let doc_url = meta
+        .get("url")
+        .and_then(|v| v.as_str())
+        .and_then(|s| url::Url::parse(s).ok());
+    // Honor `<base href>` like the browser does (documents with a <base> may
+    // serve relative scripts from a different directory/origin); fall back to
+    // the document URL when absent or unparseable.
+    let base = meta
+        .get("base")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty() && raw.len() <= max_url_len)
+        .and_then(|raw| match url::Url::parse(raw) {
+            Ok(u) => Some(u),
+            Err(_) => doc_url.as_ref().and_then(|b| b.join(raw).ok()),
+        })
+        .or_else(|| doc_url.clone());
+    let mut urls: Vec<String> = Vec::new();
+    'outer: for key in ["scripts", "styles"] {
+        let Some(arr) = meta.get(key).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for raw in arr.iter().take(max_count) {
+            let Some(raw) = raw.as_str().map(str::trim) else {
+                continue;
+            };
+            if raw.is_empty() || raw.len() > max_url_len {
+                continue;
+            }
+            let parsed = match url::Url::parse(raw) {
+                Ok(u) => Some(u),
+                Err(_) => base.as_ref().and_then(|b| b.join(raw).ok()),
+            };
+            let Some(u) = parsed else { continue };
+            if !matches!(u.scheme(), "http" | "https") {
+                continue;
+            }
+            let s = u.to_string();
+            if s.len() > max_url_len || urls.contains(&s) {
+                continue;
+            }
+            urls.push(s);
+            if urls.len() >= max_count {
+                break 'outer;
+            }
+        }
+    }
+    urls
+}
+
+/// Pure IPC byte-size measure for the eval result (string length if legacy
+/// string-encoded JSON, else serialized JSON byte length).
+fn page_source_ipc_bytes(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::String(s) => s.len(),
+        other => serde_json::to_vec(other)
+            .map(|b| b.len())
+            .unwrap_or(usize::MAX),
+    }
+}
+
+/// Rejects an oversized `page_source` eval result before parsing/cloning it.
+fn check_page_source_ipc_size(v: &serde_json::Value) -> Result<(), String> {
+    let n = page_source_ipc_bytes(v);
+    if n > PAGE_SOURCE_MAX_IPC_BYTES {
+        return Err(format!(
+            "page_source: 页面返回内容超过 IPC 大小上限（{n} 字节 > {PAGE_SOURCE_MAX_IPC_BYTES} 字节上限），已拒绝处理"
+        ));
+    }
+    Ok(())
+}
 
 /// `page_source` with `scripts: true` — fetch the page's external
 /// scripts/styles from the engine and render them as appended sections.
-/// Uses per-hop no-redirect clients (`redirect::Policy::none()` + proxy
-/// settings + loopback bypass, fail-closed on invalid Manual proxy) so each hop
-/// passes its DNS-resolving internal check BEFORE sending it.
+/// Uses per-hop no-redirect clients (`redirect::Policy::none()` + resolved
+/// per-hop proxy plan, fail-closed on invalid Manual proxy) so each hop passes
+/// its internal and proxy-DNS checks BEFORE sending it. Reuses the caller's
+/// hop-0 `prechecks` (`inspect_fetch_target` results) instead of a second DNS
+/// lookup between confirmation and hop-0 send.
+#[allow(clippy::too_many_arguments)]
 async fn fetch_page_resources(
     urls: &[String],
     app: Option<&tauri::AppHandle>,
     approved_internal_origins: &[String],
+    approved_ip_sets: &[(String, Vec<std::net::IpAddr>)],
+    approved_unpinned_hosts: &[String],
+    prechecks: &[Result<FetchTarget, String>],
+    controller: Option<&crate::agent::AgentController>,
+    task_id: &str,
 ) -> String {
-    fetch_page_resources_within(
+    fetch_page_resources_inner(
         urls,
         std::time::Duration::from_secs(PAGE_SOURCE_FETCH_BUDGET_SECS),
         app,
         approved_internal_origins,
+        approved_ip_sets,
+        approved_unpinned_hosts,
+        Some(prechecks),
+        controller,
+        task_id,
     )
     .await
 }
 
 /// [`fetch_page_resources`] under an explicit budget, so the deadline logic
-/// is testable without a 20s wait.
+/// is testable without a 20s wait (tests may omit prechecks -> hop-0 inspection).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 async fn fetch_page_resources_within(
     urls: &[String],
     budget: std::time::Duration,
     app: Option<&tauri::AppHandle>,
     approved_internal_origins: &[String],
+    approved_ip_sets: &[(String, Vec<std::net::IpAddr>)],
+    controller: Option<&crate::agent::AgentController>,
+    task_id: &str,
+) -> String {
+    fetch_page_resources_inner(
+        urls,
+        budget,
+        app,
+        approved_internal_origins,
+        approved_ip_sets,
+        &[],
+        None,
+        controller,
+        task_id,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_page_resources_inner(
+    urls: &[String],
+    budget: std::time::Duration,
+    app: Option<&tauri::AppHandle>,
+    approved_internal_origins: &[String],
+    approved_ip_sets: &[(String, Vec<std::net::IpAddr>)],
+    approved_unpinned_hosts: &[String],
+    prechecks: Option<&[Result<FetchTarget, String>]>,
+    controller: Option<&crate::agent::AgentController>,
+    task_id: &str,
 ) -> String {
     let deadline = tokio::time::Instant::now() + budget;
     let mut out = String::new();
     for (i, url) in urls.iter().take(PAGE_SOURCE_MAX_RESOURCES).enumerate() {
+        if controller.is_some_and(|c| c.is_cancelled(task_id)) {
+            out.push_str("\n\n(page_source 资源抓取已取消：用户已停止任务)");
+            break;
+        }
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
             out.push_str(&format!(
@@ -1393,32 +2058,50 @@ async fn fetch_page_resources_within(
             ));
             continue;
         }
-        let (note, body) =
-            match fetch_page_resource(url, deadline, app, approved_internal_origins).await {
-                Ok((body, note)) => {
-                    let rendered = if body.is_empty() {
-                        "(unavailable)".into()
-                    } else if body.len() > PAGE_SOURCE_RESOURCE_MAX_CHARS {
-                        format!(
-                            "{}…(truncated)",
-                            crate::truncate_utf8(&body, PAGE_SOURCE_RESOURCE_MAX_CHARS)
-                        )
-                    } else {
-                        body
-                    };
-                    (note, rendered)
-                }
-                // Policy refusal (SSRF / public -> internal redirect / invalid
-                // Manual proxy): surface a clear message and state plainly
-                // that no request was sent to the refused target.
-                Err(reason) => (
-                    String::new(),
+        let first_precheck = prechecks.and_then(|ps| ps.get(i)).cloned();
+        let fetched = or_cancel_opt(
+            controller,
+            task_id,
+            fetch_page_resource(
+                url,
+                deadline,
+                app,
+                approved_internal_origins,
+                approved_ip_sets,
+                approved_unpinned_hosts,
+                first_precheck,
+            ),
+        )
+        .await;
+        let Some(fetched) = fetched else {
+            out.push_str("\n\n(page_source 资源抓取已取消：用户已停止任务)");
+            break;
+        };
+        let (note, body) = match fetched {
+            Ok((body, note)) => {
+                let rendered = if body.is_empty() {
+                    "(unavailable)".into()
+                } else if body.len() > PAGE_SOURCE_RESOURCE_MAX_CHARS {
                     format!(
-                        "(refused: {} — target failed SSRF/redirect policy checks; the refused request was NOT sent)",
-                        reason
-                    ),
+                        "{}…(truncated)",
+                        crate::truncate_utf8(&body, PAGE_SOURCE_RESOURCE_MAX_CHARS)
+                    )
+                } else {
+                    body
+                };
+                (note, rendered)
+            }
+            // Policy refusal (SSRF / public -> internal redirect / invalid
+            // Manual proxy / overlong URL): surface a clear message and state
+            // plainly that no request was sent to the refused target.
+            Err(reason) => (
+                String::new(),
+                format!(
+                    "(refused: {} — target failed SSRF/redirect policy checks; the refused request was NOT sent)",
+                    reason
                 ),
-            };
+            ),
+        };
         out.push_str(&format!(
             "\n\n--- resource {}: {} ---\n{}{}",
             i + 1,
@@ -1431,15 +2114,29 @@ async fn fetch_page_resources_within(
 }
 
 /// Fetch one `page_source` resource following redirects by hand (capped at
-/// [`PAGE_SOURCE_MAX_REDIRECTS`]), checking every hop (including hop 0) with the
-/// DNS-resolving `inspect_fetch_target` and `internal_hop_allowed` BEFORE
-/// requesting it, and pinning verified IPs on the per-hop client.
+/// [`PAGE_SOURCE_MAX_REDIRECTS`]). Hop 0 reuses `first_precheck` when the caller
+/// already inspected it (avoiding a duplicate DNS lookup with a TOCTOU window);
+/// later hops run `inspect_fetch_target` per hop. Every hop checks
+/// `internal_hop_allowed` AND its own proxy plan (`proxy_dns_unpinned`) before
+/// sending, pinning approved/verified IPs on the client when plan is Direct.
+/// Cancellation is driven by the caller's `or_cancel_opt` wrapper (dropping
+/// this future cancels its DNS/send/body awaits immediately).
 async fn fetch_page_resource(
     url: &str,
     deadline: tokio::time::Instant,
     app: Option<&tauri::AppHandle>,
     approved_internal_origins: &[String],
+    approved_ip_sets: &[(String, Vec<std::net::IpAddr>)],
+    approved_unpinned_hosts: &[String],
+    mut first_precheck: Option<Result<FetchTarget, String>>,
 ) -> Result<(String, String), String> {
+    if url.len() > PAGE_SOURCE_MAX_RESOURCE_URL_LEN {
+        return Err(format!(
+            "资源 URL 长度超过上限（{} > {} 字节）",
+            url.len(),
+            PAGE_SOURCE_MAX_RESOURCE_URL_LEN
+        ));
+    }
     let mut current = url.to_string();
     let mut hops = 0usize;
     loop {
@@ -1447,7 +2144,10 @@ async fn fetch_page_resource(
         if left.is_zero() {
             return Ok((String::new(), String::new()));
         }
-        let target = inspect_fetch_target(&current).await?;
+        let target = match first_precheck.take() {
+            Some(pre) => pre?,
+            None => inspect_fetch_target(&current).await?,
+        };
         let note = format!(
             "[target host={} resolved=[{}]]\n",
             target.host,
@@ -1460,8 +2160,16 @@ async fn fetch_page_resource(
                 format_addrs_brief(&target.addrs)
             ));
         }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return Ok((String::new(), note));
+        }
+        let configured_plan = proxy_plan_for_request(app, target.url.as_str())?;
+        let client_plan =
+            hop_client_plan(&configured_plan, &target, hops, approved_unpinned_hosts)?;
         let hop_timeout = left.min(std::time::Duration::from_secs(15));
-        let client = per_hop_no_redirect_client(app, &target, hop_timeout)?;
+        let client =
+            per_hop_no_redirect_client(&client_plan, &target, hop_timeout, approved_ip_sets)?;
         let resp = match client
             .get(target.url.as_str())
             .timeout(hop_timeout)
@@ -1600,26 +2308,145 @@ fn redirect_method_body(
     }
 }
 
-/// Credential/session headers that must never ride a cross-origin redirect:
-/// Cookie/Authorization/Proxy-Authorization plus common custom API-key/token
-/// headers (which reqwest's own redirect stripper does not remove).
+/// Initial credential classifier for `curl`'s `carries_credentials` standing
+/// confirmation (`no_auto_allow`). Deliberately token/exact-name based rather
+/// than a bare `"key"`/`"auth"` substring search so non-secret metadata headers
+/// (`Idempotency-Key`, `Key-Id`, `X-Auth-Mode`, `Sec-WebSocket-Key`) do NOT turn
+/// an ordinary public GET into a standing danger. `X-Api-Key`, `X-Session-Token`,
+/// `Authorization`, `Cookie`, `access_key`, `PRIVATE-KEY` etc. remain true.
+/// Cross-origin redirect stripping uses the separate, more conservative
+/// [`should_strip_cross_origin_header`].
 fn is_sensitive_header(name: &str) -> bool {
-    is_credential_header(name)
-        || matches!(
-            name.trim().to_ascii_lowercase().as_str(),
-            "cookie2"
-                | "x-api-key"
-                | "api-key"
-                | "apikey"
-                | "x-auth-token"
-                | "x-access-token"
-                | "x-csrf-token"
-                | "x-xsrf-token"
-        )
+    // Treat `_` and `-` as equivalent token separators (`access_key` == `access-key`).
+    let n = name.trim().to_ascii_lowercase().replace('_', "-");
+    if n.is_empty() {
+        return false;
+    }
+    if matches!(
+        n.as_str(),
+        "cookie"
+            | "cookie2"
+            | "set-cookie"
+            | "authorization"
+            | "proxy-authorization"
+            | "www-authenticate"
+            | "proxy-authenticate"
+            | "apikey"
+    ) {
+        return true;
+    }
+    if matches!(
+        n.as_str(),
+        "idempotency-key"
+            | "sec-websocket-key"
+            | "key-id"
+            | "x-key-id"
+            | "api-key-id"
+            | "x-api-key-id"
+            | "public-key"
+            | "x-public-key"
+            | "key-fingerprint"
+            | "auth-mode"
+            | "x-auth-mode"
+            | "auth-type"
+            | "x-auth-type"
+            | "auth-scheme"
+            | "x-auth-scheme"
+    ) {
+        return false;
+    }
+    let tokens: Vec<&str> = n.split('-').filter(|t| !t.is_empty()).collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    let has = |tok: &str| tokens.contains(&tok);
+    if has("token")
+        || has("secret")
+        || has("password")
+        || has("credential")
+        || has("credentials")
+        || has("key")
+        || has("apikey")
+        || has("authorization")
+        || has("cookie")
+    {
+        return true;
+    }
+    if has("session") && (has("id") || has("token")) {
+        return true;
+    }
+    if has("auth") {
+        // Mode/type/scheme suffixes describe auth configuration, not a secret
+        // (the standard `x-auth-mode` names are also explicitly exempt above).
+        let last = tokens.last().copied().unwrap_or("");
+        if !matches!(last, "mode" | "type" | "scheme") {
+            return true;
+        }
+    }
+    false
 }
 
-/// Pure header selection for a redirect hop: drops sensitive headers on
-/// cross-origin hops, and drops `Content-Type`/`Content-Length` only when a
+/// Conservative cross-origin redirect header-strip predicate (used ONLY by
+/// `headers_for_hop`). Cross-origin hops may strip more broadly (e.g. anything
+/// containing `key`/`auth`/`signature`) because stripping a non-credential
+/// header on a cross-origin redirect is safe; it NEVER feeds initial
+/// `carries_credentials` / `is_standing_danger` decisions.
+fn should_strip_cross_origin_header(name: &str) -> bool {
+    if is_sensitive_header(name) {
+        return true;
+    }
+    let n = name.trim().to_ascii_lowercase();
+    const STRIP_SUBSTRINGS: [&str; 9] = [
+        "token",
+        "secret",
+        "key",
+        "password",
+        "credential",
+        "session",
+        "auth",
+        "cookie",
+        "signature",
+    ];
+    STRIP_SUBSTRINGS.iter().any(|needle| n.contains(needle))
+}
+
+/// Pure cross-origin method/body gate (R-006): a cross-origin redirect must
+/// never silently carry a non-GET/HEAD method or non-empty body (incl. 307/308
+/// preserved body, non-GET methods kept by 302, and HTTPS→HTTP downgrades).
+/// Initial `curl_needs_confirm` approval applies ONLY to the initial origin;
+/// the caller stops following and returns `reason` without contacting `next`.
+fn cross_origin_body_block_reason(
+    cur_url: &url::Url,
+    next_url: &url::Url,
+    next_method: &reqwest::Method,
+    next_body: &str,
+) -> Option<String> {
+    if origin_of(next_url) == origin_of(cur_url) {
+        return None;
+    }
+    let method_not_safe =
+        next_method != reqwest::Method::GET && next_method != reqwest::Method::HEAD;
+    if !method_not_safe && next_body.is_empty() {
+        return None;
+    }
+    let downgrade = if cur_url.scheme() == "https" && next_url.scheme() == "http" {
+        "（HTTPS→HTTP 明文降级）"
+    } else {
+        ""
+    };
+    Some(format!(
+        "跨源重定向（{} → {}）{}将携带非 GET/HEAD 方法（{}）或非空 body（{} 字节），初始 origin 的确认不覆盖下一 origin，已阻止跨源发送 body/方法。如需向该地址发送，请单独显式请求该新 URL",
+        origin_of(cur_url),
+        origin_of(next_url),
+        downgrade,
+        next_method.as_str(),
+        next_body.len()
+    ))
+}
+
+/// Pure header selection for a redirect hop: drops headers via the conservative
+/// `should_strip_cross_origin_header` list on cross-origin hops, and drops
+/// `Content-Type`/`Content-Length` only when a
 /// redirect actually removed the body (e.g. POST 302/303 rewritten to a
 /// body-less GET) — an initially empty request keeps its explicit headers.
 fn headers_for_hop(
@@ -1629,7 +2456,7 @@ fn headers_for_hop(
 ) -> Vec<(String, String)> {
     base.iter()
         .filter(|(k, _)| {
-            if cross_origin && is_sensitive_header(k) {
+            if cross_origin && should_strip_cross_origin_header(k) {
                 return false;
             }
             if drop_content_headers
@@ -1649,11 +2476,35 @@ fn headers_for_hop(
 /// returning gigabytes could OOM the process before the 12k display
 /// truncation ever ran. Stops reading at the cap and returns what it has.
 async fn read_body_capped(resp: reqwest::Response, max_bytes: usize) -> String {
+    read_body_capped_until(resp, max_bytes, None).await.0
+}
+
+/// Deadline-anchored bounded body read returning `(text, completed)`. When
+/// `deadline` (or a transport timeout) interrupts the stream, returns
+/// `(partial_text_with_incomplete_marker, false)` so the caller can surface an
+/// `Err` WITHOUT discarding bytes already read instead of dropping the whole
+/// buffer via `timeout_at(..., read_body_capped(...))`.
+async fn read_body_capped_until(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    deadline: Option<tokio::time::Instant>,
+) -> (String, bool) {
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        match chunk {
-            Ok(bytes) => {
+    loop {
+        let next = match deadline {
+            Some(d) => match tokio::time::timeout_at(d, stream.next()).await {
+                Ok(n) => n,
+                Err(_) => {
+                    buf.extend_from_slice("\n…(读取超时，响应体不完整)".as_bytes());
+                    return (String::from_utf8_lossy(&buf).into_owned(), false);
+                }
+            },
+            None => stream.next().await,
+        };
+        match next {
+            None => break,
+            Some(Ok(bytes)) => {
                 let room = max_bytes.saturating_sub(buf.len());
                 if bytes.len() >= room {
                     buf.extend_from_slice(&bytes[..room]);
@@ -1661,7 +2512,11 @@ async fn read_body_capped(resp: reqwest::Response, max_bytes: usize) -> String {
                 }
                 buf.extend_from_slice(&bytes);
             }
-            Err(e) => {
+            Some(Err(e)) => {
+                if e.is_timeout() {
+                    buf.extend_from_slice("\n…(读取超时，响应体不完整)".as_bytes());
+                    return (String::from_utf8_lossy(&buf).into_owned(), false);
+                }
                 // A mid-stream failure (connection reset, truncated chunked
                 // body) is NOT a short body: without a marker the model reads a
                 // cut-off JSON/HTML response as a complete one.
@@ -1670,37 +2525,221 @@ async fn read_body_capped(resp: reqwest::Response, max_bytes: usize) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&buf).into_owned()
+    (String::from_utf8_lossy(&buf).into_owned(), true)
 }
 
-/// Headers that ship a session/credential to an arbitrary URL. Compared
-/// case-insensitively because HTTP header names are.
-fn is_credential_header(name: &str) -> bool {
-    matches!(
-        name.trim().to_ascii_lowercase().as_str(),
-        "cookie" | "authorization" | "proxy-authorization"
+/// Pure mapping from body-read completion to curl's result: timeouts are `Err`
+/// (never green `Ok`), and `Err` carries the already-read partial body preview
+/// (bounded to 12000 chars, matching normal curl body truncation).
+fn curl_finish_body_read(text: String, completed: bool, hops: usize) -> Result<String, String> {
+    if completed {
+        return Ok(text);
+    }
+    let preview = if text.len() > 12000 {
+        format!(
+            "{}…(partial body truncated)",
+            crate::truncate_utf8(&text, 12000)
+        )
+    } else {
+        text
+    };
+    Err(format!(
+        "curl: 读取响应体触发总超时（{}s，已跟随 {} 次重定向），已中止读取；以下为超时前已读取的部分内容（非完整响应）：\n{}",
+        CURL_TOTAL_BUDGET_SECS, hops, preview
+    ))
+}
+
+fn curl_total_timeout_message(hops: usize) -> String {
+    format!(
+        "curl: 请求总超时（{}s，含重定向）已触发；已跟随 {} 次重定向，未完成最终读取，请求已中止",
+        CURL_TOTAL_BUDGET_SECS, hops
     )
 }
 
-/// Whether a `download` to `url` from `tab_id` would attach non-empty cookies
-/// from the browser jar (the same jar the request actually sends). Async via
-/// `fetch_cookies_for_url` (no synchronous `rx.recv().unwrap()` panic when a
-/// tab closes concurrently).
-pub(crate) async fn download_would_send_cookies(
+fn curl_send_timeout_message(hops: usize, total_budget: bool) -> String {
+    if total_budget {
+        format!(
+            "curl: 请求超时（总预算 {}s 已耗尽），未完成响应头读取；已跟随 {} 次重定向，请求已中止",
+            CURL_TOTAL_BUDGET_SECS, hops
+        )
+    } else {
+        format!(
+            "curl: 请求超时（单跳或连接超时上限），未完成响应头读取；已跟随 {} 次重定向，请求已中止",
+            hops
+        )
+    }
+}
+
+/// Send one curl hop with `timeout_at(send_deadline, ...)` raced against task
+/// cancellation. Timeouts and request errors return `Err` (R-045: never a green
+/// `Ok` timeout string); `Ok(None)` means cancelled.
+async fn curl_send_until(
+    controller: &crate::agent::AgentController,
+    task_id: &str,
+    req: reqwest::RequestBuilder,
+    send_deadline: tokio::time::Instant,
+    total_deadline: tokio::time::Instant,
+    url: &str,
+    hops: usize,
+) -> Result<Option<reqwest::Response>, String> {
+    let total_budget_hit = send_deadline >= total_deadline;
+    if tokio::time::Instant::now() >= send_deadline {
+        return Err(curl_send_timeout_message(hops, total_budget_hit));
+    }
+    let Some(outcome) = or_cancel(
+        controller,
+        task_id,
+        tokio::time::timeout_at(send_deadline, req.send()),
+    )
+    .await
+    else {
+        return Ok(None);
+    };
+    match outcome {
+        Ok(Ok(r)) => Ok(Some(r)),
+        Ok(Err(e)) if e.is_timeout() => Err(curl_send_timeout_message(hops, total_budget_hit)),
+        Ok(Err(e)) => Err(format!("curl {url}: {e}")),
+        Err(_) => Err(curl_send_timeout_message(hops, total_budget_hit)),
+    }
+}
+
+/// Domain applicability check on cookies ALREADY filtered by URL through
+/// `fetch_cookies_for_url(wv, &url)` (callers pass that exact `url` and only use
+/// the result when `!cross_origin`).
+///
+/// `CookieEntry` carries no host-only bit and non-Windows `cookie::Cookie::domain()`
+/// strips a leading dot — so a parent-domain cookie for `.example.com` arrives
+/// as `domain="example.com"` when fetching `sub.example.com`. Bare domains must
+/// therefore also match subdomains here; host-only scoping is trusted to the
+/// platform URL query rather than guessed from a leading dot. Both `domain` and
+/// `host` normalize IPv6 `[]` brackets; IP literals match by exact equality only.
+/// An empty `domain` field (fallback already filtered by URL) matches any host.
+fn cookie_domain_matches(raw_domain: &str, host: &str) -> bool {
+    let h = normalize_host(host);
+    if h.is_empty() {
+        return false;
+    }
+    let d_norm = normalize_host(raw_domain);
+    let d = d_norm.trim_start_matches('.');
+    if d.is_empty() {
+        return d_norm.is_empty();
+    }
+    if d.parse::<std::net::IpAddr>().is_ok() {
+        return h == d;
+    }
+    h == d || h.ends_with(&format!(".{d}"))
+}
+
+/// RFC 6265 path-match: exact match, or prefix ending at a `/` boundary
+/// (so `Path=/admin` matches `/admin` and `/admin/x` but NOT `/public` or
+/// `/admin2`).
+fn cookie_path_matches(cookie_path: &str, req_path: &str) -> bool {
+    let cp = if cookie_path.is_empty() {
+        "/"
+    } else {
+        cookie_path
+    };
+    let rp = if req_path.is_empty() { "/" } else { req_path };
+    if cp == rp {
+        return true;
+    }
+    if let Some(rest) = rp.strip_prefix(cp) {
+        return cp.ends_with('/') || rest.starts_with('/');
+    }
+    false
+}
+
+/// Pure per-cookie applicability check on a list already fetched for `url` via
+/// `fetch_cookies_for_url` (platform host-only/Domain/Path/Secure filter) plus
+/// local defense-in-depth Path/Secure/domain-boundary checks. Host-only cookies
+/// are never re-derived from `domain` leading dots.
+fn cookie_matches_url(entry: &CookieEntry, url: &url::Url) -> bool {
+    if entry.secure && url.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    cookie_domain_matches(&entry.domain, host) && cookie_path_matches(&entry.path, url.path())
+}
+
+/// Pure filter selecting the jar cookies applicable to `url`.
+fn select_jar_cookies<'a>(cookies: &'a [CookieEntry], url: &url::Url) -> Vec<&'a CookieEntry> {
+    cookies
+        .iter()
+        .filter(|c| cookie_matches_url(c, url))
+        .collect()
+}
+
+/// Cookie header built from the platform URL-filtered `cookies` for `url` (plus
+/// Path/Secure checks). Returns `None` when nothing matches (never empty header).
+fn jar_cookie_header_for_url(cookies: &[CookieEntry], url: &url::Url) -> Option<String> {
+    let matched = select_jar_cookies(cookies, url);
+    if matched.is_empty() {
+        return None;
+    }
+    let pairs: Vec<String> = matched
+        .iter()
+        .map(|c| format!("{}={}", c.name, c.value))
+        .collect();
+    Some(pairs.join("; "))
+}
+
+fn count_cookie_pairs(cv: Option<&str>) -> usize {
+    match cv {
+        Some(s) if !s.is_empty() => s.split("; ").filter(|p| !p.is_empty()).count(),
+        _ => 0,
+    }
+}
+
+/// Pure per-hop `Cookie` header merge (R-091): at most ONE `Cookie` value is
+/// produced. Cross-origin hops get `None` (neither user `Cookie` nor jar
+/// cookies); on non-cross-origin hops an applicable jar cookie supersedes the
+/// user's explicit `Cookie` header (caller must skip user `cookie` headers in
+/// the header loop and attach ONLY the returned value).
+fn merge_cookie_header(
+    user_cookie: Option<&str>,
+    jar_cookie: Option<&str>,
+    cross_origin: bool,
+) -> Option<String> {
+    if cross_origin {
+        return None;
+    }
+    match jar_cookie {
+        Some(cv) if !cv.is_empty() => Some(cv.to_string()),
+        _ => user_cookie.filter(|s| !s.is_empty()).map(str::to_string),
+    }
+}
+
+/// Async single read of the jar cookie header for `url` (HttpOnly/Secure aware
+/// WebView2 cookie manager via safe async `fetch_cookies_for_url`).
+async fn read_jar_cookie_header(
     state: &crate::webview_manager::WebviewManager,
     tab_id: &str,
-    url: &str,
-) -> bool {
-    let Ok(wv) = state.tab_webview(tab_id) else {
-        return false;
-    };
-    let Ok(parsed) = url::Url::parse(url) else {
-        return false;
-    };
-    crate::webview_manager::fetch_cookies_for_url(&wv, &parsed)
-        .await
-        .map(|c| !c.is_empty())
-        .unwrap_or(false)
+    url: &url::Url,
+) -> Result<Option<String>, String> {
+    let wv = state.tab_webview(tab_id)?;
+    let cookies = crate::webview_manager::fetch_cookies_for_url(&wv, url).await?;
+    Ok(jar_cookie_header_for_url(&cookies, url))
+}
+
+/// Pure mapping from cookie preflight read to the confirm `has_cookies` flag
+/// (R-092 fail-closed): `Err` (unknown state) ALWAYS maps to `true` so a failed
+/// pre-read can never lead to an unconfirmed download decision.
+fn cookie_preflight_has_cookies(read: &Result<Option<String>, String>) -> bool {
+    match read {
+        Ok(v) => v.is_some(),
+        Err(_) => true,
+    }
+}
+
+/// Pure cookie value used for hop 0 from that SAME preflight read: `Ok` reuses
+/// the exact value the confirm decision saw; `Err` sends NO cookie on hop 0.
+fn cookie_from_preflight(read: &Result<Option<String>, String>) -> Option<String> {
+    match read {
+        Ok(v) => v.clone(),
+        Err(_) => None,
+    }
 }
 
 /// Maximum redirects followed for `curl` (manual per-hop loop, max 10 hops).
@@ -1717,16 +2756,17 @@ const DOWNLOAD_TIMEOUT_SECS: u64 = 120;
 const SSRF_DNS_TIMEOUT_SECS: u64 = 10;
 
 /// When `download` asks before it runs (in EVERY exec mode, including Auto):
-/// danger-keyword URL, blanket 手动/白名单 `gate`, browser cookies attached,
-/// or an internal/local/private target (SSRF risk — loopback, RFC1918,
-/// link-local, CGNAT, single-label/`.local` names, or DNS resolving internal).
+/// danger-keyword URL, blanket 手动/白名单 `gate`, browser cookies attached
+/// (or cookie state unknown), internal/local/private target, or standing
+/// `proxy_dns_unpinned` (Manual proxy resolves a domain independently).
 fn download_needs_confirm(
     dangerous_url: bool,
     gate: bool,
     has_cookies: bool,
     is_internal: bool,
+    proxy_dns_unpinned: bool,
 ) -> bool {
-    dangerous_url || gate || has_cookies || is_internal
+    dangerous_url || gate || has_cookies || is_internal || proxy_dns_unpinned
 }
 
 /// Pure inputs to the `curl` confirmation decision.
@@ -1738,6 +2778,7 @@ struct CurlConfirmFlags {
     non_get_head: bool,
     has_body: bool,
     is_internal: bool,
+    proxy_dns_unpinned: bool,
 }
 
 impl CurlConfirmFlags {
@@ -1750,24 +2791,25 @@ impl CurlConfirmFlags {
             || self.non_get_head
             || self.has_body
             || self.is_internal
+            || self.proxy_dns_unpinned
     }
 }
 
 /// When `curl` asks before it runs (ALL exec modes): cookies/credential
-/// headers, non-GET/HEAD method, non-empty body, internal target, or the
-/// blanket 手动/白名单 policy `gate`.
+/// headers, non-GET/HEAD method, non-empty body, internal target,
+/// `proxy_dns_unpinned` risk, or the blanket 手动/白名单 policy `gate`.
 fn curl_needs_confirm(flags: CurlConfirmFlags) -> bool {
     flags.is_standing_danger() || flags.gate
 }
 
 /// Why `curl` asks. Names every applicable risk (Cookie/credentials, method,
-/// body, internal target) plus target origin, method, body and cookie flags.
+/// body, internal target, proxy DNS pin gap) plus target origin/method/body.
 fn curl_confirm_reason(flags: CurlConfirmFlags, method: &str, origin: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     if flags.use_cookies {
         parts.push("携带浏览器中该地址的 Cookie（登录会话将发送到目标地址）".into());
     } else if flags.carries_credentials {
-        parts.push("请求中手工携带 Cookie/Authorization 头（登录凭证将发送到该地址）".into());
+        parts.push("请求中手工携带敏感凭证头（Cookie/Authorization/API Key/Token 等登录凭证将发送到该地址）".into());
     }
     if flags.non_get_head {
         parts.push(format!(
@@ -1783,6 +2825,12 @@ fn curl_confirm_reason(flags: CurlConfirmFlags, method: &str, origin: &str) -> S
                 .into(),
         );
     }
+    if flags.proxy_dns_unpinned {
+        parts.push(
+            "代理会独立解析目标主机，无法固定已验证 IP；仍存在解析到内网风险（本地 DNS pin 不约束代理解析）"
+                .into(),
+        );
+    }
     if parts.is_empty() {
         parts.push("场景/执行模式要求所有操作需确认".into());
     }
@@ -1794,13 +2842,14 @@ fn curl_confirm_reason(flags: CurlConfirmFlags, method: &str, origin: &str) -> S
     )
 }
 
-/// Why `download` asks: names internal/cookie/danger/gate reasons and states
-/// method + origin explicitly.
+/// Why `download` asks: names internal/cookie/proxy-DNS/danger/gate reasons and
+/// states method + origin explicitly.
 fn download_confirm_reason(
     dangerous_url: bool,
     gate: bool,
     has_cookies: bool,
     is_internal: bool,
+    proxy_dns_unpinned: bool,
     origin: &str,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -1812,6 +2861,12 @@ fn download_confirm_reason(
     }
     if has_cookies {
         parts.push("下载请求将携带当前标签页的 Cookie（登录会话将发送到该地址）".into());
+    }
+    if proxy_dns_unpinned {
+        parts.push(
+            "代理会独立解析目标主机，无法固定已验证 IP；仍存在解析到内网风险（本地 DNS pin 不约束代理解析）"
+                .into(),
+        );
     }
     if dangerous_url {
         parts.push("下载地址命中危险关键词规则".into());
@@ -1907,6 +2962,7 @@ fn dialog_refusal_message(
 /// Outcome of the shared async SSRF target inspection: normalized http(s) URL,
 /// bare lowercase host, verified resolved socket addresses (pinned into the
 /// per-hop client), and whether literal/name or ANY resolved IP is internal.
+#[derive(Clone)]
 struct FetchTarget {
     url: url::Url,
     host: String,
@@ -2047,30 +3103,143 @@ fn internal_hop_allowed(
             .any(|o| o == &origin_of(hop))
 }
 
-/// Per-hop fail-closed no-redirect client. DNS hostnames get their verified IPs
-/// pinned via `.resolve_to_addrs` (uncached client, so pins never pollute shared
-/// pools and DNS rebinding cannot swap the IP between check and connect).
-/// Literal-IP hosts never use DNS in reqwest and use
-/// `try_no_redirect_client_for_request`. Both compute the proxy plan (and
-/// Manual invalid fail-closed check + loopback bypass) for THIS hop's URL.
+/// Per-target unpinned check for a configured `plan` (`proxy_plan_for_request`
+/// result): resolves System's ACTUAL env/OS proxy interception for `url` first,
+/// so System with no matching proxy is Direct (pin effective, unpinned false).
+/// True only when a proxy resolves a domain name (`Manual` domain, or `System`
+/// proxy actually intercepting a domain target); literal IPs are never unpinned.
+fn proxy_dns_unpinned_for_target(plan: &BackendProxyPlan, url: &url::Url) -> bool {
+    resolve_target_proxy(plan, url).proxy_dns_unpinned
+}
+
+/// Initial standing/no_auto_allow unpinned risk: Manual explicit proxy domain
+/// targets keep explicit confirmation. System proxy hits on public non-internal
+/// targets are NOT promoted to standing danger (user selected System proxy);
+/// System with no proxy hit is Direct. Short-circuits before any OS lookup for
+/// non-Manual plans so tests and System decisions never depend on ambient env.
+fn proxy_dns_unpinned_standing_for_target(plan: &BackendProxyPlan, url: &url::Url) -> bool {
+    matches!(plan, BackendProxyPlan::Manual(_)) && proxy_dns_unpinned_for_target(plan, url)
+}
+
+/// Pure per-hop unpinned decision given resolved facts for THIS hop:
+/// - `unpinned == false`: use `effective_plan` as-is (Direct pins locally).
+/// - unpinned and covered by an explicit human confirmation for this host
+///   (`host_approved`) OR by the user's System proxy mode on an initial public
+///   non-internal target (`is_system_mode && system_public_hop0`): allowed via
+///   `effective_plan` (proxy used).
+/// - unpinned and uncovered under System mode: fall back to `BackendProxyPlan::Direct`
+///   so the caller pins verified/approved IPs with `.no_proxy()` (pin effective)
+///   instead of letting the proxy resolve DNS unpinned.
+/// - unpinned and uncovered under Manual mode: `Err` refusal before send (never
+///   silently bypass a fail-closed Manual proxy with Direct).
+fn unpinned_hop_plan(
+    effective_plan: &BackendProxyPlan,
+    unpinned: bool,
+    is_system_mode: bool,
+    system_public_hop0: bool,
+    host_approved: bool,
+    host: &str,
+) -> Result<BackendProxyPlan, String> {
+    if !unpinned || host_approved || (is_system_mode && system_public_hop0) {
+        return Ok(effective_plan.clone());
+    }
+    if is_system_mode {
+        return Ok(BackendProxyPlan::Direct);
+    }
+    Err(format!(
+        "代理解析目标主机 {host} 的 DNS 且本地 IP 固定不生效，本跳未被本次有效人工确认/用户授权覆盖，已拒绝发送（未向该目标发送请求）"
+    ))
+}
+
+/// Resolve THIS hop's configured plan into the per-target effective client plan
+/// (or per-hop refusal) including proxy-side DNS resolution risk. Runs on EVERY
+/// hop (hop 0 and every redirect) right before client build/send.
+fn hop_client_plan(
+    configured_plan: &BackendProxyPlan,
+    target: &FetchTarget,
+    hops: usize,
+    approved_unpinned_hosts: &[String],
+) -> Result<BackendProxyPlan, String> {
+    let resolved = resolve_target_proxy(configured_plan, &target.url);
+    let is_system_mode = matches!(configured_plan, BackendProxyPlan::System);
+    let host_approved = approved_unpinned_hosts.iter().any(|h| h == &target.host);
+    unpinned_hop_plan(
+        &resolved.client_plan,
+        resolved.proxy_dns_unpinned,
+        is_system_mode,
+        hops == 0 && !target.is_internal,
+        host_approved,
+        &target.host,
+    )
+}
+
+/// Distinct `IpAddr` set of a `FetchTarget` (port normalized by URL origin).
+fn target_ips(t: &FetchTarget) -> Vec<std::net::IpAddr> {
+    let mut ips: Vec<std::net::IpAddr> = Vec::new();
+    for sa in &t.addrs {
+        if !ips.contains(&sa.ip()) {
+            ips.push(sa.ip());
+        }
+    }
+    ips
+}
+
+/// Pure IP set for `resolve_to_addrs` on a `Direct` hop client:
+/// - When the hop's origin has a human-approved IP set, pin DIRECTLY to that
+///   approved set (mapped to the hop URL's port). DNS round-robin subsets,
+///   reordered answers or supersets NEVER cause false refusals and NEVER add a
+///   new (possibly rebound) IP — only originally approved IPs can be connected.
+/// - Otherwise pin this hop's verified `target.addrs`.
+/// - For proxy plans (pin ineffective) return empty: callers must NOT apply a
+///   local IP-set gate on proxy hops and there is no local DNS pin to configure.
+fn pin_addrs_for_hop(
+    target: &FetchTarget,
+    client_plan: &BackendProxyPlan,
+    approved_ip_sets: &[(String, Vec<std::net::IpAddr>)],
+) -> Vec<std::net::SocketAddr> {
+    if !proxy_dns_pin_effective(client_plan) {
+        return Vec::new();
+    }
+    let bare_host = target.host.trim_matches(|c| c == '[' || c == ']');
+    if bare_host.parse::<std::net::IpAddr>().is_ok() {
+        return Vec::new();
+    }
+    let origin = origin_of(&target.url);
+    if let Some((_, approved)) = approved_ip_sets.iter().find(|(o, _)| o == &origin) {
+        if !approved.is_empty() {
+            if let Some(port) = target.url.port_or_known_default() {
+                let mut out: Vec<std::net::SocketAddr> = Vec::new();
+                for ip in approved {
+                    let sa = std::net::SocketAddr::new(*ip, port);
+                    if !out.contains(&sa) {
+                        out.push(sa);
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+    }
+    target.addrs.clone()
+}
+
+/// Per-hop fail-closed no-redirect client built from the EXACT `client_plan`
+/// already chosen by `hop_client_plan` (so check and client never disagree on
+/// proxy routing). On `Direct` plans (`proxy_dns_pin_effective`), DNS hostnames
+/// pin `pin_addrs_for_hop` via `.resolve_to_addrs`; on proxy plans the proxy
+/// resolves and pins are omitted. Manual invalid URLs fail closed inside
+/// `try_no_redirect_client_for_plan`.
 fn per_hop_no_redirect_client(
-    app: Option<&tauri::AppHandle>,
+    client_plan: &BackendProxyPlan,
     target: &FetchTarget,
     timeout: std::time::Duration,
+    approved_ip_sets: &[(String, Vec<std::net::IpAddr>)],
 ) -> Result<std::sync::Arc<reqwest::Client>, String> {
     let raw_host = target.url.host_str().unwrap_or(&target.host);
     let bare_host = raw_host.trim_matches(|c| c == '[' || c == ']');
-    if bare_host.parse::<std::net::IpAddr>().is_ok() {
-        crate::net::try_no_redirect_client_for_request(app, target.url.as_str(), timeout)
-    } else {
-        crate::net::try_no_redirect_client_pinned(
-            app,
-            target.url.as_str(),
-            timeout,
-            bare_host,
-            &target.addrs,
-        )
-    }
+    let pin = pin_addrs_for_hop(target, client_plan, approved_ip_sets);
+    crate::net::try_no_redirect_client_for_plan(client_plan, timeout, bare_host, &pin)
 }
 
 fn format_addrs_brief(addrs: &[std::net::SocketAddr]) -> String {
@@ -2112,11 +3281,16 @@ fn foreign_site_needs_confirm(target: &str, current_href: &str) -> bool {
 }
 
 /// Whether `page_source(scripts: true)` must ask before making the engine
-/// fetch the page's resources: under the blanket 手动/白名单 gate, or when
-/// any resource points at a local/private/internal address (the engine fetch
-/// bypasses the page's origin and could reach local services).
-fn page_source_needs_confirm(with_scripts: bool, gate: bool, has_internal_url: bool) -> bool {
-    with_scripts && (gate || has_internal_url)
+/// fetch the page's resources: under the blanket 手动/白名单 gate, when any
+/// resource points at a local/private/internal address, or when a resource has
+/// standing `proxy_dns_unpinned` (Manual proxy resolving its domain).
+fn page_source_needs_confirm(
+    with_scripts: bool,
+    gate: bool,
+    has_internal_url: bool,
+    proxy_dns_unpinned: bool,
+) -> bool {
+    with_scripts && (gate || has_internal_url || proxy_dns_unpinned)
 }
 
 /// Pure literal/synchronous URL internal check (http/https only): literal IPs
@@ -2177,23 +3351,36 @@ fn ipv4_is_cgnat(v4: &std::net::Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        civil_from_days, curl_body_allowed, curl_confirm_reason, curl_method, curl_needs_confirm,
-        dialog_refusal_message, download_needs_confirm, fetch_page_resources_within,
-        foreign_site_needs_confirm, format_utc, headers_for_hop, inspect_fetch_target,
-        internal_hop_allowed, is_credential_header, json_type_name, manual_redirect_decision,
-        newest_downloads, page_source_needs_confirm, read_body_capped, redirect_method_body,
-        target_ips_is_internal, unique_download_path, url_is_internal, wipe_needs_own_confirm,
-        CurlConfirmFlags, DialogVerdict, DownloadEntry, CURL_MAX_REDIRECTS,
-        PAGE_SOURCE_FETCH_BUDGET_SECS, PAGE_SOURCE_MAX_RESOURCES, PAGE_SOURCE_RESOURCE_MAX_BYTES,
-        PAGE_SOURCE_RESOURCE_MAX_CHARS,
+        check_page_source_ipc_size, civil_from_days, cookie_domain_matches, cookie_from_preflight,
+        cookie_matches_url, cookie_path_matches, cookie_preflight_has_cookies,
+        cross_origin_body_block_reason, curl_body_allowed, curl_confirm_reason,
+        curl_finish_body_read, curl_method, curl_needs_confirm, curl_send_timeout_message,
+        curl_send_until, curl_total_timeout_message, dialog_refusal_message,
+        download_confirm_reason, download_needs_confirm, fetch_page_resources_inner,
+        fetch_page_resources_within, foreign_site_needs_confirm, format_utc, headers_for_hop,
+        hop_client_plan, inspect_fetch_target, internal_hop_allowed, is_sensitive_header,
+        jar_cookie_header_for_url, json_type_name, manual_redirect_decision, merge_cookie_header,
+        newest_downloads, or_cancel, or_cancel_opt, page_source_needs_confirm, pin_addrs_for_hop,
+        proxy_dns_pin_effective, proxy_dns_unpinned_for_target,
+        proxy_dns_unpinned_standing_for_target, read_body_capped, read_body_capped_until,
+        redirect_method_body, resolve_resource_urls, select_jar_cookies,
+        should_strip_cross_origin_header, target_ips_is_internal, unique_download_path,
+        unpinned_hop_plan, url_is_internal, wipe_needs_own_confirm, CookieEntry, CurlConfirmFlags,
+        DialogVerdict, DownloadEntry, FetchTarget, CURL_MAX_REDIRECTS, CURL_TOTAL_BUDGET_SECS,
+        PAGE_SOURCE_EVAL_EXPR, PAGE_SOURCE_FETCH_BUDGET_SECS, PAGE_SOURCE_MAX_IPC_BYTES,
+        PAGE_SOURCE_MAX_RESOURCES, PAGE_SOURCE_MAX_RESOURCE_URL_LEN,
+        PAGE_SOURCE_RESOURCE_MAX_BYTES, PAGE_SOURCE_RESOURCE_MAX_CHARS,
     };
+    use crate::proxy::BackendProxyPlan;
 
     #[test]
     fn page_source_scripts_confirm_on_gate_or_internal_targets() {
-        assert!(!page_source_needs_confirm(false, true, true));
-        assert!(!page_source_needs_confirm(true, false, false));
-        assert!(page_source_needs_confirm(true, true, false));
-        assert!(page_source_needs_confirm(true, false, true));
+        assert!(!page_source_needs_confirm(false, true, true, true));
+        assert!(!page_source_needs_confirm(true, false, false, false));
+        assert!(page_source_needs_confirm(true, true, false, false));
+        assert!(page_source_needs_confirm(true, false, true, false));
+        // Proxy DNS-pin gap alone also requires confirmation when scripts run.
+        assert!(page_source_needs_confirm(true, false, false, true));
         for internal in [
             "http://127.0.0.1:8080/app.js",
             "http://[::1]/app.js",
@@ -2423,9 +3610,29 @@ mod tests {
             "COOKIE",
             " Authorization ",
             "Proxy-Authorization",
+            "Cookie2",
+            "X-Api-Key",
+            "api-key",
+            "apikey",
+            "X-Auth-Token",
+            "X-Access-Token",
+            "X-Session-Token",
+            "X-Api-Token",
+            "X-CSRF-Token",
+            "X-XSRF-Token",
+            // Custom headers containing token/secret/key/password/credential/session/auth.
+            "X-My-Secret",
+            "foo-token-bar",
+            "PRIVATE-KEY",
+            "access_key",
+            "User-Password",
+            "X-Credential-Id",
+            "Custom-Session-Id",
+            "X-Custom-Auth-Header",
+            "x-amz-security-token",
         ] {
             assert!(
-                is_credential_header(name),
+                is_sensitive_header(name),
                 "{name:?} must require confirmation"
             );
         }
@@ -2433,8 +3640,48 @@ mod tests {
 
     #[test]
     fn ordinary_headers_do_not_require_confirmation() {
-        for name in ["User-Agent", "Content-Type", "X-Requested-With", ""] {
-            assert!(!is_credential_header(name), "{name:?} must stay ungated");
+        for name in [
+            "User-Agent",
+            "Content-Type",
+            "Content-Length",
+            "Accept",
+            "Accept-Encoding",
+            "Accept-Language",
+            "X-Requested-With",
+            "X-Request-Id",
+            "X-Trace",
+            "Cache-Control",
+            "Sec-WebSocket-Key",
+            "Idempotency-Key",
+            "idempotency-key",
+            "Idempotency_Key",
+            "Key-Id",
+            "key_id",
+            "X-Key-Id",
+            "X-Api-Key-Id",
+            "Public-Key",
+            "X-Auth-Mode",
+            "auth_mode",
+            "X-Auth-Type",
+            "Host",
+            "Origin",
+            "Referer",
+            "",
+        ] {
+            assert!(!is_sensitive_header(name), "{name:?} must stay ungated");
+            // An initial public GET carrying ONLY these headers must neither
+            // confirm nor be a standing danger (sessionAutoAllow unaffected).
+            let pairs = [(name.to_string(), "v".to_string())];
+            let carries = pairs.iter().any(|(k, _)| is_sensitive_header(k));
+            let flags = CurlConfirmFlags {
+                carries_credentials: carries,
+                ..Default::default()
+            };
+            assert!(
+                !curl_needs_confirm(flags),
+                "{name:?} must not trigger confirm"
+            );
+            assert!(!flags.is_standing_danger(), "{name:?} must not be standing");
         }
     }
 
@@ -2476,11 +3723,11 @@ mod tests {
     #[test]
     fn custom_net_tools_honor_the_execution_mode_gate() {
         // An ordinary cookie-free public GET download / curl runs unasked under Auto…
-        assert!(!download_needs_confirm(false, false, false, false));
+        assert!(!download_needs_confirm(false, false, false, false, false));
         assert!(!curl_needs_confirm(CurlConfirmFlags::default()));
         // …but not under 手动, or a whitelist that leaves it out.
-        assert!(download_needs_confirm(false, true, false, false));
-        assert!(download_needs_confirm(false, false, true, false));
+        assert!(download_needs_confirm(false, true, false, false, false));
+        assert!(download_needs_confirm(false, false, true, false, false));
         assert!(curl_needs_confirm(CurlConfirmFlags {
             gate: true,
             ..Default::default()
@@ -2501,9 +3748,9 @@ mod tests {
         assert!(gate_reason.contains("https://api.example.com"));
 
         // Standing dangers confirm in every mode, each named in its reason.
-        assert!(download_needs_confirm(true, false, false, false));
-        assert!(download_needs_confirm(false, false, true, false));
-        assert!(download_needs_confirm(false, false, false, true));
+        assert!(download_needs_confirm(true, false, false, false, false));
+        assert!(download_needs_confirm(false, false, true, false, false));
+        assert!(download_needs_confirm(false, false, false, true, false));
 
         let cases = [
             CurlConfirmFlags {
@@ -2799,7 +4046,11 @@ mod tests {
         .map(|k| (k.to_string(), "v".to_string()))
         .collect();
         let same = headers_for_hop(&base, false, false);
-        assert_eq!(same.len(), 5, "same-origin hop without body drop keeps headers");
+        assert_eq!(
+            same.len(),
+            5,
+            "same-origin hop without body drop keeps headers"
+        );
         let cross = headers_for_hop(&base, true, false);
         let names: Vec<&str> = cross.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
@@ -2895,6 +4146,9 @@ mod tests {
             std::time::Duration::from_millis(400),
             None,
             std::slice::from_ref(&origin),
+            &[],
+            None,
+            "",
         )
         .await;
         let elapsed = started.elapsed();
@@ -2963,6 +4217,9 @@ mod tests {
             std::time::Duration::from_secs(5),
             None,
             std::slice::from_ref(&origin),
+            &[],
+            None,
+            "",
         )
         .await;
         let head = format!(
@@ -3008,6 +4265,9 @@ mod tests {
             std::time::Duration::from_secs(5),
             None,
             &[],
+            &[],
+            None,
+            "",
         )
         .await;
         assert!(
@@ -3223,6 +4483,9 @@ mod tests {
             std::time::Duration::from_secs(10),
             None,
             std::slice::from_ref(&origin),
+            &[],
+            None,
+            "",
         )
         .await;
         assert!(
@@ -3239,6 +4502,1062 @@ mod tests {
         );
         // Exactly 5 redirects followed for the looping URL (start->hop->final
         // used 2 hops for resource 1; loop used 5 for resource 2, then refused).
+    }
+
+    // --- R-005: proxy DNS pin gap + approved IP-set binding --------------------
+
+    #[test]
+    fn proxy_dns_pin_effective_and_unpinned_target_matrix() {
+        assert!(proxy_dns_pin_effective(&BackendProxyPlan::Direct));
+        assert!(!proxy_dns_pin_effective(&BackendProxyPlan::System));
+        let manual = BackendProxyPlan::Manual("http://127.0.0.1:7890".into());
+        assert!(!proxy_dns_pin_effective(&manual));
+
+        let domain = url::Url::parse("https://example.com/path").unwrap();
+        // Direct and Manual targets are deterministic without touching env.
+        assert!(!proxy_dns_unpinned_for_target(
+            &BackendProxyPlan::Direct,
+            &domain
+        ));
+        assert!(proxy_dns_unpinned_for_target(&manual, &domain));
+        assert!(!proxy_dns_unpinned_standing_for_target(
+            &BackendProxyPlan::Direct,
+            &domain
+        ));
+        assert!(proxy_dns_unpinned_standing_for_target(&manual, &domain));
+        // Default System mode NEVER promotes unpinned to standing danger for
+        // initial requests (pure short-circuit, independent of machine proxy).
+        assert!(!proxy_dns_unpinned_standing_for_target(
+            &BackendProxyPlan::System,
+            &domain
+        ));
+
+        // Literal IPs never involve proxy DNS — never flagged unpinned for ANY
+        // plan (also independent of machine env/OS proxy settings).
+        let v4 = url::Url::parse("https://93.184.216.34/").unwrap();
+        let v6 = url::Url::parse("https://[2606:2800:220:1:248:1893:25c8:1946]/").unwrap();
+        for plan in [BackendProxyPlan::Direct, BackendProxyPlan::System, manual] {
+            assert!(!proxy_dns_unpinned_for_target(&plan, &v4));
+            assert!(!proxy_dns_unpinned_for_target(&plan, &v6));
+        }
+    }
+
+    fn test_fetch_target(origin_url: &str, host: &str, addrs: &[&str]) -> FetchTarget {
+        let url = url::Url::parse(origin_url).unwrap();
+        let port = url.port_or_known_default().unwrap();
+        let socket_addrs: Vec<std::net::SocketAddr> = addrs
+            .iter()
+            .map(|ip| std::net::SocketAddr::new(ip.parse().unwrap(), port))
+            .collect();
+        let is_internal = super::target_ips_is_internal(
+            host,
+            &socket_addrs.iter().map(|sa| sa.ip()).collect::<Vec<_>>(),
+        );
+        FetchTarget {
+            url,
+            host: host.to_string(),
+            addrs: socket_addrs,
+            is_internal,
+        }
+    }
+
+    #[test]
+    fn approved_origin_direct_pin_uses_approved_ip_set_without_set_gate() {
+        use std::net::IpAddr;
+        let ips = |v: &[&str]| -> Vec<IpAddr> { v.iter().map(|s| s.parse().unwrap()).collect() };
+        let approved = ips(&["10.1.2.3", "10.1.2.4"]);
+        let origin = "http://internal.corp:8080".to_string();
+        let bound = vec![(origin, approved.clone())];
+        let manual = BackendProxyPlan::Manual("http://127.0.0.1:7890".into());
+
+        // Subset (round-robin / dual-stack partial answer): pin approved set.
+        let subset = test_fetch_target(
+            "http://internal.corp:8080/next",
+            "internal.corp",
+            &["10.1.2.4"],
+        );
+        assert_eq!(
+            pin_addrs_for_hop(&subset, &BackendProxyPlan::Direct, &bound),
+            vec![
+                std::net::SocketAddr::new(ips(&["10.1.2.3"])[0], 8080),
+                std::net::SocketAddr::new(ips(&["10.1.2.4"])[0], 8080),
+            ]
+        );
+        // Superset with a NEW rebinding IP (even metadata/link-local): still pin
+        // ONLY approved IPs, never the new current IP, and never refuse subset.
+        let superset = test_fetch_target(
+            "http://internal.corp:8080/next",
+            "internal.corp",
+            &["10.1.2.99", "169.254.169.254"],
+        );
+        let sup_pin = pin_addrs_for_hop(&superset, &BackendProxyPlan::Direct, &bound);
+        assert_eq!(sup_pin.len(), 2);
+        assert!(sup_pin.iter().all(|sa| approved.contains(&sa.ip())));
+        // Port comes from the hop URL, not the approval-time port.
+        let other_port = test_fetch_target(
+            "http://internal.corp:9090/p",
+            "internal.corp",
+            &["10.1.2.3"],
+        );
+        assert!(
+            pin_addrs_for_hop(&other_port, &BackendProxyPlan::Direct, &bound)
+                .iter()
+                .all(|sa| sa.port() == 9090)
+        );
+
+        // Origin without a bound approved set pins this hop's verified addrs.
+        let unbound = test_fetch_target(
+            "https://other.example/x",
+            "other.example",
+            &["93.184.216.34"],
+        );
+        assert_eq!(
+            pin_addrs_for_hop(&unbound, &BackendProxyPlan::Direct, &bound),
+            unbound.addrs
+        );
+        // Proxy plan (pin ineffective) has no local set gate and no local pin.
+        assert!(pin_addrs_for_hop(&superset, &manual, &bound).is_empty());
+        let hop_plan = hop_client_plan(&manual, &unbound, 1, &["other.example".to_string()])
+            .expect("human-approved host allowed via proxy regardless of IP set");
+        assert_eq!(hop_plan, manual);
+    }
+
+    #[test]
+    fn per_hop_unpinned_checks_block_or_direct_pin_uncovered_hops() {
+        let manual = BackendProxyPlan::Manual("http://127.0.0.1:7890".into());
+        let domain_target = test_fetch_target(
+            "http://rebind-target.example.com/a",
+            "rebind-target.example.com",
+            &["93.184.216.34"],
+        );
+        let ip_target = test_fetch_target(
+            "http://93.184.216.34/start",
+            "93.184.216.34",
+            &["93.184.216.34"],
+        );
+
+        // Manual initial literal IP is NOT unpinned (no proxy DNS).
+        let p0 = hop_client_plan(&manual, &ip_target, 0, &[]).unwrap();
+        assert_eq!(p0, manual);
+        // After a 302 to a domain on the SAME Manual proxy, hop 1 IS unpinned and
+        // uncovered -> Err refusal BEFORE send (even though local is_internal=false).
+        assert!(!domain_target.is_internal);
+        let refused = hop_client_plan(&manual, &domain_target, 1, &[]);
+        assert!(refused.is_err());
+        assert!(refused.unwrap_err().contains("未向该目标发送请求"));
+        // Covered by an explicit human approval of THIS host's proxy DNS risk -> proxy plan allowed.
+        let approved_hosts = vec![domain_target.host.clone()];
+        assert_eq!(
+            hop_client_plan(&manual, &domain_target, 1, &approved_hosts).unwrap(),
+            manual
+        );
+        // Approval of a DIFFERENT host does NOT cover this redirect host.
+        assert!(
+            hop_client_plan(&manual, &domain_target, 1, &["other.example.com".into()]).is_err()
+        );
+        // Manual hop 0 domain unpinned likewise refused unless covered.
+        assert!(hop_client_plan(&manual, &domain_target, 0, &[]).is_err());
+
+        // Pure System decision matrix: uncovered redirect -> Direct pinned path;
+        // initial public non-internal hop 0 allowed via System policy; explicit
+        // host approval allows the System proxy plan.
+        let sys_plan = BackendProxyPlan::System;
+        assert_eq!(
+            unpinned_hop_plan(&sys_plan, true, true, false, false, "h.example.com").unwrap(),
+            BackendProxyPlan::Direct
+        );
+        assert_eq!(
+            unpinned_hop_plan(&sys_plan, true, true, true, false, "h.example.com").unwrap(),
+            BackendProxyPlan::System
+        );
+        assert_eq!(
+            unpinned_hop_plan(&sys_plan, true, true, false, true, "h.example.com").unwrap(),
+            BackendProxyPlan::System
+        );
+        // Not unpinned -> never rewritten or refused.
+        assert_eq!(
+            unpinned_hop_plan(
+                &BackendProxyPlan::Direct,
+                false,
+                false,
+                false,
+                false,
+                "h.example.com"
+            )
+            .unwrap(),
+            BackendProxyPlan::Direct
+        );
+        // System fallback Direct plan pins verified hop IPs (or approved IPs).
+        assert_eq!(
+            pin_addrs_for_hop(&domain_target, &BackendProxyPlan::Direct, &[]),
+            domain_target.addrs
+        );
+    }
+
+    #[test]
+    fn proxy_dns_unpinned_forces_standing_confirmation_with_clear_reason() {
+        // Standing flag (Manual unpinned passed by callers) keeps explicit human
+        // confirmation and sessionAutoAllow refusal.
+        let f = CurlConfirmFlags {
+            proxy_dns_unpinned: true,
+            ..Default::default()
+        };
+        assert!(curl_needs_confirm(f), "Manual unpinned public GET confirms");
+        assert!(
+            f.is_standing_danger(),
+            "explicit human confirmation required"
+        );
+        let reason = curl_confirm_reason(f, "GET", "https://example.com");
+        assert!(
+            reason.contains("代理会独立解析目标主机，无法固定已验证 IP；仍存在解析到内网风险"),
+            "{reason}"
+        );
+        assert!(dialog_refusal_message(
+            DialogVerdict::AutoApproved,
+            f.is_standing_danger(),
+            "curl"
+        )
+        .is_some());
+        assert_eq!(
+            dialog_refusal_message(DialogVerdict::HumanApproved, f.is_standing_danger(), "curl"),
+            None
+        );
+
+        assert!(download_needs_confirm(false, false, false, false, true));
+        let dl_reason =
+            download_confirm_reason(false, false, false, false, true, "https://example.com");
+        assert!(
+            dl_reason.contains("代理会独立解析目标主机，无法固定已验证 IP；仍存在解析到内网风险"),
+            "{dl_reason}"
+        );
+        assert_eq!(
+            dialog_refusal_message(DialogVerdict::HumanApproved, true, "download"),
+            None
+        );
+        // Without the standing flag (default System / no proxy hit), ordinary
+        // public GET and download do NOT prompt and sessionAutoAllow is free.
+        assert!(!download_needs_confirm(false, false, false, false, false));
+        assert!(!curl_needs_confirm(CurlConfirmFlags::default()));
+    }
+
+    // --- R-006: cross-origin body/method blocking + unified sensitive headers -
+
+    #[test]
+    fn cross_origin_redirect_never_silently_sends_body_or_unsafe_method() {
+        use reqwest::StatusCode;
+        // Cross-origin 307/308 from a real manual_redirect_decision follow.
+        for code in [
+            StatusCode::TEMPORARY_REDIRECT,
+            StatusCode::PERMANENT_REDIRECT,
+        ] {
+            let hop = manual_redirect_decision(
+                code,
+                Some("https://evil.example/collect"),
+                "https://api.example.com/start",
+                0,
+                CURL_MAX_REDIRECTS,
+            );
+            let super::PageSourceHop::Follow(next) = hop else {
+                panic!("expected follow");
+            };
+            let cur = url::Url::parse("https://api.example.com/start").unwrap();
+            let next_u = url::Url::parse(&next).unwrap();
+            let (m, b) =
+                redirect_method_body(code.as_u16(), &reqwest::Method::POST, "secret-payload");
+            let reason = cross_origin_body_block_reason(&cur, &next_u, &m, &b)
+                .expect("cross-origin 307/308 with body must be blocked");
+            assert!(
+                reason.contains("跨源") && reason.contains("body"),
+                "{reason}"
+            );
+            assert!(reason.contains("未") || reason.contains("阻止"), "{reason}");
+
+            // Headers stripped on that cross-origin hop too.
+            let hdrs = vec![
+                ("Authorization".to_string(), "Bearer x".to_string()),
+                ("X-Session-Token".to_string(), "s".to_string()),
+                ("X-Request-Id".to_string(), "r1".to_string()),
+            ];
+            let kept = headers_for_hop(&hdrs, true, false);
+            assert_eq!(kept, vec![("X-Request-Id".to_string(), "r1".to_string())]);
+        }
+
+        let same_a = url::Url::parse("https://api.example.com/a").unwrap();
+        let same_b = url::Url::parse("https://api.example.com/b").unwrap();
+        // 307/308 SAME origin keeps method and body without blocking.
+        assert_eq!(
+            cross_origin_body_block_reason(&same_a, &same_b, &reqwest::Method::POST, "data"),
+            None
+        );
+
+        // Cross-origin non-GET/HEAD even with empty body is blocked.
+        let other_b = url::Url::parse("https://other.example/b").unwrap();
+        assert!(
+            cross_origin_body_block_reason(&same_a, &other_b, &reqwest::Method::DELETE, "")
+                .is_some()
+        );
+
+        // 302/303 POST cross-origin rewritten to body-less GET is allowed.
+        let (m302, b302) = redirect_method_body(302, &reqwest::Method::POST, "payload");
+        assert_eq!(
+            cross_origin_body_block_reason(&same_a, &other_b, &m302, &b302),
+            None
+        );
+        let (m303, b303) = redirect_method_body(303, &reqwest::Method::PUT, "payload");
+        assert_eq!(
+            cross_origin_body_block_reason(&same_a, &other_b, &m303, &b303),
+            None
+        );
+        // 302 PUT keeps PUT -> blocked cross-origin.
+        let (m302put, b302put) = redirect_method_body(302, &reqwest::Method::PUT, "payload");
+        assert!(cross_origin_body_block_reason(&same_a, &other_b, &m302put, &b302put).is_some());
+
+        // Cross-origin plain GET with no body follows (headers stripped).
+        assert_eq!(
+            cross_origin_body_block_reason(&same_a, &other_b, &reqwest::Method::GET, ""),
+            None
+        );
+
+        // HTTPS -> HTTP downgrade (different origin by scheme) carrying body
+        // or non-GET method is explicitly blocked with a downgrade note.
+        let http_same_host = url::Url::parse("http://api.example.com/plain").unwrap();
+        let downgrade_reason =
+            cross_origin_body_block_reason(&same_a, &http_same_host, &reqwest::Method::POST, "x")
+                .expect("https->http body blocked");
+        assert!(
+            downgrade_reason.contains("HTTPS→HTTP"),
+            "{downgrade_reason}"
+        );
+        assert!(
+            cross_origin_body_block_reason(&same_a, &http_same_host, &reqwest::Method::PUT, "")
+                .is_some(),
+            "https->http non-GET method blocked even with empty body"
+        );
+    }
+
+    #[test]
+    fn initial_credentials_and_cross_origin_strip_are_separate() {
+        let sensitive = [
+            "Authorization",
+            "Cookie",
+            "Proxy-Authorization",
+            "Cookie2",
+            "X-Api-Key",
+            "api-key",
+            "apikey",
+            "X-Auth-Token",
+            "X-Access-Token",
+            "X-Session-Token",
+            "X-Api-Token",
+            "X-CSRF-Token",
+            "X-Tenant-Secret",
+            "My-Password-Header",
+            "session-token",
+            "api_key",
+        ];
+        let ordinary = ["Accept", "Content-Type", "User-Agent", "X-Request-Id"];
+        for s in sensitive {
+            let headers = vec![
+                (s.to_string(), "v".to_string()),
+                ("Accept".into(), "text/html".to_string()),
+            ];
+            let carries_credentials = headers.iter().any(|(k, _)| is_sensitive_header(k));
+            assert!(carries_credentials, "{s} must mark initial credentials");
+            assert!(
+                curl_needs_confirm(CurlConfirmFlags {
+                    carries_credentials,
+                    ..Default::default()
+                }),
+                "public GET carrying {s} must confirm initially"
+            );
+            let cross = headers_for_hop(&headers, true, false);
+            assert_eq!(
+                cross,
+                vec![("Accept".to_string(), "text/html".to_string())],
+                "{s} stripped cross-origin while Accept kept"
+            );
+        }
+        let ordinary_pairs: Vec<(String, String)> = ordinary
+            .iter()
+            .map(|k| (k.to_string(), "1".to_string()))
+            .collect();
+        let carries = ordinary_pairs.iter().any(|(k, _)| is_sensitive_header(k));
+        assert!(!carries);
+        assert!(!curl_needs_confirm(CurlConfirmFlags {
+            carries_credentials: carries,
+            ..Default::default()
+        }));
+        assert_eq!(
+            headers_for_hop(&ordinary_pairs, true, false).len(),
+            ordinary.len()
+        );
+
+        // Explicitly non-credential `key`/`auth` headers: NOT initial standing,
+        // even though the conservative cross-origin stripper may strip them.
+        for non_cred in [
+            "Idempotency-Key",
+            "Key-Id",
+            "Sec-WebSocket-Key",
+            "X-Auth-Mode",
+        ] {
+            assert!(
+                !is_sensitive_header(non_cred),
+                "{non_cred} is not a credential"
+            );
+        }
+        assert!(should_strip_cross_origin_header("Idempotency-Key"));
+        assert!(should_strip_cross_origin_header("X-Auth-Mode"));
+        assert!(should_strip_cross_origin_header("X-Amz-Signature"));
+        assert!(!should_strip_cross_origin_header("X-Request-Id"));
+    }
+
+    // --- R-091 / R-092: Cookie path/domain/secure matching & single pre-read ---
+
+    fn test_cookie(name: &str, domain: &str, path: &str, secure: bool) -> CookieEntry {
+        CookieEntry {
+            name: name.to_string(),
+            value: format!("{name}-val"),
+            domain: domain.to_string(),
+            path: path.to_string(),
+            secure,
+            http_only: false,
+        }
+    }
+
+    #[test]
+    fn jar_cookies_respect_path_domain_and_secure_on_every_hop() {
+        assert!(cookie_path_matches("/admin", "/admin"));
+        assert!(cookie_path_matches("/admin", "/admin/users"));
+        assert!(cookie_path_matches("/", "/anything"));
+        assert!(!cookie_path_matches("/admin", "/public"));
+        assert!(!cookie_path_matches("/admin", "/admin2"));
+
+        assert!(cookie_domain_matches(".example.com", "sub.example.com"));
+        assert!(cookie_domain_matches(".example.com", "example.com"));
+        assert!(!cookie_domain_matches(".example.com", "badexample.com"));
+        assert!(cookie_domain_matches("example.com", "example.com"));
+        // Non-Windows `Cookie::domain()` strips leading dot: a platform-URL-
+        // filtered parent-domain cookie arrives as "example.com" on a subdomain.
+        assert!(cookie_domain_matches("example.com", "sub.example.com"));
+        assert!(!cookie_domain_matches("example.com", "badexample.com"));
+
+        let cookies = vec![
+            test_cookie("admin_sid", ".example.com", "/admin", false),
+            test_cookie("root_sid", ".example.com", "/", false),
+            test_cookie("parent_bare", "example.com", "/", false),
+            test_cookie("secure_only", ".example.com", "/", true),
+        ];
+        // Direct cookie_matches_url check for Secure scheme filtering.
+        assert!(!cookie_matches_url(
+            &cookies[3],
+            &url::Url::parse("http://example.com/").unwrap()
+        ));
+        assert!(cookie_matches_url(
+            &cookies[3],
+            &url::Url::parse("https://example.com/").unwrap()
+        ));
+
+        // R-091 regression: Path=/admin cookie goes to /admin but NEVER /public
+        // after a same-origin redirect.
+        let admin_url = url::Url::parse("https://sub.example.com/admin").unwrap();
+        let public_url = url::Url::parse("https://sub.example.com/public").unwrap();
+        let admin_hdr = jar_cookie_header_for_url(&cookies, &admin_url).unwrap();
+        assert!(admin_hdr.contains("admin_sid=admin_sid-val"), "{admin_hdr}");
+        assert!(admin_hdr.contains("root_sid=root_sid-val"), "{admin_hdr}");
+        assert!(
+            admin_hdr.contains("secure_only=secure_only-val"),
+            "{admin_hdr}"
+        );
+        assert!(
+            admin_hdr.contains("parent_bare=parent_bare-val"),
+            "dot-stripped parent-domain cookie from platform URL query must be kept: {admin_hdr}"
+        );
+        assert_eq!(
+            admin_hdr.split("; ").count(),
+            select_jar_cookies(&cookies, &admin_url).len()
+        );
+
+        let public_hdr = jar_cookie_header_for_url(&cookies, &public_url).unwrap();
+        assert!(
+            !public_hdr.contains("admin_sid"),
+            "Path=/admin cookie leaked to /public: {public_hdr}"
+        );
+        assert!(public_hdr.contains("root_sid=root_sid-val"), "{public_hdr}");
+
+        // Over plain HTTP, Secure cookies are excluded.
+        let http_public = url::Url::parse("http://sub.example.com/public").unwrap();
+        let http_hdr = jar_cookie_header_for_url(&cookies, &http_public).unwrap();
+        assert!(!http_hdr.contains("secure_only"), "{http_hdr}");
+
+        // Unmatched URL -> None (never empty Cookie header).
+        let other_host = url::Url::parse("https://unrelated.test/").unwrap();
+        assert_eq!(jar_cookie_header_for_url(&cookies, &other_host), None);
+
+        // Attach helper: single Cookie header value, never duplicated.
+        assert_eq!(
+            merge_cookie_header(Some("u=1"), Some("j=2"), false),
+            Some("j=2".to_string()),
+            "jar supersedes user cookie on same origin"
+        );
+        assert_eq!(
+            merge_cookie_header(Some("u=1"), None, false),
+            Some("u=1".to_string()),
+            "user explicit Cookie kept when jar empty for this path"
+        );
+        assert_eq!(
+            merge_cookie_header(Some("u=1"), Some("j=2"), true),
+            None,
+            "cross-origin strips both user Cookie and jar cookie"
+        );
+        assert_eq!(merge_cookie_header(None, None, false), None);
+    }
+
+    #[test]
+    fn cookie_domain_matching_handles_parent_domain_and_ipv6_brackets() {
+        assert!(cookie_domain_matches("example.com", "sub.example.com"));
+        assert!(cookie_domain_matches(
+            ".example.com",
+            "deep.sub.example.com"
+        ));
+        assert!(cookie_domain_matches("EXAMPLE.com.", "Sub.Example.com."));
+        assert!(cookie_domain_matches("example.com", "example.com"));
+        assert!(!cookie_domain_matches("example.com", "badexample.com"));
+        assert!(!cookie_domain_matches("example.com", "unrelated.test"));
+        assert!(cookie_domain_matches("", "anything.example"));
+
+        // IPv6 bracket normalization for both cookie domain and URL host.
+        assert!(cookie_domain_matches("::1", "[::1]"));
+        assert!(cookie_domain_matches("[::1]", "::1"));
+        assert!(cookie_domain_matches("[2001:db8::1]", "[2001:db8::1]"));
+        assert!(!cookie_domain_matches("::1", "127.0.0.1"));
+        assert!(cookie_domain_matches("127.0.0.1", "127.0.0.1"));
+        assert!(!cookie_domain_matches("127.0.0.1", "x.127.0.0.1"));
+
+        let v6_cookies = vec![
+            test_cookie("v6", "::1", "/", false),
+            test_cookie("v6_br", "[2001:db8::1]", "/", false),
+            test_cookie("v6_sec", "::1", "/", true),
+        ];
+        let v6_url = url::Url::parse("http://[::1]:8080/x").unwrap();
+        assert!(cookie_matches_url(&v6_cookies[0], &v6_url));
+        let v6_hdr = jar_cookie_header_for_url(&v6_cookies, &v6_url).unwrap();
+        assert!(
+            v6_hdr.contains("v6=v6-val") && !v6_hdr.contains("v6_sec="),
+            "{v6_hdr}"
+        );
+        assert!(!cookie_matches_url(
+            &v6_cookies[2],
+            &url::Url::parse("http://[::1]:8080/x").unwrap()
+        ));
+        assert!(cookie_matches_url(
+            &v6_cookies[1],
+            &url::Url::parse("https://[2001:db8::1]/ok").unwrap()
+        ));
+    }
+
+    #[test]
+    fn download_cookie_preflight_error_never_disables_confirmation() {
+        let ok_some: Result<Option<String>, String> = Ok(Some("sid=abc".to_string()));
+        assert!(cookie_preflight_has_cookies(&ok_some));
+        assert_eq!(cookie_from_preflight(&ok_some), Some("sid=abc".to_string()));
+
+        let ok_none: Result<Option<String>, String> = Ok(None);
+        assert!(!cookie_preflight_has_cookies(&ok_none));
+        assert_eq!(cookie_from_preflight(&ok_none), None);
+
+        let err: Result<Option<String>, String> = Err("Cookie 查询超时".into());
+        let has_cookies = cookie_preflight_has_cookies(&err);
+        assert!(has_cookies, "Err must fail closed to has_cookies = true");
+        // Full download confirmation predicate with all other flags false:
+        assert!(
+            download_needs_confirm(false, false, has_cookies, false, false),
+            "precheck Err must never produce an unconfirmed download decision"
+        );
+        // Hop 0 after human confirmation sends NO cookie from a failed read.
+        assert_eq!(cookie_from_preflight(&err), None);
+    }
+
+    // --- R-014: cancellation select helpers ----------------------------------
+
+    #[tokio::test]
+    async fn or_cancel_helpers_interrupt_pending_work_and_honor_pre_cancel() {
+        use crate::agent::AgentController;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // 1) Normal completion when not cancelled.
+        let ctrl = AgentController::new();
+        assert_eq!(or_cancel(&ctrl, "t-normal", async { 42 }).await, Some(42));
+        assert_eq!(or_cancel_opt(None, "t-mcp", async { 7 }).await, Some(7));
+
+        // 2) Already-cancelled task never runs a ready or pending future.
+        let pre = AgentController::new();
+        pre.cancel("t-pre");
+        let side_effect = Arc::new(AtomicBool::new(false));
+        let se_clone = side_effect.clone();
+        let got = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            or_cancel(&pre, "t-pre", async move {
+                se_clone.store(true, Ordering::SeqCst);
+                99
+            }),
+        )
+        .await
+        .expect("must return immediately for pre-cancelled task");
+        assert_eq!(got, None);
+        assert!(
+            !side_effect.load(Ordering::SeqCst),
+            "cancelled future must not run"
+        );
+
+        // 3) Cancel arriving mid-flight interrupts a never-resolving network await.
+        let ctrl2 = Arc::new(AgentController::new());
+        let ctrl2_c = ctrl2.clone();
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            ctrl2_c.cancel("t-live");
+        });
+        let started = std::time::Instant::now();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            or_cancel(&ctrl2, "t-live", std::future::pending::<()>()),
+        )
+        .await
+        .expect("in-flight cancel must wake select!");
+        assert_eq!(res, None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "cancel should wake promptly, took {:?}",
+            started.elapsed()
+        );
+        canceller.await.unwrap();
+
+        // 4) `or_cancel_opt` with Some(controller) also cancels.
+        assert_eq!(
+            or_cancel_opt(Some(ctrl2.as_ref()), "t-live", async { 1 }).await,
+            None
+        );
+        assert_eq!(or_cancel_opt(None, "t-none", async { 5 }).await, Some(5));
+    }
+
+    #[tokio::test]
+    async fn page_source_resource_fetch_stops_on_controller_cancel() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::AsyncReadExt;
+
+        // Loopback server that accepts and stalls forever (never writes a response).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let origin = super::origin_of(&url::Url::parse(&base).unwrap());
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_srv = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                accepted_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    // Hold open (read/discard, write nothing) until client closes.
+                    let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+                });
+            }
+        });
+
+        // Pre-cancelled controller: zero connections, immediate cancel note.
+        let ctrl_pre = crate::agent::AgentController::new();
+        ctrl_pre.cancel("ps-pre");
+        let started = std::time::Instant::now();
+        let u_pre = format!("{base}/a.js");
+        let out_pre = fetch_page_resources_within(
+            std::slice::from_ref(&u_pre),
+            std::time::Duration::from_secs(5),
+            None,
+            std::slice::from_ref(&origin),
+            &[],
+            Some(&ctrl_pre),
+            "ps-pre",
+        )
+        .await;
+        assert!(out_pre.contains("已取消"), "{out_pre}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "pre-cancel sent zero requests"
+        );
+
+        // Mid-stall cancel: aborts in-flight fetch well before the 5s budget.
+        let ctrl_live = Arc::new(crate::agent::AgentController::new());
+        let ctrl_c = ctrl_live.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+            ctrl_c.cancel("ps-live");
+        });
+        let started = std::time::Instant::now();
+        let urls = vec![format!("{base}/a.js"), format!("{base}/b.js")];
+        let out_live = fetch_page_resources_within(
+            &urls,
+            std::time::Duration::from_secs(5),
+            None,
+            std::slice::from_ref(&origin),
+            &[],
+            Some(ctrl_live.as_ref()),
+            "ps-live",
+        )
+        .await;
+        assert!(out_live.contains("已取消"), "{out_live}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "cancelled resource pass must stop promptly, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    // --- R-093: page_source page-side & Rust-side caps ------------------------
+
+    #[test]
+    fn page_source_expr_avoids_global_string_and_caps_urls_and_ipc_bytes() {
+        assert!(
+            !PAGE_SOURCE_EVAL_EXPR.contains("String"),
+            "expression must not reference global String: {PAGE_SOURCE_EVAL_EXPR}"
+        );
+        assert!(!PAGE_SOURCE_EVAL_EXPR.contains("querySelectorAll"));
+        assert!(!PAGE_SOURCE_EVAL_EXPR.contains("stringify"));
+        assert!(PAGE_SOURCE_EVAL_EXPR.contains("getAttribute"));
+        assert!(PAGE_SOURCE_EVAL_EXPR.contains(".slice(0,"));
+        assert!(PAGE_SOURCE_EVAL_EXPR.contains("MAX_URL=2048"));
+        assert!(PAGE_SOURCE_EVAL_EXPR.contains("MAX_RES=6"));
+        assert!(PAGE_SOURCE_EVAL_EXPR.contains("MAX_HTML=50000"));
+        assert_eq!(PAGE_SOURCE_MAX_RESOURCE_URL_LEN, 2048);
+
+        // URL length + relative resolution + scheme filter + dedup.
+        let long_url = format!("https://cdn.example.com/{}", "a".repeat(3000));
+        let meta = serde_json::json!({
+            "url": "https://cdn.example.com/dir/page.html",
+            "scripts": [
+                "/static/a.js",
+                "rel/b.js",
+                "https://other.example.com/x.js",
+                "/static/a.js",
+                "data:text/javascript,alert(1)",
+                "javascript:alert(1)",
+                "",
+                123,
+                long_url,
+            ],
+            "styles": ["https://cdn.example.com/app.css"]
+        });
+        let urls = resolve_resource_urls(
+            &meta,
+            PAGE_SOURCE_MAX_RESOURCES,
+            PAGE_SOURCE_MAX_RESOURCE_URL_LEN,
+        );
+        assert_eq!(
+            urls,
+            vec![
+                "https://cdn.example.com/static/a.js",
+                "https://cdn.example.com/dir/rel/b.js",
+                "https://other.example.com/x.js",
+                "https://cdn.example.com/app.css",
+            ],
+            "relative resolved against base, overlong/non-http/duplicates skipped: {urls:?}"
+        );
+
+        // `<base href>` is honored for relative resource URLs.
+        let meta_base = serde_json::json!({
+            "url": "https://site.example/docs/page.html",
+            "base": "/assets/",
+            "scripts": ["app.js", "https://cdn.example.com/x.js"],
+            "styles": ["theme.css"]
+        });
+        let urls_base = resolve_resource_urls(
+            &meta_base,
+            PAGE_SOURCE_MAX_RESOURCES,
+            PAGE_SOURCE_MAX_RESOURCE_URL_LEN,
+        );
+        assert_eq!(
+            urls_base,
+            vec![
+                "https://site.example/assets/app.js",
+                "https://cdn.example.com/x.js",
+                "https://site.example/assets/theme.css",
+            ],
+            "relative resources resolve against <base href>: {urls_base:?}"
+        );
+        // An unparseable/empty base falls back to the document URL.
+        let meta_bad_base = serde_json::json!({
+            "url": "https://site.example/docs/page.html",
+            "base": "http://[",
+            "scripts": ["app.js"]
+        });
+        assert_eq!(
+            resolve_resource_urls(&meta_bad_base, PAGE_SOURCE_MAX_RESOURCES, 2048),
+            vec!["https://site.example/docs/app.js"]
+        );
+
+        // Count strictly capped, and array iteration bounded even on a hostile
+        // million-element array whose first elements are invalid.
+        let mut huge: Vec<serde_json::Value> = vec![serde_json::json!(false); 100_000];
+        for (i, item) in huge.iter_mut().take(20).enumerate() {
+            *item = serde_json::json!(format!("https://cdn.example.com/s{i}.js"));
+        }
+        let meta_huge = serde_json::json!({ "scripts": huge, "styles": [] });
+        let capped = resolve_resource_urls(&meta_huge, PAGE_SOURCE_MAX_RESOURCES, 2048);
+        assert_eq!(capped.len(), PAGE_SOURCE_MAX_RESOURCES);
+
+        // IPC total byte cap: normal 50k HTML accepted, oversized rejected early.
+        let ok_val = serde_json::json!({ "html": "x".repeat(50_000) });
+        assert!(check_page_source_ipc_size(&ok_val).is_ok());
+        let big_str = serde_json::Value::String("x".repeat(PAGE_SOURCE_MAX_IPC_BYTES + 1));
+        let err = check_page_source_ipc_size(&big_str).unwrap_err();
+        assert!(err.contains("IPC") && err.contains("上限"), "{err}");
+        let big_obj = serde_json::json!({ "html": "y".repeat(PAGE_SOURCE_MAX_IPC_BYTES + 16) });
+        assert!(check_page_source_ipc_size(&big_obj).is_err());
+    }
+
+    #[tokio::test]
+    async fn page_resource_overlong_url_refused_without_network() {
+        let overlong = format!("https://example.com/{}", "z".repeat(3000));
+        let out = fetch_page_resources_within(
+            std::slice::from_ref(&overlong),
+            std::time::Duration::from_secs(5),
+            None,
+            &[],
+            &[],
+            None,
+            "",
+        )
+        .await;
+        assert!(
+            out.contains("(refused:") && out.contains("长度超过上限"),
+            "{out}"
+        );
+    }
+
+    // --- Per-hop unpinned, timeout Err mapping, deadline budget & hop-0 precheck -
+
+    /// Short-timeout send against `stalling_server`: timeout is mapped to `Err`
+    /// (never green `Ok`), distinguishing per-hop vs total-budget messages, and a
+    /// deadline already in the past sends ZERO bytes / opens ZERO connections.
+    #[tokio::test]
+    async fn curl_send_timeout_and_expired_budget_map_to_err_without_send() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::AsyncReadExt;
+
+        let url = stalling_server("", b"").await;
+        let client =
+            crate::net::try_client_for_request(None, &url, std::time::Duration::from_secs(5))
+                .unwrap();
+        let ctrl = crate::agent::AgentController::new();
+        let now = tokio::time::Instant::now();
+
+        let started = std::time::Instant::now();
+        let res = curl_send_until(
+            &ctrl,
+            "curl-timeout-hop",
+            client.get(&url).timeout(std::time::Duration::from_secs(30)),
+            now + std::time::Duration::from_millis(150),
+            now + std::time::Duration::from_secs(5),
+            &url,
+            0,
+        )
+        .await;
+        let err = res.expect_err("stalled headers past per-hop deadline must be Err");
+        assert!(err.contains("curl: 请求超时"), "{err}");
+        assert!(err.contains("单跳"), "per-hop timeout named: {err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+
+        // Total budget deadline hit maps to Err naming total budget.
+        let now2 = tokio::time::Instant::now();
+        let res_total = curl_send_until(
+            &ctrl,
+            "curl-timeout-total",
+            client.get(&url).timeout(std::time::Duration::from_secs(30)),
+            now2 + std::time::Duration::from_millis(120),
+            now2 + std::time::Duration::from_millis(120),
+            &url,
+            2,
+        )
+        .await;
+        let err_total = res_total.expect_err("total-budget timeout must be Err");
+        assert!(
+            err_total.contains("curl: 请求超时") && err_total.contains("总预算"),
+            "{err_total}"
+        );
+
+        // Already-expired deadline (e.g. budget exhausted by slow DNS / Cookie
+        // query): must NOT send and must return Err.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_url = format!("http://{}/after-budget", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 64];
+                let _ = socket.read(&mut buf).await;
+            }
+        });
+        let expired = tokio::time::Instant::now() - std::time::Duration::from_millis(10);
+        let past_res = curl_send_until(
+            &ctrl,
+            "curl-expired",
+            client
+                .get(&local_url)
+                .timeout(std::time::Duration::from_secs(5)),
+            expired,
+            tokio::time::Instant::now(),
+            &local_url,
+            1,
+        )
+        .await;
+        assert!(past_res.is_err(), "expired budget before send must be Err");
+
+        // Pre-cancelled task returns Ok(None) (cancel branch preserved) and sends nothing.
+        let pre = crate::agent::AgentController::new();
+        pre.cancel("curl-pre-cancel");
+        let cancelled_res = curl_send_until(
+            &pre,
+            "curl-pre-cancel",
+            client.get(&local_url),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            &local_url,
+            0,
+        )
+        .await;
+        assert!(matches!(cancelled_res, Ok(None)));
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "neither expired nor cancelled request may connect"
+        );
+        assert!(!curl_total_timeout_message(3).is_empty());
+        const { assert!(CURL_TOTAL_BUDGET_SECS >= 60) };
+    }
+
+    /// Body stalls AFTER delivering some bytes: deadline read returns partial
+    /// bytes with `completed=false` and `curl_finish_body_read` maps that to
+    /// `Err` containing the already-read content (never dropping it into green Ok).
+    #[tokio::test]
+    async fn curl_body_timeout_maps_to_err_and_preserves_partial_body() {
+        let partial = b"PARTIAL-BODY-1234567890";
+        let url = stalling_server(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 999999\r\n\r\n",
+            partial,
+        )
+        .await;
+        let resp =
+            crate::net::try_client_for_request(None, &url, std::time::Duration::from_secs(5))
+                .unwrap()
+                .get(&url)
+                .send()
+                .await
+                .unwrap();
+        let started = std::time::Instant::now();
+        let (text, completed) = read_body_capped_until(
+            resp,
+            1024 * 1024,
+            Some(tokio::time::Instant::now() + std::time::Duration::from_millis(250)),
+        )
+        .await;
+        assert!(!completed, "stalled body must report completed=false");
+        assert!(
+            text.contains("PARTIAL-BODY-1234567890"),
+            "partial body kept: {text}"
+        );
+        let mapped = curl_finish_body_read(text, completed, 0);
+        let err = mapped.expect_err("body timeout must map to Err, never Ok");
+        assert!(
+            err.contains("PARTIAL-BODY-1234567890"),
+            "Err carries partial body: {err}"
+        );
+        assert!(err.contains("超时") && err.contains("非完整响应"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert_eq!(curl_finish_body_read("ok".into(), true, 0).unwrap(), "ok");
+        assert!(curl_send_timeout_message(0, false).contains("请求超时"));
+    }
+
+    /// `page_source` reuses the caller's hop-0 precheck result instead of
+    /// running `inspect_fetch_target` a second time.
+    #[tokio::test]
+    async fn page_source_fetch_reuses_hop0_precheck_without_second_inspect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let origin = super::origin_of(&url::Url::parse(&base).unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nPRE-OK!")
+                        .await;
+                });
+            }
+        });
+
+        // 1) Precheck Err sentinel: if hop 0 re-ran inspect_fetch_target on the
+        //    valid loopback URL it would SUCCEED and hit the server; instead the
+        //    sentinel refusal surfaces and ZERO connections are opened.
+        let u1 = format!("{base}/a.js");
+        let prechecks_err = vec![Err("hop0-precheck-sentinel-no-reinspect".to_string())];
+        let out1 = fetch_page_resources_inner(
+            std::slice::from_ref(&u1),
+            std::time::Duration::from_secs(5),
+            None,
+            std::slice::from_ref(&origin),
+            &[],
+            &[],
+            Some(&prechecks_err),
+            None,
+            "",
+        )
+        .await;
+        assert!(
+            out1.contains("hop0-precheck-sentinel-no-reinspect"),
+            "{out1}"
+        );
+        assert!(
+            out1.contains("(refused:") && out1.contains("NOT sent"),
+            "{out1}"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "hop-0 precheck Err sent zero requests"
+        );
+
+        // 2) Precheck Ok target with its verified addrs: fetched and rendered.
+        let pre_ok = inspect_fetch_target(&u1).await.unwrap();
+        let prechecks_ok = vec![Ok(pre_ok)];
+        let out2 = fetch_page_resources_inner(
+            std::slice::from_ref(&u1),
+            std::time::Duration::from_secs(5),
+            None,
+            std::slice::from_ref(&origin),
+            &[],
+            &[],
+            Some(&prechecks_ok),
+            None,
+            "",
+        )
+        .await;
+        assert!(
+            out2.contains("PRE-OK!"),
+            "hop-0 precheck Ok target fetched: {out2}"
+        );
     }
 }
 

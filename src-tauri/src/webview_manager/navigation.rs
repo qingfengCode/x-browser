@@ -64,7 +64,11 @@ pub async fn navigate(
         // do NOT pre-increment here (M25): the document and bridge survive
         // (`doc_seq` unchanged below) and bridge `hashchange` reports `"push"`
         // in `historyOps`, which `report_meta_inner` applies exactly once.
-        if tab.url != target && !fragment_only {
+        // Predicate `pre_count_new_entry` is canonical (`same_page` via
+        // `navigation_url_changed`), identical to arrival's `url_changed`
+        // gate — raw `tab.url != target` double-booked trailing-slash /
+        // default-port / host-case spellings of the same page.
+        if pre_count_new_entry(&tab.url, &url, fragment_only) {
             tab.history_pos += 1;
             tab.history_len = tab.history_pos + 1;
         }
@@ -457,10 +461,15 @@ pub struct TabsSnapshot {
 pub fn list_tabs_snapshot(state: State<'_, WebviewManager>) -> TabsSnapshot {
     let tr = state.transition.lock();
     let rev = state.tabs_rev.load(std::sync::atomic::Ordering::SeqCst);
-    // Canonical lock order: transition → tabs → active_id.
-    let tabs = state.tabs.lock();
-    let info = WebviewManager::list_info_locked(&tabs);
-    let active = state.active_id.lock().clone();
+    // Canonical nested lock order: transition → active_id → tabs.
+    let (info, active) = {
+        let active_guard = state.active_id.lock();
+        let tabs = state.tabs.lock();
+        (
+            WebviewManager::list_info_locked(&tabs),
+            active_guard.clone(),
+        )
+    };
     TabsSnapshot {
         rev,
         active_rev: tr.active_rev,
@@ -546,31 +555,27 @@ pub(super) fn handle_bridge_report(app: &AppHandle, webview_label: &str, url: &u
                         linkage_on: flag("linkageOn"),
                     },
                 );
-                // The bridge asks for a fresh batch of shortcut tickets by
-                // flagging its report (it spent them, or lost them to a page
-                // that re-armed it). A forged request only rotates the
-                // tickets — which can break the page's own shortcuts, never
-                // anyone else's.
-                // Sequence mismatch recovery is independent of `needArm`:
-                // same-document cross-path back/forward or an Esc-aborted
-                // navigation leaves the live bridge on the old seq while it
-                // still HAS tickets (needArm=false). Re-stating CURRENT
-                // t.doc_seq via non-fresh armDocument is self-stabilizing:
-                // - if bridge seq already equals current (forged seq field in
-                //   a fake URL, or eval lands in newer committed doc), bridge
-                //   emits NO extra report -> loop terminates at once;
-                // - if bridge lags, it adopts current seq and reports once;
-                // - any genuinely NEW document later reaching ContentLoading
-                //   gets an EVEN LARGER seq via arm_new_document and arms it,
-                //   so old page reports never keep matching afterwards.
+                // R-097: page reports NEVER call `armDocument` (neither
+                // `arm_new_document` nor `arm_current_document`). A mismatched
+                // report may come from an OLD document A while B is committing
+                // — `wv.eval` would then run `armDocument` in A and hand A the
+                // new sequence, defeating `doc_seq` watermark validation.
+                // Only exact-seq bridges may refill TICKETS (`armShortcuts`,
+                // tickets-only); new sequences are issued exclusively by native
+                // lifecycle (`ContentLoading` / BFCache native Finished fallback
+                // in lifecycle.rs, or native DownloadStarting recovery).
                 let tab_id = tab_id_of(webview_label);
                 let report_seq = payload.get("docSeq").and_then(|v| v.as_u64()).unwrap_or(0);
-                let mismatched = flag("leaving") != Some(true)
-                    && shortcuts::doc_seq_of(&state, &tab_id).is_some_and(|cur| cur != report_seq);
-                if mismatched {
-                    shortcuts::arm_current_document(&state, &tab_id);
-                } else if flag("needArm") == Some(true) {
-                    shortcuts::arm_shortcuts(&state, &tab_id);
+                if let Some(current_seq) = shortcuts::doc_seq_of(&state, &tab_id) {
+                    if meta_arm_action(
+                        flag("leaving") == Some(true),
+                        report_seq,
+                        current_seq,
+                        flag("needArm") == Some(true),
+                    ) == MetaArmAction::RefillTickets
+                    {
+                        shortcuts::arm_shortcuts(&state, &tab_id);
+                    }
                 }
             }
         }
@@ -583,13 +588,16 @@ pub(super) fn handle_bridge_report(app: &AppHandle, webview_label: &str, url: &u
             }
         }
         "arm" => {
-            // Normal request: refill tickets ONLY (never touches seq).
-            // `fresh` comes from a BFCache `pageshow`
-            // restore, whose frozen bridge still holds its pre-cache seq:
-            // issue a fresh activation sequence so it never collides with
-            // (or falls behind) the document that replaced it. A forged arm
-            // request still only touches its own tab's tickets/sequence,
-            // and both are re-stated to the bridge in the same eval.
+            // Ordinary arm: refill tickets ONLY (never touches doc_seq).
+            // `fresh` arm (BFCache pageshow) is STILL a page-controlled
+            // `xbr-internal://arm` report that any script can forge — never
+            // let it call `arm_new_document` (raising `t.doc_seq`) or
+            // `arm_current_document` (`armDocument` overwrites bridge seq).
+            // Only allow a tickets-only refill when reported seq matches
+            // current seq (or initial seq 0). Real BFCache restores receive a
+            // fresh sequence from native lifecycle: ContentLoading, or the
+            // native NavigationCompleted fallback in lifecycle.rs when
+            // WebView2 does not fire ContentLoading on BFCache restore.
             if let Some(state) = app.try_state::<WebviewManager>() {
                 let tab_id = tab_id_of(webview_label);
                 let fresh = payload
@@ -597,7 +605,12 @@ pub(super) fn handle_bridge_report(app: &AppHandle, webview_label: &str, url: &u
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
                 if fresh {
-                    shortcuts::arm_new_document(&state, &tab_id);
+                    let report_seq = payload.get("docSeq").and_then(|v| v.as_u64());
+                    if let Some(cur) = shortcuts::doc_seq_of(&state, &tab_id) {
+                        if fresh_arm_allows_refill(report_seq, cur) {
+                            shortcuts::arm_shortcuts(&state, &tab_id);
+                        }
+                    }
                 } else {
                     shortcuts::arm_shortcuts(&state, &tab_id);
                 }
@@ -804,6 +817,100 @@ fn report_hover(
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetaArmAction {
+    None,
+    RefillTickets,
+}
+
+/// Pure R-097 gate for page-reported meta arming: never arm sequences from
+/// page reports. Only a non-leaving report whose seq ALREADY equals the
+/// current Rust seq may request a tickets-only refill.
+fn meta_arm_action(
+    leaving: bool,
+    report_seq: u64,
+    current_seq: u64,
+    need_arm: bool,
+) -> MetaArmAction {
+    if leaving || report_seq != current_seq {
+        MetaArmAction::None
+    } else if need_arm {
+        MetaArmAction::RefillTickets
+    } else {
+        MetaArmAction::None
+    }
+}
+
+/// Pure R-097 gate for `arm { fresh: true }`: tickets-only refill allowed only
+/// when reported docSeq matches current (absent docSeq counts as 0, so it is
+/// allowed ONLY at initial `current_seq == 0`). Never grants a sequence bump.
+fn fresh_arm_allows_refill(report_seq: Option<u64>, current_seq: u64) -> bool {
+    report_seq.unwrap_or(0) == current_seq
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AutomationReconcile {
+    next_applied: bool,
+    eval_on: Option<bool>,
+}
+
+/// Pure symmetric automation reconciliation (R-038) between engine ownership
+/// (`state.automation_active()` = run refcount > 0 or external switch) and the
+/// bridge's reported `automationOn` flag:
+/// - engine active & bridge on (`Some(true)`): already on → cache applied, no
+///   redundant flip (bridge now reports on `setAutomation(true)` too);
+/// - engine active & bridge off (`Some(false)` / stale uncached): apply `true`;
+/// - engine NOT active & bridge on (`Some(true)` — page called
+///   `setAutomation(true)` without engine holding capture): reclaim by
+///   dispatching `setAutomation(false)`; caller re-checks `automation_active()`
+///   after dispatch so a run starting mid-dispatch is never turned off;
+/// - engine NOT active & bridge off: sync cache false, no eval needed.
+fn reconcile_automation_state(
+    engine_active: bool,
+    cached_applied: bool,
+    bridge_on: Option<bool>,
+) -> AutomationReconcile {
+    if engine_active {
+        match bridge_on {
+            Some(true) => AutomationReconcile {
+                next_applied: true,
+                eval_on: None,
+            },
+            Some(false) => AutomationReconcile {
+                next_applied: true,
+                eval_on: Some(true),
+            },
+            None if cached_applied => AutomationReconcile {
+                next_applied: true,
+                eval_on: None,
+            },
+            None => AutomationReconcile {
+                next_applied: true,
+                eval_on: Some(true),
+            },
+        }
+    } else {
+        match bridge_on {
+            Some(true) => AutomationReconcile {
+                next_applied: false,
+                eval_on: Some(false),
+            },
+            Some(false) => AutomationReconcile {
+                next_applied: false,
+                eval_on: None,
+            },
+            None if cached_applied => AutomationReconcile {
+                next_applied: false,
+                eval_on: Some(false),
+            },
+            None => AutomationReconcile {
+                next_applied: false,
+                eval_on: None,
+            },
+        }
+    }
+}
+
 /// Apply a bridge meta report to the matching tab: title / url / spinner,
 /// the history entry of a finished navigation, and the per-page re-apply of
 /// automation capture and page↔AI linkage (the bridge re-runs on every page,
@@ -837,7 +944,7 @@ fn report_meta_inner(
     // The per-page re-applies are decided here but evaluated AFTER dropping
     // the tabs lock (eval dispatches to the main thread, which may be waiting
     // on that lock).
-    let mut automation_wv: Option<Webview> = None;
+    let mut automation_eval: Option<(Webview, bool, u64)> = None;
     let mut linkage_wv: Option<Webview> = None;
     let mut record: Option<(String, String)> = None;
     for t in tabs.iter_mut() {
@@ -888,7 +995,7 @@ fn report_meta_inner(
         // A new-tab page loads about:blank whose document.title/location
         // must NOT overwrite our "新标签页" state. Only real navigations
         // (which clear is_newtab first) update url/title here.
-        if !t.is_newtab {
+        if meta_report_updates_fields(t.is_newtab) {
             if let Some(title) = &title {
                 t.title = sanitize_title(title);
             }
@@ -940,55 +1047,29 @@ fn report_meta_inner(
                         std::time::Instant::now(),
                     );
                     if !history_ops.is_empty() && url.starts_with("http") {
-                        // M25: skip bridge numeric ops that correspond to host
+                        // M25 + R-098: dedupe bridge numeric ops against host
                         // `go_back`/`go_forward` steps ALREADY applied to
-                        // `history_pos` by `go_history_inner`. Apply only the
-                        // remaining ops (`"push"` from hashchange/pushState,
-                        // non-host `popstate` deltas, etc.).
-                        //
-                        // Same-document history traversals (SPA history.back /
-                        // forward) never fire NavigationStarting, so their host
-                        // marker is still in `pending_history_moves` instead of
-                        // `unreported_host_moves`. Promote matching markers so
-                        // the bridge's numeric popstate op consumes them rather
-                        // than applying the delta a second time (and so a stale
-                        // marker can't misclassify a later real navigation).
-                        let now_ms = epoch_ms();
-                        let mut promoted: Vec<UnreportedHostMove> = Vec::new();
-                        for op in &history_ops {
-                            let Ok(d) = op.parse::<i64>() else { continue };
-                            if d == 0 {
-                                continue;
-                            }
-                            let exact = t.pending_history_moves.iter().position(|(md, _, ms)| {
-                                i64::from(*md) == d
-                                    && marker_predates_event(*ms, history_event_at)
-                                    && now_ms.saturating_sub(*ms) < 3000
-                            });
-                            let found = exact.or_else(|| {
-                                t.pending_history_moves.iter().position(|(md, _, ms)| {
-                                    ((md.is_negative() && d < 0)
-                                        || (md.is_positive() && d > 0))
-                                        && marker_predates_event(*ms, history_event_at)
-                                        && now_ms.saturating_sub(*ms) < 3000
-                                })
-                            });
-                            if let Some(idx) = found {
-                                if let Some((md, _, ms)) = t.pending_history_moves.remove(idx) {
-                                    promoted.push((md, t.doc_seq, ms));
-                                }
-                            }
-                        }
-                        t.unreported_host_moves.extend(promoted);
-                        let host_moves_vec: Vec<_> =
+                        // `history_pos` — promoting/consuming directly from
+                        // `pending_history_moves` as well as existing
+                        // `unreported_host_moves` in ONE pass. Aggregated bridge
+                        // deltas (e.g. one "-2" from two rapid `back()` calls)
+                        // consume the matching count of same-sign markers so no
+                        // covered marker survives to misclassify a later real
+                        // navigation, and `history_pos` is not moved twice.
+                        let pending_vec: Vec<HistoryMoveMarker> =
+                            t.pending_history_moves.iter().copied().collect();
+                        let host_moves_vec: Vec<UnreportedHostMove> =
                             t.unreported_host_moves.iter().copied().collect();
-                        let (ops_to_apply, remaining_hosts) = dedupe_host_history_ops(
-                            &history_ops,
-                            t.doc_seq,
-                            history_event_at,
-                            epoch_ms(),
-                            &host_moves_vec,
-                        );
+                        let (ops_to_apply, pending_rem, remaining_hosts) =
+                            dedupe_host_history_ops_with_pending(
+                                &history_ops,
+                                t.doc_seq,
+                                history_event_at,
+                                epoch_ms(),
+                                &pending_vec,
+                                &host_moves_vec,
+                            );
+                        t.pending_history_moves = pending_rem.into_iter().collect();
                         t.unreported_host_moves = remaining_hosts.into_iter().collect();
                         if !ops_to_apply.is_empty() {
                             let (pos, len) =
@@ -1044,10 +1125,17 @@ fn report_meta_inner(
             // public methods can be called by page script behind the engine's
             // back, and the cached flag alone would then stay "applied"
             // forever while native dialogs/capture are actually gone.
-            let automation_missing = automation_on == Some(false);
-            if state.automation_active() && (!t.automation_applied || automation_missing) {
-                t.automation_applied = true;
-                automation_wv = Some(t.webview.clone());
+            // Symmetric reconciliation (R-038): re-apply ON when engine holds
+            // capture and bridge is off; reclaim bridge capture via `false`
+            // when bridge is on without engine ownership.
+            let plan = reconcile_automation_state(
+                state.automation_active(),
+                t.automation_applied,
+                automation_on,
+            );
+            t.automation_applied = plan.next_applied;
+            if let Some(target_on) = plan.eval_on {
+                automation_eval = Some((t.webview.clone(), target_on, t.doc_seq));
             }
             let linkage_missing = linkage_on == Some(false);
             if state.linkage_enabled() && (!t.linkage_applied || linkage_missing) {
@@ -1058,13 +1146,38 @@ fn report_meta_inner(
         break;
     }
     drop(tabs);
-    if let Some(wv) = automation_wv {
-        let _ = wv.eval("window.__xbr && window.__xbr.setAutomation(true)");
-        // The last run may have ended between flagging this tab and this
-        // dispatch (eval must run outside the tabs lock). Re-check the
-        // refcount and undo, so capture doesn't stay installed with no run.
-        if !state.automation_active() {
-            let _ = wv.eval("window.__xbr && window.__xbr.setAutomation(false)");
+    if let Some((wv, target_on, seq_at_dispatch)) = automation_eval {
+        let call = if target_on {
+            "window.__xbr && window.__xbr.setAutomation(true)"
+        } else {
+            "window.__xbr && window.__xbr.setAutomation(false)"
+        };
+        let _ = wv.eval(call);
+        // Re-check engine ownership AFTER dispatch (eval runs outside tabs
+        // lock): a run ending after we turned ON must have capture turned back
+        // off, and a run starting after we reclaimed unowned ON must not have
+        // capture left off (R-038). Update cached flag only for the same
+        // document sequence we dispatched into.
+        let active_now = state.automation_active();
+        let correction = match (target_on, active_now) {
+            (true, false) => Some((false, false)),
+            (false, true) => Some((true, true)),
+            _ => None,
+        };
+        if let Some((undo_on, cached_after)) = correction {
+            let undo_call = if undo_on {
+                "window.__xbr && window.__xbr.setAutomation(true)"
+            } else {
+                "window.__xbr && window.__xbr.setAutomation(false)"
+            };
+            let _ = wv.eval(undo_call);
+            let mut tabs = state.tabs.lock();
+            if let Some(t) = tabs
+                .iter_mut()
+                .find(|t| t.id == target_id && t.doc_seq == seq_at_dispatch)
+            {
+                t.automation_applied = cached_after;
+            }
         }
     }
     if let Some(wv) = linkage_wv {
@@ -1116,9 +1229,104 @@ fn marker_predates_event(marker_ms: u64, event_ms: u64) -> bool {
 ///   by that older report — so a delayed older report cannot disarm dedup for
 ///   the real popstate arriving a moment later.
 ///
-/// Matching removes at most ONE host entry per numeric op (exact `delta` match
-/// preferred, same-sign numeric fallback for batched bridge deltas), never
-/// touches `"push"` / `"replace"`, and returns `(ops_to_apply, remaining_hosts)`.
+/// Matching per numeric op `d` (R-098):
+/// - exact `delta` match preferred (one marker whose `hd == d`);
+/// - otherwise consume same-sign host/pending markers until `|d|` steps are
+///   covered (or no eligible same-sign markers remain), so a single aggregated
+///   popstate delta `"-2"` consumes TWO `-1` markers instead of one and never
+///   leaves a covered marker behind to swallow a later real navigation;
+/// - markers created AFTER `event_ms` are NEVER consumed (their own popstate
+///   hasn't arrived yet), and TTL (>3s) / other-document host entries are dropped;
+/// - any uncovered remainder `d - matched_sum` (e.g. one `-1` marker covering
+///   part of a `-2` popstate) is emitted as a residual numeric op so the
+///   non-host part of the traversal is applied ONCE — never double-counted;
+/// - never touches `"push"` / `"replace"`.
+fn dedupe_host_history_ops_with_pending(
+    ops: &[String],
+    doc_seq: u64,
+    event_ms: u64,
+    now_ms: u64,
+    pending: &[HistoryMoveMarker],
+    host_moves: &[UnreportedHostMove],
+) -> (Vec<String>, Vec<HistoryMoveMarker>, Vec<UnreportedHostMove>) {
+    let mut rem_hosts: Vec<UnreportedHostMove> = host_moves
+        .iter()
+        .copied()
+        .filter(|(_, entry_seq, ms)| *entry_seq == doc_seq && now_ms.saturating_sub(*ms) < 3000)
+        .collect();
+    let mut rem_pending: Vec<HistoryMoveMarker> = pending
+        .iter()
+        .copied()
+        .filter(|(_, _, ms)| now_ms.saturating_sub(*ms) < 3000)
+        .collect();
+    let eligible_time = |ms: u64| event_ms == 0 || ms <= event_ms;
+    let same_sign = |hd: i8, d: i64| (hd.is_negative() && d < 0) || (hd.is_positive() && d > 0);
+
+    let mut out = Vec::with_capacity(ops.len());
+    for op in ops.iter().take(200) {
+        let Ok(d) = op.parse::<i64>() else {
+            out.push(op.clone());
+            continue;
+        };
+        if d == 0 {
+            out.push(op.clone());
+            continue;
+        }
+        let exact_host = rem_hosts
+            .iter()
+            .position(|(hd, _, ms)| eligible_time(*ms) && i64::from(*hd) == d);
+        let exact_pending = if exact_host.is_none() {
+            rem_pending
+                .iter()
+                .position(|(md, _, ms)| eligible_time(*ms) && i64::from(*md) == d)
+        } else {
+            None
+        };
+
+        let matched_sum: i64;
+        if let Some(idx) = exact_host {
+            matched_sum = i64::from(rem_hosts.remove(idx).0);
+        } else if let Some(idx) = exact_pending {
+            matched_sum = i64::from(rem_pending.remove(idx).0);
+        } else {
+            let target = d.unsigned_abs().min(1000) as i64;
+            let mut acc = 0i64;
+            loop {
+                if acc.abs() >= target {
+                    break;
+                }
+                if let Some(idx) = rem_hosts
+                    .iter()
+                    .position(|(hd, _, ms)| eligible_time(*ms) && same_sign(*hd, d))
+                {
+                    acc += i64::from(rem_hosts.remove(idx).0);
+                    continue;
+                }
+                if let Some(idx) = rem_pending
+                    .iter()
+                    .position(|(md, _, ms)| eligible_time(*ms) && same_sign(*md, d))
+                {
+                    acc += i64::from(rem_pending.remove(idx).0);
+                    continue;
+                }
+                break;
+            }
+            matched_sum = acc;
+        }
+
+        if matched_sum == 0 {
+            out.push(op.clone());
+        } else {
+            let residual = d - matched_sum;
+            if residual != 0 {
+                out.push(residual.to_string());
+            }
+        }
+    }
+    (out, rem_pending, rem_hosts)
+}
+
+#[cfg(test)]
 fn dedupe_host_history_ops(
     ops: &[String],
     doc_seq: u64,
@@ -1126,38 +1334,9 @@ fn dedupe_host_history_ops(
     now_ms: u64,
     host_moves: &[UnreportedHostMove],
 ) -> (Vec<String>, Vec<UnreportedHostMove>) {
-    let mut remaining: Vec<UnreportedHostMove> = host_moves
-        .iter()
-        .copied()
-        .filter(|(_, entry_seq, ms)| *entry_seq == doc_seq && now_ms.saturating_sub(*ms) < 3000)
-        .collect();
-    let mut out = Vec::with_capacity(ops.len());
-    for op in ops.iter().take(200) {
-        let consumed = match op.parse::<i64>() {
-            Ok(d) if d != 0 => {
-                let exact = remaining.iter().position(|(hd, _, ms)| {
-                    (event_ms == 0 || *ms <= event_ms) && i64::from(*hd) == d
-                });
-                let found = exact.or_else(|| {
-                    remaining.iter().position(|(hd, _, ms)| {
-                        (event_ms == 0 || *ms <= event_ms)
-                            && ((hd.is_negative() && d < 0) || (hd.is_positive() && d > 0))
-                    })
-                });
-                if let Some(idx) = found {
-                    remaining.remove(idx);
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        };
-        if !consumed {
-            out.push(op.clone());
-        }
-    }
-    (out, remaining)
+    let (out, _, rem_hosts) =
+        dedupe_host_history_ops_with_pending(ops, doc_seq, event_ms, now_ms, &[], host_moves);
+    (out, rem_hosts)
 }
 
 /// Apply ordered same-document history ops. `"push"` advances position by 1
@@ -1205,6 +1384,135 @@ fn loading_after_report(current: bool, reported: Option<bool>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automation_reconcile_reclaims_unowned_on_and_never_fights_runs() {
+        // Page called setAutomation(true) behind engine's back (engine NOT active):
+        // schedule setAutomation(false) and mark cache false.
+        assert_eq!(
+            reconcile_automation_state(false, true, Some(true)),
+            AutomationReconcile {
+                next_applied: false,
+                eval_on: Some(false)
+            }
+        );
+        assert_eq!(
+            reconcile_automation_state(false, false, Some(true)),
+            AutomationReconcile {
+                next_applied: false,
+                eval_on: Some(false)
+            }
+        );
+        // Engine run refcount > 0 (or external switch active) -> NEVER schedule false,
+        // even when bridge says false (re-apply true instead).
+        let active_missing = reconcile_automation_state(true, true, Some(false));
+        assert_eq!(active_missing.eval_on, Some(true));
+        assert!(active_missing.next_applied);
+        assert_ne!(active_missing.eval_on, Some(false));
+        // Agent run active + bridge already on: sync cache without redundant eval.
+        assert_eq!(
+            reconcile_automation_state(true, false, Some(true)),
+            AutomationReconcile {
+                next_applied: true,
+                eval_on: None
+            }
+        );
+        // Engine inactive + bridge already off: converge cache false, no eval loop.
+        assert_eq!(
+            reconcile_automation_state(false, true, Some(false)),
+            AutomationReconcile {
+                next_applied: false,
+                eval_on: None
+            }
+        );
+    }
+
+    #[test]
+    fn page_reports_never_arm_sequences_or_bypass_doc_seq() {
+        // Matching seq with needArm -> tickets-only refill permitted.
+        assert_eq!(
+            meta_arm_action(false, 7, 7, true),
+            MetaArmAction::RefillTickets
+        );
+        // Mismatched seq (older doc A reporting during B navigation, or forged
+        // oversized seq) NEVER arms/realigns sequence — not even needArm=true.
+        assert_eq!(meta_arm_action(false, 3, 7, true), MetaArmAction::None);
+        assert_eq!(meta_arm_action(false, 99, 7, true), MetaArmAction::None);
+        assert_eq!(meta_arm_action(true, 7, 7, true), MetaArmAction::None);
+
+        // `arm {fresh:true}`: matching seq or initial 0 -> tickets-only refill;
+        // stale/older seq or absent docSeq when current > 0 -> no arm at all.
+        assert!(fresh_arm_allows_refill(Some(7), 7));
+        assert!(fresh_arm_allows_refill(Some(0), 0));
+        assert!(fresh_arm_allows_refill(None, 0));
+        assert!(
+            !fresh_arm_allows_refill(None, 4),
+            "legacy arm fresh with no docSeq cannot bump seq"
+        );
+        assert!(!fresh_arm_allows_refill(Some(2), 4));
+        assert!(!fresh_arm_allows_refill(Some(9), 4));
+    }
+
+    #[test]
+    fn aggregated_popstate_consumes_matching_pending_markers_without_extra_move() {
+        let base = std::time::Instant::now();
+        // Two go_back commands pre-adjusted history_pos 3 -> 1 and queued two -1
+        // markers; browser coalesced them into ONE popstate delta "-2".
+        let pending = vec![
+            (-1i8, base, 1000u64),
+            (-1i8, base + std::time::Duration::from_millis(10), 1010u64),
+        ];
+        let (ops, pending_rem, hosts_rem) =
+            dedupe_host_history_ops_with_pending(&["-2".into()], 7, 1100, 1100, &pending, &[]);
+        assert!(ops.is_empty(), "host already applied -2: {ops:?}");
+        assert!(
+            pending_rem.is_empty(),
+            "no covered -1 marker left to swallow next navigation"
+        );
+        assert!(hosts_rem.is_empty());
+        assert_eq!(
+            apply_spa_history_ops(1, 5, &ops),
+            (1, 5),
+            "history_pos moved only once"
+        );
+        let mut q: std::collections::VecDeque<HistoryMoveMarker> =
+            pending_rem.into_iter().collect();
+        assert_eq!(pop_history_move_marker(&mut q, base), None);
+
+        // Same two -1 markers already in `unreported_host_moves` also consume -2.
+        let hosts = vec![(-1i8, 7u64, 1000u64), (-1i8, 7u64, 1010u64)];
+        let (ops_h, rem_h) = dedupe_host_history_ops(&["-2".into()], 7, 1100, 1100, &hosts);
+        assert!(ops_h.is_empty());
+        assert!(rem_h.is_empty());
+
+        // Only the exact covered magnitude is consumed: a 3rd newer pending
+        // move (whose popstate has not arrived) survives for its own op.
+        let three = vec![
+            (-1i8, base, 1000u64),
+            (-1i8, base, 1010u64),
+            (-1i8, base, 1020u64),
+        ];
+        let (ops3, rem_p3, _) =
+            dedupe_host_history_ops_with_pending(&["-2".into()], 7, 1100, 1100, &three, &[]);
+        assert!(ops3.is_empty());
+        assert_eq!(rem_p3.len(), 1, "uncovered third move marker preserved");
+
+        // Partial coverage (one -1 marker for a -2 popstate): only the extra
+        // non-host -1 is emitted as residual and applied once.
+        let one = vec![(-1i8, base, 1000u64)];
+        let (ops_partial, rem_p_partial, _) =
+            dedupe_host_history_ops_with_pending(&["-2".into()], 7, 1100, 1100, &one, &[]);
+        assert!(rem_p_partial.is_empty());
+        assert_eq!(ops_partial, vec!["-1".to_string()]);
+        assert_eq!(apply_spa_history_ops(4, 5, &ops_partial), (3, 5));
+
+        // Newer marker created AFTER event_ms is never eaten by this -2.
+        let future = vec![(-1i8, base, 1200u64)];
+        let (ops_f, rem_p_f, _) =
+            dedupe_host_history_ops_with_pending(&["-2".into()], 7, 1100, 1100, &future, &[]);
+        assert_eq!(ops_f, vec!["-2".to_string()]);
+        assert_eq!(rem_p_f.len(), 1);
+    }
 
     #[test]
     fn spa_ordered_ops_keep_forward_stack_and_ignore_stale_event_markers() {

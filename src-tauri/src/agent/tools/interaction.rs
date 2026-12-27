@@ -5,11 +5,14 @@
 //! [`super::execute_tool`] — only click keeps its bespoke danger-keyword flow
 //! here (and upload_file its always-confirm flow).
 
+use tauri::Manager;
+
 use super::events::AgentConfirmEvent;
 use super::util::{
     arg, clear_highlight, compact, confirm_wait, eid_safe, flash_highlight, fmt_action,
     gate_dangerous_point, gate_dangerous_targets, highlight_on, mime_for_name, refresh_on_stale,
     with_probe, with_timeout, ConfirmOutcome, TargetGate, INPUT_TOOL_TIMEOUT_SECS,
+    TASK_CANCELLED_MSG,
 };
 use super::ToolCtx;
 use crate::agent::input::key_press_is_blocked;
@@ -156,16 +159,47 @@ pub(crate) fn ensure_action_allowed(label: &str, r: &serde_json::Value) -> Resul
     }
 }
 
+/// Non-empty `error` merged into the `press_key` result by its effect probe
+/// (`keyProbe` eval failure / bridge error). Null, missing, and blank strings
+/// mean "no probe error".
+fn press_key_probe_error(r: &serde_json::Value) -> Option<String> {
+    let value = r.get("error")?;
+    if value.is_null() {
+        return None;
+    }
+    match value.as_str() {
+        Some(s) if s.trim().is_empty() => None,
+        Some(s) => Some(s.to_string()),
+        None => Some(value.to_string()),
+    }
+}
+
+/// Whether DOM tracking can be trusted for `press_key`. Legacy payloads with
+/// neither `tracked` nor probe error default to true; a probe error with
+/// `tracked` omitted is NEVER treated as successfully tracked.
+fn press_key_dom_tracked(r: &serde_json::Value) -> bool {
+    let probe_failed = press_key_probe_error(r).is_some();
+    r.get("tracked")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(!probe_failed)
+}
+
 /// Format the `press_key` (synthetic key + probe) success-branch result.
-/// `reacted = urlChanged || (tracked && domChanged)`: `tracked` defaults to
-/// `true` when absent. When `tracked == false` we say DOM tracking is
-/// unavailable instead of falsely claiming "URL 与 DOM 均未变".
+/// `reacted = urlChanged || (tracked && domChanged)`. Probe failures report
+/// "效果未知（探针失败）" — never "URL 未变 / DOM 未变" — so a failed probe
+/// cannot trick the model into pressing the key a second time.
 fn press_key_reaction_text(key: &str, r: &serde_json::Value) -> String {
+    if let Some(err) = press_key_probe_error(r) {
+        return format!(
+            "pressed {}，效果未知（探针失败：{}）。无法确认页面是否响应，不要据此断定按键无效，也不要盲目重复发送；请先用 get_state 或截图核实页面状态。",
+            key, err
+        );
+    }
     let url_changed = r
         .get("urlChanged")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let tracked = r.get("tracked").and_then(|v| v.as_bool()).unwrap_or(true);
+    let tracked = press_key_dom_tracked(r);
     let dom_changed = r
         .get("domChanged")
         .and_then(|v| v.as_bool())
@@ -175,7 +209,7 @@ fn press_key_reaction_text(key: &str, r: &serde_json::Value) -> String {
         format!("pressed {}（页面已响应）", key)
     } else if !tracked {
         format!(
-            "pressed {}，URL 未变化，DOM 变化追踪不可用（无法确认页面是否响应，不要据此断定按键无效）。若该按键本应触发操作，请改用 key_press 发送真实键盘事件。",
+            "pressed {}，DOM 变化追踪不可用（效果未知，无法确认页面是否响应，不要据此断定按键无效或盲目重发）。若该按键本应触发操作，请改用 key_press 发送真实键盘事件。",
             key
         )
     } else {
@@ -184,6 +218,49 @@ fn press_key_reaction_text(key: &str, r: &serde_json::Value) -> String {
             key
         )
     }
+}
+
+/// Pure cancellation decision for real-input / tool-boundary checks (unit
+/// tested without Win32 calls).
+fn check_cancelled(is_cancelled: bool) -> Result<(), String> {
+    if is_cancelled {
+        Err(TASK_CANCELLED_MSG.into())
+    } else {
+        Ok(())
+    }
+}
+
+fn ensure_not_cancelled(
+    controller: &crate::agent::AgentController,
+    task_id: &str,
+) -> Result<(), String> {
+    check_cancelled(controller.is_cancelled(task_id))
+}
+
+/// `'static` cancel predicate for `blocking_input` and
+/// `click_with_probe_cancellable` closures. Missing controller state fails
+/// closed (treated as cancelled) so a torn-down run never clicks afterwards.
+fn app_task_cancelled(app: &tauri::AppHandle, task_id: &str) -> bool {
+    app.try_state::<crate::agent::AgentController>()
+        .map(|c| c.is_cancelled(task_id))
+        .unwrap_or(true)
+}
+
+/// Convert an in-arm gate refusal into the tool result: task cancellation is
+/// an `Err` (never a green success card); ordinary user declines keep their
+/// model-facing text.
+fn gate_refuse(msg: String, cancelled: bool) -> Result<String, String> {
+    if cancelled || msg == TASK_CANCELLED_MSG {
+        Err(TASK_CANCELLED_MSG.into())
+    } else {
+        Ok(msg)
+    }
+}
+
+/// `click_with_probe_cancellable` can report cancellation in-band (including
+/// after the synthetic click ran, while aborting probe/real-click retry).
+fn click_probe_was_cancelled(r: &serde_json::Value, controller_cancelled: bool) -> bool {
+    controller_cancelled || r.get("cancelled").and_then(|v| v.as_bool()) == Some(true)
 }
 
 pub(super) async fn run(
@@ -204,6 +281,7 @@ pub(super) async fn run(
     } = ctx;
     let (step, tc_index) = (*step, *tc_index);
     let arg = |k: &str| arg(args, k);
+    ensure_not_cancelled(controller, task_id)?;
 
     match tc.function.name.as_str() {
         "click" => {
@@ -232,18 +310,35 @@ pub(super) async fn run(
                     unverified,
                     confirmed,
                 } => (unverified, confirmed),
-                TargetGate::Refuse(msg) => return Ok(msg),
+                TargetGate::Refuse(msg) => {
+                    return gate_refuse(msg, controller.is_cancelled(task_id))
+                }
             };
             if !confirmed {
                 // Non-confirmed path: flash the target so the user sees what the
                 // agent is operating on (v8).
                 flash_highlight(state, tab_id, &[&eid]).await;
             }
+            ensure_not_cancelled(controller, task_id)?;
             let wv = state.tab_webview(tab_id)?;
             // click + 300ms effect probe (urlChanged/targetGone/focused) + real
             // input fallback when the synthetic click has no observable effect.
-            let r = crate::webview_manager::click_with_probe(state, &wv, tab_id, &eid_safe(&eid))
-                .await?;
+            // Cancellable all the way down to the pre-SendInput check inside
+            // the blocking thread; closure is 'static via AppHandle state.
+            let app_for_cancel: tauri::AppHandle = (*app).clone();
+            let task_for_cancel = task_id.to_string();
+            let r = crate::webview_manager::click_with_probe_cancellable(
+                state,
+                &wv,
+                tab_id,
+                &eid_safe(&eid),
+                move || app_task_cancelled(&app_for_cancel, &task_for_cancel),
+            )
+            .await?;
+            if click_probe_was_cancelled(&r, controller.is_cancelled(task_id)) {
+                clear_highlight(state, tab_id).await;
+                return Err(TASK_CANCELLED_MSG.into());
+            }
             let mut out = format!("click {}: {}", eid, fmt_action(&r));
             if unverified {
                 out.push_str(" (target unverified: element is not in the current index — prefer a fresh get_state())");
@@ -256,6 +351,7 @@ pub(super) async fn run(
             let wv = state.tab_webview(tab_id)?;
             let v = serde_json::to_string(&value).unwrap_or_else(|_| "''".into());
             flash_highlight(state, tab_id, &[&eid]).await;
+            ensure_not_cancelled(controller, task_id)?;
             let r = crate::webview_manager::unwrap_json_string(
                 crate::webview_manager::eval_webview(
                     &wv,
@@ -278,6 +374,7 @@ pub(super) async fn run(
             let wv = state.tab_webview(tab_id)?;
             let v = serde_json::to_string(&value).unwrap_or_else(|_| "''".into());
             flash_highlight(state, tab_id, &[&eid]).await;
+            ensure_not_cancelled(controller, task_id)?;
             let r = crate::webview_manager::unwrap_json_string(
                 crate::webview_manager::eval_webview(
                     &wv,
@@ -328,6 +425,7 @@ pub(super) async fn run(
                 .unwrap_or(0);
             let wv = state.tab_webview(tab_id)?;
             flash_highlight(state, tab_id, &[&eid]).await;
+            ensure_not_cancelled(controller, task_id)?;
             let r = crate::webview_manager::unwrap_json_string(
                 crate::webview_manager::eval_webview(
                     &wv,
@@ -373,6 +471,7 @@ pub(super) async fn run(
                 None => "null".into(),
             };
             flash_highlight(state, tab_id, &[&eid]).await;
+            ensure_not_cancelled(controller, task_id)?;
             let r = crate::webview_manager::unwrap_json_string(
                 crate::webview_manager::eval_webview(
                     &wv,
@@ -399,11 +498,52 @@ pub(super) async fn run(
         "press_key" => {
             let key = arg("key");
             let wv = state.tab_webview(tab_id)?;
+            // Synthetic press_key still fires page keydown handlers (e.g. Enter
+            // on a focused "删除" control). In Auto mode the generic gate did
+            // NOT ask (`generic_gate_asks` false for `press_key`), so this point
+            // gate checks the focused element and prompts on danger. Under a
+            // strict scene `press_key` is Confirm::Scene, so `pre_asked` is true
+            // inside `gate_dangerous_point` — it reuses the generic dialog's
+            // verdict and never opens a second prompt.
+            match gate_dangerous_point(
+                app,
+                state,
+                controller,
+                task_id,
+                tab_id,
+                step,
+                tc_index,
+                "press_key",
+                None,
+                cfg,
+            )
+            .await
+            {
+                TargetGate::Proceed { .. } => {}
+                TargetGate::Refuse(msg) => {
+                    return gate_refuse(msg, controller.is_cancelled(task_id))
+                }
+            }
+            ensure_not_cancelled(controller, task_id)?;
             let k = serde_json::to_string(&key).unwrap_or_else(|_| "''".into());
             // Probed: a synthetic key only runs what the page LISTENS for, so
-            // "pressed X" alone never proved anything happened.
-            let r = crate::webview_manager::press_key_with_probe(&wv, &k).await?;
-            if r.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            // "pressed X" alone never proved anything happened. An outer eval
+            // failure may have happened after dispatch — report effect unknown.
+            let r = crate::webview_manager::press_key_with_probe(&wv, &k)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "press_key {} 效果未知/探针失败（按键或探针调用失败）: {}",
+                        key, e
+                    )
+                })?;
+            if controller.is_cancelled(task_id) {
+                return Err(TASK_CANCELLED_MSG.into());
+            }
+            let probe_failed = press_key_probe_error(&r).is_some()
+                && (r.get("tracked").is_some()
+                    || r.get("ok").and_then(|v| v.as_bool()) == Some(true));
+            if r.get("ok").and_then(|v| v.as_bool()) == Some(true) || probe_failed {
                 Ok(press_key_reaction_text(&key, &r))
             } else {
                 let msg = r
@@ -417,12 +557,16 @@ pub(super) async fn run(
             let eid = arg("element_id");
             let wv = state.tab_webview(tab_id)?;
             flash_highlight(state, tab_id, &[&eid]).await;
+            ensure_not_cancelled(controller, task_id)?;
             // Synthetic hover + effect probe (revealed/expandedChanged) with an
             // OS-level real mouse-move escalation (CSS :hover needs a real
             // pointer, which synthetic events can structurally never trigger).
+            // `hover_with_probe` has no cancellable variant in webview_manager;
+            // check immediately before and after the sequence.
             let r = crate::webview_manager::hover_with_probe(state, &wv, tab_id, &eid_safe(&eid))
                 .await?;
             clear_highlight(state, tab_id).await;
+            ensure_not_cancelled(controller, task_id)?;
             let mut out = format!("hover {}: {}", eid, fmt_action(&r));
             if r.get("revealed").and_then(|v| v.as_bool()) == Some(true) {
                 out.push_str("，悬停展开了新内容（请用 get_state/locate_element 查看新元素）");
@@ -455,10 +599,15 @@ pub(super) async fn run(
                         flash_highlight(state, tab_id, &[&eid]).await;
                     }
                 }
-                TargetGate::Refuse(msg) => return Ok(msg),
+                TargetGate::Refuse(msg) => {
+                    return gate_refuse(msg, controller.is_cancelled(task_id))
+                }
             }
+            ensure_not_cancelled(controller, task_id)?;
             // Full dblclick sequence + native defaults; escalates to REAL OS
-            // double clicks when the synthetic pass shows no effect.
+            // double clicks when the synthetic pass shows no effect. No
+            // cancellable webview variant exists today: guard before and after
+            // (never drop the future mid-OS-input and pretend nothing ran).
             let r = crate::webview_manager::double_click_with_probe(
                 state,
                 &wv,
@@ -467,6 +616,7 @@ pub(super) async fn run(
             )
             .await?;
             clear_highlight(state, tab_id).await;
+            ensure_not_cancelled(controller, task_id)?;
             Ok(refresh_on_stale(
                 state,
                 tab_id,
@@ -478,6 +628,7 @@ pub(super) async fn run(
             let eid = arg("element_id");
             let wv = state.tab_webview(tab_id)?;
             flash_highlight(state, tab_id, &[&eid]).await;
+            ensure_not_cancelled(controller, task_id)?;
             let r = crate::webview_manager::unwrap_json_string(
                 crate::webview_manager::eval_webview(
                     &wv,
@@ -519,8 +670,11 @@ pub(super) async fn run(
                         flash_highlight(state, tab_id, &[&from_id, &to_id]).await;
                     }
                 }
-                TargetGate::Refuse(msg) => return Ok(msg),
+                TargetGate::Refuse(msg) => {
+                    return gate_refuse(msg, controller.is_cancelled(task_id))
+                }
             }
+            ensure_not_cancelled(controller, task_id)?;
             let r = crate::webview_manager::unwrap_json_string(
                 crate::webview_manager::eval_webview(
                     &wv,
@@ -596,12 +750,13 @@ pub(super) async fn run(
                     return Ok("User declined this action. Choose a different one.".into());
                 }
                 ConfirmOutcome::Cancelled => {
-                    return Ok("用户已停止任务。".into());
+                    return Err(TASK_CANCELLED_MSG.into());
                 }
                 ConfirmOutcome::TimedOut => {
                     return Ok("Confirmation timed out; action skipped.".into());
                 }
             }
+            ensure_not_cancelled(controller, task_id)?;
             match perform_upload_file(state, tab_id, &eid, &path, &page_origin).await {
                 Ok(out) => Ok(refresh_on_stale(state, tab_id, out).await),
                 Err(e) if e.contains("page_changed_after_confirm") => Ok(format!(
@@ -744,11 +899,12 @@ pub(super) async fn run(
                 ConfirmOutcome::Declined => {
                     return Ok("User declined this action. Choose a different one.".into());
                 }
-                ConfirmOutcome::Cancelled => return Ok("用户已停止任务。".into()),
+                ConfirmOutcome::Cancelled => return Err(TASK_CANCELLED_MSG.into()),
                 ConfirmOutcome::TimedOut => {
                     return Ok("Confirmation timed out; action skipped.".into());
                 }
             }
+            ensure_not_cancelled(controller, task_id)?;
             let secret = crate::credentials::get_secret(&cred)?;
             if secret.is_empty() {
                 return Err(format!("credential '{}' is empty", cred));
@@ -864,24 +1020,35 @@ pub(super) async fn run(
         "mouse_move" | "mouse_click" | "mouse_wheel" | "mouse_drag" => {
             let wv = state.tab_webview(tab_id)?;
             require_active_tab(state, tab_id, &tc.function.name)?;
-            if controller.is_cancelled(task_id) {
-                return Ok("用户已停止任务。".into());
-            }
-            // The Win32 calls below sleep between events (and
-            // `ensure_foreground` probes twice) — each runs on the blocking
-            // pool, never on a tokio worker.
+            ensure_not_cancelled(controller, task_id)?;
+            // Tool x/y (and `elementInfoAt(x, y)` above) are PAGE pixels
+            // (viewport + scroll), so conversion must stay `page_to_screen`
+            // (`viewport_to_screen` is only for bridge `elementCenter` CSS
+            // viewport coordinates — mixing them double-counts scroll).
+            // Cancellation is checked before conversion, after conversion,
+            // and inside the blocking thread immediately before OS input.
             match tc.function.name.as_str() {
                 "mouse_move" => {
                     let x = args.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let y = args.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
                     let (sx, sy) =
                         crate::agent::input::page_to_screen(state, &wv, tab_id, x, y).await?;
+                    ensure_not_cancelled(controller, task_id)?;
                     let wv2 = wv.clone();
+                    let app_c: tauri::AppHandle = (*app).clone();
+                    let tid = task_id.to_string();
                     crate::agent::input::blocking_input(move || {
+                        if app_task_cancelled(&app_c, &tid) {
+                            return Err(TASK_CANCELLED_MSG.into());
+                        }
                         crate::agent::input::ensure_foreground(&wv2)?;
+                        if app_task_cancelled(&app_c, &tid) {
+                            return Err(TASK_CANCELLED_MSG.into());
+                        }
                         crate::agent::input::mouse_move_to(sx, sy)
                     })
                     .await?;
+                    ensure_not_cancelled(controller, task_id)?;
                     Ok(format!("moved mouse to screen ({}, {})", sx, sy))
                 }
                 "mouse_click" => {
@@ -905,16 +1072,27 @@ pub(super) async fn run(
                     )
                     .await
                     {
-                        return Ok(msg);
+                        return gate_refuse(msg, controller.is_cancelled(task_id));
                     }
+                    ensure_not_cancelled(controller, task_id)?;
                     let (sx, sy) =
                         crate::agent::input::page_to_screen(state, &wv, tab_id, x, y).await?;
+                    ensure_not_cancelled(controller, task_id)?;
                     let wv2 = wv.clone();
+                    let app_c: tauri::AppHandle = (*app).clone();
+                    let tid = task_id.to_string();
                     crate::agent::input::blocking_input(move || {
+                        if app_task_cancelled(&app_c, &tid) {
+                            return Err(TASK_CANCELLED_MSG.into());
+                        }
                         crate::agent::input::ensure_foreground(&wv2)?;
+                        if app_task_cancelled(&app_c, &tid) {
+                            return Err(TASK_CANCELLED_MSG.into());
+                        }
                         crate::agent::input::mouse_click_at(sx, sy, &button)
                     })
                     .await?;
+                    ensure_not_cancelled(controller, task_id)?;
                     Ok(format!("clicked ({}, {})", sx, sy))
                 }
                 "mouse_wheel" => {
@@ -928,12 +1106,22 @@ pub(super) async fn run(
                         .unwrap_or(0);
                     let (sx, sy) =
                         crate::agent::input::page_to_screen(state, &wv, tab_id, x, y).await?;
+                    ensure_not_cancelled(controller, task_id)?;
                     let wv2 = wv.clone();
+                    let app_c: tauri::AppHandle = (*app).clone();
+                    let tid = task_id.to_string();
                     crate::agent::input::blocking_input(move || {
+                        if app_task_cancelled(&app_c, &tid) {
+                            return Err(TASK_CANCELLED_MSG.into());
+                        }
                         crate::agent::input::ensure_foreground(&wv2)?;
+                        if app_task_cancelled(&app_c, &tid) {
+                            return Err(TASK_CANCELLED_MSG.into());
+                        }
                         crate::agent::input::mouse_wheel_at(sx, sy, dy)
                     })
                     .await?;
+                    ensure_not_cancelled(controller, task_id)?;
                     Ok(format!("scrolled wheel {} at ({}, {})", dy, sx, sy))
                 }
                 _ => {
@@ -965,13 +1153,15 @@ pub(super) async fn run(
                         )
                         .await
                         {
-                            return Ok(msg);
+                            return gate_refuse(msg, controller.is_cancelled(task_id));
                         }
                     }
+                    ensure_not_cancelled(controller, task_id)?;
                     let (s1x, s1y) =
                         crate::agent::input::page_to_screen(state, &wv, tab_id, x1, y1).await?;
                     let (s2x, s2y) =
                         crate::agent::input::page_to_screen(state, &wv, tab_id, x2, y2).await?;
+                    ensure_not_cancelled(controller, task_id)?;
                     // Own abort token for THIS sequence: a timeout or a stop
                     // aborts exactly this drag, never a concurrent run's input.
                     let seq = crate::agent::input::InputSeq::new();
@@ -992,6 +1182,7 @@ pub(super) async fn run(
                         &seq,
                     )
                     .await?;
+                    ensure_not_cancelled(controller, task_id)?;
                     Ok(format!("dragged ({}, {}) → ({}, {})", x1, y1, x2, y2))
                 }
             }
@@ -1029,21 +1220,31 @@ pub(super) async fn run(
             )
             .await
             {
-                return Ok(msg);
+                return gate_refuse(msg, controller.is_cancelled(task_id));
             }
-            if controller.is_cancelled(task_id) {
-                return Ok("用户已停止任务。".into());
-            }
+            ensure_not_cancelled(controller, task_id)?;
             let wv2 = wv.clone();
-            // Foreground check and the keystroke run in ONE blocking step: two
-            // awaits left a window where the user could Alt-Tab away and the
-            // key would land in another application.
+            let app_c: tauri::AppHandle = (*app).clone();
+            let tid = task_id.to_string();
+            let key_os = key.clone();
+            // Foreground check, cancel recheck and keystroke run in ONE
+            // blocking step: no await between `ensure_foreground` and SendInput.
             with_timeout(
                 INPUT_TOOL_TIMEOUT_SECS,
                 &format!("press {}", key),
-                crate::agent::input::press_key_with_foreground(wv2, key.clone()),
+                crate::agent::input::blocking_input(move || {
+                    if app_task_cancelled(&app_c, &tid) {
+                        return Err(TASK_CANCELLED_MSG.into());
+                    }
+                    crate::agent::input::ensure_foreground(&wv2)?;
+                    if app_task_cancelled(&app_c, &tid) {
+                        return Err(TASK_CANCELLED_MSG.into());
+                    }
+                    crate::agent::input::press_key(&key_os)
+                }),
             )
             .await?;
+            ensure_not_cancelled(controller, task_id)?;
             Ok(format!("pressed {}", key))
         }
         "type_text" => {
@@ -1067,24 +1268,26 @@ pub(super) async fn run(
             )
             .await
             {
-                return Ok(msg);
+                return gate_refuse(msg, controller.is_cancelled(task_id));
             }
-            if controller.is_cancelled(task_id) {
-                return Ok("用户已停止任务。".into());
-            }
+            ensure_not_cancelled(controller, task_id)?;
             let wv2 = wv.clone();
             // Own abort token for THIS sequence (see the drag arm above).
+            // `type_text` polls `input_aborted()` before EVERY character/key
+            // down (including the first one), and `input_or_cancel` aborts
+            // `seq` on Stop / timeout.
             let seq = crate::agent::input::InputSeq::new();
             input_or_cancel(
                 controller,
                 task_id,
                 INPUT_TOOL_TIMEOUT_SECS,
                 "type_text",
-                // Foreground check + typing in ONE blocking step (see key_press).
+                // Foreground check + typing in ONE blocking step.
                 crate::agent::input::type_text_with_foreground(seq.clone(), wv2, text.clone()),
                 &seq,
             )
             .await?;
+            ensure_not_cancelled(controller, task_id)?;
             Ok(format!("typed {} chars", text.chars().count()))
         }
         other => Err(format!("interaction: unknown tool {}", other)),
@@ -1220,9 +1423,10 @@ fn require_active_tab(
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_action_allowed, ensure_action_success, format_upload_result, host_matches,
-        key_press_is_blocked, press_key_reaction_text, serialize_evaluate_value, site_scope,
-        upload_eval_expr,
+        check_cancelled, click_probe_was_cancelled, ensure_action_allowed, ensure_action_success,
+        format_upload_result, gate_refuse, host_matches, key_press_is_blocked,
+        press_key_dom_tracked, press_key_reaction_text, serialize_evaluate_value, site_scope,
+        upload_eval_expr, TASK_CANCELLED_MSG,
     };
 
     #[test]
@@ -1387,6 +1591,10 @@ mod tests {
             "CTRL+ESCAPE",
             "alt+f4",
             "ALT + F4",
+            "alt+tab",
+            "ALT + TAB",
+            "alt+esc",
+            "alt+escape",
             "win+r",
             "cmd+r",
             "meta+r",
@@ -1416,8 +1624,8 @@ mod tests {
             "a",
             "enter",
             "f4",
-            "alt+tab",
             "shift+esc",
+            "shift+tab",
         ] {
             assert!(
                 !key_press_is_blocked(allowed),
@@ -1453,10 +1661,95 @@ mod tests {
         let absent_dom = serde_json::json!({ "urlChanged": false, "domChanged": true });
         assert!(press_key_reaction_text("a", &absent_dom).contains("已响应"));
 
-        // URL changed always counts as reacted even when DOM untracked.
+        // URL changed always counts as reacted even when DOM untracked (and
+        // only when the probe itself did NOT fail).
         let url_only =
             serde_json::json!({ "urlChanged": true, "domChanged": false, "tracked": false });
         assert!(press_key_reaction_text("a", &url_only).contains("已响应"));
+    }
+
+    #[test]
+    fn press_key_probe_failure_reports_unknown_never_unchanged_or_reacted() {
+        // Merged probe error with tracked:false (what probe.rs emits on
+        // `keyProbe` eval failure): never claim URL/DOM unchanged or reacted.
+        let failed = serde_json::json!({
+            "ok": true,
+            "tracked": false,
+            "error": "keyProbe eval failed: timeout",
+            "urlChanged": false,
+            "domChanged": false,
+        });
+        assert!(!press_key_dom_tracked(&failed));
+        let text = press_key_reaction_text("Enter", &failed);
+        assert!(
+            text.contains("效果未知") && text.contains("探针失败"),
+            "{text}"
+        );
+        assert!(text.contains("keyProbe eval failed: timeout"), "{text}");
+        assert!(!text.contains("未变"), "must not claim unchanged: {text}");
+        assert!(!text.contains("已响应"), "must not claim reacted: {text}");
+
+        // `tracked` omitted + probe error present -> tracked defaults to false
+        // and the error branch still wins.
+        let no_tracked = serde_json::json!({
+            "error": "eval_webview failed",
+            "urlChanged": true,
+            "domChanged": true,
+        });
+        assert!(!press_key_dom_tracked(&no_tracked));
+        let text = press_key_reaction_text("a", &no_tracked);
+        assert!(
+            text.contains("效果未知") && text.contains("探针失败"),
+            "{text}"
+        );
+        assert!(!text.contains("未变") && !text.contains("已响应"), "{text}");
+
+        // Explicit tracked:true cannot whitewash a probe error either, and
+        // `error: null` / `""` are NOT errors.
+        let explicit_tracked = serde_json::json!({
+            "tracked": true, "error": "probe partial failure", "domChanged": true
+        });
+        assert!(press_key_reaction_text("a", &explicit_tracked).contains("探针失败"));
+        for clean in [
+            serde_json::json!({"domChanged": false, "error": null}),
+            serde_json::json!({"domChanged": false, "error": ""}),
+            serde_json::json!({"domChanged": true}),
+        ] {
+            assert!(press_key_dom_tracked(&clean));
+            assert!(!press_key_reaction_text("a", &clean).contains("探针失败"));
+        }
+    }
+
+    #[test]
+    fn cancellation_helpers_fail_closed_without_win32_input() {
+        assert!(check_cancelled(false).is_ok());
+        assert_eq!(check_cancelled(true).unwrap_err(), TASK_CANCELLED_MSG);
+
+        assert_eq!(
+            gate_refuse("User declined this action.".into(), false).unwrap(),
+            "User declined this action."
+        );
+        assert_eq!(
+            gate_refuse("anything".into(), true).unwrap_err(),
+            TASK_CANCELLED_MSG
+        );
+        assert_eq!(
+            gate_refuse(TASK_CANCELLED_MSG.into(), false).unwrap_err(),
+            TASK_CANCELLED_MSG
+        );
+
+        // In-band cancellable click envelope, and controller flag racing
+        // after a successful envelope.
+        let cancelled_env = serde_json::json!({"ok": false, "cancelled": true, "error": "已取消"});
+        assert!(click_probe_was_cancelled(&cancelled_env, false));
+        assert!(click_probe_was_cancelled(
+            &serde_json::json!({"ok": true}),
+            true
+        ));
+        assert!(!click_probe_was_cancelled(
+            &serde_json::json!({"ok": true}),
+            false
+        ));
     }
 
     /// Only a DNS-name prefix binds a credential to a site. Anything else is a

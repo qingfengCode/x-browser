@@ -21,6 +21,23 @@ const DEFAULT_BATCH_DELAY_MS: u64 = 400;
 /// 100ms; `cancelled` is still checked on every wake.
 const CANCEL_POLL_SLICE_MS: u64 = 100;
 
+/// Process-wide cap on concurrent `batch_crawl` CALLS (each call also caps its
+/// own tabs by `concurrency`, but without a batch-level cap N MCP/UI callers
+/// could each open 6 WebView2 tabs at once). Held as an RAII permit for the
+/// entire batch body so normal return, error, cancellation and future drop
+/// release the slot automatically.
+const MAX_CONCURRENT_BATCH_CRAWLS: usize = 2;
+static BATCH_SEMAPHORE: LazyLock<tokio::sync::Semaphore> =
+    LazyLock::new(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_BATCH_CRAWLS));
+
+async fn acquire_batch_slot(
+    sem: &tokio::sync::Semaphore,
+) -> Result<tokio::sync::SemaphorePermit<'_>, String> {
+    sem.acquire()
+        .await
+        .map_err(|_| "批量抓取并发信号量已关闭".to_string())
+}
+
 /// Per-run cancellation signal: AtomicBool is the authoritative state (never
 /// loses a notification), `notify` wakes sleeps immediately in the common case.
 struct RunCancel {
@@ -252,6 +269,22 @@ pub async fn batch_crawl(
     let cancel = Arc::new(RunCancel::new());
     BATCH_RUNS.lock().insert(run_id.clone(), cancel.clone());
     let _run_guard = BatchRunGuard { id: run_id };
+
+    // Acquire one GLOBAL batch slot before opening any WebView. Queued batches
+    // also respect `cancel_batch_crawl` while waiting for a slot; the permit
+    // stays alive until this function returns (or its future is dropped).
+    let _batch_slot = tokio::select! {
+        biased;
+        _ = wait_cancelled(&cancel) => {
+            return Ok(BatchCrawlOutput {
+                results: Vec::new(),
+                total_records: 0,
+                errors: 0,
+                cancelled: true,
+            });
+        }
+        permit = acquire_batch_slot(&BATCH_SEMAPHORE) => permit?,
+    };
 
     let mut cancelled = false;
     let mut results: Vec<CrawlResult> = Vec::with_capacity(params.urls.len());
@@ -719,5 +752,62 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("extractStructured"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn batch_semaphore_bounds_concurrency_and_releases_on_drop_or_future_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        assert_eq!(
+            BATCH_SEMAPHORE.available_permits(),
+            MAX_CONCURRENT_BATCH_CRAWLS
+        );
+
+        // Use an isolated semaphore so this test is deterministic even when
+        // run alongside other async tests.
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_BATCH_CRAWLS));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..10 {
+            let sem = Arc::clone(&sem);
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            handles.push(tokio::spawn(async move {
+                let permit = acquire_batch_slot(&sem).await.unwrap();
+                let now = active.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                peak.fetch_max(now, AtomicOrdering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                active.fetch_sub(1, AtomicOrdering::SeqCst);
+                drop(permit);
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(
+            peak.load(AtomicOrdering::SeqCst),
+            MAX_CONCURRENT_BATCH_CRAWLS
+        );
+        assert_eq!(sem.available_permits(), MAX_CONCURRENT_BATCH_CRAWLS);
+
+        // Hold the whole batch slot while a second caller waits; dropping a
+        // timeout-wrapped acquire future must NOT leak or consume a permit.
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONCURRENT_BATCH_CRAWLS {
+            held.push(acquire_batch_slot(&sem).await.unwrap());
+        }
+        assert_eq!(sem.available_permits(), 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), acquire_batch_slot(&sem))
+                .await
+                .is_err(),
+            "next batch must wait while every batch slot permit is held"
+        );
+        drop(held);
+        let next = acquire_batch_slot(&sem).await.unwrap();
+        assert_eq!(sem.available_permits(), MAX_CONCURRENT_BATCH_CRAWLS - 1);
+        drop(next);
+        assert_eq!(sem.available_permits(), MAX_CONCURRENT_BATCH_CRAWLS);
     }
 }

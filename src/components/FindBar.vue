@@ -81,29 +81,46 @@ async function run(forward: boolean) {
   try {
     const res: FindResult = await api.findInPage(id, q, forward);
     if (seq !== my) {
-      // Stale reply: findInPage already painted highlights on the backend.
-      // Clean them up ONLY if no newer findInPage started on this same tab
-      // and this tab/query is no longer the active search target.
-      if (
-        lastStartedSeqByTab.get(id) === my &&
-        (!props.visible || searchTabId !== id || query.value.trim() !== q)
-      ) {
-        const cleared = await api.clearFind(id).then(
-          () => true,
-          () => false,
-        );
-        if (lastStartedSeqByTab.get(id) === my) {
-          if (cleared) highlightedTabs.delete(id);
-          else highlightedTabs.add(id);
-        }
-      }
+      await clearStaleFind(id, my, q);
       return;
     }
     highlightedTabs.add(id);
     status.value = res.count ? `${res.index}/${res.count}` : "无结果";
   } catch (e) {
-    if (seq !== my) return;
+    if (seq !== my) {
+      // Stale FAILURE: findInPage may have cleared the previous marks and then
+      // failed partway (or painted partial marks before rejecting). Late
+      // rejects on tab A used to return here leaving highlights behind on a
+      // background tab. Run the same guarded clear as a stale success —
+      // never throwing, never touching a newer search on the same tab.
+      await clearStaleFind(id, my, q).catch(() => {});
+      return;
+    }
     status.value = errorMessage(e);
+  }
+}
+
+/** Clean up a stale findInPage reply (success OR failure) on tab `id`, ONLY if
+ *  no newer findInPage started on this same tab and this tab/query is no longer
+ *  the active search target. Errors are swallowed into bookkeeping so stale
+ *  paths never produce unhandled rejections. */
+async function clearStaleFind(id: string, my: number, q: string) {
+  if (
+    lastStartedSeqByTab.get(id) !== my ||
+    (props.visible && searchTabId === id && query.value.trim() === q)
+  ) {
+    return;
+  }
+  const cleared = await api.clearFind(id).then(
+    () => true,
+    (e) => {
+      console.error("[find] stale clearFind failed:", e);
+      return false;
+    },
+  );
+  if (lastStartedSeqByTab.get(id) === my) {
+    if (cleared) highlightedTabs.delete(id);
+    else highlightedTabs.add(id);
   }
 }
 
@@ -184,8 +201,12 @@ watch(
 
 <template>
   <div v-if="visible" class="findbar">
-    <button class="btn" title="上一个" aria-label="上一个" @click="next(false)"><Icon name="chevron-up" :size="13" /></button>
-    <button class="btn" title="下一个" aria-label="下一个" @click="next(true)"><Icon name="chevron-down" :size="13" /></button>
+    <button class="btn" title="上一个" aria-label="上一个" @click="next(false)">
+      <Icon name="chevron-up" :size="13" />
+    </button>
+    <button class="btn" title="下一个" aria-label="下一个" @click="next(true)">
+      <Icon name="chevron-down" :size="13" />
+    </button>
     <input
       ref="inputEl"
       v-model="query"
@@ -196,7 +217,9 @@ watch(
       @keydown.esc="onEsc"
     />
     <span class="status">{{ status }}</span>
-    <button class="btn close" title="关闭 (Esc)" aria-label="关闭" @click="close"><Icon name="close" :size="14" /></button>
+    <button class="btn close" title="关闭 (Esc)" aria-label="关闭" @click="close">
+      <Icon name="close" :size="14" />
+    </button>
   </div>
 </template>
 
@@ -245,7 +268,9 @@ input {
   padding: 3px 8px;
   font-size: 12px;
   outline: none;
-  transition: border-color var(--dur-fast), box-shadow var(--dur-fast);
+  transition:
+    border-color var(--dur-fast),
+    box-shadow var(--dur-fast);
 }
 input:focus {
   border-color: var(--accent);

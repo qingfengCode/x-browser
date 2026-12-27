@@ -44,10 +44,7 @@ function workspacePathKey(p: string): string {
  * comparison. Prevents `TASK.js` vs `task.js` and `./task.js` vs `task.js`
  * from truncating an existing script to "// 新脚本\n".
  */
-export function canCreateScript(
-  raw: string,
-  existing: ReadonlyArray<{ path: string }>
-): boolean {
+export function canCreateScript(raw: string, existing: ReadonlyArray<{ path: string }>): boolean {
   const normalized = normalizeNewScriptPath(raw);
   if (!normalized) return false;
   const key = normalized.toLowerCase();
@@ -94,10 +91,25 @@ const workspaceError = ref("");
 const files = ref<WorkspaceEntry[]>([]);
 const currentFile = ref<string | null>(null);
 const script = ref("");
+/** Content baseline from the last load / successful save (dirty comparison). */
+const savedScript = ref("");
+/** File whose content baseline is currently in the editor — used to restore
+ *  `currentFile` when a dirty `<select>` change is cancelled after v-model. */
+const editorFile = ref<string | null>(null);
 const saved = ref(false);
 const showNewFile = ref(false);
 const newFileName = ref("");
 const confirmDelete = ref<string | null>(null); // file path the 🗑 confirmation is armed for
+// In-app dirty-draft confirmation (never window.confirm: embedded WebViews may
+// suppress native dialogs). Only one discard prompt can be pending at a time.
+const discardConfirmOpen = ref(false);
+// True whenever the in-app discard prompt overlay is open; used to disable
+// background action buttons (e.g. Run) while the modal is awaiting a decision.
+const discardPromptOpen = computed(() => discardConfirmOpen.value);
+// Re-entrancy guard for `saveWorkspace` across its `confirmDiscard` and
+// `setWorkspaceDir` awaits.
+const workspaceSaving = ref(false);
+let discardConfirmResolve: ((ok: boolean) => void) | null = null;
 // Guards loadFile against out-of-order workspaceRead replies (see loadFile).
 let loadSeq = 0;
 // Handles for the "已保存" flash and the 🗑 confirmation window (cleared on
@@ -258,6 +270,8 @@ async function refreshWorkspace(bootstrap = true) {
         loadSeq++;
         currentFile.value = "demo.js";
         script.value = DEMO_SCRIPT;
+        savedScript.value = DEMO_SCRIPT;
+        editorFile.value = "demo.js";
       }
     } catch (e) {
       workspaceError.value = errorMessage(e);
@@ -268,43 +282,141 @@ async function refreshWorkspace(bootstrap = true) {
   }
 }
 
+const isDirty = computed(() => script.value !== savedScript.value);
+
+function settleDiscardConfirm(ok: boolean) {
+  const resolve = discardConfirmResolve;
+  discardConfirmResolve = null;
+  discardConfirmOpen.value = false;
+  if (resolve) resolve(ok);
+}
+
+/**
+ * Ask before overwriting unsaved editor content. Resolves true when it is OK to
+ * discard (`clean` or user clicked 放弃修改并继续), false when the user cancelled
+ * (or while another discard prompt is already open — never stack switches).
+ */
+function confirmDiscard(): Promise<boolean> {
+  if (!isDirty.value) return Promise.resolve(true);
+  if (discardConfirmResolve) return Promise.resolve(false);
+  discardConfirmOpen.value = true;
+  return new Promise<boolean>((resolve) => {
+    discardConfirmResolve = resolve;
+  });
+}
+
+const WORKSPACE_SWITCH_RUNNING_MSG = "脚本运行中，不能切换工作区；请停止后重试";
+
 async function saveWorkspace() {
+  // R-017: worker file RPCs use the global current workspace root. Switching
+  // workspace between run start and `finally` cleanup would redirect its
+  // reads/writes into another folder, so block for the whole active lifetime.
+  if (workspaceSaving.value) return; // avoid re-entrancy while prompt/switch pending
+  if (running.value || activeRun !== null) {
+    workspaceError.value = WORKSPACE_SWITCH_RUNNING_MSG;
+    return;
+  }
   const path = workspaceInput.value.trim();
   if (!path) return;
-  // Invalidate in-flight reads from the old workspace BEFORE awaiting the
-  // switch so a late workspaceRead can never overwrite the new workspace's
-  // editor content (M52).
-  const seqBefore = loadSeq;
-  loadSeq++;
+  workspaceSaving.value = true;
   try {
-    await api.setWorkspaceDir(path);
-    editingWorkspace.value = false;
-    currentFile.value = null;
-    script.value = "";
-    await refreshWorkspace();
-  } catch (e) {
-    const msg = errorMessage(e);
-    workspaceError.value = msg;
-    // The switch failed, so the old workspace and selected file are still
-    // active. Our pre-await invalidation dropped any in-flight read of that
-    // file; reload it so editor content matches the dropdown again.
-    if (currentFile.value && loadSeq === seqBefore + 1) {
-      await loadFile();
-      workspaceError.value = msg;
+    if (!(await confirmDiscard())) {
+      // Cancel: keep draft + currentFile untouched, restore the path input to
+      // the still-active workspace directory (R-088).
+      workspaceInput.value = workspaceDir.value ?? "";
+      return;
     }
+    // Re-check AFTER the dirty-confirm await: a run may have started while the
+    // modal was hanging (keyboard shortcut / programmatic run).
+    if (running.value || activeRun !== null) {
+      workspaceError.value = WORKSPACE_SWITCH_RUNNING_MSG;
+      return;
+    }
+    // Last synchronous re-check immediately before switching; `loadSeq++` and
+    // `api.setWorkspaceDir` follow without an intervening `await`.
+    if (running.value || activeRun !== null) {
+      workspaceError.value = WORKSPACE_SWITCH_RUNNING_MSG;
+      return;
+    }
+    // Invalidate in-flight reads from the old workspace BEFORE awaiting the
+    // switch so a late workspaceRead can never overwrite the new workspace's
+    // editor content (M52).
+    const seqBefore = loadSeq;
+    loadSeq++;
+    try {
+      await api.setWorkspaceDir(path);
+      editingWorkspace.value = false;
+      currentFile.value = null;
+      script.value = "";
+      savedScript.value = "";
+      editorFile.value = null;
+      await refreshWorkspace();
+    } catch (e) {
+      const msg = errorMessage(e);
+      workspaceError.value = msg;
+      // The switch failed, so the old workspace and selected file are still
+      // active. Our pre-await invalidation dropped any in-flight read of that
+      // file; reload it so editor content matches the dropdown again.
+      if (currentFile.value && loadSeq === seqBefore + 1) {
+        await loadFile({ force: true });
+        workspaceError.value = msg;
+      }
+    }
+  } finally {
+    workspaceSaving.value = false;
   }
 }
 
 function startEditWorkspace() {
+  if (running.value || activeRun !== null) {
+    workspaceError.value = WORKSPACE_SWITCH_RUNNING_MSG;
+    return;
+  }
   editingWorkspace.value = true;
   workspaceInput.value = workspaceDir.value ?? "";
 }
 
 // --- files -------------------------------------------------------------------
 
-async function loadFile() {
-  const requested = currentFile.value;
-  if (!requested) return;
+async function loadFile(arg?: unknown) {
+  // `<select :value="currentFile ?? ''" @change="loadFile">` is one-way bound:
+  // on the DOM event `currentFile.value` still holds the PREVIOUS selection
+  // while `selectEl.value` holds the user's requested target (no v-model race).
+  const evTarget =
+    arg != null && typeof arg === "object" && "target" in arg
+      ? (arg as unknown as { target: unknown }).target
+      : null;
+  const isDomEvent =
+    evTarget != null &&
+    typeof evTarget === "object" &&
+    "value" in evTarget &&
+    typeof (evTarget as HTMLSelectElement).value === "string";
+  const opts: { force?: boolean; target?: string | null } =
+    !isDomEvent && arg != null ? (arg as { force?: boolean; target?: string | null }) : {};
+  const selectEl = isDomEvent ? (evTarget as HTMLSelectElement) : undefined;
+  const previousFile = isDomEvent ? currentFile.value : editorFile.value;
+  const requested = isDomEvent
+    ? selectEl!.value || null
+    : opts.target !== undefined
+      ? opts.target
+      : currentFile.value;
+
+  if (!requested) {
+    // Restore BOTH the ref and the native select's displayed option (one-way
+    // `:value` skips DOM patch when ref never changed, so set DOM explicitly).
+    loadSeq++; // invalidate any older in-flight read over the preserved draft
+    currentFile.value = previousFile;
+    if (selectEl) selectEl.value = previousFile ?? "";
+    return;
+  }
+  if (!opts.force && !(await confirmDiscard())) {
+    loadSeq++; // invalidate any older in-flight read over the preserved draft
+    currentFile.value = previousFile;
+    if (selectEl) selectEl.value = previousFile ?? "";
+    return;
+  }
+
+  currentFile.value = requested;
   // A fast A→B switch fires two reads; without this guard a slow reply for A
   // could land after B's and make the editor show A's code while the dropdown
   // says B — "save" would then write A's content into B.
@@ -313,6 +425,8 @@ async function loadFile() {
     const content = await api.workspaceRead(requested);
     if (my !== loadSeq || currentFile.value !== requested) return;
     script.value = content;
+    savedScript.value = content;
+    editorFile.value = requested;
     workspaceError.value = "";
   } catch (e) {
     if (my !== loadSeq || currentFile.value !== requested) return;
@@ -320,18 +434,28 @@ async function loadFile() {
   }
 }
 
-async function saveFile(flash = true) {
-  if (!currentFile.value) return;
+async function saveFile(flash = true): Promise<boolean> {
+  const targetFile = currentFile.value;
+  if (!targetFile) return false;
+  const content = script.value;
   try {
-    await api.workspaceWrite(currentFile.value, script.value);
+    await api.workspaceWrite(targetFile, content);
+    // Sync dirty baseline only for the file still shown in the editor. Edits
+    // made DURING the write await leave `script !== savedScript` (dirty). Also
+    // covers run()'s auto `saveFile(false)` so running never looks dirty.
+    if (currentFile.value === targetFile && editorFile.value === targetFile) {
+      savedScript.value = content;
+    }
     if (flash) {
       saved.value = true;
       clearTimeout(savedTimer);
       savedTimer = window.setTimeout(() => (saved.value = false), 1200);
     }
     workspaceError.value = "";
+    return true;
   } catch (e) {
     workspaceError.value = errorMessage(e);
+    return false;
   }
 }
 
@@ -339,7 +463,8 @@ async function createFile() {
   const normalized = normalizeNewScriptPath(newFileName.value);
   if (!normalized) {
     if (!newFileName.value.trim()) return;
-    workspaceError.value = "文件名需以 .js 结尾（如 task.js），不能包含 ..、空路径段、反斜杠或绝对路径";
+    workspaceError.value =
+      "文件名需以 .js 结尾（如 task.js），不能包含 ..、空路径段、反斜杠或绝对路径";
     return;
   }
   try {
@@ -394,6 +519,8 @@ async function deleteFile() {
     confirmDelete.value = null;
     currentFile.value = null;
     script.value = "";
+    savedScript.value = "";
+    editorFile.value = null;
     await refreshWorkspace(false);
   } catch (e) {
     const msg = errorMessage(e);
@@ -401,7 +528,7 @@ async function deleteFile() {
     // Delete failed: the file still exists and any in-flight read invalidated
     // above must not leave the dropdown and editor content mismatched.
     if (currentFile.value && loadSeq === seqBefore + 1) {
-      await loadFile();
+      await loadFile({ force: true });
       workspaceError.value = msg;
     }
   }
@@ -411,8 +538,7 @@ async function refreshFilesAndSelect(select: string | null) {
   try {
     files.value = await api.workspaceList();
     if (select) {
-      currentFile.value = select;
-      await loadFile();
+      await loadFile({ target: select });
     }
   } catch (e) {
     workspaceError.value = errorMessage(e);
@@ -455,8 +581,7 @@ async function run() {
   // Bounded locally so a long run's archive buffer cannot grow without limit.
   const runOutput: OutputLine[] = [];
   let runOutputChars = 0;
-  const canMirror = () =>
-    activeRun === state && viewEpoch === epochAtStart && !state.superseded;
+  const canMirror = () => activeRun === state && viewEpoch === epochAtStart && !state.superseded;
   const pushRunLog = (kind: OutputKind, text: string) => {
     const raw = typeof text === "string" ? text : String(text ?? "");
     runOutput.push({ kind, text: raw });
@@ -526,7 +651,10 @@ async function run() {
     if (!state.superseded && viewEpoch === epochAtStart) {
       emit("run-finished", {
         file: runFile,
-        code: runCode.length > MAX_ARCHIVE_CODE_CHARS ? runCode.slice(0, MAX_ARCHIVE_CODE_CHARS) : runCode,
+        code:
+          runCode.length > MAX_ARCHIVE_CODE_CHARS
+            ? runCode.slice(0, MAX_ARCHIVE_CODE_CHARS)
+            : runCode,
         output: buildArchiveOutput(runOutput),
         ts: Date.now(),
       });
@@ -585,6 +713,10 @@ async function loadSnapshot(snap: ScriptRunSnapshot) {
   scheduleScroll();
   currentFile.value =
     snap.file && files.value.some((f) => f.path === snap.file && !f.isDir) ? snap.file : null;
+  // Explicitly restored snapshot becomes the new baseline (loading history is
+  // itself an intentional editor load, not an accidental dirty leftover).
+  savedScript.value = script.value;
+  editorFile.value = currentFile.value;
 }
 
 defineExpose({
@@ -594,6 +726,10 @@ defineExpose({
   stop,
   /** Current editor content — used by the sidebar to summarize the session. */
   getCurrentCode: () => script.value,
+  // Exposed for focused lifecycle/security guard tests (and programmatic callers).
+  saveWorkspace,
+  loadFile: () => loadFile(),
+  run,
 });
 
 onMounted(refreshWorkspace);
@@ -603,6 +739,9 @@ onMounted(refreshWorkspace);
 onBeforeUnmount(() => {
   clearTimeout(savedTimer);
   clearTimeout(confirmTimer);
+  // Unmounting with the prompt open must settle waiters as cancelled so they
+  // never switch files/workspaces after the panel is gone.
+  settleDiscardConfirm(false);
   // A run outliving its panel would otherwise keep driving the browser with
   // nobody able to press Stop. Terminate its Worker immediately and mark it
   // superseded so its late finally never emits run-finished.
@@ -671,7 +810,8 @@ console.log("截图已保存到工作区 screenshot.txt");
     <div v-else class="ws-guide">
       设置一个工作区目录后，可在此编写并运行脚本控制浏览器：<br />
       导航、点击、填表、提取、截图、多标签页、委托 Agent 等。<br />
-      脚本在隔离 Worker 中执行；xbr.evaluate 单表达式直接返回，多语句请用 return，跨调用共享页面数据用 window.x。<br /><br />
+      脚本在隔离 Worker 中执行；xbr.evaluate 单表达式直接返回，多语句请用
+      return，跨调用共享页面数据用 window.x。<br /><br />
       在下方输入目录路径（需已存在）并点击「保存」。
     </div>
 
@@ -679,16 +819,37 @@ console.log("截图已保存到工作区 screenshot.txt");
          workspace row → file row → picker/actions bar. -->
     <div class="ws-row">
       <span class="ws-label">
-        <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">
-          <path d="M2.5 4.2a1 1 0 0 1 1-1h3l1.2 1.6h3.8a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1z" />
+        <svg
+          viewBox="0 0 16 16"
+          width="12"
+          height="12"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.4"
+          stroke-linejoin="round"
+        >
+          <path
+            d="M2.5 4.2a1 1 0 0 1 1-1h3l1.2 1.6h3.8a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1z"
+          />
         </svg>
         工作区
       </span>
       <template v-if="workspaceDir && !editingWorkspace">
         <span class="ws-path" :title="workspaceDir">{{ shortPath }}</span>
-        <button class="mini" @click="startEditWorkspace" title="更改工作区">更改</button>
+        <button class="mini" :disabled="running" @click="startEditWorkspace" title="更改工作区">
+          更改
+        </button>
         <button class="mini" @click="refreshWorkspace()" title="刷新">
-          <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <svg
+            viewBox="0 0 16 16"
+            width="11"
+            height="11"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
             <path d="M13.5 8a5.5 5.5 0 1 1-1.62-3.9" />
             <path d="M13.65 2.3v3.2h-3.2" />
           </svg>
@@ -699,16 +860,30 @@ console.log("截图已保存到工作区 screenshot.txt");
           v-model="workspaceInput"
           class="ws-input"
           placeholder="输入文件夹路径，如 D:\scripts"
+          :disabled="running"
           @keydown.enter="onWorkspaceEnter"
         />
-        <button class="mini primary" @click="saveWorkspace">保存</button>
-        <button v-if="workspaceDir" class="mini" @click="editingWorkspace = false">取消</button>
+        <button
+          class="mini primary"
+          :disabled="running || workspaceSaving"
+          @click="saveWorkspace"
+        >
+          保存
+        </button>
+        <button
+          v-if="workspaceDir"
+          class="mini"
+          :disabled="running"
+          @click="editingWorkspace = false"
+        >
+          取消
+        </button>
       </template>
     </div>
     <p v-if="workspaceError" class="ws-error">{{ workspaceError }}</p>
 
     <div v-if="workspaceDir" class="file-row">
-      <select v-model="currentFile" class="file-select" @change="loadFile">
+      <select :value="currentFile ?? ''" class="file-select" @change="loadFile">
         <option value="" disabled>选择文件…</option>
         <option v-for="f in selectableFiles" :key="f.path" :value="f.path">
           {{ f.path }}
@@ -721,20 +896,54 @@ console.log("截图已保存到工作区 screenshot.txt");
         placeholder="task.js"
         @keydown.enter="onNewFileEnter"
       />
-        <button class="mini" :title="showNewFile ? '取消' : '新建脚本'" @click="showNewFile = !showNewFile">
-          <svg v-if="showNewFile" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
-            <path d="M4 4l8 8M12 4l-8 8" />
-          </svg>
-          <svg v-else viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
-            <path d="M8 3v10M3 8h10" />
-          </svg>
-        </button>
-        <button class="mini danger" :disabled="!currentFile" @click="deleteFile" title="删除文件">
-          <span v-if="confirmDelete === currentFile">确认？</span>
-          <svg v-else viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M3 4.5h10M6.5 4.5V3.2c0-.4.3-.7.7-.7h1.6c.4 0 .7.3.7.7v1.3M5 4.5l.5 8c0 .55.45 1 1 1h3c.55 0 1-.45 1-1l.5-8" />
-          </svg>
-        </button>
+      <button
+        class="mini"
+        :title="showNewFile ? '取消' : '新建脚本'"
+        @click="showNewFile = !showNewFile"
+      >
+        <svg
+          v-if="showNewFile"
+          viewBox="0 0 16 16"
+          width="11"
+          height="11"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+        >
+          <path d="M4 4l8 8M12 4l-8 8" />
+        </svg>
+        <svg
+          v-else
+          viewBox="0 0 16 16"
+          width="11"
+          height="11"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.6"
+          stroke-linecap="round"
+        >
+          <path d="M8 3v10M3 8h10" />
+        </svg>
+      </button>
+      <button class="mini danger" :disabled="!currentFile" @click="deleteFile" title="删除文件">
+        <span v-if="confirmDelete === currentFile">确认？</span>
+        <svg
+          v-else
+          viewBox="0 0 16 16"
+          width="11"
+          height="11"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.4"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path
+            d="M3 4.5h10M6.5 4.5V3.2c0-.4.3-.7.7-.7h1.6c.4 0 .7.3.7.7v1.3M5 4.5l.5 8c0 .55.45 1 1 1h3c.55 0 1-.45 1-1l.5-8"
+          />
+        </svg>
+      </button>
     </div>
 
     <!-- Bottom composer bar, mirroring the ask-mode input box: mode/model
@@ -747,7 +956,12 @@ console.log("截图已保存到工作区 screenshot.txt");
         <slot name="picker" />
       </div>
       <div class="actions">
-        <button class="btn run" :disabled="running || !workspaceDir" title="在隔离 Worker 中运行；xbr.evaluate 多语句用 return，跨调用状态用 window.x" @click="run">
+        <button
+          class="btn run"
+          :disabled="running || !workspaceDir || discardPromptOpen || workspaceSaving"
+          title="在隔离 Worker 中运行；xbr.evaluate 多语句用 return，跨调用状态用 window.x"
+          @click="run"
+        >
           <svg viewBox="0 0 16 16" width="10" height="10" fill="currentColor">
             <path d="M5 3.2v9.6L13 8z" />
           </svg>
@@ -760,7 +974,15 @@ console.log("截图已保存到工作区 screenshot.txt");
           停止
         </button>
         <button class="btn" :disabled="!currentFile" @click="saveFile()">
-          <svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">
+          <svg
+            viewBox="0 0 16 16"
+            width="11"
+            height="11"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.4"
+            stroke-linejoin="round"
+          >
             <path d="M3.5 3.5h7l2 2v7h-9z" />
             <path d="M5.5 3.5v2.6h5V3.5" />
             <path d="M5.5 12.5V9h5v3.5" />
@@ -768,6 +990,43 @@ console.log("截图已保存到工作区 screenshot.txt");
           保存
         </button>
         <span v-if="saved" class="saved">已保存 ✓</span>
+      </div>
+    </div>
+
+    <!-- R-088 in-app dirty confirmation (fixed overlay, above overlays/modals). -->
+    <div
+      v-if="discardConfirmOpen"
+      class="script-confirm-overlay"
+      data-test="script-confirm-overlay"
+    >
+      <div
+        class="script-confirm-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="script-confirm-title"
+      >
+        <h4 id="script-confirm-title" class="script-confirm-title">未保存的修改</h4>
+        <p class="script-confirm-body">
+          当前脚本有未保存的修改。确定要放弃修改并继续吗？取消将保留当前草稿。
+        </p>
+        <div class="script-confirm-actions">
+          <button
+            type="button"
+            class="script-confirm-btn script-confirm-cancel"
+            data-test="discard-cancel"
+            @click="settleDiscardConfirm(false)"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="script-confirm-btn script-confirm-discard"
+            data-test="discard-confirm"
+            @click="settleDiscardConfirm(true)"
+          >
+            放弃修改并继续
+          </button>
+        </div>
       </div>
     </div>
   </div>
@@ -843,7 +1102,9 @@ console.log("截图已保存到工作区 screenshot.txt");
   padding: 4px 7px;
   font-size: 11px;
   outline: none;
-  transition: border-color var(--dur-fast), box-shadow var(--dur-fast);
+  transition:
+    border-color var(--dur-fast),
+    box-shadow var(--dur-fast);
 }
 .ws-input:focus {
   border-color: var(--accent);
@@ -927,7 +1188,9 @@ console.log("截图已保存到工作区 screenshot.txt");
   outline: none;
   tab-size: 2;
   caret-color: var(--accent);
-  transition: border-color var(--dur-fast), box-shadow var(--dur-fast);
+  transition:
+    border-color var(--dur-fast),
+    box-shadow var(--dur-fast);
   white-space: pre;
 }
 .editor:focus {
@@ -1009,5 +1272,64 @@ console.log("截图已保存到工作区 screenshot.txt");
 }
 .out-empty {
   color: var(--text-faint);
+}
+.script-confirm-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: calc(var(--z-overlay) + 10);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: var(--overlay);
+}
+.script-confirm-card {
+  width: min(360px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+  background: var(--chrome-bg-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-modal);
+}
+.script-confirm-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+.script-confirm-body {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--text-dim);
+}
+.script-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+.script-confirm-btn {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 5px 12px;
+  font-size: 12px;
+  cursor: pointer;
+  background: var(--chrome-bg-2);
+  color: var(--text);
+}
+.script-confirm-btn:hover {
+  border-color: var(--accent);
+}
+.script-confirm-discard {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+.script-confirm-discard:hover {
+  border-color: var(--danger);
 }
 </style>

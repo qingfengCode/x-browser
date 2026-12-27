@@ -6,11 +6,15 @@
 //! (latest `auditLogMaxEntries` entries, default 100) and can optionally be
 //! persisted to a JSONL file under the app data dir (one entry per line).
 //!
-//! Persistence architecture (M48):
-//! - `record` only touches the in-memory ring and pushes a tiny command into an
-//!   unbounded MPSC channel while still holding the memory mutex. It performs
-//!   **zero disk I/O** and never clones the whole ring (so it is safe to call
-//!   from async `tools/call` workers and from non-Tokio test threads alike).
+//! Persistence architecture (M48, bounded queue since R-051):
+//! - `record` only touches the in-memory ring and pushes a tiny command into a
+//!   BOUNDED MPSC channel via `try_send` while still holding the memory mutex.
+//!   It performs **zero disk I/O**, never blocks on a full writer queue and
+//!   never clones the whole ring (so it is safe to call from async `tools/call`
+//!   workers and from non-Tokio test threads alike). When the queue is full an
+//!   ordinary `Append` is NOT enqueued: its `qseq` is removed from `unflushed`
+//!   immediately (never reaching the writer's `retry` backlog) and a dropped
+//!   counter is incremented.
 //! - A dedicated standard-thread writer drains that single FIFO queue. Every
 //!   disk operation (initial load/merge, incremental append, full snapshot
 //!   rewrite, clear/delete) is executed by that one writer in queue order.
@@ -27,7 +31,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{
+    channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError,
+};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -59,6 +65,14 @@ const BATCH_MAX: usize = 256;
 const COMPACT_EVERY: u32 = 2_000;
 /// Bound on retry entries kept in the writer if disk writes keep failing.
 const RETRY_BACKLOG_MAX: usize = 10_000;
+/// Bounded capacity of the audit writer command channel. Producers use
+/// `try_send` inside the memory lock, so a stuck/full writer queue can never
+/// block tool calls while holding `inner`.
+const AUDIT_QUEUE_CAP: usize = 4_096;
+/// Hard ceiling on `unflushed` entries (channel capacity plus one writer
+/// batch). Entries beyond it are evicted oldest-first and counted as dropped;
+/// their already-queued `Append(qseq)` becomes an idempotent no-op.
+const UNFLUSHED_MAX: usize = AUDIT_QUEUE_CAP + BATCH_MAX;
 
 /// Per-(kind, source IP) aggregation window for security audit events.
 const SECURITY_WINDOW_MS: u64 = 1_000;
@@ -156,6 +170,18 @@ struct MemoryState {
     /// from disk; these ring copies must be dropped instead of appended again.
     preload_flushed_ids: std::collections::HashSet<u64>,
     since_compact: u32,
+    /// `Append`s dropped due to a full writer queue or `UNFLUSHED_MAX` eviction
+    /// since the last successful flush / `clear`.
+    dropped_since_flush: u64,
+    /// Cumulative `Append` drops for this process's audit log instance.
+    dropped_total: u64,
+    /// Bumped by every `Clear`; queued `Rewrite` commands carry the epoch they
+    /// were built under and are skipped when it changed, so an older snapshot
+    /// cannot resurrect cleared rows after a full queue delayed it.
+    clear_epoch: u64,
+    /// `next_qseq` at the latest `Clear`: retry entries with a smaller qseq
+    /// belong to pre-clear records and are dropped before any later flush.
+    clear_qseq: u64,
 }
 
 enum WriterCmd {
@@ -170,6 +196,7 @@ enum WriterCmd {
     Rewrite {
         path: PathBuf,
         snapshot: Vec<AuditEntry>,
+        epoch: u64,
     },
     /// Remove the persisted file (ordered after all prior Appends).
     Clear {
@@ -184,8 +211,11 @@ enum WriterCmd {
 /// Tauri-managed audit log state.
 pub struct McpAuditLog {
     inner: Arc<Mutex<MemoryState>>,
-    tx: Option<Sender<WriterCmd>>,
+    tx: Option<SyncSender<WriterCmd>>,
     writer: Option<JoinHandle<()>>,
+    /// Serializes writer disk I/O with the queue-full direct-delete path in
+    /// `clear_inner`. Lock order: io_lock -> inner, never the reverse.
+    io_lock: Arc<Mutex<()>>,
     auth_state: Mutex<AuthAuditState>,
 }
 
@@ -221,11 +251,16 @@ impl McpAuditLog {
             unflushed: BTreeMap::new(),
             preload_flushed_ids: std::collections::HashSet::new(),
             since_compact: 0,
+            dropped_since_flush: 0,
+            dropped_total: 0,
+            clear_epoch: 0,
+            clear_qseq: 0,
         }));
         let io_lock = Arc::new(Mutex::new(()));
-        let (tx, rx) = channel::<WriterCmd>();
+        let (tx, rx) = sync_channel::<WriterCmd>(AUDIT_QUEUE_CAP);
         let writer_inner = inner.clone();
         let writer_io = io_lock.clone();
+        let log_io = io_lock.clone();
         let writer = std::thread::Builder::new()
             .name("mcp-audit-writer".to_string())
             .spawn(move || run_writer(rx, writer_inner, writer_io));
@@ -234,6 +269,7 @@ impl McpAuditLog {
                 inner,
                 tx: Some(tx),
                 writer: Some(handle),
+                io_lock: log_io,
                 auth_state: Mutex::new(AuthAuditState::default()),
             },
             Err(e) => {
@@ -242,6 +278,7 @@ impl McpAuditLog {
                     inner,
                     tx: None,
                     writer: None,
+                    io_lock: log_io,
                     auth_state: Mutex::new(AuthAuditState::default()),
                 }
             }
@@ -272,27 +309,41 @@ impl McpAuditLog {
             return None;
         }
         let (reply_tx, reply_rx) = channel();
-        state.load_waiters.push(reply_tx);
-        if !state.load_queued {
-            state.load_queued = true;
-            if let Some(tx) = self.tx.as_ref() {
-                if tx
-                    .send(WriterCmd::LoadInitial {
-                        path: path.to_path_buf(),
-                    })
-                    .is_err()
-                {
-                    state.load_queued = false;
-                    state.persisted_loaded = true;
-                    state.load_waiters.clear();
-                }
-            } else {
+        if state.load_queued {
+            state.load_waiters.push(reply_tx);
+            return Some(reply_rx);
+        }
+        let Some(tx) = self.tx.as_ref() else {
+            state.load_queued = false;
+            state.persisted_loaded = true;
+            drop(reply_tx);
+            return None;
+        };
+        // Push the reply sender into `load_waiters` ONLY after `try_send`
+        // succeeds: we still hold `inner`, and the writer must lock `inner` to
+        // collect `load_waiters`, so it can never observe the command before
+        // our sender is registered. On a full queue we drop `reply_tx` without
+        // registering it so this caller never waits out its timeout.
+        match tx.try_send(WriterCmd::LoadInitial {
+            path: path.to_path_buf(),
+        }) {
+            Ok(()) => {
+                state.load_queued = true;
+                state.load_waiters.push(reply_tx);
+                Some(reply_rx)
+            }
+            Err(TrySendError::Full(_)) => {
+                state.load_queued = false;
+                drop(reply_tx);
+                None
+            }
+            Err(TrySendError::Disconnected(_)) => {
                 state.load_queued = false;
                 state.persisted_loaded = true;
-                state.load_waiters.clear();
+                drop(reply_tx);
+                None
             }
         }
-        Some(reply_rx)
     }
 
     fn record_inner(&self, entry: AuditEntry, max: usize, persist: bool, path: Option<PathBuf>) {
@@ -331,28 +382,45 @@ impl McpAuditLog {
             None
         };
         if let (Some(snap), Some(tx)) = (compact_snapshot, self.tx.as_ref()) {
-            let _ = tx.send(WriterCmd::Rewrite {
+            // Best-effort periodic compaction: never block on a full queue.
+            // On Full `since_compact` stays reset so the next BATCH cycle
+            // triggers compaction again once the writer catches up.
+            let _ = tx.try_send(WriterCmd::Rewrite {
                 path: path.clone(),
                 snapshot: snap,
+                epoch: state.clear_epoch,
             });
         }
     }
 
     /// Enqueue `Append` while still inside the memory lock that pushed `entry`
-    /// into `ring`, so queue order == memory insertion order.
+    /// into `ring`, so queue order == memory insertion order. Non-blocking:
+    /// a full queue drops this `Append` (removing its `unflushed` entry and
+    /// counting the drop) rather than growing RAM without bound.
     fn enqueue_append_locked(
-        tx: Option<&Sender<WriterCmd>>,
+        tx: Option<&SyncSender<WriterCmd>>,
         state: &mut MemoryState,
         qseq: u64,
         entry: AuditEntry,
     ) {
-        state.since_compact = state.since_compact.saturating_add(1);
         state.unflushed.insert(qseq, entry);
-        let sent = tx
-            .map(|t| t.send(WriterCmd::Append { qseq }).is_ok())
-            .unwrap_or(false);
-        if !sent {
-            state.unflushed.remove(&qseq);
+        while state.unflushed.len() > UNFLUSHED_MAX {
+            let Some(oldest) = state.unflushed.keys().next().copied() else {
+                break;
+            };
+            state.unflushed.remove(&oldest);
+            state.dropped_since_flush = state.dropped_since_flush.saturating_add(1);
+            state.dropped_total = state.dropped_total.saturating_add(1);
+        }
+        match tx.map(|t| t.try_send(WriterCmd::Append { qseq })) {
+            Some(Ok(())) => {
+                state.since_compact = state.since_compact.saturating_add(1);
+            }
+            Some(Err(TrySendError::Full(_))) | Some(Err(TrySendError::Disconnected(_))) | None => {
+                state.unflushed.remove(&qseq);
+                state.dropped_since_flush = state.dropped_since_flush.saturating_add(1);
+                state.dropped_total = state.dropped_total.saturating_add(1);
+            }
         }
     }
 
@@ -410,50 +478,82 @@ impl McpAuditLog {
         } else {
             let snapshot: Vec<AuditEntry> = state.ring.iter().cloned().collect();
             if let Some(tx) = self.tx.as_ref() {
-                let _ = tx.send(WriterCmd::Rewrite {
+                let _ = tx.try_send(WriterCmd::Rewrite {
                     path: path.clone(),
                     snapshot,
+                    epoch: state.clear_epoch,
                 });
             }
         }
     }
 
     fn clear_inner(&self, path: Option<PathBuf>) -> Result<(), String> {
-        let (waiters, reply_rx) = {
+        let mut queue_full = false;
+        let (waiters, reply_rx, direct_remove) = {
             let mut state = self.inner.lock();
             state.ring.clear();
             state.unflushed.clear();
             state.preload_flushed_ids.clear();
             state.since_compact = 0;
+            state.dropped_since_flush = 0;
             // Never reload the just-cleared file on a later read, and invalidate
             // any queued/in-flight LoadInitial merge.
             state.persisted_loaded = true;
+            state.clear_epoch = state.clear_epoch.wrapping_add(1);
+            state.clear_qseq = state.next_qseq;
             let waiters: Vec<Sender<()>> = std::mem::take(&mut state.load_waiters);
             let mut reply_rx = None;
+            let mut direct_remove: Option<PathBuf> = None;
             if let Some(path) = path {
                 if let Some(tx) = self.tx.as_ref() {
                     let (rtx, rrx) = channel();
-                    match tx.send(WriterCmd::Clear {
+                    match tx.try_send(WriterCmd::Clear {
                         path: path.clone(),
                         reply: Some(rtx),
                     }) {
                         Ok(()) => reply_rx = Some(rrx),
-                        Err(_) => {
+                        Err(TrySendError::Full(_)) => {
+                            // Never block `inner` on a full writer queue. Memory
+                            // and epoch (including `clear_qseq`) are already
+                            // cleared; delete the file directly under io_lock
+                            // after dropping `inner` so queued stale commands
+                            // cannot resurrect rows. `io_lock` also serializes
+                            // this delete against any in-flight `flush_appends`
+                            // that already started writing pre-clear rows.
+                            queue_full = true;
+                            direct_remove = Some(path.clone());
+                        }
+                        Err(TrySendError::Disconnected(_)) => {
                             // Writer already gone: remove directly (no writer
                             // can race us now).
-                            let _ = remove_audit_file(&path);
+                            direct_remove = Some(path.clone());
                         }
                     }
                 } else {
-                    let _ = remove_audit_file(&path);
+                    direct_remove = Some(path.clone());
                 }
             }
-            (waiters, reply_rx)
+            (waiters, reply_rx, direct_remove)
         };
         // Notify outside the lock; wait for writer ONLY after dropping `inner`
         // (never hold `inner` while waiting on the writer — zero deadlock risk).
         for w in waiters {
             let _ = w.send(());
+        }
+        if let Some(p) = direct_remove {
+            let res = {
+                let _io = self.io_lock.lock();
+                remove_audit_file(&p)
+            };
+            if let Err(e) = res {
+                return Err(format!(
+                    "审计写入队列繁忙，内存已清空，磁盘日志删除失败（请稍后重试）：{e}"
+                ));
+            }
+            return Ok(());
+        }
+        if queue_full {
+            return Err("审计写入队列繁忙，内存已清空，磁盘日志请稍后重试清空".into());
         }
         if let Some(rx) = reply_rx {
             match rx.recv_timeout(Duration::from_secs(3)) {
@@ -473,10 +573,25 @@ impl McpAuditLog {
             return;
         };
         let (rtx, rrx) = channel();
-        if tx.send(WriterCmd::Flush { reply: rtx }).is_ok() {
-            // No memory lock held while waiting for the writer barrier.
-            let _ = rrx.recv_timeout(Duration::from_secs(10));
+        let mut cmd = WriterCmd::Flush { reply: rtx };
+        // Bounded non-blocking barrier enqueue (never holds `inner`, never
+        // hangs on a stuck writer when the channel happens to be full).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match tx.try_send(cmd) {
+                Ok(()) => break,
+                Err(TrySendError::Full(c)) => {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    cmd = c;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(TrySendError::Disconnected(_)) => return,
+            }
         }
+        // No memory lock held while waiting for the writer barrier.
+        let _ = rrx.recv_timeout(Duration::from_secs(10));
     }
 
     fn record_auth_failure_inner(
@@ -667,6 +782,31 @@ fn flush_appends(
     io_lock: &Arc<Mutex<()>>,
     retry: &mut BTreeMap<u64, AuditEntry>,
 ) {
+    flush_appends_with_hook(qseqs, inner, io_lock, retry, || {});
+}
+
+/// Holds `io_lock` across the ENTIRE collect (`unflushed` -> `retry`, filter by
+/// `clear_qseq`) -> serialize -> `append_lines` critical section. Lock order is
+/// strictly `io_lock` -> `inner` (never `inner` -> `io_lock`).
+///
+/// Why: if we released `io_lock` between reading `clear_qseq` and `append_lines`,
+/// a queue-full `clear_inner` direct delete could remove the file and return Ok
+/// in between, after which our stale batch would recreate the file and
+/// resurrect pre-clear rows. Holding `io_lock` throughout guarantees either:
+/// - we write BEFORE clear acquires `io_lock`, and clear then deletes what we
+///   wrote (clear removes the file under `io_lock` before returning Ok); or
+/// - clear deleted first, and our subsequent `inner` lock (synchronized via
+///   `io_lock`) observes the new `clear_qseq` and drops every pre-clear retry.
+fn flush_appends_with_hook<F>(
+    qseqs: &[u64],
+    inner: &Arc<Mutex<MemoryState>>,
+    io_lock: &Arc<Mutex<()>>,
+    retry: &mut BTreeMap<u64, AuditEntry>,
+    before_write_hook: F,
+) where
+    F: FnOnce(),
+{
+    let _io = io_lock.lock();
     let (path, to_write, preload_ids): (Option<PathBuf>, Vec<AuditEntry>, Vec<u64>) = {
         let mut state = inner.lock();
         for q in qseqs {
@@ -674,6 +814,10 @@ fn flush_appends(
                 retry.insert(*q, e);
             }
         }
+        // A Clear happened since these failures: pre-clear rows must never be
+        // appended (or resurrected) after the clear. Re-filtered HERE under
+        // both `io_lock` and `inner`, right before writing.
+        retry.retain(|q, _| *q >= state.clear_qseq);
         if retry.is_empty() {
             (None, Vec::new(), Vec::new())
         } else {
@@ -705,30 +849,33 @@ fn flush_appends(
             Err(e) => log::warn!("MCP audit log: serialize failed: {}", e),
         }
     }
-    let written = {
-        let _io = io_lock.lock();
-        let res = append_lines(&path, buf.as_bytes());
-        if res.is_ok() && !preload_ids.is_empty() {
+    before_write_hook();
+    match append_lines(&path, buf.as_bytes()) {
+        Ok(()) => {
             // Record under io_lock (lock order io_lock -> inner) so a retried
             // LoadInitial cannot read these lines before their ids are marked.
-            let mut state = inner.lock();
-            if !state.persisted_loaded {
-                state.preload_flushed_ids.extend(preload_ids);
+            {
+                let mut state = inner.lock();
+                if !state.persisted_loaded && !preload_ids.is_empty() {
+                    state.preload_flushed_ids.extend(preload_ids);
+                }
+                state.dropped_since_flush = 0;
             }
+            retry.clear();
         }
-        res
-    };
-    match written {
-        Ok(()) => retry.clear(),
         Err(e) => {
             log::warn!("MCP audit log: failed to append to disk: {}", e);
-            while retry.len() > RETRY_BACKLOG_MAX {
-                if let Some(first) = retry.keys().next().copied() {
-                    retry.remove(&first);
-                } else {
-                    break;
-                }
-            }
+            cap_retry_backlog(retry);
+        }
+    }
+}
+
+fn cap_retry_backlog(retry: &mut BTreeMap<u64, AuditEntry>) {
+    while retry.len() > RETRY_BACKLOG_MAX {
+        if let Some(first) = retry.keys().next().copied() {
+            retry.remove(&first);
+        } else {
+            break;
         }
     }
 }
@@ -880,12 +1027,18 @@ fn handle_load_initial(
             write_entries(path, snap)
         };
         match wrote {
-            Ok(()) => retry.clear(),
-            Err(e) => log::warn!(
-                "MCP audit log: initial compact write failed ({} entries retained in retry): {}",
-                retry.len(),
-                e
-            ),
+            Ok(()) => {
+                retry.clear();
+                inner.lock().dropped_since_flush = 0;
+            }
+            Err(e) => {
+                cap_retry_backlog(retry);
+                log::warn!(
+                    "MCP audit log: initial compact write failed ({} entries retained in retry): {}",
+                    retry.len(),
+                    e
+                );
+            }
         }
     }
     for w in waiters {
@@ -901,16 +1054,35 @@ fn process_non_append(
 ) {
     match cmd {
         WriterCmd::LoadInitial { path } => handle_load_initial(&path, inner, io_lock, retry),
-        WriterCmd::Rewrite { path, snapshot } => {
+        WriterCmd::Rewrite {
+            path,
+            snapshot,
+            epoch,
+        } => {
             let res = {
                 let _io = io_lock.lock();
-                write_entries(&path, &snapshot)
+                // Check the epoch under io_lock so a concurrent queue-full
+                // direct delete cannot interleave with a stale pre-clear write.
+                let current_epoch = inner.lock().clear_epoch;
+                if current_epoch != epoch {
+                    Ok(false)
+                } else {
+                    write_entries(&path, &snapshot).map(|()| true)
+                }
             };
             match res {
-                Ok(()) => {
+                Ok(true) => {
                     // Snapshot included everything queued before it; anything
                     // still in `retry` was superseded by it.
                     retry.clear();
+                }
+                Ok(false) => {
+                    // Cleared after this snapshot was enqueued: skip stale write
+                    // and drop any pre-clear retry entries.
+                    let clear_qseq = inner.lock().clear_qseq;
+                    if clear_qseq > 0 {
+                        retry.retain(|q, _| *q >= clear_qseq);
+                    }
                 }
                 Err(e) => log::warn!("MCP audit log: failed to rewrite snapshot: {}", e),
             }
@@ -1109,8 +1281,25 @@ pub fn summarize_arguments(
             }
         }
     }
+    // Typing passwords character-by-character via OS/synthetic key tools puts
+    // each printable character in `key` — including shifted/AltGr characters
+    // sent as chords like `Shift+P` or `AltGr+q`. Mask single printable
+    // characters and text-producing Shift/AltGr single-char chords so the
+    // sequence cannot be reconstructed from the audit log, while keeping named
+    // keys (`Enter`, `Tab`, `F1`, …) and pure Ctrl/Meta combos (`ctrl+a`,
+    // `ctrl+shift+w`) that carry diagnostic value without being literal
+    // password characters.
+    if matches!(tool, "key_press" | "press_key") {
+        if let Some(obj) = value.as_object_mut() {
+            if let Some(v) = obj.get_mut("key") {
+                if v.as_str().is_some_and(is_printable_single_char_key) {
+                    *v = serde_json::Value::String("••••••".into());
+                }
+            }
+        }
+    }
     // URLs anywhere in the arguments (presigned download links, magic-login
-    // URLs) lose userinfo/query before being persisted.
+    // URLs) lose userinfo/query before being persisted — scheme case-insensitively.
     redact_urls_in_value(&mut value);
     let text = serde_json::to_string(&value).unwrap_or_else(|_| "{}".into());
     if text.len() <= MAX_ARG_CHARS {
@@ -1120,10 +1309,73 @@ pub fn summarize_arguments(
     }
 }
 
+/// A lone printable character (ASCII letter/digit/punctuation/space or non-
+/// ASCII character such as CJK, including a bare `"+"`), or a text-producing
+/// Shift/AltGr chord whose last non-modifier segment is a single non-control
+/// character (`Shift+P`, `shift+2`, `Shift+!`, `AltGr+q`, `Shift++`).
+/// Pure Ctrl/Meta combos (`ctrl+a`, `ctrl+shift+w`, `Meta+P`) and named keys
+/// (`Enter`, `Escape`, `ArrowDown`, `Tab`, …) return `false`.
+fn is_printable_single_char_key(s: &str) -> bool {
+    if is_single_non_control_char(s) {
+        return true;
+    }
+    if !s.contains('+') {
+        return false;
+    }
+    let parts: Vec<&str> = s.split('+').collect();
+    let mut has_shift = false;
+    let mut has_ctrl = false;
+    let mut has_meta = false;
+    let mut has_altgr = false;
+    let mut last_key: Option<&str> = None;
+    for (i, raw) in parts.iter().copied().enumerate() {
+        let seg = raw.trim();
+        if is_chord_modifier(seg) {
+            has_shift |= seg.eq_ignore_ascii_case("shift");
+            has_ctrl |= seg.eq_ignore_ascii_case("ctrl") || seg.eq_ignore_ascii_case("control");
+            has_meta |= ["meta", "cmd", "command", "win", "super"]
+                .iter()
+                .any(|m| seg.eq_ignore_ascii_case(m));
+            has_altgr |= seg.eq_ignore_ascii_case("altgr");
+            continue;
+        }
+        if !seg.is_empty() {
+            last_key = Some(seg);
+        } else if is_single_non_control_char(raw) {
+            // A literal single-space main key after `+` (e.g. `Shift+ `).
+            last_key = Some(raw);
+        } else if i + 1 == parts.len() && s.ends_with('+') {
+            // Trailing literal `+` main key (`Shift++` -> ["Shift", "", ""]).
+            last_key = Some("+");
+        }
+    }
+    // Shift produces text characters only when not combined with Ctrl/Meta
+    // shortcuts (`ctrl+shift+w` closes a window rather than typing a char);
+    // AltGr produces text characters directly.
+    let text_producing_mods = has_altgr || (has_shift && !has_ctrl && !has_meta);
+    text_producing_mods && last_key.is_some_and(is_single_non_control_char)
+}
+
+fn is_single_non_control_char(s: &str) -> bool {
+    let mut it = s.chars();
+    match (it.next(), it.next()) {
+        (Some(c), None) => !c.is_control(),
+        _ => false,
+    }
+}
+
+fn is_chord_modifier(seg: &str) -> bool {
+    [
+        "shift", "ctrl", "control", "alt", "altgr", "meta", "cmd", "command", "win", "super",
+    ]
+    .iter()
+    .any(|m| seg.eq_ignore_ascii_case(m))
+}
+
 /// Truncate an error/result summary for storage, scrubbing any embedded URL
 /// (download failures echo the signed URL with its query token) first.
 pub fn truncate_error(text: &str) -> String {
-    let cleaned = crate::llm::openai::redact_urls(text);
+    let cleaned = redact_urls_any_case(text);
     if cleaned.len() <= MAX_ERROR_CHARS {
         cleaned
     } else {
@@ -1133,8 +1385,12 @@ pub fn truncate_error(text: &str) -> String {
 
 fn redact_urls_in_value(value: &mut serde_json::Value) {
     match value {
-        serde_json::Value::String(s) if s.contains("http://") || s.contains("https://") => {
-            *s = crate::llm::openai::redact_urls(s);
+        serde_json::Value::String(s)
+            if s.as_bytes()
+                .windows(4)
+                .any(|w| w.eq_ignore_ascii_case(b"http")) =>
+        {
+            *s = redact_urls_any_case(s);
         }
         serde_json::Value::Object(map) => {
             for child in map.values_mut() {
@@ -1150,6 +1406,36 @@ fn redact_urls_in_value(value: &mut serde_json::Value) {
     }
 }
 
+/// Scheme-case-insensitive wrapper around `openai::redact_urls` (which only
+/// scans lowercase `"http"`). We locate `http://` / `https://` using an
+/// ASCII-lowercased copy (same byte length and char boundaries as `text`),
+/// slice each URL token with the exact delimiter rules `redact_urls` uses, and
+/// hand a copy with a lowercase scheme prefix to `redact_urls` so userinfo and
+/// query/fragment stripping stay byte-for-byte consistent. Everything outside
+/// the URL tokens (surrounding prose, delimiters, case of host/path) is kept.
+fn redact_urls_any_case(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut norm = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let rest_lower = &lower[cursor..];
+        if rest_lower.starts_with("https://") {
+            norm.push_str("https://");
+            cursor += 8;
+        } else if rest_lower.starts_with("http://") {
+            norm.push_str("http://");
+            cursor += 7;
+        } else {
+            let ch = text[cursor..]
+                .chars()
+                .next()
+                .expect("cursor at char boundary");
+            norm.push(ch);
+            cursor += ch.len_utf8();
+        }
+    }
+    crate::llm::openai::redact_urls(&norm)
+}
 fn is_sensitive_key(lower: &str) -> bool {
     let compact: String = lower
         .chars()
@@ -1746,6 +2032,10 @@ mod tests {
             unflushed,
             preload_flushed_ids: std::collections::HashSet::new(),
             since_compact: 0,
+            dropped_since_flush: 0,
+            dropped_total: 0,
+            clear_epoch: 0,
+            clear_qseq: 0,
         }))
     }
 
@@ -2061,5 +2351,392 @@ mod tests {
             );
             assert!(st.buckets.keys().any(|(_, src)| src == "203.0.113.7"));
         }
+    }
+
+    #[test]
+    fn mixed_case_url_schemes_userinfo_and_queries_are_redacted() {
+        let args = serde_json::json!({
+            "u1": "HTTPS://user:pass@Example.com:8443/cb?token=sekret123#frag",
+            "u2": "HttP://alice:pw@internal.local/api?key=abc789&x=2",
+            "nested": ["prefix HTTPS://other.example/x?auth=zzz 后缀正文保留"],
+            "plain": "没有链接的正文 httpish httpsomething"
+        });
+        let summary = summarize_arguments("download", args.as_object());
+        for secret in [
+            "sekret123",
+            "abc789",
+            "auth=zzz",
+            "user:pass",
+            "alice:pw",
+            "#frag",
+        ] {
+            assert!(!summary.contains(secret), "leaked {secret}: {summary}");
+        }
+        assert!(summary.contains("Example.com"), "host kept: {summary}");
+        assert!(summary.contains("<redacted>"), "{summary}");
+        assert!(
+            summary.contains("后缀正文保留"),
+            "trailing prose kept: {summary}"
+        );
+        assert!(
+            summary.contains("httpish httpsomething"),
+            "non-URLs kept: {summary}"
+        );
+
+        let err = truncate_error(
+            "download failed for HTTPS://u:p@files.example/x.zip?token=TOPSECRET&b=2 (Caused by) HtTp://h2.example/r#frag 请重试",
+        );
+        for secret in ["TOPSECRET", "u:p", "#frag", "b=2"] {
+            assert!(!err.contains(secret), "error leaked {secret}: {err}");
+        }
+        assert!(err.contains("files.example/x.zip?<redacted>"), "{err}");
+        assert!(err.contains("(Caused by)"), "prose kept: {err}");
+        assert!(err.contains("请重试"), "trailing text kept: {err}");
+
+        // Lowercase URLs behave identically to the previous redaction.
+        assert_eq!(
+            truncate_error("at https://example.com/a?x=1#y"),
+            "at https://example.com/a?<redacted>"
+        );
+
+        // Comma-joined URLs in one token: userinfo on a later mixed-case URL
+        // must still be redacted, not only the first scheme.
+        let joined = "HTTPS://a.test/x,HTTPS://u:pw@b.test/y?token=X";
+        let redacted = redact_urls_any_case(joined);
+        assert!(!redacted.contains("u:pw"), "userinfo leaked: {redacted}");
+        assert!(redacted.contains("https://a.test/x"), "{redacted}");
+        assert!(redacted.contains("https://***@b.test/y"), "{redacted}");
+        assert!(redacted.contains("?<redacted>"), "{redacted}");
+        let joined_plain = truncate_error(joined);
+        assert!(!joined_plain.contains("u:pw"), "{joined_plain}");
+        assert!(!joined_plain.contains("token=X"), "{joined_plain}");
+    }
+
+    #[test]
+    fn single_char_key_arguments_are_masked_named_and_combo_keys_kept() {
+        for (tool, key, expect_masked) in [
+            ("key_press", "a", true),
+            ("key_press", "1", true),
+            ("key_press", "!", true),
+            ("key_press", "中", true),
+            ("press_key", "z", true),
+            ("press_key", " ", true),
+            ("key_press", "Enter", false),
+            ("press_key", "Enter", false),
+            ("press_key", "Tab", false),
+            ("key_press", "Backspace", false),
+            ("key_press", "F1", false),
+            ("key_press", "ctrl+a", false),
+        ] {
+            let args = serde_json::json!({ "key": key });
+            let summary = summarize_arguments(tool, args.as_object());
+            if expect_masked {
+                assert!(
+                    summary.contains("••••••") && !summary.contains(&format!("\"{key}\"")),
+                    "{tool} key {key:?} must be masked: {summary}"
+                );
+            } else {
+                assert!(
+                    summary.contains(&format!("\"key\":\"{key}\"")),
+                    "{tool} key {key:?} must be kept: {summary}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn text_producing_shift_and_altgr_chords_are_masked_only() {
+        for key in [
+            "Shift+P",
+            "shift+2",
+            "Shift+!",
+            "ALTGR+q",
+            "AltGr+Z",
+            "shift++",
+            "Shift + P",
+            "+",
+            "a",
+            "中",
+            " ",
+        ] {
+            for tool in ["key_press", "press_key"] {
+                let args = serde_json::json!({ "key": key });
+                let summary = summarize_arguments(tool, args.as_object());
+                let parsed: serde_json::Value = serde_json::from_str(&summary).unwrap();
+                assert_eq!(
+                    parsed["key"],
+                    serde_json::Value::String("••••••".into()),
+                    "{tool} key {key:?} must be masked: {summary}"
+                );
+            }
+        }
+
+        for key in [
+            "ctrl+a",
+            "ctrl+l",
+            "ctrl+shift+w",
+            "Ctrl+Shift+P",
+            "Meta+P",
+            "meta+shift+p",
+            "Enter",
+            "Shift+Enter",
+            "Escape",
+            "Tab",
+            "ArrowDown",
+            "ArrowUp",
+            "F1",
+        ] {
+            let args = serde_json::json!({ "key": key });
+            let summary = summarize_arguments("key_press", args.as_object());
+            let parsed: serde_json::Value = serde_json::from_str(&summary).unwrap();
+            assert_eq!(
+                parsed["key"],
+                serde_json::Value::String(key.to_string()),
+                "key_press key {key:?} must stay unmasked: {summary}"
+            );
+        }
+    }
+
+    #[test]
+    fn queue_full_direct_clear_cannot_be_undone_by_inflight_flush_appends() {
+        let dir = temp_dir("clear-flush-race");
+        let path = dir.join("audit.jsonl");
+        write_entries(&path, &[entry(77, "disk-history", true)]).unwrap();
+
+        // Bounded channel with NO writer thread draining it, filled to capacity
+        // right after `pre-0` is registered so `clear_inner` takes the
+        // queue-full `direct_remove` branch.
+        let (tx, rx) = sync_channel::<WriterCmd>(2);
+        let log = Arc::new(McpAuditLog {
+            inner: Arc::new(Mutex::new(MemoryState {
+                ring: VecDeque::new(),
+                next_id: 1,
+                next_qseq: 1,
+                max_entries: 100,
+                persist_desired: true,
+                persist_path: None,
+                persisted_loaded: true,
+                load_queued: false,
+                load_waiters: Vec::new(),
+                unflushed: BTreeMap::new(),
+                preload_flushed_ids: std::collections::HashSet::new(),
+                since_compact: 0,
+                dropped_since_flush: 0,
+                dropped_total: 0,
+                clear_epoch: 0,
+                clear_qseq: 0,
+            })),
+            tx: Some(tx),
+            writer: None,
+            io_lock: Arc::new(Mutex::new(())),
+            auth_state: Mutex::new(AuthAuditState::default()),
+        });
+        log.record_inner(marked_entry("pre-0"), 100, true, Some(path.clone()));
+        assert!(log.inner.lock().unflushed.contains_key(&1));
+        log.tx
+            .as_ref()
+            .unwrap()
+            .try_send(WriterCmd::Append { qseq: 999 })
+            .unwrap(); // channel now FULL (2/2)
+
+        // Writer thread: collect pre-clear `pre-0` into `retry`/`to_write`, then
+        // pause right before `append_lines` via the hook and signal main.
+        let (collected_tx, collected_rx) = channel();
+        let (proceed_tx, proceed_rx) = channel();
+        let w_inner = log.inner.clone();
+        let w_io = log.io_lock.clone();
+        let worker = std::thread::spawn(move || {
+            let mut retry = BTreeMap::new();
+            flush_appends_with_hook(&[1], &w_inner, &w_io, &mut retry, move || {
+                collected_tx.send(()).unwrap();
+                proceed_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("main releases writer hook");
+            });
+            retry
+        });
+
+        collected_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer reached pre-write hook");
+        assert!(
+            log.io_lock.try_lock().is_none(),
+            "flush_appends must hold io_lock from collection through append_lines"
+        );
+
+        // Queue-full clear runs on its own thread: it updates clear_qseq under
+        // `inner` (must not deadlock with writer's io_lock -> inner order) and
+        // then blocks on `io_lock` until the in-flight flush finishes writing.
+        let (clear_tx, clear_rx) = channel();
+        let c_log = log.clone();
+        let c_path = path.clone();
+        let clearer = std::thread::spawn(move || {
+            let res = c_log.clear_inner(Some(c_path));
+            let _ = clear_tx.send(res);
+        });
+
+        // Deterministic handoff, zero sleeps: release writer immediately. The
+        // writer finishes its append under `io_lock`, then clear acquires
+        // `io_lock` and removes the file BEFORE clear returns Ok.
+        proceed_tx.send(()).unwrap();
+        let retry_left = worker.join().expect("worker thread join");
+        assert!(retry_left.is_empty(), "in-flight batch flushed once");
+        let clear_res = clear_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("clear completed without deadlock");
+        assert!(
+            clear_res.is_ok(),
+            "direct_remove clear succeeded: {clear_res:?}"
+        );
+        clearer.join().unwrap();
+        assert!(
+            !path.exists(),
+            "pre-clear flush must never recreate file after clear returned Ok"
+        );
+        {
+            let st = log.inner.lock();
+            assert!(st.ring.is_empty() && st.unflushed.is_empty());
+            assert!(st.clear_qseq >= 2, "clear_qseq advanced past pre-0");
+        }
+
+        // Second interleaving: clear already deleted the file while writer still
+        // has pre-clear leftovers in its local `retry` map from an earlier
+        // failed write. Later flush must filter them by current `clear_qseq`
+        // under io_lock and write ONLY post-clear rows.
+        while rx.try_recv().is_ok() {} // drain queue so post-clear Append fits
+        log.record_inner(marked_entry("post-0"), 100, true, Some(path.clone()));
+        let post_qseq = {
+            let st = log.inner.lock();
+            assert!(st.unflushed.contains_key(&st.clear_qseq));
+            st.clear_qseq
+        };
+        let stale_pre = marked_entry("stale-retry-pre-clear");
+        let mut retry = BTreeMap::from([(post_qseq - 1, stale_pre)]);
+        flush_appends(&[post_qseq], &log.inner, &log.io_lock, &mut retry);
+        assert!(
+            retry.is_empty(),
+            "both stale pre-clear and new post-clear handled"
+        );
+        let disk = read_jsonl(&path);
+        assert_eq!(disk.len(), 1, "only post-clear entry on disk: {disk:?}");
+        assert_eq!(marker_of(&disk[0]), "post-0");
+
+        drop(log);
+        drop(rx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_queue_full_never_blocks_and_keeps_unflushed_bounded() {
+        const {
+            assert!(BATCH_MAX <= AUDIT_QUEUE_CAP);
+            assert!(UNFLUSHED_MAX < RETRY_BACKLOG_MAX);
+        }
+
+        // Small bounded queue with NO consumer draining it: simulates a stuck
+        // disk writer while producers flood `record_inner`.
+        const TEST_CAP: usize = 32;
+        let (tx, rx) = sync_channel::<WriterCmd>(TEST_CAP);
+        let inner = Arc::new(Mutex::new(MemoryState {
+            ring: VecDeque::new(),
+            next_id: 1,
+            next_qseq: 1,
+            max_entries: 500,
+            persist_desired: true,
+            persist_path: None,
+            persisted_loaded: false,
+            load_queued: false,
+            load_waiters: Vec::new(),
+            unflushed: BTreeMap::new(),
+            preload_flushed_ids: std::collections::HashSet::new(),
+            since_compact: 0,
+            dropped_since_flush: 0,
+            dropped_total: 0,
+            clear_epoch: 0,
+            clear_qseq: 0,
+        }));
+        let log = McpAuditLog {
+            inner: inner.clone(),
+            tx: Some(tx),
+            writer: None, // receiver `_rx` is held by us and never read
+            io_lock: Arc::new(Mutex::new(())),
+            auth_state: Mutex::new(AuthAuditState::default()),
+        };
+        let dir = temp_dir("queue-full");
+        let path = dir.join("audit.jsonl");
+
+        let start = Instant::now();
+        for i in 0..10_000u32 {
+            log.record_inner(
+                marked_entry(&format!("flood-{i}")),
+                500,
+                true,
+                Some(path.clone()),
+            );
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "producers must not block on a full writer queue (took {elapsed:?})"
+        );
+        {
+            let st = inner.lock();
+            assert!(
+                st.unflushed.len() < TEST_CAP,
+                "unflushed only holds entries whose Append actually entered the channel: {} vs cap {TEST_CAP}",
+                st.unflushed.len()
+            );
+            assert!(st.unflushed.len() <= UNFLUSHED_MAX);
+            assert!(st.ring.len() <= 500, "ring stays bounded");
+            assert!(
+                st.dropped_total > 9_000,
+                "dropped counted: {}",
+                st.dropped_total
+            );
+            assert_eq!(st.dropped_since_flush, st.dropped_total);
+        }
+
+        // Clear with a full queue returns promptly without panicking or
+        // waiting on writer, clears ring + unflushed, and still removes the
+        // persisted file directly under io_lock (queued stale Rewrites are
+        // skipped by the bumped clear epoch).
+        std::fs::write(&path, b"{\"old\":true}\n").unwrap();
+        let clear_start = Instant::now();
+        let clear_res = log.clear_inner(Some(path.clone()));
+        assert!(clear_start.elapsed() < Duration::from_secs(1));
+        assert!(
+            clear_res.is_ok(),
+            "queue full removes file directly: {clear_res:?}"
+        );
+        assert!(!path.exists(), "cleared file removed despite full queue");
+        assert!(inner.lock().unflushed.is_empty());
+        assert!(inner.lock().ring.is_empty());
+
+        // Dropping a log whose queue was full never panics or hangs.
+        drop(log);
+        drop(rx);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Real writer: large burst with persistence on still leaves unflushed
+        // bounded, flushes cleanly and joins on Drop.
+        let real_log = McpAuditLog::new();
+        let dir2 = temp_dir("queue-real");
+        let path2 = dir2.join("audit.jsonl");
+        for i in 0..5_000u32 {
+            real_log.record_inner(
+                marked_entry(&format!("real-{i}")),
+                500,
+                true,
+                Some(path2.clone()),
+            );
+        }
+        assert!(real_log.inner.lock().unflushed.len() <= UNFLUSHED_MAX);
+        real_log.flush_blocking_inner();
+        assert!(
+            real_log.inner.lock().unflushed.is_empty(),
+            "writer drained all queued unflushed entries"
+        );
+        drop(real_log);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

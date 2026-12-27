@@ -3,7 +3,16 @@ import { createPinia, setActivePinia } from "pinia";
 import { nextTick, watch } from "vue";
 import { flushPromises, mount } from "@vue/test-utils";
 
-const { confirmHandlers, askHandlers, closedHandlers, doneHandlers, resolveAction, resolveAsk, contentAppliedMock, isContentHiddenMock } = vi.hoisted(() => ({
+const {
+  confirmHandlers,
+  askHandlers,
+  closedHandlers,
+  doneHandlers,
+  resolveAction,
+  resolveAsk,
+  contentAppliedMock,
+  isContentHiddenMock,
+} = vi.hoisted(() => ({
   confirmHandlers: [] as ((c: unknown) => void)[],
   askHandlers: [] as ((a: unknown) => void)[],
   closedHandlers: [] as ((p: unknown) => void)[],
@@ -45,7 +54,13 @@ vi.mock("../lib/contentHidden", () => ({
 }));
 
 import McpConfirmHost from "./McpConfirmHost.vue";
-import { isGlobalDialogTask, mcpDialogOpen, mcpPendingQueueCount, openNextMcpDialog } from "../lib/mcpDialog";
+import { useToastStore } from "../stores/toast";
+import {
+  isGlobalDialogTask,
+  mcpDialogOpen,
+  mcpPendingQueueCount,
+  openNextMcpDialog,
+} from "../lib/mcpDialog";
 
 const confirm = (requestId: string, taskId = "mcp") => ({
   requestId,
@@ -88,7 +103,7 @@ describe("McpConfirmHost", () => {
     resolveAction.mockClear();
     resolveAsk.mockClear();
     contentAppliedMock.mockReset();
-    contentAppliedMock.mockResolvedValue(undefined);
+    contentAppliedMock.mockResolvedValue(true);
     isContentHiddenMock.mockReset();
     isContentHiddenMock.mockReturnValue(false);
     mcpPendingQueueCount.value = 0;
@@ -111,7 +126,7 @@ describe("McpConfirmHost", () => {
     expect(wrapper.text()).toContain("按钮");
     expect(mcpDialogOpen.value).toBe(true);
 
-    const unpark = deferred();
+    const unpark = deferred<boolean>();
     contentAppliedMock.mockReturnValueOnce(unpark.promise);
 
     const firstBtn = wrapper.find("button.primary").element as HTMLButtonElement;
@@ -128,7 +143,7 @@ describe("McpConfirmHost", () => {
     await nextTick();
     expect(wrapper.find(".modal-overlay").exists()).toBe(false);
 
-    unpark.resolve();
+    unpark.resolve(true);
     await flushPromises();
 
     expect(resolveAction).toHaveBeenCalledTimes(1);
@@ -276,6 +291,101 @@ describe("McpConfirmHost", () => {
     expect(wrapper.find(".title").text()).toBe("外部 MCP 客户端请求确认");
   });
 
+  it("R-085: allow aborts without answering and restores the card when contentApplied fails", async () => {
+    wrapper = await mountHost();
+    confirmHandlers[0](confirm("c-unpark-fail", "mcp-a"));
+    await nextTick();
+    expect(mcpDialogOpen.value).toBe(true);
+
+    contentAppliedMock.mockResolvedValueOnce(false);
+    await wrapper.find("button.primary").trigger("click");
+    await flushPromises();
+
+    expect(resolveAction).not.toHaveBeenCalled();
+    expect(wrapper.find(".modal-overlay").exists()).toBe(true);
+    expect(mcpDialogOpen.value).toBe(true);
+    expect(useToastStore().current?.kind).toBe("error");
+
+    // Retry once unpark works succeeds and resolves the same request.
+    await wrapper.find("button.primary").trigger("click");
+    await flushPromises();
+    expect(resolveAction).toHaveBeenCalledTimes(1);
+    expect(resolveAction).toHaveBeenCalledWith("c-unpark-fail", true);
+  });
+
+  it("allow keeps a failed confirm visible for retry instead of trapping it behind holdNext", async () => {
+    wrapper = await mountHost();
+    confirmHandlers[0](confirm("c-allow-fail", "mcp-a"));
+    await nextTick();
+
+    resolveAction.mockRejectedValueOnce(new Error("request timed out"));
+    await wrapper.find("button.primary").trigger("click");
+    await flushPromises();
+
+    expect(resolveAction).toHaveBeenCalledTimes(1);
+    expect(resolveAction).toHaveBeenCalledWith("c-allow-fail", true);
+    expect(wrapper.find(".modal-overlay").exists()).toBe(true);
+    expect(mcpDialogOpen.value).toBe(true);
+    expect(mcpPendingQueueCount.value).toBe(0);
+
+    await wrapper.find("button.primary").trigger("click");
+    await flushPromises();
+    expect(resolveAction).toHaveBeenCalledTimes(2);
+    expect(mcpDialogOpen.value).toBe(false);
+  });
+
+  it("R-085: allow with an empty queue holds a new confirm arriving right after, until title-bar signal", async () => {
+    wrapper = await mountHost();
+    confirmHandlers[0](confirm("c1", "mcp-a"));
+    await nextTick();
+
+    await wrapper.find("button.primary").trigger("click");
+    await flushPromises();
+    expect(resolveAction).toHaveBeenCalledWith("c1", true);
+    expect(mcpDialogOpen.value).toBe(false);
+    expect(mcpPendingQueueCount.value).toBe(0);
+    expect(wrapper.find(".modal-overlay").exists()).toBe(false);
+
+    // c2 arrives inside the action grace window even though queue was empty.
+    confirmHandlers[0](confirm("c2", "mcp-b"));
+    await nextTick();
+    await flushPromises();
+    expect(mcpDialogOpen.value).toBe(false);
+    expect(wrapper.find(".modal-overlay").exists()).toBe(false);
+    // Exposed to the title bar so the user CAN open it explicitly.
+    expect(mcpPendingQueueCount.value).toBe(1);
+
+    openNextMcpDialog();
+    await nextTick();
+    await flushPromises();
+    expect(mcpDialogOpen.value).toBe(true);
+    expect(wrapper.find(".modal-overlay").exists()).toBe(true);
+  });
+
+  it("R-085: after the grace window expires on an empty queue, future confirms pop normally", async () => {
+    vi.useFakeTimers();
+    wrapper = await mountHost();
+    confirmHandlers[0](confirm("c1", "mcp-a"));
+    await nextTick();
+
+    await wrapper.find("button.primary").trigger("click");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolveAction).toHaveBeenCalledWith("c1", true);
+    expect(mcpDialogOpen.value).toBe(false);
+
+    // Grace expires while queue is still empty: hold releases without popping.
+    await vi.advanceTimersByTimeAsync(3100);
+    expect(mcpDialogOpen.value).toBe(false);
+    expect(mcpPendingQueueCount.value).toBe(0);
+
+    // A confirm arriving AFTER grace is shown immediately, no title-bar click.
+    confirmHandlers[0](confirm("c-later", "mcp-later"));
+    await nextTick();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mcpDialogOpen.value).toBe(true);
+    expect(wrapper.find(".modal-overlay").exists()).toBe(true);
+  });
+
   it("M06: hides 本会话默认允许 checkbox on noAutoAllow cards and never arms from them", async () => {
     wrapper = await mountHost();
     confirmHandlers[0]({ ...confirm("up-1", "mcp-up"), action: "upload", noAutoAllow: true });
@@ -288,8 +398,11 @@ describe("McpConfirmHost", () => {
     await flushPromises();
     expect(resolveAction).toHaveBeenCalledWith("up-1", true);
 
-    // Ordinary card shows the checkbox again.
+    // Ordinary card shows the checkbox again (held briefly after the previous
+    // approval per R-085; user releases it from the title-bar next entry).
     confirmHandlers[0](confirm("ok-1", "mcp-ok"));
+    await nextTick();
+    openNextMcpDialog();
     await nextTick();
     expect(wrapper.find(".remember").exists()).toBe(true);
   });

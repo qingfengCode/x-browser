@@ -15,9 +15,11 @@
 //! use `update_store_atomically` / `update_store_atomically_locked` so changes
 //! are applied to a candidate map rather than mutating `cache` before commit.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
@@ -25,16 +27,85 @@ use tauri::{AppHandle, Manager};
 
 use super::config::{clean_store_map_for_disk, prepare_store_path, store_file_path};
 
+/// OS-backed cross-process lock on the persistent `<settings path>.lock` inode
+/// (acquired after `AppStore.io_lock`). Never unlinks the lock path: unlinking
+/// by path after a metadata/token check can delete a replacement owner's new
+/// lock file. Keeping the `File` handle open lets the OS kernel release the
+/// lock automatically on handle close, Drop or process crash, and never breaks
+/// mutual exclusion after a 60s system sleep.
+#[derive(Debug)]
+struct StoreFileLock {
+    file: std::fs::File,
+}
+
+impl StoreFileLock {
+    fn acquire(target: &Path) -> Result<Self, String> {
+        Self::acquire_with(target, Duration::from_secs(5))
+    }
+
+    fn lock_path_for(target: &Path) -> PathBuf {
+        let name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "settings.json".to_string());
+        target.with_file_name(format!("{name}.lock"))
+    }
+
+    fn acquire_with(target: &Path, timeout: Duration) -> Result<Self, String> {
+        let lock_path = Self::lock_path_for(target);
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|ce| format!("创建跨进程锁目录失败: {ce}"))?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("获取 settings.json 跨进程锁失败: {e}"))?;
+        let start = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { file }),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if start.elapsed() >= timeout {
+                        return Err(
+                            "settings.json 正被其他实例写入（跨进程锁超时），请稍后重试".to_string()
+                        );
+                    }
+                    let remaining = timeout.saturating_sub(start.elapsed());
+                    std::thread::sleep(Duration::from_millis(20).min(remaining));
+                }
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(format!("获取 settings.json 跨进程锁失败: {e}"));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StoreFileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 /// One shared store file handle. `cache` mirrors the committed on-disk map
 /// after every successful commit; for the `"llm"` settings entry it holds the
 /// disk-safe form (API keys are `keyring:` references, never plaintext).
 ///
 /// Lock order (never reversed):
-/// `STORE_WRITE_LOCK` (if held by caller) -> `AppStore.io_lock` -> `AppStore.cache` (brief).
+/// `STORE_WRITE_LOCK` (if held by caller) -> `AppStore.io_lock` ->
+/// cross-process lock file (`<settings>.lock`) -> `AppStore.cache` / `last_disk_map` (brief).
 pub struct AppStore {
     path: PathBuf,
     io_lock: Mutex<()>,
     cache: Mutex<Map<String, Value>>,
+    /// The full map as last read from / committed to disk by THIS instance.
+    /// `update_map` compares `cache` against this to tell local-only cache edits
+    /// apart from updates another instance/process wrote to the file.
+    last_disk_map: Mutex<Map<String, Value>>,
     /// Whether transactions rewrite the `llm` entry's plaintext secrets into
     /// `keyring:` references. Held off while a failed startup keyring
     /// migration leaves plaintext in `cache` that the vault does NOT hold:
@@ -50,6 +121,12 @@ pub struct AppStore {
     /// Starts as `load_failed`; cleared once startup secret pass ran on the
     /// recovered map so a later write/get never uses the stale default mirror.
     settings_mirror_stale: AtomicBool,
+    /// True while one or more `keyring:` secret references failed to READ
+    /// (`Err`, transient keyring failure) at the last startup sync. Distinct
+    /// from `settings_mirror_stale` (the mirror is populated from disk and is
+    /// safe for writes thanks to unread-ref preservation, but background /
+    /// ensure-synced retries must keep re-reading the unread keys).
+    secret_retry_needed: AtomicBool,
 }
 
 impl AppStore {
@@ -65,10 +142,12 @@ impl AppStore {
         Arc::new(Self {
             path,
             io_lock: Mutex::new(()),
-            cache: Mutex::new(initial),
+            cache: Mutex::new(initial.clone()),
+            last_disk_map: Mutex::new(initial),
             scrub_secrets: AtomicBool::new(true),
             load_failed: AtomicBool::new(load_failed),
             settings_mirror_stale: AtomicBool::new(load_failed),
+            secret_retry_needed: AtomicBool::new(false),
         })
     }
 
@@ -82,9 +161,65 @@ impl AppStore {
         self.settings_mirror_stale.store(false, Ordering::SeqCst);
     }
 
-    /// Retry an initial read failure without writing: re-read + adopt the whole
-    /// disk map under `io_lock` and clear `load_failed`. Returns true when the
-    /// cache is now readable (already was, or the retry succeeded).
+    /// True while unread vault references still need a background / on-access
+    /// re-read even though the settings mirror itself was loaded from disk.
+    pub(crate) fn secret_retry_needed(&self) -> bool {
+        self.secret_retry_needed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_secret_retry_needed(&self, needed: bool) {
+        self.secret_retry_needed.store(needed, Ordering::SeqCst);
+    }
+
+    /// Caller holds `self.io_lock`: adopt a freshly read valid map into cache.
+    fn adopt_healed_map(&self, fresh_map: Map<String, Value>) {
+        // Recovered legacy plaintext keys were never migrated into the vault:
+        // keep them verbatim until the settings sync pass migrates them.
+        if super::config::llm_value_has_plaintext_secret(&fresh_map) {
+            self.hold_secret_scrub();
+        }
+        *self.cache.lock() = fresh_map.clone();
+        *self.last_disk_map.lock() = fresh_map;
+        self.load_failed.store(false, Ordering::SeqCst);
+    }
+
+    /// Caller holds `self.io_lock` and the cross-process `StoreFileLock`: user
+    /// explicitly deleted the failed file (`NotFound`) -> controlled reset to a
+    /// complete default store (including default `llm`) and matching `.bak` so
+    /// an old backup can never resurrect pre-reset providers/keys.
+    fn reset_deleted_store_locked(&self) -> bool {
+        let mut map = Map::new();
+        map.insert(
+            "llm".to_string(),
+            super::config::default_llm_disk_json(),
+        );
+        let Ok(bytes) = serde_json::to_vec_pretty(&map) else {
+            return false;
+        };
+        if super::config::atomic_replace_bytes(&self.path, &bytes).is_err() {
+            return false;
+        }
+        if super::config::write_store_backup_bytes(&self.path, &bytes).is_err() {
+            log::warn!("reset deleted settings.json: refreshing .bak failed");
+        }
+        *self.cache.lock() = map.clone();
+        *self.last_disk_map.lock() = map;
+        self.load_failed.store(false, Ordering::SeqCst);
+        true
+    }
+
+    /// Retry an initial load failure without clobbering a healthy file:
+    /// - Valid JSON object on disk -> adopt the full map and clear `load_failed`.
+    /// - Present but still invalid JSON -> re-run `prepare_store_path` (bounded
+    ///   quarantine rename retries + `.bak` usability validation + restore),
+    ///   then reload the resulting file. If no usable `.bak` was restored (or
+    ///   rename failed), put any quarantined bytes back and keep failing closed
+    ///   (`load_failed` stays true, corrupt bytes never replaced by defaults).
+    /// - Explicitly deleted (`NotFound` for both data and symlink metadata) ->
+    ///   controlled reset to a default store containing default `llm`, clear
+    ///   `load_failed` so subsequent bookmark/collection writes are allowed.
+    ///
+    /// Lock order: `self.io_lock` -> `<settings>.lock` file lock -> cache mutexes.
     pub(crate) fn try_heal_initial_load(&self) -> bool {
         if !self.load_failed.load(Ordering::SeqCst) {
             return true;
@@ -93,20 +228,75 @@ impl AppStore {
         if !self.load_failed.load(Ordering::SeqCst) {
             return true;
         }
-        let Ok(bytes) = std::fs::read(&self.path) else {
-            return false;
+        let not_found = |e: &std::io::Error| {
+            e.kind() == ErrorKind::NotFound && std::fs::symlink_metadata(&self.path).is_err()
         };
-        let Ok(fresh_map) = serde_json::from_slice::<Map<String, Value>>(&bytes) else {
-            return false;
-        };
-        // Recovered legacy plaintext keys were never migrated into the vault:
-        // keep them verbatim until the settings sync pass migrates them.
-        if super::config::llm_value_has_plaintext_secret(&fresh_map) {
-            self.hold_secret_scrub();
+        match std::fs::read(&self.path) {
+            Ok(bytes) => {
+                if let Ok(fresh_map) = serde_json::from_slice::<Map<String, Value>>(&bytes) {
+                    self.adopt_healed_map(fresh_map);
+                    return true;
+                }
+                // Bad JSON: prepare under cross-process lock so two instances do
+                // not both move/restore the same corrupt file.
+                let Ok(_file_guard) = StoreFileLock::acquire(&self.path) else {
+                    return false;
+                };
+                if let Ok(bytes2) = std::fs::read(&self.path) {
+                    if let Ok(fresh_map) = serde_json::from_slice::<Map<String, Value>>(&bytes2) {
+                        self.adopt_healed_map(fresh_map);
+                        return true;
+                    }
+                }
+                let outcome = super::config::prepare_store_path(&self.path);
+                match std::fs::read(&self.path) {
+                    Ok(bytes3) => {
+                        if let Ok(fresh_map) = serde_json::from_slice::<Map<String, Value>>(&bytes3) {
+                            self.adopt_healed_map(fresh_map);
+                            return true;
+                        }
+                        false
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        if matches!(
+                            outcome,
+                            super::config::StorePrepareOutcome::QuarantinedCorrupt
+                        ) {
+                            // Quarantined bad JSON WITHOUT a usable `.bak` to
+                            // restore: runtime heal must NOT replace a still-bad
+                            // store with defaults. Put the exact original bytes
+                            // back at `path` (quarantine copy also exists) and
+                            // stay fail-closed (`load_failed` stays true).
+                            let _ = super::config::atomic_replace_bytes(&self.path, &bytes);
+                            false
+                        } else {
+                            // Vanished independently (`Missing`): user deleted it.
+                            self.reset_deleted_store_locked()
+                        }
+                    }
+                    Err(_) => false,
+                }
+            }
+            Err(e) if not_found(&e) => {
+                let Ok(_file_guard) = StoreFileLock::acquire(&self.path) else {
+                    return false;
+                };
+                // Re-check under both locks in case another writer recreated it.
+                match std::fs::read(&self.path) {
+                    Err(e2) if not_found(&e2) => self.reset_deleted_store_locked(),
+                    Ok(bytes2) => {
+                        if let Ok(fresh_map) = serde_json::from_slice::<Map<String, Value>>(&bytes2) {
+                            self.adopt_healed_map(fresh_map);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Err(_) => false,
+                }
+            }
+            Err(_) => false,
         }
-        *self.cache.lock() = fresh_map;
-        self.load_failed.store(false, Ordering::SeqCst);
-        true
     }
 
     /// Keep the `llm` entry's secrets exactly as cached (see
@@ -195,43 +385,94 @@ impl AppStore {
     }
 
     /// Core atomic transaction on this store:
-    /// - Acquires ONLY `self.io_lock` (NEVER `STORE_WRITE_LOCK`, so safe both
-    ///   inside and outside outer `STORE_WRITE_LOCK` critical sections).
-    /// - Clones committed `cache` into a candidate `Map` and runs `mutate` on
-    ///   that candidate only (live `cache` untouched while mutate runs).
+    /// - Acquires `self.io_lock` (NEVER `STORE_WRITE_LOCK`, so safe both inside
+    ///   and outside outer `STORE_WRITE_LOCK` critical sections) and then the
+    ///   cross-process `<settings>.lock` file lock (R-028).
+    /// - Reads the LATEST full map from disk under BOTH locks as the base (so a
+    ///   concurrent writer in another store instance/process is merged onto
+    ///   rather than clobbered by a stale in-memory cache), overlays local-only
+    ///   cache changes since our last disk sync, and runs `mutate` on that
+    ///   candidate only (live `cache` untouched while mutate runs).
     /// - Serializes with secret fields forced into `keyring:` reference form,
-    ///   updates `.bak` from the previous valid main file, atomically replaces
-    ///   `settings.json` via tmp+fsync+rename.
+    ///   atomically replaces `settings.json` via tmp+fsync+rename. `.bak` is
+    ///   rotated from the previous main file ONLY when this commit changes
+    ///   `"llm"` AND `preserve_backup` is false — non-llm writes (bookmarks,
+    ///   templates, etc.) never clobber the previous `llm` backup generation,
+    ///   and `.bak` recovery commits never rotate a corrupt main into `.bak`.
     /// - ONLY on disk success replaces `cache` with the committed map. On any
-    ///   error `candidate` is dropped and `cache` + disk keep their old state.
+    ///   error `candidate` is dropped and `cache` + disk keep their old state,
+    ///   and the cross-process lock is released by Drop.
     pub(crate) fn update_map<T, F>(&self, mutate: F) -> Result<T, String>
     where
         F: FnOnce(&mut Map<String, Value>) -> Result<T, String>,
     {
+        self.update_map_with_options(false, mutate)
+    }
+
+    /// `update_map` variant with explicit `.bak` rotation control (`preserve_backup`).
+    pub(crate) fn update_map_with_options<T, F>(
+        &self,
+        preserve_backup: bool,
+        mutate: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce(&mut Map<String, Value>) -> Result<T, String>,
+    {
         let _io_guard = self.io_lock.lock();
-        let base = if self.load_failed.load(Ordering::SeqCst) {
-            // H09: never build a write on a stale/empty cache produced by a
-            // failed startup read. Re-read the WHOLE file under `io_lock`;
-            // while it is still unreadable/unparseable refuse without touching
-            // disk or cache. Once readable again, adopt it as the base map so
-            // the mutation merges onto every on-disk key and self-heals.
-            let unreadable =
-                || "settings.json 当前无法读取，已拒绝覆盖磁盘文件（请稍后重试）".to_string();
-            let bytes = std::fs::read(&self.path).map_err(|_| unreadable())?;
-            let fresh_map: Map<String, Value> =
-                serde_json::from_slice(&bytes).map_err(|_| unreadable())?;
-            // Legacy plaintext secrets recovered from disk have NOT been
-            // migrated to the keyring: never scrub them into references that
-            // resolve to nothing before the settings sync pass migrates them.
-            if super::config::llm_value_has_plaintext_secret(&fresh_map) {
-                self.hold_secret_scrub();
+        let _file_guard = StoreFileLock::acquire(&self.path)?;
+
+        let unreadable =
+            || "settings.json 当前无法读取，已拒绝覆盖磁盘文件（请稍后重试）".to_string();
+        let (disk_map, disk_exists) = match std::fs::read(&self.path) {
+            Ok(bytes) => {
+                let map: Map<String, Value> =
+                    serde_json::from_slice(&bytes).map_err(|_| unreadable())?;
+                (map, true)
             }
-            *self.cache.lock() = fresh_map.clone();
-            self.load_failed.store(false, Ordering::SeqCst);
-            fresh_map
-        } else {
-            self.cache.lock().clone()
+            Err(e)
+                if e.kind() == ErrorKind::NotFound
+                    && std::fs::symlink_metadata(&self.path).is_err() =>
+            {
+                // H09: an initial load failure over a previously existing file
+                // that is now missing is still unreadable, never a fresh `{}`.
+                if self.load_failed.load(Ordering::SeqCst) {
+                    return Err(unreadable());
+                }
+                (Map::new(), false)
+            }
+            Err(_) => return Err(unreadable()),
         };
+
+        // Plaintext `llm` secrets on disk have NOT been migrated to the keyring
+        // by us: never scrub them into dangling `keyring:` refs (nor overwrite
+        // them until migrated).
+        if super::config::llm_value_has_plaintext_secret(&disk_map) {
+            self.hold_secret_scrub();
+        }
+
+        let mut base = disk_map.clone();
+        if self.load_failed.load(Ordering::SeqCst) {
+            // Healing after an initial read failure: adopt the whole disk map
+            // (never merge in any stale pre-failure cache entries).
+            self.load_failed.store(false, Ordering::SeqCst);
+        } else {
+            // Merge local-only cache changes (test-only `set`/`delete` since
+            // our last disk sync) onto the latest disk map; keys we didn't
+            // touch locally take the latest on-disk value.
+            let local = self.cache.lock();
+            let last_disk = self.last_disk_map.lock();
+            for (k, v) in local.iter() {
+                if last_disk.get(k) != Some(v) {
+                    base.insert(k.clone(), v.clone());
+                }
+            }
+            for k in last_disk.keys() {
+                if !local.contains_key(k) {
+                    base.remove(k);
+                }
+            }
+        }
+
         let mut candidate = base;
         let out = mutate(&mut candidate)?;
         let scrub = self.scrub_secrets.load(Ordering::SeqCst);
@@ -240,13 +481,21 @@ impl AppStore {
         } else {
             candidate
         };
-        if self.path.exists() && clean == *self.cache.lock() {
+        // Compare against the latest on-disk map we read under both locks (not
+        // the possibly stale cache): a no-op mutation must not rewrite `.bak`
+        // or fsync unnecessarily, and cache still converges to `clean`.
+        if disk_exists && clean == disk_map {
+            *self.cache.lock() = clean.clone();
+            *self.last_disk_map.lock() = clean;
             return Ok(out);
         }
+        let llm_changed = clean.get("llm") != disk_map.get("llm");
+        let rotate_bak = !preserve_backup && disk_exists && llm_changed;
         let bytes = serde_json::to_vec_pretty(&clean)
             .map_err(|e| format!("序列化 settings.json 失败: {e}"))?;
-        super::config::write_store_file_with_backup(&self.path, &bytes, scrub)?;
-        *self.cache.lock() = clean;
+        super::config::write_store_file_with_backup(&self.path, &bytes, scrub, rotate_bak)?;
+        *self.cache.lock() = clean.clone();
+        *self.last_disk_map.lock() = clean;
         Ok(out)
     }
 
@@ -290,6 +539,9 @@ pub(crate) fn open_store(app: &AppHandle) -> Option<Arc<AppStore>> {
         super::config::StorePrepareOutcome::QuarantinedCorrupt => {
             log::error!("settings.json 无法解析且无可用 .bak，已隔离损坏文件");
         }
+        super::config::StorePrepareOutcome::QuarantineFailed => {
+            log::error!("settings.json 损坏且隔离改名失败，保留原文件并拒绝盲目覆盖");
+        }
         super::config::StorePrepareOutcome::Healthy
         | super::config::StorePrepareOutcome::Missing => {}
     }
@@ -308,6 +560,7 @@ pub(crate) fn open_store(app: &AppHandle) -> Option<Arc<AppStore>> {
 mod tests {
     use super::*;
     use crate::storage::config::{temp_test_dir, STORE_FILE};
+    use std::io::Write as _;
 
     #[test]
     fn update_map_commits_atomically_and_never_leaks_failed_candidates() {
@@ -510,6 +763,367 @@ mod tests {
             store.secret_scrub_held(),
             "scrub stays off until the settings sync migrates the recovered keys"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_store_instances_on_same_file_merge_updates_without_losing_prior_writes() {
+        let dir = temp_test_dir("r028-interleaved");
+        let path = dir.join(STORE_FILE);
+        let s1 = AppStore::open_at_path(path.clone());
+        let s2 = AppStore::open_at_path(path.clone());
+
+        s1.update_map(|m| {
+            m.insert("alpha".into(), serde_json::json!(1));
+            Ok(())
+        })
+        .unwrap();
+        // s2 opened before alpha existed and never wrote alpha itself.
+        s2.update_map(|m| {
+            m.insert("beta".into(), serde_json::json!(2));
+            Ok(())
+        })
+        .unwrap();
+        // s1 hasn't seen beta through its own writes yet.
+        s1.update_map(|m| {
+            m.insert("gamma".into(), serde_json::json!(3));
+            Ok(())
+        })
+        .unwrap();
+        // s2 updates alpha and removes its own beta key on latest disk base.
+        s2.update_map(|m| {
+            m.insert("alpha".into(), serde_json::json!(10));
+            m.remove("beta");
+            Ok(())
+        })
+        .unwrap();
+
+        let disk: Map<String, Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk.get("alpha"), Some(&serde_json::json!(10)));
+        assert_eq!(disk.get("gamma"), Some(&serde_json::json!(3)));
+        assert!(
+            !disk.contains_key("beta"),
+            "explicit removal on latest base applies"
+        );
+        assert_eq!(
+            disk.len(),
+            2,
+            "no stale keys resurrected from s1/s2 caches: {disk:?}"
+        );
+        assert!(
+            StoreFileLock::acquire(&path).is_ok(),
+            "cross-process OS lock released after each update"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_store_instances_writing_distinct_keys_lose_nothing() {
+        let dir = temp_test_dir("r028-concurrent");
+        let path = dir.join(STORE_FILE);
+        let handles: Vec<_> = (0..4)
+            .map(|worker| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let store = AppStore::open_at_path(path);
+                    for i in 0..10 {
+                        let key = format!("w{worker}-{i}");
+                        store
+                            .update_map(|m| {
+                                m.insert(key, serde_json::json!({ "w": worker, "i": i }));
+                                Ok(())
+                            })
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let disk: Map<String, Value> =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            disk.len(),
+            40,
+            "all 40 distinct writes must survive: {disk:?}"
+        );
+        assert!(StoreFileLock::acquire(&path).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_update_map_releases_cross_process_lock_for_next_writer() {
+        let dir = temp_test_dir("r028-lock-release");
+        let path = dir.join(STORE_FILE);
+        let s1 = AppStore::open_at_path(path.clone());
+        let s2 = AppStore::open_at_path(path.clone());
+
+        let err = s1
+            .update_map(|m| {
+                m.insert("dirty".into(), serde_json::json!(true));
+                Err::<(), String>("boom".into())
+            })
+            .unwrap_err();
+        assert_eq!(err, "boom");
+        drop(
+            StoreFileLock::acquire_with(&path, Duration::from_millis(50))
+                .expect("failed update_map releases OS lock"),
+        );
+
+        // Next instance acquires immediately (no 5s timeout stall) and never
+        // sees the aborted candidate.
+        s2.update_map(|m| {
+            assert!(!m.contains_key("dirty"));
+            m.insert("ok".into(), serde_json::json!(1));
+            Ok(())
+        })
+        .unwrap();
+        assert!(s1.get("dirty").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_file_lock_os_handle_blocks_contenders_and_ignores_stale_mtime() {
+        let dir = temp_test_dir("r028-stale-lock");
+        let path = dir.join(STORE_FILE);
+        std::fs::write(&path, "{}").unwrap();
+        let lock_path = StoreFileLock::lock_path_for(&path);
+
+        // Old leftover lock file with NO live OS lock holder must never block
+        // or be unlinked — old mtime is irrelevant with kernel handle locks.
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&lock_path)
+                .unwrap();
+            f.write_all(b"abandoned-by-crashed-process\n").unwrap();
+            f.set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
+                .unwrap();
+        }
+
+        let guard = StoreFileLock::acquire_with(&path, Duration::from_millis(200))
+            .expect("unheld old lock file must acquire immediately");
+
+        // While our OS handle holds the lock, a competing acquire times out.
+        let err = StoreFileLock::acquire_with(&path, Duration::from_millis(80)).unwrap_err();
+        assert!(err.contains("跨进程锁"), "{err}");
+        assert!(lock_path.exists());
+
+        // Drop releases the OS lock without unlinking; a replacement owner can
+        // acquire immediately and is not affected by any late cleanup of ours.
+        drop(guard);
+        let replacement = StoreFileLock::acquire_with(&path, Duration::from_millis(80))
+            .expect("released OS lock immediately reacquirable");
+        drop(replacement);
+        assert!(lock_path.exists(), "persistent lock inode never unlinked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_llm_writes_and_preserve_backup_do_not_rotate_bak() {
+        let dir = temp_test_dir("bak-rotate-policy");
+        let path = dir.join(STORE_FILE);
+        let bak = dir.join(format!("{STORE_FILE}.bak"));
+        let store = AppStore::open_at_path(path.clone());
+
+        store
+            .update_map(|m| {
+                m.insert("llm".into(), serde_json::json!({"active": "a", "gen": 1}));
+                Ok(())
+            })
+            .unwrap();
+        store
+            .update_map(|m| {
+                m.insert("llm".into(), serde_json::json!({"active": "b", "gen": 2}));
+                Ok(())
+            })
+            .unwrap();
+        let bak_after_llm: Value = serde_json::from_slice(&std::fs::read(&bak).unwrap()).unwrap();
+        assert_eq!(bak_after_llm["llm"]["gen"], serde_json::json!(1));
+
+        // Bookmark-only update_map changes main but never touches `.bak`.
+        let bak_bytes_before = std::fs::read(&bak).unwrap();
+        store
+            .update_map(|m| {
+                m.insert("bookmarks".into(), serde_json::json!([{"id": "b1"}]));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(&bak).unwrap(), bak_bytes_before);
+        let main_after: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(main_after["bookmarks"][0]["id"], serde_json::json!("b1"));
+        assert_eq!(main_after["llm"]["gen"], serde_json::json!(2));
+
+        // preserve_backup = true also skips `.bak` rotation on an llm change
+        // (used by from_bak recovery so a corrupt main never overwrites `.bak`).
+        store
+            .update_map_with_options(true, |m| {
+                m.insert("llm".into(), serde_json::json!({"active": "a", "gen": 1}));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(&bak).unwrap(), bak_bytes_before);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heal_reruns_prepare_on_bad_json_and_restores_usable_bak() {
+        let dir = temp_test_dir("heal-prepare-bak");
+        let path = dir.join(STORE_FILE);
+        let bak = dir.join(format!("{STORE_FILE}.bak"));
+        let bak_map = serde_json::json!({
+            "llm": {"active": "p1", "providers": {"p1": {"baseUrl": "https://a.test/v1", "apiKey": "keyring:provider:p1"}}},
+            "bookmarks": [{"id": "from-bak"}]
+        });
+        std::fs::write(&bak, serde_json::to_vec_pretty(&bak_map).unwrap()).unwrap();
+        std::fs::write(&path, b"{\"llm\": truncated").unwrap();
+
+        let store = AppStore::new_with_load_state(path.clone(), Map::new(), true);
+        assert!(store.is_load_failed());
+        assert!(store.try_heal_initial_load(), "heal must recover via .bak");
+        assert!(!store.is_load_failed());
+        assert_eq!(
+            store.get("bookmarks").unwrap()[0]["id"],
+            serde_json::json!("from-bak")
+        );
+        assert_eq!(
+            std::fs::read(&bak).unwrap(),
+            serde_json::to_vec_pretty(&bak_map).unwrap(),
+            "good .bak was not overwritten"
+        );
+
+        // External repair to valid JSON while load_failed also heals directly.
+        std::fs::write(&path, b"{unclosed").unwrap();
+        let store2 = AppStore::new_with_load_state(path.clone(), Map::new(), true);
+        std::fs::write(&path, serde_json::to_vec(&bak_map).unwrap()).unwrap();
+        assert!(store2.try_heal_initial_load());
+        assert_eq!(
+            store2.get("bookmarks").unwrap()[0]["id"],
+            serde_json::json!("from-bak")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heal_not_found_performs_controlled_reset_with_default_llm() {
+        let dir = temp_test_dir("heal-notfound-reset");
+        let path = dir.join(STORE_FILE);
+        let bak = dir.join(format!("{STORE_FILE}.bak"));
+        // Leftover `.bak` from before the user deleted settings.json.
+        std::fs::write(
+            &bak,
+            br#"{"llm":{"active":"old","providers":{"old":{"baseUrl":"https://old.test/v1","apiKey":"keyring:provider:old"}}}}"#,
+        )
+        .unwrap();
+
+        // File still exists and is unparseable JSON (no usable `.bak`):
+        // fail closed — never overwrite it with defaults.
+        let bad_bytes = br#"{"llm":{"providers":broken"#;
+        std::fs::write(&path, bad_bytes).unwrap();
+        std::fs::write(&bak, br#"{"llm":{"providers":"also-bad"}}"#).unwrap();
+        let store_q = AppStore::new_with_load_state(path.clone(), Map::new(), true);
+        assert!(!store_q.try_heal_initial_load());
+        assert!(store_q.is_load_failed());
+        assert_eq!(std::fs::read(&path).unwrap(), bad_bytes);
+
+        // Explicit user deletion (NotFound) with load_failed=true, leaving an
+        // old good `.bak` that must NOT resurrect after controlled reset.
+        std::fs::write(&bak, br#"{"llm":{"active":"old","providers":{"old":{"baseUrl":"https://old.test/v1","apiKey":"keyring:provider:old"}}}}"#).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let store = AppStore::new_with_load_state(path.clone(), Map::new(), true);
+        assert!(store.is_load_failed());
+        assert!(store.try_heal_initial_load());
+        assert!(!store.is_load_failed());
+        let disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(disk.get("llm").is_some(), "default llm persisted immediately");
+
+        // Subsequent unrelated write succeeds (no longer refused) and a fresh
+        // open + load never resurrects the old `.bak` provider.
+        store
+            .update_map(|m| {
+                m.insert("bookmarks".into(), serde_json::json!([{"id": "after-reset"}]));
+                Ok(())
+            })
+            .unwrap();
+        let (loaded, from_bak) = crate::storage::config::load_raw(&store);
+        assert!(!from_bak);
+        assert!(loaded.providers.is_empty());
+        let reopened = AppStore::open_at_path(path.clone());
+        let (loaded2, from_bak2) = crate::storage::config::load_raw(&reopened);
+        assert!(!from_bak2);
+        assert!(loaded2.providers.is_empty());
+        assert_eq!(
+            reopened.get("bookmarks").unwrap()[0]["id"],
+            serde_json::json!("after-reset")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rename_sharing_violation_keeps_main_and_heals_after_release() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = temp_test_dir("win-rename-lock");
+        let path = dir.join(STORE_FILE);
+        let bak = dir.join(format!("{STORE_FILE}.bak"));
+        let bak_map = serde_json::json!({
+            "llm": {"active": "p1", "providers": {"p1": {"baseUrl": "https://a.test/v1"}}}
+        });
+        std::fs::write(&bak, serde_json::to_vec_pretty(&bak_map).unwrap()).unwrap();
+        let bad_bytes = b"{\"llm\":{\"providers\":{\"p2\":{\"apiKey\":\"sk-only-copy\"";
+        std::fs::write(&path, bad_bytes).unwrap();
+
+        // Allow FILE_SHARE_READ (so fs::read sees the bad JSON) but omit
+        // FILE_SHARE_DELETE so Windows MoveFileEx rename fails with sharing
+        // violation — the exact "readable bad JSON, rename blocked" branch.
+        const FILE_SHARE_READ_ONLY: u32 = 0x0000_0001;
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ_ONLY)
+            .open(&path)
+            .unwrap();
+
+        let outcome = prepare_store_path(&path);
+        assert_eq!(
+            outcome,
+            crate::storage::config::StorePrepareOutcome::QuarantineFailed,
+            "failed rename must NOT report quarantine success"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), bad_bytes, "main still intact");
+        assert_eq!(
+            std::fs::read(&bak).unwrap(),
+            serde_json::to_vec_pretty(&bak_map).unwrap(),
+            ".bak untouched while quarantine fails"
+        );
+
+        // Release lock: heal re-runs prepare_store_path, quarantines + restores.
+        drop(lock_file);
+        let store = AppStore::new_with_load_state(path.clone(), Map::new(), true);
+        assert!(store.try_heal_initial_load());
+        assert!(!store.is_load_failed());
+        assert_eq!(
+            store.get("llm").unwrap()["active"],
+            serde_json::json!("p1")
+        );
+        let quarantined: Vec<PathBuf> = crate::storage::config::corrupt_backups(&dir)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
+        assert!(quarantined.iter().any(|p| {
+            std::fs::read(p).is_ok_and(|b| b == bad_bytes)
+        }), "quarantined main keeps original bytes");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

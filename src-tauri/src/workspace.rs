@@ -169,45 +169,87 @@ pub fn get_workspace_dir(app: AppHandle) -> Option<String> {
         .and_then(|s| s.0.lock().workspace_dir.clone())
 }
 
+/// Precondition message shared by frontend/backend workspace-switch guards.
+const WORKSPACE_SWITCH_ACTIVE_SCRIPT_ERR: &str = "脚本运行中，不能切换工作区；请停止脚本后重试";
+
 /// Set (and persist) the workspace directory. The path must exist as a dir.
+///
+/// Refuses while a script run is active (R-017): a running script's Worker RPCs
+/// resolve the global workspace root per call and must not be redirected into
+/// a different folder mid-run.
 ///
 /// Async + spawn_blocking: it stats the path and rewrites the settings JSON,
 /// neither of which belongs on the main thread.
 #[tauri::command]
 pub async fn set_workspace_dir(app: AppHandle, path: String) -> Result<(), crate::error::AppError> {
+    // Fast-path check before queueing on the blocking pool; `set_workspace_dir_sync`
+    // re-checks at execution time to close the queue-wait race.
+    if crate::script::has_active_script_runs() {
+        return Err(crate::error::AppError::invalid(
+            WORKSPACE_SWITCH_ACTIVE_SCRIPT_ERR,
+        ));
+    }
     tauri::async_runtime::spawn_blocking(move || set_workspace_dir_sync(&app, path))
         .await
         .map_err(crate::error::AppError::from)?
 }
 
 fn set_workspace_dir_sync(app: &AppHandle, path: String) -> Result<(), crate::error::AppError> {
-    let trimmed = path.trim().to_string();
+    // Lock order: `has_active_script_runs()` briefly takes and RELEASES
+    // `SCRIPT_RUNS` inside its own call before we touch `SettingsState` or
+    // `STORE_WRITE_LOCK` (via `crate::storage::set_workspace_dir`). Never nest
+    // `SCRIPT_RUNS` inside Settings/store locks.
+    let active_scripts = crate::script::has_active_script_runs();
+    set_workspace_dir_checked(active_scripts, &path, |trimmed| {
+        crate::storage::set_workspace_dir(app, trimmed).map_err(crate::error::AppError::from)
+    })
+}
+
+/// Pure/injectable decision core of `set_workspace_dir_sync` so unit tests can
+/// verify active-script refusal and unchanged state without a Tauri AppHandle.
+fn set_workspace_dir_checked<F>(
+    has_active_scripts: bool,
+    path: &str,
+    commit: F,
+) -> Result<(), crate::error::AppError>
+where
+    F: FnOnce(String) -> Result<(), crate::error::AppError>,
+{
+    if has_active_scripts {
+        return Err(crate::error::AppError::invalid(
+            WORKSPACE_SWITCH_ACTIVE_SCRIPT_ERR,
+        ));
+    }
+    let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err(crate::error::AppError::invalid("工作区路径不能为空"));
     }
-    let dir = Path::new(&trimmed);
-    if !dir.is_dir() {
+    if !Path::new(trimmed).is_dir() {
         return Err(crate::error::AppError::not_found(format!(
             "目录不存在: {}",
             trimmed
         )));
     }
-    crate::storage::set_workspace_dir(app, trimmed).map_err(crate::error::AppError::from)
+    commit(trimmed.to_string())
 }
 
 /// List the workspace recursively (files and dirs, relative paths).
 ///
 /// Async + spawn_blocking: the recursive walk used to run on the MAIN thread
-/// (sync commands do), freezing the UI on large trees / slow disks.
+/// (sync commands do), freezing the UI on large trees / slow disks. Root is
+/// captured BEFORE dispatching so a concurrent workspace switch cannot
+/// redirect an already-queued request into a different directory.
 #[tauri::command]
 pub async fn workspace_list(
     app: AppHandle,
     rel_dir: Option<String>,
 ) -> Result<Vec<WorkspaceEntry>, crate::error::AppError> {
-    tauri::async_runtime::spawn_blocking(move || workspace_list_sync(app, rel_dir))
-        .await
-        .map_err(crate::error::AppError::from)?
-        .map_err(crate::error::AppError::from)
+    let root = workspace_root(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        workspace_list_in_root(&root, rel_dir, false).map_err(crate::error::AppError::from)
+    })
+    .await
+    .map_err(crate::error::AppError::from)?
 }
 
 /// Whether a `relDir` value names the workspace root itself (empty, `"."`,
@@ -221,13 +263,6 @@ fn is_root_rel_dir(s: &str) -> bool {
     t.split('/').all(|c| c.is_empty() || c == ".")
 }
 
-pub(crate) fn workspace_list_sync(
-    app: AppHandle,
-    rel_dir: Option<String>,
-) -> Result<Vec<WorkspaceEntry>, String> {
-    workspace_list_sync_with(app, rel_dir, false)
-}
-
 /// Source-oriented listing for the agent's `list_files` tool: generated /
 /// vendored directories (`node_modules`, `.git`, `dist`…) are skipped DURING
 /// the traversal so they cannot consume the `MAX_LIST_ENTRIES` budget and hide
@@ -236,15 +271,16 @@ pub(crate) fn workspace_list_sync_source(
     app: AppHandle,
     rel_dir: Option<String>,
 ) -> Result<Vec<WorkspaceEntry>, String> {
-    workspace_list_sync_with(app, rel_dir, true)
+    let root = workspace_root(&app)?;
+    workspace_list_in_root(&root, rel_dir, true)
 }
 
-fn workspace_list_sync_with(
-    app: AppHandle,
+fn workspace_list_in_root(
+    root: &Path,
     rel_dir: Option<String>,
     skip_generated: bool,
 ) -> Result<Vec<WorkspaceEntry>, String> {
-    let root = workspace_root(&app)?;
+    let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
     let dir = match rel_dir {
         Some(d) if is_root_rel_dir(&d) => root.clone(),
         Some(d) => resolve_rel(&root, &d)?,
@@ -332,9 +368,7 @@ fn collect(
             // root (outside → skip silently; self-referential loops are caught
             // by the depth cap above).
             match std::fs::canonicalize(&p) {
-                Ok(c) if c.starts_with(root) => {
-                    collect(root, &c, out, depth + 1, skip_generated)?
-                }
+                Ok(c) if c.starts_with(root) => collect(root, &c, out, depth + 1, skip_generated)?,
                 _ => {}
             }
         }
@@ -353,15 +387,22 @@ pub async fn workspace_read(
     app: AppHandle,
     rel_path: String,
 ) -> Result<String, crate::error::AppError> {
-    tauri::async_runtime::spawn_blocking(move || workspace_read_sync(&app, rel_path))
-        .await
-        .map_err(crate::error::AppError::from)?
-        .map_err(crate::error::AppError::from)
+    let root = workspace_root(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        workspace_read_in_root(&root, &rel_path).map_err(crate::error::AppError::from)
+    })
+    .await
+    .map_err(crate::error::AppError::from)?
 }
 
 pub(crate) fn workspace_read_sync(app: &AppHandle, rel_path: String) -> Result<String, String> {
     let root = workspace_root(app)?;
-    let target = resolve_rel(&root, &rel_path)?;
+    workspace_read_in_root(&root, &rel_path)
+}
+
+fn workspace_read_in_root(root: &Path, rel_path: &str) -> Result<String, String> {
+    let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let target = resolve_rel(&root, rel_path)?;
     let canonical =
         std::fs::canonicalize(&target).map_err(|e| format!("无法读取 {}: {}", rel_path, e))?;
     if !canonical.starts_with(&root) {
@@ -533,7 +574,12 @@ fn ensure_write_size(byte_len: usize) -> Result<(), String> {
 }
 
 /// Write a text file into the workspace (parent dirs are created as needed).
-/// Content is capped at 10 MiB per call (enforced in `workspace_write_sync`).
+/// Content is capped at 10 MiB per call (enforced in `workspace_write_in_root`).
+///
+/// Root is resolved and captured BEFORE `spawn_blocking`: after Stop + a 5s
+/// drain timeout the user may switch to workspace B while an old write closure
+/// is still queued on the blocking pool; that late write must still land in
+/// the original root A it was dispatched for, never in B.
 #[tauri::command]
 pub async fn workspace_write(
     app: AppHandle,
@@ -541,10 +587,13 @@ pub async fn workspace_write(
     content: String,
 ) -> Result<(), crate::error::AppError> {
     ensure_write_size(content.len()).map_err(crate::error::AppError::invalid)?;
-    tauri::async_runtime::spawn_blocking(move || workspace_write_sync(&app, rel_path, content))
-        .await
-        .map_err(crate::error::AppError::from)?
-        .map_err(crate::error::AppError::from)
+    let root = workspace_root(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        workspace_write_in_root(&root, &rel_path, &content)
+            .map_err(crate::error::AppError::from)
+    })
+    .await
+    .map_err(crate::error::AppError::from)?
 }
 
 /// Serializes workspace writes across all threads/windows (M50): two writers
@@ -559,7 +608,13 @@ pub(crate) fn workspace_write_sync(
 ) -> Result<(), String> {
     ensure_write_size(content.len())?;
     let root = workspace_root(app)?;
-    write_workspace_file_in(&root, &rel_path, &content)
+    workspace_write_in_root(&root, &rel_path, &content)
+}
+
+fn workspace_write_in_root(root: &Path, rel_path: &str, content: &str) -> Result<(), String> {
+    ensure_write_size(content.len())?;
+    let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    write_workspace_file_in(&root, rel_path, content)
 }
 
 /// Atomic, symlink-checked workspace write (`root` is canonicalized workspace
@@ -664,22 +719,32 @@ pub async fn workspace_create_file(
     content: String,
 ) -> Result<(), crate::error::AppError> {
     ensure_write_size(content.len()).map_err(crate::error::AppError::invalid)?;
-    tauri::async_runtime::spawn_blocking(move || workspace_create_sync(&app, rel_path, content))
-        .await
-        .map_err(crate::error::AppError::from)?
-        .map_err(crate::error::AppError::from)
+    let root = workspace_root(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        workspace_create_in_root(&root, &rel_path, &content)
+            .map_err(crate::error::AppError::from)
+    })
+    .await
+    .map_err(crate::error::AppError::from)?
 }
 
-pub(crate) fn workspace_create_sync(
-    app: &AppHandle,
-    rel_path: String,
-    content: String,
-) -> Result<(), String> {
-    let root = workspace_root(app)?;
-    write_new_file_in(&root, &rel_path, &content)
+fn workspace_create_in_root(root: &Path, rel_path: &str, content: &str) -> Result<(), String> {
+    ensure_write_size(content.len())?;
+    let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    // Same outermost lock as overwrite-write and delete (R-055). Never call
+    // `write_new_file_in` here — it locks the same non-reentrant mutex.
+    let _write_guard = WORKSPACE_WRITE_LOCK.lock();
+    write_new_file_locked(&root, rel_path, content)
 }
 
+#[cfg(test)]
 fn write_new_file_in(root: &Path, rel_path: &str, content: &str) -> Result<(), String> {
+    let _write_guard = WORKSPACE_WRITE_LOCK.lock();
+    write_new_file_locked(root, rel_path, content)
+}
+
+/// Unlocked create core — caller MUST hold `WORKSPACE_WRITE_LOCK`.
+fn write_new_file_locked(root: &Path, rel_path: &str, content: &str) -> Result<(), String> {
     use std::io::Write as _;
 
     ensure_write_size(content.len())?;
@@ -720,29 +785,100 @@ pub async fn workspace_delete(
     app: AppHandle,
     rel_path: String,
 ) -> Result<(), crate::error::AppError> {
-    tauri::async_runtime::spawn_blocking(move || workspace_delete_sync(&app, rel_path))
-        .await
-        .map_err(crate::error::AppError::from)?
-        .map_err(crate::error::AppError::from)
+    let root = workspace_root(&app)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        workspace_delete_in_root(&root, &rel_path).map_err(crate::error::AppError::from)
+    })
+    .await
+    .map_err(crate::error::AppError::from)?
 }
 
-pub(crate) fn workspace_delete_sync(app: &AppHandle, rel_path: String) -> Result<(), String> {
-    let root = workspace_root(app)?;
-    let target = resolve_rel(&root, &rel_path)?;
-    // A symlink/junction must be deleted as the LINK itself: canonicalize
-    // resolves it to the target, and remove_dir_all on the resolved path
-    // destroyed the linked directory's real contents while leaving the
-    // link behind — deleting "link" nuked "docs" (the rm/Explorer semantic
-    // is to remove the link).
-    if let Ok(meta) = std::fs::symlink_metadata(&target) {
-        if meta.file_type().is_symlink() {
-            return if meta.is_dir() {
-                std::fs::remove_dir(&target).map_err(|e| e.to_string())
-            } else {
-                std::fs::remove_file(&target).map_err(|e| e.to_string())
-            };
+fn workspace_delete_in_root(root: &Path, rel_path: &str) -> Result<(), String> {
+    // Serialize with create and overwrite-write (R-055). `delete_in_root` is
+    // lock-free internally so holding the outer guard never deadlocks.
+    let _write_guard = WORKSPACE_WRITE_LOCK.lock();
+    delete_in_root(root, rel_path)
+}
+
+/// Symlinks AND Windows directory junctions / other reparse points: removing
+/// the entry itself must never traverse into the link target.
+fn is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
         }
     }
+    false
+}
+
+/// Remove a verified symlink / junction entry itself (never its target).
+fn remove_link_entry(target: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        // Dir symlinks and junctions have FILE_ATTRIBUTE_DIRECTORY; fall back
+        // to the other removal call for links whose type bit differed. Both
+        // RemoveDirectoryW and DeleteFileW unlink a link itself, not its target.
+        if meta.is_dir() {
+            std::fs::remove_dir(target).map_err(|e| e.to_string())
+        } else {
+            match std::fs::remove_file(target) {
+                Ok(()) => Ok(()),
+                Err(first) => std::fs::remove_dir(target).map_err(|_| first.to_string()),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        std::fs::remove_file(target).map_err(|e| e.to_string())
+    }
+}
+
+/// Pure, lock-free delete core (`root` canonicalized internally for tests).
+/// Symlink/junction branch verifies the canonical PARENT directory stays
+/// inside `root` (and re-verifies right before unlink) so `a/link` where `a`
+/// is a junction outside the workspace cannot delete a link outside it (R-054).
+fn delete_in_root(root: &Path, rel_path: &str) -> Result<(), String> {
+    let root = std::fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let target = resolve_rel(&root, rel_path)?;
+
+    match std::fs::symlink_metadata(&target) {
+        Ok(meta) if is_link_or_reparse(&meta) => {
+            let parent = target
+                .parent()
+                .ok_or_else(|| "链接路径无父目录".to_string())?;
+            let parent_canon = std::fs::canonicalize(parent)
+                .map_err(|e| format!("链接父目录不可访问，已拒绝删除: {e}"))?;
+            if !parent_canon.starts_with(&root) {
+                return Err("链接父目录超出工作区，已拒绝删除".into());
+            }
+
+            // Re-check parent containment and link-ness immediately before unlink.
+            let parent_now =
+                std::fs::canonicalize(parent).map_err(|e| format!("删除前复查父目录失败: {e}"))?;
+            if parent_now != parent_canon || !parent_now.starts_with(&root) {
+                return Err("链接父目录在删除前发生变化，已拒绝删除".into());
+            }
+            let meta_now =
+                std::fs::symlink_metadata(&target).map_err(|e| format!("删除前复查失败: {e}"))?;
+            if !is_link_or_reparse(&meta_now) {
+                return Err("目标在删除前不再是链接，已拒绝删除".into());
+            }
+            return remove_link_entry(&target, &meta_now);
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("目标不存在: {e}"));
+        }
+        Err(e) => return Err(format!("读取目标元数据失败: {e}")),
+    }
+
     let canonical = std::fs::canonicalize(&target).map_err(|e| e.to_string())?;
     if !canonical.starts_with(&root) {
         return Err("路径超出工作区".into());
@@ -750,11 +886,29 @@ pub(crate) fn workspace_delete_sync(app: &AppHandle, rel_path: String) -> Result
     if canonical == root {
         return Err("不能删除工作区根目录".into());
     }
-    let ft = std::fs::metadata(&canonical).map_err(|e| e.to_string())?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| "目标路径无父目录".to_string())?;
+    let parent_canon = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
+    if !parent_canon.starts_with(&root) {
+        return Err("路径父目录超出工作区".into());
+    }
+
+    // Re-check canonical target + parent right before deletion.
+    let parent_now = std::fs::canonicalize(parent).map_err(|e| e.to_string())?;
+    if parent_now != parent_canon || !parent_now.starts_with(&root) {
+        return Err("父目录在删除前发生变化，已拒绝删除".into());
+    }
+    let canonical_now = std::fs::canonicalize(&target).map_err(|e| e.to_string())?;
+    if canonical_now != canonical || canonical_now == root || !canonical_now.starts_with(&root) {
+        return Err("目标在删除前发生变化，已拒绝删除".into());
+    }
+
+    let ft = std::fs::metadata(&canonical_now).map_err(|e| e.to_string())?;
     if ft.is_dir() {
-        std::fs::remove_dir_all(&canonical).map_err(|e| e.to_string())
+        std::fs::remove_dir_all(&canonical_now).map_err(|e| e.to_string())
     } else {
-        std::fs::remove_file(&canonical).map_err(|e| e.to_string())
+        std::fs::remove_file(&canonical_now).map_err(|e| e.to_string())
     }
 }
 
@@ -792,23 +946,104 @@ pub(crate) fn cleanup_stale_spills(app: &AppHandle) {
     let Ok(root) = workspace_root(app) else {
         return;
     };
-    let spill_dir = root.join(".xbr-spill");
-    let Ok(entries) = std::fs::read_dir(&spill_dir) else {
+    cleanup_stale_spills_in(&root);
+}
+
+/// Pure canonical-containment predicate for a spill directory: canonicalized
+/// spill must be the exact direct `.xbr-spill` child of the canonical root and
+/// resolve to that same lexical directory (not a symlink/junction alias).
+fn spill_canonical_ok(canon_root: &Path, spill_dir: &Path, canon_spill: &Path) -> bool {
+    canon_spill.starts_with(canon_root)
+        && canon_spill == spill_dir
+        && canon_spill.parent() == Some(canon_root)
+}
+
+/// Returns `Some(canonical spill_dir)` ONLY when `.xbr-spill` exists as a real
+/// non-link, non-reparse-point directory directly inside `canon_root` and
+/// canonicalizes to itself. Missing, linked, junctioned, or outside spill dirs
+/// return `None` (R-016).
+fn safe_spill_dir_in(canon_root: &Path) -> Option<PathBuf> {
+    let spill_dir = canon_root.join(".xbr-spill");
+    // symlink_metadata never follows the link/junction itself.
+    let meta = std::fs::symlink_metadata(&spill_dir).ok()?;
+    if is_link_or_reparse(&meta) || !meta.is_dir() {
+        return None;
+    }
+    let canon_spill = std::fs::canonicalize(&spill_dir).ok()?;
+    if !spill_canonical_ok(canon_root, &spill_dir, &canon_spill) {
+        return None;
+    }
+    Some(canon_spill)
+}
+
+/// Lock-free, best-effort GC of stale direct `*.txt` files in a REAL
+/// `<root>/.xbr-spill` directory. Refuses symlinked/junctioned spill dirs,
+/// skips symlinked entries and non-regular files, and re-verifies canonical
+/// parent containment before every deletion (R-016).
+fn cleanup_stale_spills_in(root: &Path) {
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return;
+    };
+    let spill_dir = canon_root.join(".xbr-spill");
+    let Some(canon_spill) = safe_spill_dir_in(&canon_root) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&canon_spill) else {
         return;
     };
     let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.parent() != Some(canon_spill.as_path()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
         if !name.ends_with(".txt") {
             continue;
         }
-        if let Ok(meta) = e.metadata() {
-            if let Ok(modified) = meta.modified() {
-                if modified < cutoff {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_link_or_reparse(&meta) || !meta.is_file() {
+            continue;
         }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if modified >= cutoff {
+            continue;
+        }
+
+        // Spill dir itself may have been swapped for a symlink/junction after
+        // read_dir: re-resolve it through no-follow metadata + canonicalize.
+        let Some(current_spill) = safe_spill_dir_in(&canon_root) else {
+            break;
+        };
+        let spill_meta_ok = match std::fs::symlink_metadata(&spill_dir) {
+            Ok(m) => !is_link_or_reparse(&m) && m.is_dir(),
+            Err(_) => false,
+        };
+        if current_spill != canon_spill || !spill_meta_ok {
+            break;
+        }
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        let Ok(canon_parent) = std::fs::canonicalize(parent) else {
+            continue;
+        };
+        if canon_parent != canon_spill || !canon_parent.starts_with(&canon_root) {
+            continue;
+        }
+        // Skip symlinks again immediately before remove_file (remove_file on a
+        // regular file inside a verified real spill dir never follows links).
+        let Ok(meta_now) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_link_or_reparse(&meta_now) || !meta_now.is_file() {
+            continue;
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }
 
@@ -952,6 +1187,136 @@ mod tests {
         // Binary file (NUL byte) must be skipped:
         std::fs::write(dir.join("src/blob.dat"), b"\x00\x01\x02/api/login").unwrap();
         dir
+    }
+
+    #[test]
+    fn set_workspace_dir_checked_blocks_active_scripts_without_mutating_settings_or_disk() {
+        let dir_a = tmp_workspace();
+        let dir_b = tmp_workspace();
+        let canon_a = std::fs::canonicalize(&dir_a).unwrap().to_string_lossy().to_string();
+        let b_str = dir_b.to_string_lossy().to_string();
+
+        // Inject a real active run in the global SCRIPT_RUNS registry and
+        // exercise the exact active flag `set_workspace_dir_sync` reads.
+        let run_id = format!("ws-switch-guard-{}", uuid::Uuid::new_v4());
+        crate::script::test_register_active_run(&run_id);
+        let active_now = crate::script::has_active_script_runs();
+        assert!(active_now, "registered active script run must be visible");
+
+        // Simulate SettingsState workspace_dir mirror + commit side effect.
+        let mut settings_workspace = Some(canon_a.clone());
+        let mut commit_calls = 0usize;
+        let refused = set_workspace_dir_checked(active_now, &b_str, |trimmed| {
+            commit_calls += 1;
+            settings_workspace = Some(trimmed);
+            Ok(())
+        });
+        crate::script::test_remove_run(&run_id);
+        assert!(!crate::script::is_active_script_run(&run_id));
+
+        let err = refused.expect_err("active script run must refuse workspace switch");
+        assert!(
+            err.message.contains("脚本运行中，不能切换工作区；请停止脚本后重试"),
+            "{err:?}"
+        );
+        assert_eq!(err.code, crate::error::AppErrorCode::InvalidInput);
+        assert_eq!(commit_calls, 0, "commit closure must NOT run when refused");
+        assert_eq!(settings_workspace.as_deref(), Some(canon_a.as_str()));
+        // Disk untouched: nothing written into B, A still intact.
+        assert!(!dir_b.join("late.txt").exists());
+        assert!(dir_a.join("README.md").exists());
+
+        // After the run finishes/is removed, a non-active switch is allowed.
+        assert!(!crate::script::is_active_script_run(&run_id));
+        let allowed = set_workspace_dir_checked(false, &b_str, |trimmed| {
+            commit_calls += 1;
+            settings_workspace = Some(trimmed);
+            Ok(())
+        });
+        assert!(allowed.is_ok(), "{allowed:?}");
+        assert_eq!(commit_calls, 1);
+        assert_eq!(settings_workspace.as_deref(), Some(b_str.trim()));
+
+        // Path validation also refuses without invoking commit.
+        for bad in ["   ", "Z:/definitely/not/existing/ws-9f3a"] {
+            let mut called = false;
+            let r = set_workspace_dir_checked(false, bad, |_| {
+                called = true;
+                Ok(())
+            });
+            assert!(r.is_err());
+            assert!(!called);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn queued_write_captures_root_a_before_switch_and_never_writes_into_root_b() {
+        let dir_a = tmp_workspace();
+        let dir_b = tmp_workspace();
+        let root_a = std::fs::canonicalize(&dir_a).unwrap();
+        let root_b = std::fs::canonicalize(&dir_b).unwrap();
+        assert_ne!(root_a, root_b);
+
+        // Stand-in for the global workspace_dir in SettingsState. The command
+        // resolves and captures `root` synchronously BEFORE spawn_blocking;
+        // the blocking closure itself never re-reads this global cell.
+        let global_root = std::sync::Arc::new(std::sync::Mutex::new(root_a.clone()));
+        let captured_root = global_root.lock().unwrap().clone();
+
+        // Queue the blocking work on another thread, gated so it only starts
+        // AFTER the global workspace root has been switched to B.
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let root_for_closure = captured_root.clone();
+        let worker = std::thread::spawn(move || {
+            rx.recv().unwrap(); // wait until switch to B has completed
+            workspace_write_in_root(&root_for_closure, "out/late.txt", "for original root A")?;
+            workspace_create_in_root(&root_for_closure, "created-in-a.js", "// created in A")?;
+            let read_back = workspace_read_in_root(&root_for_closure, "out/late.txt")?;
+            let listing = workspace_list_in_root(&root_for_closure, None, false)?;
+            Ok::<_, String>((read_back, listing))
+        });
+
+        // User switches global workspace to B (post-Stop drain timeout) BEFORE
+        // the queued write closure actually runs.
+        *global_root.lock().unwrap() = root_b.clone();
+        tx.send(()).unwrap();
+
+        let (read_back, listing) = worker.join().unwrap().expect("captured-root ops succeed");
+        assert_eq!(read_back, "for original root A");
+        assert!(listing.iter().any(|e| e.path == "out/late.txt"));
+        assert!(listing.iter().any(|e| e.path == "created-in-a.js"));
+
+        // Everything landed ONLY in root A, never in root B.
+        assert_eq!(
+            std::fs::read_to_string(root_a.join("out/late.txt")).unwrap(),
+            "for original root A"
+        );
+        assert!(root_a.join("created-in-a.js").exists());
+        assert!(
+            !root_b.join("out/late.txt").exists() && !root_b.join("out").exists(),
+            "late write must never create directories/files in new workspace B"
+        );
+        assert!(!root_b.join("created-in-a.js").exists());
+
+        // New dispatches capture B; deletes against captured root A don't touch B.
+        let captured_now = global_root.lock().unwrap().clone();
+        workspace_write_in_root(&captured_now, "new-in-b.txt", "for B").unwrap();
+        assert!(root_b.join("new-in-b.txt").exists());
+        assert!(!root_a.join("new-in-b.txt").exists());
+
+        workspace_create_in_root(&root_b, "created-in-a.js", "// B decoy").unwrap();
+        workspace_delete_in_root(&captured_root, "created-in-a.js").unwrap();
+        assert!(!root_a.join("created-in-a.js").exists());
+        assert!(
+            root_b.join("created-in-a.js").exists(),
+            "delete with captured root A must never delete B's same-named file"
+        );
+
+        let _ = std::fs::remove_dir_all(&root_a);
+        let _ = std::fs::remove_dir_all(&root_b);
     }
 
     #[test]
@@ -1383,6 +1748,273 @@ mod tests {
             .filter(|n| n.ends_with(".tmp") || n.starts_with(".xbr-write-"))
             .collect();
         assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn set_file_mtime(path: &Path, t: std::time::SystemTime) {
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(t))
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn make_dir_link(target: &Path, link: &Path) -> std::io::Result<()> {
+        std::os::unix::fs::symlink(target, link)
+    }
+
+    #[cfg(windows)]
+    fn make_dir_link(target: &Path, link: &Path) -> std::io::Result<()> {
+        // Junctions have no std API; directory symlinks are used where the OS
+        // grants symlink privilege (Developer Mode / SeCreateSymbolicLinkPrivilege).
+        std::os::windows::fs::symlink_dir(target, link)
+    }
+
+    #[test]
+    fn spill_canonical_check_rejects_aliases_and_outside_paths() {
+        let root = if cfg!(windows) {
+            PathBuf::from(r"C:\ws")
+        } else {
+            PathBuf::from("/ws")
+        };
+        let spill = root.join(".xbr-spill");
+        assert!(spill_canonical_ok(&root, &spill, &spill));
+        // Canonical target differs from lexical spill (symlink/junction alias).
+        assert!(!spill_canonical_ok(&root, &spill, &root.join("real-spill")));
+        // Escapes the canonical root entirely.
+        assert!(!spill_canonical_ok(
+            &root,
+            &spill,
+            &root.parent().unwrap().join("outside")
+        ));
+        // Contained somewhere below root is NOT enough: must be direct child.
+        assert!(!spill_canonical_ok(
+            &root,
+            &spill,
+            &root.join("sub/.xbr-spill")
+        ));
+        assert!(!spill_canonical_ok(
+            &root,
+            &spill,
+            &root.join(".xbr-spill-2")
+        ));
+    }
+
+    #[test]
+    fn cleanup_stale_spills_refuses_linked_spill_dir_and_skips_links() {
+        let base = tmp_workspace();
+        let root = std::fs::canonicalize(&base).unwrap();
+        let outside_base = tmp_workspace();
+        let outside = std::fs::canonicalize(&outside_base).unwrap();
+        let stale_time = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+
+        // 1) Real spill dir: stale direct regular .txt deleted; fresh .txt,
+        //    non-.txt, and `.txt` subdirectories kept; symlinks skipped.
+        let spill = root.join(".xbr-spill");
+        std::fs::create_dir_all(&spill).unwrap();
+        let stale_file = spill.join("stale.txt");
+        std::fs::write(&stale_file, "old").unwrap();
+        set_file_mtime(&stale_file, stale_time);
+        let fresh_file = spill.join("fresh.txt");
+        std::fs::write(&fresh_file, "new").unwrap();
+        let other_file = spill.join("stale.log");
+        std::fs::write(&other_file, "log").unwrap();
+        set_file_mtime(&other_file, stale_time);
+        let dir_named_txt = spill.join("nested.txt");
+        std::fs::create_dir(&dir_named_txt).unwrap();
+
+        let external_stale = outside.join("external-stale.txt");
+        std::fs::write(&external_stale, "do not touch").unwrap();
+        set_file_mtime(&external_stale, stale_time);
+
+        let external_dir = outside.join("external-dir");
+        std::fs::create_dir_all(&external_dir).unwrap();
+        let external_dir_stale = external_dir.join("inside.txt");
+        std::fs::write(&external_dir_stale, "also keep").unwrap();
+        set_file_mtime(&external_dir_stale, stale_time);
+
+        // Entry named `alias.txt` inside a REAL spill dir that links to an
+        // external dir containing stale .txt files: symlink_metadata skips the
+        // link entry itself, so neither link nor target is touched.
+        let link_to_external = spill.join("alias.txt");
+        let entry_link_created = make_dir_link(&external_dir, &link_to_external).is_ok();
+
+        cleanup_stale_spills_in(&root);
+        assert!(external_stale.exists(), "external file target must survive");
+        assert!(
+            external_dir_stale.exists(),
+            "external stale .txt behind spill entry symlink must survive"
+        );
+        if entry_link_created {
+            assert!(
+                std::fs::symlink_metadata(&link_to_external).is_ok(),
+                "symlink itself is skipped, never unlinked by cleanup"
+            );
+        }
+        assert!(!stale_file.exists(), "stale regular .txt removed");
+        assert!(fresh_file.exists(), "fresh .txt kept");
+        assert!(other_file.exists(), "non-.txt kept");
+        assert!(dir_named_txt.is_dir(), ".txt directory never removed");
+
+        // 2) `.xbr-spill` itself is a symlink/junction to outside: cleanup
+        //    must refuse entirely and leave external stale .txt intact.
+        std::fs::remove_dir_all(&spill).unwrap();
+        match make_dir_link(&outside, &spill) {
+            Ok(()) => {
+                cleanup_stale_spills_in(&root);
+                assert!(
+                    external_stale.exists(),
+                    "linked spill dir pointing outside root must never be cleaned"
+                );
+                assert_eq!(
+                    std::fs::read_to_string(&external_stale).unwrap(),
+                    "do not touch"
+                );
+            }
+            Err(e) => {
+                eprintln!("skip directory symlink test (OS privilege unavailable): {e}");
+            }
+        }
+
+        // Missing `.xbr-spill` is a quiet no-op.
+        std::fs::remove_dir_all(&spill).ok();
+        cleanup_stale_spills_in(&root);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn delete_in_root_confines_symlink_branch_parent_and_preserves_targets() {
+        let base = tmp_workspace();
+        let root = std::fs::canonicalize(&base).unwrap();
+        let outside_base = tmp_workspace();
+        let outside = std::fs::canonicalize(&outside_base).unwrap();
+
+        // Lexical escapes, root deletion, and missing parent all refused.
+        assert!(delete_in_root(&root, "../outside").is_err());
+        assert!(delete_in_root(&root, ".").is_err());
+        assert!(delete_in_root(&root, "missing-parent/link").is_err());
+        assert!(root.exists());
+
+        // Normal file and directory still delete inside root.
+        std::fs::write(root.join("plain.txt"), "x").unwrap();
+        delete_in_root(&root, "plain.txt").unwrap();
+        assert!(!root.join("plain.txt").exists());
+        std::fs::create_dir_all(root.join("sub/d")).unwrap();
+        delete_in_root(&root, "sub").unwrap();
+        assert!(!root.join("sub").exists());
+
+        // Scenario A: root/a -> outside dir; outside contains a symlink
+        // `link-file`. Deleting `a/link-file` hits the symlink branch — its
+        // canonical parent is OUTSIDE root, so it must be refused.
+        let outside_target = outside.join("target-dir");
+        std::fs::create_dir_all(&outside_target).unwrap();
+        std::fs::write(outside_target.join("keep.txt"), "keep").unwrap();
+        let outside_link = outside.join("link-file");
+        let dir_link_ok = make_dir_link(&outside_target, &outside_link).is_ok();
+        let dir_a_link = root.join("a");
+        match make_dir_link(&outside, &dir_a_link) {
+            Ok(()) => {
+                let refused = delete_in_root(&root, "a/link-file");
+                if dir_link_ok {
+                    assert!(refused.is_err(), "parent junction/symlink escape must fail");
+                    assert!(
+                        std::fs::symlink_metadata(&outside_link).is_ok(),
+                        "external link entry must NOT be deleted through junction parent"
+                    );
+                }
+                // Non-link file inside outside reached through `a` also refused.
+                assert!(delete_in_root(&root, "a/target-dir/keep.txt").is_err());
+                assert!(outside_target.join("keep.txt").exists());
+            }
+            Err(e) => {
+                eprintln!("skip parent symlink test (OS privilege unavailable): {e}");
+            }
+        }
+
+        // Scenario B: top-level link inside root -> outside dir: deleting the
+        // link itself succeeds, leaving outside contents intact.
+        let own_link = root.join("own-link");
+        if make_dir_link(&outside_target, &own_link).is_ok() {
+            delete_in_root(&root, "own-link").unwrap();
+            assert!(std::fs::symlink_metadata(&own_link).is_err());
+            assert!(outside_target.join("keep.txt").exists());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn workspace_create_write_and_create_share_write_lock() {
+        use std::sync::{Arc, Barrier};
+        let root = std::fs::canonicalize(tmp_workspace()).unwrap();
+
+        // Interleaved create vs overwrite-write on a fresh path: the single
+        // overwrite-write always lands; create either wins first (Ok, then write
+        // overwrites) or runs after write (Err AlreadyExists). Final content is
+        // always the complete write payload — never a partial create payload or
+        // a create that overwrote a completed write.
+        for i in 0..24 {
+            let rel = format!("race/create-vs-write-{i}.js");
+            let create_content = format!("create-{i}-{}", "c".repeat(5000));
+            let write_content = format!("write-{i}-{}", "w".repeat(7000));
+            let barrier = Arc::new(Barrier::new(2));
+            let r1 = root.clone();
+            let b1 = Arc::clone(&barrier);
+            let c1 = create_content.clone();
+            let rel1 = rel.clone();
+            let h1 = std::thread::spawn(move || {
+                b1.wait();
+                write_new_file_in(&r1, &rel1, &c1)
+            });
+            let r2 = root.clone();
+            let b2 = Arc::clone(&barrier);
+            let w2 = write_content.clone();
+            let rel2 = rel.clone();
+            let h2 = std::thread::spawn(move || {
+                b2.wait();
+                write_workspace_file_in(&r2, &rel2, &w2)
+            });
+            let create_res = h1.join().unwrap();
+            h2.join().unwrap().unwrap();
+            if let Err(e) = create_res {
+                assert!(e.contains("文件已存在"), "unexpected create error: {e}");
+            }
+            assert_eq!(
+                std::fs::read_to_string(root.join(&rel)).unwrap(),
+                write_content
+            );
+        }
+
+        // Two concurrent creates of the same new path: exactly one wins and
+        // the file holds exactly that winner's complete bytes.
+        for i in 0..12 {
+            let rel = format!("race/create-vs-create-{i}.js");
+            let barrier = Arc::new(Barrier::new(2));
+            let mut handles = Vec::new();
+            for n in 0..2 {
+                let r = root.clone();
+                let b = Arc::clone(&barrier);
+                let rel_c = rel.clone();
+                let content = format!(
+                    "winner-{i}-{n}-{}",
+                    char::from(b'A' + n).to_string().repeat(3000)
+                );
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    write_new_file_in(&r, &rel_c, &content).map(|()| content)
+                }));
+            }
+            let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            let winners: Vec<&String> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+            assert_eq!(winners.len(), 1, "exactly one create_new may succeed");
+            assert_eq!(
+                std::fs::read_to_string(root.join(&rel)).unwrap(),
+                *winners[0]
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

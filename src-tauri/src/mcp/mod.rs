@@ -17,3 +17,4 @@ mod tools;
 
 pub use audit::*;
 pub use server::*;
+pub(crate) use server::mcp_config_write_lock;

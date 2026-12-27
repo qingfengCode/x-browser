@@ -13,7 +13,9 @@ use x_browser_lib::agent::tools::events::{
     AgentAskEvent, AgentConfirmEvent, AgentScreenshotEvent, AGENT_ASK_EVENT, AGENT_CONFIRM_EVENT,
     AGENT_DIALOG_CLOSED_EVENT, AGENT_SCREENSHOT_EVENT,
 };
-use x_browser_lib::storage::{HistoryEntry, McpServerSettings, ProxySettings};
+use x_browser_lib::storage::{
+    HistoryEntry, McpServerConfig, McpServerSettings, ProviderConfig, ProxySettings, Settings,
+};
 use x_browser_lib::webview_manager::TabInfo;
 use x_browser_lib::workspace::WorkspaceEntry;
 
@@ -79,6 +81,126 @@ fn settings_family_contract() {
         keys(&x_browser_lib::storage::AgentExecSettings::default()),
         vec!["autoApprove", "mode"]
     );
+}
+
+/// `save_settings` sparse JSON contract: legacy `api_key` / `mcp_servers` /
+/// `mcp_server` serde aliases NEVER leak into camelCase wire serialization,
+/// and a sparse top-level payload (only `active` + `providers` with baseUrl +
+/// sentinel key) preserves omitted `mcpServers`, local MCP token, `proxy`,
+/// `agentExec`, `searchEngineUrl` and same-id `model` while explicit
+/// `mcpServers: {}` / `mcpServer.apiKey: ""` still clear by contract. Argument
+/// name on the Tauri command remains `settings` (unchanged).
+#[test]
+fn sparse_save_settings_contract_preserves_omitted_sections() {
+    let current = Settings {
+        active: Some("p1".into()),
+        search_engine_url: Some("https://s.test/?q={}".into()),
+        mcp_servers: [(
+            "m1".to_string(),
+            McpServerConfig {
+                name: "m".into(),
+                url: "http://127.0.0.1:9000/mcp".into(),
+                api_key: "m-secret".into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        mcp_server: McpServerSettings {
+            api_key: "local-secret-token".into(),
+            port: 17777,
+            ..McpServerSettings::default()
+        },
+        proxy: ProxySettings {
+            mode: x_browser_lib::storage::ProxyMode::Manual,
+            scheme: "http".into(),
+            host: "127.0.0.1".into(),
+            port: 7890,
+        },
+        ..Settings::default()
+    };
+    let mut with_p = current.clone();
+    let base_p: ProviderConfig = serde_json::from_value(
+        serde_json::json!({"baseUrl": "https://api.openai.com/v1"}),
+    )
+    .unwrap();
+    with_p.providers.insert(
+        "p1".into(),
+        ProviderConfig {
+            model: "keep-me-model".into(),
+            api_key: "sk-current".into(),
+            ..base_p
+        },
+    );
+
+    let sparse = serde_json::json!({
+        "active": "p1",
+        "providers": {
+            "p1": { "baseUrl": "https://api.openai.com/v1/", "apiKey": "••••••" }
+        }
+    });
+    let merged = x_browser_lib::storage::merge_sparse_settings(&with_p, &sparse)
+        .expect("sparse settings merge succeeds");
+    assert_eq!(merged.providers["p1"].model, "keep-me-model");
+    assert_eq!(merged.providers["p1"].api_key, "sk-current");
+    assert_eq!(merged.mcp_servers.len(), 1);
+    assert_eq!(merged.mcp_server.api_key, "local-secret-token");
+    assert_eq!(merged.mcp_server.port, 17777);
+    assert_eq!(merged.search_engine_url.as_deref(), Some("https://s.test/?q={}"));
+    assert_eq!(
+        serde_json::to_value(&merged.proxy).unwrap(),
+        serde_json::to_value(&with_p.proxy).unwrap()
+    );
+
+    let explicit_clear = x_browser_lib::storage::merge_sparse_settings(
+        &with_p,
+        &serde_json::json!({ "mcpServers": {}, "mcpServer": { "apiKey": "" } }),
+    )
+    .expect("explicit clears accepted");
+    assert!(explicit_clear.mcp_servers.is_empty());
+    assert_eq!(explicit_clear.mcp_server.api_key, "");
+
+    // Aliases deserialize snake_case but serialize camelCase ONLY.
+    assert_eq!(
+        keys(&merged),
+        vec![
+            "active",
+            "agentExec",
+            "mcpServer",
+            "mcpServers",
+            "providers",
+            "proxy",
+            "searchEngineUrl",
+            "workspaceDir",
+        ]
+    );
+    assert_eq!(
+        keys(&merged.providers["p1"]),
+        vec![
+            "apiKey",
+            "baseUrl",
+            "contextLength",
+            "format",
+            "maxOutputTokens",
+            "maxRounds",
+            "model",
+            "multimodal",
+            "name",
+            "requestTimeout",
+            "thinking",
+        ]
+    );
+    let legacy: Settings = serde_json::from_value(serde_json::json!({
+        "mcp_servers": { "s": { "url": "http://127.0.0.1:1/mcp", "api_key": "t" } },
+        "mcp_server": { "api_key": "local" },
+        "providers": { "p": { "baseUrl": "https://x.test/v1", "api_key": "k" } }
+    }))
+    .expect("legacy snake_case aliases deserialize");
+    let out = serde_json::to_value(&legacy).unwrap();
+    assert!(out.get("mcp_servers").is_none() && out.get("mcp_server").is_none());
+    assert!(out["mcpServers"]["s"].get("api_key").is_none());
+    assert!(out["mcpServer"].get("api_key").is_none());
+    assert!(out["providers"]["p"].get("api_key").is_none());
+    assert_eq!(out["mcpServers"]["s"]["apiKey"], "t");
 }
 
 /// Tab metadata — mirrored by the frontend tab store on every tab event.

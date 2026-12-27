@@ -24,9 +24,8 @@ use crate::storage::provider_by_id;
 use crate::webview_manager::WebviewManager;
 
 use super::react_loop::{
-    base64_encode, cap_state_json, compact_messages, emit_step, eval_webview, follow_active_tab,
-    get_state, tab_follow_note, truncated_turn_message, upsert_observation,
-    TRUNCATED_TOOL_CALLS_NUDGE,
+    base64_encode, cap_state_json, compact_messages, emit_step, eval_webview, force_compact, get_state,
+    tab_follow_note, truncated_turn_message, upsert_observation, TRUNCATED_TOOL_CALLS_NUDGE,
 };
 use super::tools::execute_tool;
 
@@ -297,11 +296,11 @@ pub async fn agent_chat(
                                                         // Chat turns follow the stored default execution mode (no per-turn picker).
     crate::agent::exec_mode::apply_exec_mode(&app, &mut cfg, None);
     // The frontend can cancel BEFORE the first round — the mode classification
-    // LLM call and the MCP connect above are both multi-second awaits. A stop
-    // arriving during either must kill the turn instead of being wiped here.
-    let was_cancelled = controller.is_cancelled(&task_id);
-    controller.clear_cancel(&task_id);
-    if was_cancelled {
+    // LLM call and the MCP connect above are both multi-second awaits. Consume
+    // any pre-start flag ATOMICALLY under one lock: `is_cancelled` +
+    // `clear_cancel` used to wipe a Stop arriving between the two calls. Once
+    // take_cancelled returns false, a subsequent Stop stays set for the loop.
+    if controller.take_cancelled(&task_id) {
         on_event.send(cancel_terminal_event()).ok();
         return Ok(task_id);
     }
@@ -406,6 +405,7 @@ pub async fn agent_chat(
     // Token usage accumulated across this turn's LLM requests — stays `None`
     // when the provider never reports usage (never a fake `0/0` total).
     let mut usage_total: Option<crate::llm::Usage> = None;
+    let tools_tokens = crate::llm::est_tools_tokens(&tools);
 
     for round in 1..=max_rounds {
         last_round_started = round;
@@ -426,18 +426,16 @@ pub async fn agent_chat(
         // moved focus (e.g. clicking a link that opened a new tab) — never on
         // a manual user tab switch. Tell the model when it happened: the
         // observation below is a different page than its last action ran on.
-        if let Some(title) = follow_active_tab(&state, &mut current_tab, &agent_tabs) {
+        if let Some(title) =
+            crate::agent::react_loop::follow_active_tab_from(&state, &mut current_tab, &mut agent_tabs)
+        {
             messages.push(Message::user(tab_follow_note(&title)));
         }
 
         // Trim old tool turns so long multi-tool turns stay inside the context
         // window (react_loop/autonomous compact the same way; the chat loop
         // used to grow unbounded — with vision, a screenshot per round).
-        compact_messages(
-            &mut messages,
-            provider.context_length,
-            crate::llm::est_tools_tokens(&tools),
-        );
+        compact_messages(&mut messages, provider.context_length, tools_tokens);
 
         // Vision modes (screenshot / human) re-observe the page EVERY round:
         // fresh screenshot + element list, superseding the previous round's
@@ -449,46 +447,59 @@ pub async fn agent_chat(
             }
         }
 
-        let req = ChatRequest {
-            messages: messages.clone(),
-            tools: tools.clone(),
-            temperature: cfg.temperature,
-        };
-        // STREAMING round: text/thinking deltas are forwarded to the UI as
-        // the model produces them (the old non-streaming call made the user
-        // wait for the entire reply), and the assembled result — text, tool
-        // calls, truncation flag, usage — comes back exactly like the
-        // non-streaming ChatResponse used to.
-        // Interrupt the in-flight stream (and any provider retry sleeps inside
-        // it) as soon as the user hits Stop: dropping the future aborts the
-        // HTTP request instead of letting it bill tokens to completion.
-        let waited = tokio::select! {
-            r = stream_chat_turn(&provider, &req, &on_event) => Some(r),
-            _ = controller.wait_cancelled(&task_id) => None,
-        };
-        let resp = match waited {
-            None => {
-                _status.finish("用户已停止任务。", "cancelled");
-                on_event.send(cancel_terminal_event()).ok();
-                controller.clear_cancel(&task_id);
-                return Ok(task_id);
-            }
-            Some(Ok(r)) => r,
-            Some(Err(e)) => {
-                // Condensed + URL-redacted via AppError (JSON `message` when
-                // present, ≤500 chars) — never a raw 64 KiB provider HTML body
-                // into UI events or job status.
-                let msg = crate::error::AppError::from(e).message;
-                _status.finish(&format!("error: {}", msg), "error");
-                on_event
-                    .send(AgentChatEvent::Error {
-                        message: msg.clone(),
-                    })
-                    .ok();
-                // Same leak fix as the other early returns: this turn is over,
-                // so its cancel flag must not survive into the next one.
-                controller.clear_cancel(&task_id);
-                return Err(msg);
+        // STREAMING model call with at most ONE force-compact retry on context
+        // overflow (R-068). The retry loop wraps ONLY this model call: no tool
+        // has been executed for this round yet, and retrying never re-executes
+        // prior rounds' tools or recurses into `agent_chat`. `biased` cancel
+        // first ensures a Stop ready alongside a failed request still cancels.
+        let mut overflow_retries = 0u32;
+        let resp = 'model_attempt: loop {
+            let req = ChatRequest {
+                messages: messages.clone(),
+                tools: tools.clone(),
+                temperature: cfg.temperature,
+            };
+            // Interrupt the in-flight stream (and any provider retry sleeps
+            // inside it) as soon as the user hits Stop: dropping the future
+            // aborts the HTTP request instead of billing tokens to completion.
+            let waited = tokio::select! {
+                biased;
+                _ = controller.wait_cancelled(&task_id) => None,
+                r = stream_chat_turn(&provider, &req, &on_event) => Some(r),
+            };
+            match waited {
+                None => {
+                    _status.finish("用户已停止任务。", "cancelled");
+                    on_event.send(cancel_terminal_event()).ok();
+                    controller.clear_cancel(&task_id);
+                    return Ok(task_id);
+                }
+                Some(Ok(r)) => break 'model_attempt r,
+                Some(Err(e)) => {
+                    let is_overflow = crate::llm::llm_error_is_context_overflow(&e);
+                    if prepare_chat_overflow_retry(
+                        &mut messages,
+                        provider.context_length,
+                        tools_tokens,
+                        is_overflow,
+                        overflow_retries,
+                    ) {
+                        overflow_retries += 1;
+                        continue 'model_attempt;
+                    }
+                    // Condensed + URL-redacted via AppError (JSON `message`
+                    // when present, ≤500 chars) — never a raw 64 KiB provider
+                    // HTML body into UI events or job status.
+                    let msg = crate::error::AppError::from(e).message;
+                    _status.finish(&format!("error: {}", msg), "error");
+                    on_event
+                        .send(AgentChatEvent::Error {
+                            message: msg.clone(),
+                        })
+                        .ok();
+                    controller.clear_cancel(&task_id);
+                    return Err(msg);
+                }
             }
         };
 
@@ -572,7 +583,7 @@ pub async fn agent_chat(
         // a failed report). `resp.content` fallback was already streamed via
         // Delta — re-emitting it would duplicate the bubble.
         let mut done_delta: Option<String> = None;
-        for (tc_index, tc) in resp.tool_calls.iter().enumerate() {
+        'tool_calls: for (tc_index, tc) in resp.tool_calls.iter().enumerate() {
             if controller.is_cancelled(&task_id) {
                 break;
             }
@@ -703,30 +714,68 @@ pub async fn agent_chat(
                 continue;
             }
 
+            // Last check BEFORE entering execute_tool (which runs its own
+            // confirmation/highlight gates): a Stop that arrived after Action
+            // emission or after an earlier sibling tool must never dispatch.
+            if controller.is_cancelled(&task_id) {
+                break 'tool_calls;
+            }
             let mut pending_images: Vec<String> = vec![];
             // Chat turns aren't persisted as jobs — screenshots still flow out
             // via the xbr://agent-screenshot event (emitted by execute_tool's
             // screenshot arm together with the saved evidence file), so a
             // throwaway collector is enough here.
             let mut turn_screenshots: Vec<String> = vec![];
-            let (result_text, ok) = match execute_tool(
-                &app,
-                &state,
-                &controller,
-                &mut current_tab,
-                &task_id,
-                round,
-                tc_index,
-                tc,
-                &cfg,
-                &allowed_tools,
-                &mut pending_images,
-                &mut turn_screenshots,
-                &mut agent_tabs,
-                &steps,
-            )
-            .await
-            {
+            // Tools without internal cancellation support are dropped on Stop:
+            // select! cancels `execute_tool` (RunGuard then sweeps pending
+            // dialogs/cancel flag/run slot). `biased` gives an already-set
+            // cancel priority over polling a tool future.
+            let exec_outcome = tokio::select! {
+                biased;
+                _ = controller.wait_cancelled(&task_id) => None,
+                r = execute_tool(
+                    &app,
+                    &state,
+                    &controller,
+                    &mut current_tab,
+                    &task_id,
+                    round,
+                    tc_index,
+                    tc,
+                    &cfg,
+                    &allowed_tools,
+                    &mut pending_images,
+                    &mut turn_screenshots,
+                    &mut agent_tabs,
+                    &steps,
+                ) => Some(r),
+            };
+            let Some(exec_result) = exec_outcome else {
+                // Dropping execute_tool skips its non-RAII post-await
+                // `clear_highlight()` tail. Clear on the (possibly updated)
+                // working tab now so Stop during flash_highlight's 250ms dwell
+                // or confirm wait never leaves outlines/badges/listeners on the
+                // user's page. Bounded so cleanup cannot hang shutdown.
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    crate::agent::tools::util::clear_highlight(&state, &current_tab),
+                )
+                .await;
+                // Close only the already-announced Action chip (not a terminal
+                // event); the post-loop cancellation branch below emits the
+                // SINGLE terminal cancel event and finishes status once.
+                on_event
+                    .send(AgentChatEvent::ActionResult {
+                        round,
+                        call: tc_index,
+                        name: tc.function.name.clone(),
+                        result: "用户已停止任务。".into(),
+                        ok: false,
+                    })
+                    .ok();
+                break 'tool_calls;
+            };
+            let (result_text, ok) = match exec_result {
                 Ok(t) => {
                     let ok = !result_is_refusal(&t);
                     (t, ok)
@@ -780,10 +829,14 @@ pub async fn agent_chat(
         // final answer; stop instead of burning another round.
         if let Some(summary) = done_summary {
             final_text = summary;
-            // Only emit the part of the final text the user hasn't seen yet.
-            if let Some(delta) = done_delta.take() {
-                if !delta.is_empty() {
-                    on_event.send(AgentChatEvent::Delta { text: delta }).ok();
+            // Failed `done(success=false)` terminates with ONE Error event
+            // carrying the failure summary/reason below — do NOT also stream
+            // the failure report as a Delta (or later send a Done event).
+            if !done_failed {
+                if let Some(delta) = done_delta.take() {
+                    if !delta.is_empty() {
+                        on_event.send(AgentChatEvent::Delta { text: delta }).ok();
+                    }
                 }
             }
             break;
@@ -823,17 +876,23 @@ pub async fn agent_chat(
     }
 
     if done_failed {
+        // R-069: model reported `done(success=false)`. Emit ONE terminal
+        // AgentChatEvent::Error with the failure summary/reason (never Done),
+        // keep global `xbr://agent-done` outcome = "error" via StatusGuard, and
+        // return Ok(task_id) so invoke resolution doesn't race a second failure
+        // signal into the UI (same single-channel pattern as cancel).
         _status.finish(&final_text, "error");
-    } else {
-        _status.finish(&final_text, "completed");
+        for evt in done_terminal_events(&final_text, true, rounds, usage_total) {
+            on_event.send(evt).ok();
+        }
+        controller.clear_cancel(&task_id);
+        return Ok(task_id);
     }
-    on_event
-        .send(AgentChatEvent::Done {
-            text: final_text,
-            rounds,
-            usage: usage_total,
-        })
-        .ok();
+
+    _status.finish(&final_text, "completed");
+    for evt in done_terminal_events(&final_text, false, rounds, usage_total) {
+        on_event.send(evt).ok();
+    }
     // The turn is over — drop its cancel flag so the entry doesn't accumulate
     // in the controller (each cancelled run used to leak one forever).
     controller.clear_cancel(&task_id);
@@ -970,15 +1029,17 @@ fn result_is_refusal(text: &str) -> bool {
         || t.starts_with("Could not verify the target")
         || t.starts_with("fill_secret refused")
         || t.starts_with("key_press refused")
+        || t.starts_with("参数不是 JSON 对象")
         || (t.starts_with("工具 `") && t.contains("未在当前场景/模式中启用，已拒绝执行"))
+        || (t.starts_with("工具 `") && t.contains("参数") && t.contains("未执行"))
 }
 
 /// Terminal channel event for a cancelled chat turn. Every cancel branch in
 /// `agent_chat` sends THIS on the channel and returns `Ok(task_id)` from the
 /// invoke — never `Error` on the channel plus `Err("已取消")` from invoke,
 /// which raced two terminal signals into the UI. The UI's channel handler
-/// recognizes `"已取消"` (`/已取消|cancelled/i`) as a user stop and marks the
-/// placeholder `cancelled` instead of a failure bubble.
+/// recognizes the exact standalone `"已取消"` message as a user stop and marks
+/// the placeholder `cancelled` instead of a failure bubble.
 fn cancel_terminal_event() -> AgentChatEvent {
     AgentChatEvent::Error {
         message: "已取消".to_string(),
@@ -1030,11 +1091,7 @@ fn should_emit_done_delta(args: &serde_json::Value) -> bool {
 ///   (`"任务已完成。"` / the `原因:` failure report must reach the UI);
 /// - fallback from non-empty `resp.content`: content already streamed → only
 ///   emit a newly appended `\n原因: ...` suffix, if any.
-fn done_delta_text(
-    args: &serde_json::Value,
-    content: &str,
-    final_text: &str,
-) -> Option<String> {
+fn done_delta_text(args: &serde_json::Value, content: &str, final_text: &str) -> Option<String> {
     if final_text.is_empty() {
         return None;
     }
@@ -1064,6 +1121,68 @@ fn empty_reply_error(round_limit_hit: bool, max_rounds: u32) -> String {
     } else {
         "模型连续返回空回复（既无文本也未调用工具），本轮对话已结束。已执行的操作见上方记录。"
             .to_string()
+    }
+}
+
+/// Per-model-call overflow compaction retries in chat (never recursive, never
+/// around tool execution). Pure helpers below drive and unit-test the policy.
+const CHAT_MAX_OVERFLOW_RETRIES: u32 = 1;
+
+fn should_retry_chat_overflow(
+    is_overflow: bool,
+    retries_used: u32,
+    compaction_reduced_history: bool,
+) -> bool {
+    is_overflow && retries_used < CHAT_MAX_OVERFLOW_RETRIES && compaction_reduced_history
+}
+
+fn chat_history_footprint(messages: &[Message]) -> (usize, usize) {
+    let bytes = serde_json::to_vec(messages)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    (messages.len(), bytes)
+}
+
+fn prepare_chat_overflow_retry(
+    messages: &mut Vec<Message>,
+    context_window: u32,
+    tools_tokens: usize,
+    is_overflow: bool,
+    retries_used: u32,
+) -> bool {
+    // Do not mutate history at all for non-overflow errors or once this model
+    // call's single retry has already been used.
+    if !should_retry_chat_overflow(is_overflow, retries_used, true) {
+        return false;
+    }
+    let before = chat_history_footprint(messages);
+    let changed = force_compact(messages, context_window, tools_tokens);
+    let after = chat_history_footprint(messages);
+    // `force_compact` may also insert a short explanatory note; retry ONLY when
+    // the net result really reduced message count OR serialized payload size.
+    let reduced = changed && (after.0 < before.0 || after.1 < before.1);
+    should_retry_chat_overflow(is_overflow, retries_used, reduced)
+}
+
+/// Exactly ONE terminal event for a `done(...)` finish: failed `done` becomes
+/// `Error` (summary + reason text), successful `done` becomes `Done`. Keeping
+/// both branches in one pure constructor prevents emitting Done after Error.
+fn done_terminal_events(
+    text: &str,
+    failed: bool,
+    rounds: u32,
+    usage: Option<crate::llm::Usage>,
+) -> Vec<AgentChatEvent> {
+    if failed {
+        vec![AgentChatEvent::Error {
+            message: text.to_string(),
+        }]
+    } else {
+        vec![AgentChatEvent::Done {
+            text: text.to_string(),
+            rounds,
+            usage,
+        }]
     }
 }
 
@@ -1351,10 +1470,11 @@ async fn build_vision_observation(state: &WebviewManager, tab_id: &str) -> Optio
 #[cfg(test)]
 mod history_tests {
     use super::{
-        cancel_terminal_event, empty_reply_error, history_window_start, resolve_done_args,
-        result_is_refusal,
+        cancel_terminal_event, done_terminal_events, empty_reply_error, history_window_start,
+        prepare_chat_overflow_retry, resolve_done_args, result_is_refusal,
+        should_retry_chat_overflow,
     };
-    use crate::llm::Message;
+    use crate::llm::{FunctionCall, Message, ToolCall};
 
     #[test]
     fn cancel_terminal_event_is_single_channel_stop_event() {
@@ -1407,6 +1527,7 @@ mod history_tests {
             "fill_secret refused: the current page is not served over HTTPS (origin: http://x.test). Refusing to write a vault secret into a non-encrypted page.",
             "fill_secret refused: the page changed after you confirmed (origin no longer matches). Action skipped.",
             "key_press refused: 'alt+f4' 是窗口/系统级快捷键，不允许由工具发送",
+            "工具 `click` 的参数不是 JSON 对象，未执行。请输出合法的 JSON 对象参数后重新调用。",
         ] {
             assert!(result_is_refusal(refused), "{refused:?}");
         }
@@ -1456,6 +1577,75 @@ mod history_tests {
             Message::tool_result("c2", "r2"),
         ];
         assert_eq!(history_window_start(&tools_only, 1), 2);
+    }
+
+    #[test]
+    fn done_success_false_emits_single_error_never_done() {
+        let (summary, failed) = resolve_done_args(
+            &serde_json::json!({ "summary": "抓取失败", "success": false, "error": "连接超时" }),
+            "",
+        );
+        assert!(failed);
+        assert_eq!(summary, "抓取失败\n原因: 连接超时");
+        let events = done_terminal_events(&summary, failed, 3, None);
+        assert_eq!(events.len(), 1, "exactly one terminal chat event");
+        let v = serde_json::to_value(&events[0]).unwrap();
+        assert_eq!(v["kind"], "error", "failed done must NOT emit kind=done");
+        assert_eq!(v["message"], "抓取失败\n原因: 连接超时");
+
+        let ok_events = done_terminal_events("完成", false, 3, None);
+        assert_eq!(ok_events.len(), 1);
+        assert_eq!(serde_json::to_value(&ok_events[0]).unwrap()["kind"], "done");
+    }
+
+    #[test]
+    fn chat_overflow_retry_requires_overflow_real_shrink_and_single_budget() {
+        assert!(should_retry_chat_overflow(true, 0, true));
+        assert!(!should_retry_chat_overflow(false, 0, true));
+        assert!(!should_retry_chat_overflow(true, 1, true));
+        assert!(!should_retry_chat_overflow(true, 0, false));
+
+        let make_history = || {
+            let mut msgs = vec![Message::system("system"), Message::user("start")];
+            for i in 0..5 {
+                msgs.push(Message::assistant(
+                    Some(format!("step {i}")),
+                    vec![ToolCall {
+                        id: format!("c{i}"),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "curl".into(),
+                            arguments: "{}".into(),
+                        },
+                    }],
+                ));
+                msgs.push(Message::tool_result(format!("c{i}"), "x".repeat(20_000)));
+            }
+            msgs
+        };
+
+        // Non-overflow error never mutates history and never retries.
+        let mut non_overflow = make_history();
+        let before = non_overflow.clone();
+        assert!(!prepare_chat_overflow_retry(
+            &mut non_overflow,
+            16_384,
+            0,
+            false,
+            0
+        ));
+        assert_eq!(
+            serde_json::to_value(&non_overflow).unwrap(),
+            serde_json::to_value(&before).unwrap()
+        );
+
+        // First overflow compacts a genuinely smaller history -> retry once.
+        let mut msgs = make_history();
+        assert!(prepare_chat_overflow_retry(&mut msgs, 16_384, 0, true, 0));
+        // Second overflow on the same model call has used its 1 retry budget.
+        let after_first = serde_json::to_value(&msgs).unwrap();
+        assert!(!prepare_chat_overflow_retry(&mut msgs, 16_384, 0, true, 1));
+        assert_eq!(serde_json::to_value(&msgs).unwrap(), after_first);
     }
 }
 

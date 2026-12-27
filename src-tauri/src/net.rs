@@ -27,6 +27,8 @@ use tauri::Manager;
 use crate::proxy::{backend_proxy_plan, proxy_fingerprint, BackendProxyPlan};
 use crate::storage::{ProxySettings, SettingsState};
 
+pub(crate) use crate::proxy::proxy_dns_pin_effective;
+
 /// How long a `System`-mode client is reused before rebuilding to re-read OS
 /// and environment proxy settings (15–30 s window: fast recovery, not a
 /// per-request rebuild).
@@ -158,6 +160,22 @@ fn proxy_from_app(app: &tauri::AppHandle) -> ProxySettings {
         .unwrap_or_default()
 }
 
+/// The configured `BackendProxyPlan` for `url` (loopback targets always map to
+/// `Direct`, Manual validation fails closed with `Err`). Exposed so callers can
+/// pair it with `crate::proxy::resolve_target_proxy` per target/hop before
+/// building the per-hop client via [`try_no_redirect_client_for_plan`].
+pub(crate) fn proxy_plan_for_request(
+    app: Option<&tauri::AppHandle>,
+    url: &str,
+) -> Result<BackendProxyPlan, String> {
+    if let Some(app) = app {
+        note_app_handle(app);
+    }
+    let proxy = app.map(proxy_from_app).unwrap_or_default();
+    let loopback = is_loopback_url(url);
+    backend_proxy_plan(&proxy, loopback)
+}
+
 /// Build a pooled client for `url` honoring current proxy settings.
 ///
 /// - `app = Some`: reads `SettingsState.proxy` on every call (not frozen in a
@@ -194,30 +212,29 @@ pub(crate) fn try_no_redirect_client_for_request(
     try_client_for_request_opts(app, url, timeout, true)
 }
 
-/// Per-hop no-redirect client that pins `host` to already-verified IP addresses
-/// via `resolve_to_addrs`, closing the DNS-rebinding TOCTOU window between an
-/// SSRF DNS check and connect. Built UNCACHED so per-target IP pins never
-/// pollute the shared connection pool's cached clients. Fails closed on invalid
-/// Manual proxy settings just like [`try_no_redirect_client_for_request`].
-pub(crate) fn try_no_redirect_client_pinned(
-    app: Option<&tauri::AppHandle>,
-    url: &str,
+/// Per-hop no-redirect client built from an ALREADY-RESOLVED per-target `plan`
+/// (typically `crate::proxy::resolve_target_proxy(...).client_plan`), pinning
+/// `host` to the supplied `addrs` via `resolve_to_addrs` when `addrs` is non-empty.
+/// Built UNCACHED so per-target IP pins never pollute shared pools.
+///
+/// Taking `plan` explicitly (rather than re-reading proxy settings here) means
+/// the caller's per-hop `proxy_dns_unpinned` decision and the client's actual
+/// routing are the SAME plan: `Direct` uses `.no_proxy()` so pins are guaranteed
+/// to constrain the connection, `Manual` fails closed on an invalid proxy URL,
+/// and `System` keeps reqwest's system matcher only when a system proxy was
+/// resolved for this target.
+pub(crate) fn try_no_redirect_client_for_plan(
+    plan: &BackendProxyPlan,
     timeout: Duration,
     host: &str,
     addrs: &[std::net::SocketAddr],
 ) -> Result<Arc<reqwest::Client>, String> {
-    if let Some(app) = app {
-        note_app_handle(app);
-    }
-    let proxy = app.map(proxy_from_app).unwrap_or_default();
-    let loopback = is_loopback_url(url);
-    let plan = backend_proxy_plan(&proxy, loopback)?;
     let pin = if host.trim().is_empty() || addrs.is_empty() {
         None
     } else {
         Some((host, addrs))
     };
-    build_client_with_pin(&plan, timeout, true, pin)
+    build_client_with_pin(plan, timeout, true, pin)
 }
 
 fn try_client_for_request_opts(
@@ -398,6 +415,28 @@ mod tests {
     }
 
     #[test]
+    fn proxy_plan_for_request_matches_builder_routing_and_pin_effective() {
+        assert_eq!(
+            proxy_plan_for_request(None, "http://127.0.0.1:9/probe"),
+            Ok(BackendProxyPlan::Direct)
+        );
+        assert_eq!(
+            proxy_plan_for_request(None, "http://localhost:9/probe"),
+            Ok(BackendProxyPlan::Direct)
+        );
+        assert_eq!(
+            proxy_plan_for_request(None, "https://example.com/"),
+            Ok(BackendProxyPlan::System)
+        );
+        // Pin is only effective for Direct (loopback / Off), never for proxy plans.
+        assert!(proxy_dns_pin_effective(&BackendProxyPlan::Direct));
+        assert!(!proxy_dns_pin_effective(&BackendProxyPlan::System));
+        assert!(!proxy_dns_pin_effective(&BackendProxyPlan::Manual(
+            "http://127.0.0.1:7890".into()
+        )));
+    }
+
+    #[test]
     fn system_ttl_expires_but_manual_and_direct_do_not_time_expire() {
         let t0 = Instant::now();
         assert!(entry_fresh(true, t0, t0 + Duration::from_secs(19)));
@@ -470,6 +509,13 @@ mod tests {
         )
         .is_err());
         assert!(build_client(&BackendProxyPlan::Manual("".into()), t, true).is_err());
+        assert!(try_no_redirect_client_for_plan(
+            &BackendProxyPlan::Manual("http://[invalid".into()),
+            t,
+            "example.com",
+            &[],
+        )
+        .is_err());
     }
 
     #[test]
@@ -488,19 +534,18 @@ mod tests {
         )
         .is_ok());
 
-        // Pinned uncached clients build cleanly and never share pool cache Arc.
+        // Pinned uncached clients built from an explicit plan build cleanly and
+        // never share pool cache Arc.
         let sa: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
-        let p1 = try_no_redirect_client_pinned(
-            None,
-            "https://example.com/a",
+        let p1 = try_no_redirect_client_for_plan(
+            &BackendProxyPlan::Direct,
             Duration::from_secs(5),
             "example.com",
             std::slice::from_ref(&sa),
         )
         .unwrap();
-        let p2 = try_no_redirect_client_pinned(
-            None,
-            "https://example.com/a",
+        let p2 = try_no_redirect_client_for_plan(
+            &BackendProxyPlan::Direct,
             Duration::from_secs(5),
             "example.com",
             std::slice::from_ref(&sa),
@@ -510,6 +555,13 @@ mod tests {
             !Arc::ptr_eq(&p1, &p2),
             "IP-pinned clients are per-hop uncached instances"
         );
+        assert!(try_no_redirect_client_for_plan(
+            &BackendProxyPlan::Manual("http://127.0.0.1:7890".into()),
+            Duration::from_secs(5),
+            "example.com",
+            std::slice::from_ref(&sa),
+        )
+        .is_ok());
 
         // Directly build the three plans' clients (build-time correctness of
         // reqwest 0.13 builder API incl. rustls ring provider, no network I/O).

@@ -3,7 +3,7 @@
 // 1) Agent mode: natural-language task, AI infers selectors & paginates.
 // 2) Direct mode: list URLs + explicit schema, runs batch_crawl, previews + exports.
 
-import { computed, onBeforeUnmount, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { errorMessage } from "../../lib/errors";
 import SceneRunner from "../SceneRunner.vue";
 import InputBox from "../InputBox.vue";
@@ -17,12 +17,21 @@ const props = defineProps<{ tabId: string | null }>();
 const mode = ref<"agent" | "direct">("agent");
 
 // --- agent mode ---
-const { task, runTask, runCount, run: runAgent } = useSceneRun("crawler", {
+const {
+  task,
+  runTask,
+  runCount,
+  run: runAgent,
+} = useSceneRun("crawler", {
   canRun: () => !!props.tabId,
 });
 
 // --- direct mode ---
-interface FieldDef { name: string; selector: string; attr: string; }
+interface FieldDef {
+  name: string;
+  selector: string;
+  attr: string;
+}
 const fields = ref<FieldDef[]>([{ name: "title", selector: "h2", attr: "" }]);
 /** Per-record container: every match is one row, and each field is looked up
  *  INSIDE it (that is how the backend's extractAll reads `schema.selector`).
@@ -53,15 +62,27 @@ const flatRows = computed(() => {
 });
 
 async function runBatch() {
-  const urls = urlsText.value.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+  const urls = urlsText.value
+    .split(/\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
   const schemaFields: Record<string, { selector?: string; attr?: string }> = {};
   let unnamedCount = 0;
   for (const f of fields.value) {
-    if (!f.name) { unnamedCount++; continue; }
+    if (!f.name) {
+      unnamedCount++;
+      continue;
+    }
     schemaFields[f.name] = f.selector ? { selector: f.selector, attr: f.attr || undefined } : {};
   }
-  if (!urls.length) { batchErr.value = "请输入至少一个 URL"; return; }
-  if (!Object.keys(schemaFields).length) { batchErr.value = "请至少填写一个字段名和选择器"; return; }
+  if (!urls.length) {
+    batchErr.value = "请输入至少一个 URL";
+    return;
+  }
+  if (!Object.keys(schemaFields).length) {
+    batchErr.value = "请至少填写一个字段名和选择器";
+    return;
+  }
   if (unnamedCount > 0) {
     // Keep the skip notice visible through the run — the unconditional reset
     // below used to flash it away before a single paint, so skipped fields
@@ -97,6 +118,20 @@ async function cancelBatch() {
   }
 }
 
+// Leaving 精确模式 for 智能模式 abandons the batch UI (progress + 停止 entry):
+// actively cancel the backend batch crawl so it doesn't keep opening tabs and
+// scraping in the background with nobody watching. The 停止 button in direct
+// mode remains available for cancelling without switching modes.
+watch(
+  mode,
+  (next, prev) => {
+    if (prev === "direct" && next !== "direct" && batchBusy.value) {
+      void cancelBatch();
+    }
+  },
+  { flush: "sync" },
+);
+
 // A batch crawl keeps running in the backend after this panel is gone (a mode
 // or scene switch unmounts it): no progress, no stop button, and the tabs it
 // opens keep coming. Cancel on the way out.
@@ -121,7 +156,9 @@ function exportData(fmt: "json" | "csv") {
       const v = (s || "").replace(/"/g, '""');
       return /^[=+\-@\t\r]/.test(v) ? `"'${v}"` : `"${v}"`;
     };
-    content = [cols.join(","), ...rows.map((r) => cols.map((c) => esc(r[c] || "")).join(","))].join("\n");
+    content = [cols.join(","), ...rows.map((r) => cols.map((c) => esc(r[c] || "")).join(","))].join(
+      "\n",
+    );
     mime = "text/csv";
   }
   const blob = new Blob([content], { type: mime });
@@ -139,12 +176,20 @@ function exportData(fmt: "json" | "csv") {
   <div class="panel">
     <div class="mode-tabs">
       <button :class="{ on: mode === 'agent' }" @click="mode = 'agent'">智能模式（AI 推断）</button>
-      <button :class="{ on: mode === 'direct' }" @click="mode = 'direct'">精确模式（指定选择器）</button>
+      <button :class="{ on: mode === 'direct' }" @click="mode = 'direct'">
+        精确模式（指定选择器）
+      </button>
     </div>
 
     <!-- Agent mode -->
     <template v-if="mode === 'agent'">
-      <SceneRunner v-if="runTask" :key="runCount" scene="crawler" :task="runTask" :tab-id="props.tabId" />
+      <SceneRunner
+        v-if="runTask"
+        :key="runCount"
+        scene="crawler"
+        :task="runTask"
+        :tab-id="props.tabId"
+      />
       <p v-else-if="!props.tabId" class="warn">请先打开要抓取的列表页。</p>
 
       <!-- Crawl input (unified input box): picker + crawl docked bottom-right -->
@@ -160,7 +205,14 @@ function exportData(fmt: "json" | "csv") {
           </template>
           <template #right>
             <ModelPicker borderless />
-            <button class="run" :disabled="!task.trim() || !props.tabId" title="抓取" @click="runAgent"><Icon name="bug" :size="14" /></button>
+            <button
+              class="run"
+              :disabled="!task.trim() || !props.tabId"
+              title="抓取"
+              @click="runAgent"
+            >
+              <Icon name="bug" :size="14" />
+            </button>
           </template>
         </InputBox>
       </div>
@@ -169,19 +221,32 @@ function exportData(fmt: "json" | "csv") {
     <!-- Direct mode -->
     <template v-else>
       <div class="direct">
-        <label class="blk">URL 列表（每行一个）
-          <textarea v-model="urlsText" rows="3" placeholder="https://example.com/page1&#10;https://example.com/page2"></textarea>
+        <label class="blk"
+          >URL 列表（每行一个）
+          <textarea
+            v-model="urlsText"
+            rows="3"
+            placeholder="https://example.com/page1&#10;https://example.com/page2"
+          ></textarea>
         </label>
-        <label class="blk">条目选择器（每条记录的容器，字段在它内部查找）
-          <input v-model="itemSelector" placeholder="如 .item — 留空则按 body 整页提取一条（适合详情页）" />
+        <label class="blk"
+          >条目选择器（每条记录的容器，字段在它内部查找）
+          <input
+            v-model="itemSelector"
+            placeholder="如 .item — 留空则按 body 整页提取一条（适合详情页）"
+          />
         </label>
         <div class="blk">
-          <div class="blk-head"><span>字段映射</span><button class="link" @click="addField">+ 添加字段</button></div>
+          <div class="blk-head">
+            <span>字段映射</span><button class="link" @click="addField">+ 添加字段</button>
+          </div>
           <div v-for="(f, i) in fields" :key="i" class="field-row">
             <input v-model="f.name" placeholder="字段名" />
             <input v-model="f.selector" placeholder="CSS 选择器" />
             <input v-model="f.attr" placeholder="属性(可选,如href)" />
-            <button class="link danger" @click="removeField(i)" title="删除字段"><Icon name="close" :size="11" /></button>
+            <button class="link danger" @click="removeField(i)" title="删除字段">
+              <Icon name="close" :size="11" />
+            </button>
           </div>
         </div>
         <!-- Picker docks bottom-left of the run button — same composer
@@ -197,7 +262,12 @@ function exportData(fmt: "json" | "csv") {
 
         <div v-if="batchResult" class="result">
           <div class="result-head">
-            <span>共 {{ batchResult.totalRecords }} 条记录（{{ batchResult.results.length }} 页，{{ batchResult.errors }} 失败）</span>
+            <span
+              >共 {{ batchResult.totalRecords }} 条记录（{{ batchResult.results.length }} 页，{{
+                batchResult.errors
+              }}
+              失败）</span
+            >
             <div class="exports">
               <button class="link" @click="exportData('csv')">导出 CSV</button>
               <button class="link" @click="exportData('json')">导出 JSON</button>
@@ -206,7 +276,9 @@ function exportData(fmt: "json" | "csv") {
           <div class="table-wrap">
             <table>
               <thead>
-                <tr><th v-for="k in Object.keys(flatRows[0] || {})" :key="k">{{ k }}</th></tr>
+                <tr>
+                  <th v-for="k in Object.keys(flatRows[0] || {})" :key="k">{{ k }}</th>
+                </tr>
               </thead>
               <tbody>
                 <tr v-for="(row, i) in flatRows" :key="i">
@@ -222,49 +294,162 @@ function exportData(fmt: "json" | "csv") {
 </template>
 
 <style scoped>
-.panel { display: flex; flex-direction: column; gap: var(--space-2); flex: 1 1 auto; min-height: 0; overflow: hidden; }
-.mode-tabs { display: flex; gap: var(--space-1); }
-.mode-tabs button {
-  border: none; background: transparent; color: var(--text-dim); padding: 4px 10px;
-  border-radius: var(--radius); cursor: pointer; font-size: 12px;
+.panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
 }
-.mode-tabs button:hover:not(.on) { background: var(--hover); color: var(--text); }
-.mode-tabs button.on { background: var(--active); color: var(--text); }
+.mode-tabs {
+  display: flex;
+  gap: var(--space-1);
+}
+.mode-tabs button {
+  border: none;
+  background: transparent;
+  color: var(--text-dim);
+  padding: 4px 10px;
+  border-radius: var(--radius);
+  cursor: pointer;
+  font-size: 12px;
+}
+.mode-tabs button:hover:not(.on) {
+  background: var(--hover);
+  color: var(--text);
+}
+.mode-tabs button.on {
+  background: var(--active);
+  color: var(--text);
+}
 /* Bottom zone: the crawl input box, pinned to the panel bottom */
 .form-zone {
   margin-top: auto;
 }
 .primary {
-  background: var(--accent); border: none; color: var(--accent-ink); font-weight: 600;
-  border-radius: var(--radius); padding: 6px 16px; cursor: pointer; font-size: 12px; white-space: nowrap;
+  background: var(--accent);
+  border: none;
+  color: var(--accent-ink);
+  font-weight: 600;
+  border-radius: var(--radius);
+  padding: 6px 16px;
+  cursor: pointer;
+  font-size: 12px;
+  white-space: nowrap;
   transition: filter var(--dur-fast);
 }
-.primary:hover:not(:disabled) { filter: brightness(1.1); }
-.primary:disabled { opacity: 0.5; }
-.direct { display: flex; flex-direction: column; gap: var(--space-2); }
+.primary:hover:not(:disabled) {
+  filter: brightness(1.1);
+}
+.primary:disabled {
+  opacity: 0.5;
+}
+.direct {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
 /* Picker bottom-left, run button bottom-right (composer position). */
 .run-row {
   display: flex;
   align-items: center;
   gap: var(--space-2);
 }
-.run-row .primary { margin-left: auto; }
-.blk { display: flex; flex-direction: column; gap: var(--space-1); font-size: 11px; color: var(--text-faint); }
-.blk textarea, .blk input {
-  background: var(--chrome-bg-2); border: 1px solid var(--border); color: var(--text);
-  border-radius: var(--radius); padding: 6px 8px; font-size: 12px; outline: none; font-family: inherit;
+.run-row .primary {
+  margin-left: auto;
 }
-.blk-head { display: flex; justify-content: space-between; align-items: center; }
-.field-row { display: flex; gap: var(--space-1); }
-.field-row input { flex: 1; min-width: 0; }
-.link { display: inline-flex; align-items: center; background: transparent; border: none; color: var(--accent); cursor: pointer; font-size: 11px; padding: 0; }
-.link.danger { color: var(--danger); }
-.result { display: flex; flex-direction: column; gap: var(--space-1); flex: 1 1 auto; min-height: 0; }
-.result-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--text); }
-.exports { display: flex; gap: var(--space-2); }
-.table-wrap { flex: 1 1 auto; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius); }
-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
-th, td { padding: 5px 8px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
-th { background: var(--chrome-bg-2); color: var(--text-dim); position: sticky; top: 0; }
-.warn { color: var(--warn); font-size: 12px; }
+.blk {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  font-size: 11px;
+  color: var(--text-faint);
+}
+.blk textarea,
+.blk input {
+  background: var(--chrome-bg-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: var(--radius);
+  padding: 6px 8px;
+  font-size: 12px;
+  outline: none;
+  font-family: inherit;
+}
+.blk-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+.field-row {
+  display: flex;
+  gap: var(--space-1);
+}
+.field-row input {
+  flex: 1;
+  min-width: 0;
+}
+.link {
+  display: inline-flex;
+  align-items: center;
+  background: transparent;
+  border: none;
+  color: var(--accent);
+  cursor: pointer;
+  font-size: 11px;
+  padding: 0;
+}
+.link.danger {
+  color: var(--danger);
+}
+.result {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.result-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  color: var(--text);
+}
+.exports {
+  display: flex;
+  gap: var(--space-2);
+}
+.table-wrap {
+  flex: 1 1 auto;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+}
+th,
+td {
+  padding: 5px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+th {
+  background: var(--chrome-bg-2);
+  color: var(--text-dim);
+  position: sticky;
+  top: 0;
+}
+.warn {
+  color: var(--warn);
+  font-size: 12px;
+}
 </style>

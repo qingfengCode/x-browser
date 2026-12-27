@@ -418,9 +418,12 @@ pub async fn wait_for_text(
         .map_err(crate::error::AppError::from)
 }
 
-/// Wait until network activity settles: no requests in flight and none
-/// completed within `quiet_ms`. Returns {idle, pending, sinceLast} — callers
-/// should check `idle` before asserting/extracting.
+/// Wait until tracked network activity settles: no requests in flight and none
+/// completed within `quiet_ms`. Scope is `fetch`/`XHR` plus Resource Timing
+/// completions — it does NOT guarantee slow images/scripts/stylesheets (or
+/// other unobserved subresources) have finished loading. The bridge reports
+/// this explicitly via `scope` / `trackedSubresources: false`; callers must
+/// check `idle` and that scope before asserting/extracting.
 #[tauri::command]
 pub async fn wait_for_network_idle(
     state: State<'_, WebviewManager>,
@@ -639,8 +642,9 @@ pub async fn search_page(
     let tab = state.tab_webview(&id)?;
     let q = serde_json::to_string(&query).unwrap_or_else(|_| "''".into());
     // The submit flavour: a search form without page script is submitted
-    // natively and the page leaves — that IS the outcome (see
-    // `eval_promise_poll_submit`).
+    // natively and the page leaves — accepted as that outcome ONLY when the
+    // new document's URL changed and matches the search form action (R-058,
+    // see `eval_promise_poll_submit`); unrelated navigations never pass.
     eval_promise_poll_submit(&tab, &format!("window.__xbr.intentSearch({})", q), 15000)
         .await
         .map_err(crate::error::AppError::from)

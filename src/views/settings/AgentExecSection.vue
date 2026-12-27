@@ -7,7 +7,7 @@
 // (extraction / waits / screenshot / …) never confirm in any mode, so they
 // are not listed.
 
-import { reactive } from "vue";
+import { reactive, watch } from "vue";
 import type { ExecutionMode } from "../../lib/tauri";
 
 const props = defineProps<{ initial: { mode?: ExecutionMode; autoApprove?: string[] } }>();
@@ -76,6 +76,18 @@ const draft = reactive({
   autoApprove: [...(props.initial.autoApprove ?? [])],
 });
 
+// A retried settings load replaces the snapshot (new props.initial). Without
+// this watch the draft kept the defaults from the failed load and the next
+// footer save overwrote the stored exec mode/whitelist with those stale values.
+watch(
+  () => props.initial,
+  (v) => {
+    draft.mode = (v.mode ?? "auto") as ExecutionMode;
+    draft.autoApprove = [...(v.autoApprove ?? [])];
+  },
+  { immediate: true, deep: true },
+);
+
 function isOn(name: string): boolean {
   return draft.autoApprove.includes(name);
 }
@@ -99,8 +111,8 @@ defineExpose({ collect });
   <section class="agent-exec">
     <h3 class="section-title">执行模式</h3>
     <p class="hint">
-      智能体运行时如何确认会改动页面的操作。任务面板顶部的模式下拉框可对单次运行覆盖这里的默认值；只读工具（提取 /
-      等待 / 截图等）任何模式下都不需要确认。
+      智能体运行时如何确认会改动页面的操作。任务面板顶部的模式下拉框可对单次运行覆盖这里的默认值；只读工具（提取
+      / 等待 / 截图等）任何模式下都不需要确认。
     </p>
 
     <div class="grid">
@@ -122,7 +134,8 @@ defineExpose({ collect });
         <button class="link" @click="selectAll(false)">清空</button>
       </div>
       <p class="hint">
-        勾选的工具在白名单模式下直接执行；支付 / 删除 / 转账等危险关键词命中的操作仍会弹窗确认，白名单不会放行它们。
+        勾选的工具在白名单模式下直接执行；支付 / 删除 /
+        转账等危险关键词命中的操作仍会弹窗确认，白名单不会放行它们。
       </p>
       <div class="wl-groups">
         <div v-for="g in TOOL_CATALOG" :key="g.title" class="wl-group">

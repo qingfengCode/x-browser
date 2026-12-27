@@ -25,9 +25,49 @@ fn unregister_chat_stream(ids: &mut HashSet<String>, task_id: &str) {
     ids.remove(task_id);
 }
 
+/// Lock discipline for `CHAT_STREAMS` + `AgentController` cancel flags:
+/// EVERY path takes `CHAT_STREAMS` FIRST and performs registry mutation +
+/// `clear_cancel` inside that one critical section (lock order is fixed:
+/// `CHAT_STREAMS` -> `controller.cancelled`; `CHAT_STREAMS` is private to this
+/// module and `AgentController` never touches it, so the order never reverses).
+///
+/// With unregister and clear in one critical section, a new stream with the
+/// same `task_id` cannot insert + clear its stale flag between an old guard's
+/// `remove` and its `clear_cancel`: either the old guard runs first (removes +
+/// clears, then releases; new registration follows and a later Stop sticks),
+/// or its id is still in `CHAT_STREAMS` and the new registration is rejected.
+fn register_chat_stream_and_clear_cancel<F>(
+    ids: &mut HashSet<String>,
+    task_id: &str,
+    clear_cancel: F,
+) -> bool
+where
+    F: FnOnce(),
+{
+    if !try_register_chat_stream(ids, task_id) {
+        return false;
+    }
+    clear_cancel();
+    true
+}
+
+/// Unregister + clear cancel while the caller STILL holds the `CHAT_STREAMS`
+/// lock (see [`register_chat_stream_and_clear_cancel`]).
+fn unregister_chat_stream_and_clear_cancel<F>(
+    ids: &mut HashSet<String>,
+    task_id: &str,
+    clear_cancel: F,
+) where
+    F: FnOnce(),
+{
+    unregister_chat_stream(ids, task_id);
+    clear_cancel();
+}
+
 /// RAII owner of one entry in [`CHAT_STREAMS`]. On drop (every exit path,
 /// including early `return` / `?` / panic unwind) removes ONLY this stream's
-/// id from the set and clears ONLY this stream's cancel flag.
+/// id from the set and clears ONLY this stream's cancel flag, atomically under
+/// the `CHAT_STREAMS` lock.
 struct ChatStreamGuard {
     app: AppHandle,
     task_id: String,
@@ -35,13 +75,11 @@ struct ChatStreamGuard {
 
 impl Drop for ChatStreamGuard {
     fn drop(&mut self) {
-        {
-            let mut ids = CHAT_STREAMS.lock();
-            unregister_chat_stream(&mut ids, &self.task_id);
-        }
-        self.app
-            .state::<crate::agent::AgentController>()
-            .clear_cancel(&self.task_id);
+        let mut ids = CHAT_STREAMS.lock();
+        let controller = self.app.state::<crate::agent::AgentController>();
+        unregister_chat_stream_and_clear_cancel(&mut ids, &self.task_id, || {
+            controller.clear_cancel(&self.task_id)
+        });
     }
 }
 
@@ -110,9 +148,15 @@ pub async fn chat_stream(
     let task_id = task_id.unwrap_or_else(|| format!("chat-{}", uuid::Uuid::new_v4()));
     // Reject duplicate live ids BEFORE touching shared cancel state: otherwise
     // a second stream with the same id would clear the first stream's Stop flag.
+    // Registration and stale-cancel clearing happen under ONE CHAT_STREAMS lock
+    // (also held by ChatStreamGuard::drop around unregister+clear), so an old
+    // stream's cleanup can never interleave with this new stream's startup.
     let registered = {
         let mut ids = CHAT_STREAMS.lock();
-        try_register_chat_stream(&mut ids, &task_id)
+        register_chat_stream_and_clear_cancel(&mut ids, &task_id, || {
+            app.state::<crate::agent::AgentController>()
+                .clear_cancel(&task_id)
+        })
     };
     if !registered {
         return Err(crate::error::AppError::invalid("该对话流正在运行中"));
@@ -121,10 +165,6 @@ pub async fn chat_stream(
         app: app.clone(),
         task_id: task_id.clone(),
     };
-    // Id is newly owned by THIS stream: safe to clear a stale cancel flag left
-    // by an earlier finished run with the same id (no live stream can share it).
-    app.state::<crate::agent::AgentController>()
-        .clear_cancel(&task_id);
     // Global "AI running" badge + stop button: this entry point (ask-mode
     // chat) emitted neither status nor done, so the tab bar never showed the
     // badge and its stop button could not cancel a stream — only the sidebar's
@@ -169,7 +209,9 @@ pub async fn chat_stream(
     // chunks — and the select below aborts the request itself.
     let chan = on_event.clone();
     let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_notify = std::sync::Arc::new(tokio::sync::Notify::new());
     let st = stopped.clone();
+    let stop_notify_cb = stop_notify.clone();
     let app2 = app.clone();
     let tid = task_id.clone();
     let stream_fut = super::chat_stream(&app, &req, move |evt| {
@@ -181,37 +223,50 @@ pub async fn chat_stream(
             .is_cancelled(&tid)
         {
             st.store(true, std::sync::atomic::Ordering::Relaxed);
+            // `notify_one` (not `notify_waiters`) stores a permit so a stop
+            // signalled between select iterations is never missed.
+            stop_notify_cb.notify_one();
             return;
         }
         // The frontend closed the channel (unmounted/unsubscribed) — no point
-        // streaming further, treat it as a stop.
+        // streaming further, treat it as a stop and abort HTTP immediately.
         if chan.send(evt).is_err() {
             st.store(true, std::sync::atomic::Ordering::Relaxed);
+            stop_notify_cb.notify_one();
         }
     });
     tokio::pin!(stream_fut);
+    let controller = app.state::<crate::agent::AgentController>();
     let mut result = None;
     let mut aborted = false;
     loop {
         tokio::select! {
             r = &mut stream_fut => { result = Some(r); break; }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {
-                if app
-                    .state::<crate::agent::AgentController>()
-                    .is_cancelled(&task_id)
+            _ = stop_notify.notified() => {
+                if stopped.load(std::sync::atomic::Ordering::Relaxed)
+                    || controller.is_cancelled(&task_id)
                 {
-                    // Dropping the future aborts the in-flight HTTP request (and
-                    // any retry / summarize call inside it). Before, a cancel only
-                    // muted the events: the request ran to completion — tokens
-                    // billed — and the tab bar's "AI 运行中" badge stayed lit until
-                    // the stream finally ended.
+                    aborted = true;
+                    break;
+                }
+            }
+            // Backstop poll (also covers controller cancel while the provider
+            // is idle and no callback runs): catches `stopped` within 100ms even
+            // if a notification was somehow consumed spuriously.
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                if stopped.load(std::sync::atomic::Ordering::Relaxed)
+                    || controller.is_cancelled(&task_id)
+                {
+                    // Dropping `stream_fut` on return aborts the in-flight HTTP
+                    // request (and any retry / summarize call inside it) instead
+                    // of letting it run to completion billing tokens.
                     aborted = true;
                     break;
                 }
             }
         }
     }
-    if aborted {
+    if aborted || stopped.load(std::sync::atomic::Ordering::Relaxed) {
         done_guard.outcome = "cancelled";
         let _ = on_event.send(StreamEvent::Error {
             message: "已取消".to_string(),
@@ -220,17 +275,6 @@ pub async fn chat_stream(
         return Ok(task_id);
     }
     let result = result.expect("the stream future resolved");
-    // The provider stream ignores our cancel flag (an in-flight request can't
-    // be interrupted), so a cancelled turn suppresses events until the stream
-    // ends — a terminal event must still go out so listeners always see a
-    // finish instead of hanging on the channel.
-    if stopped.load(std::sync::atomic::Ordering::Relaxed) {
-        done_guard.outcome = "cancelled";
-        let _ = on_event.send(StreamEvent::Error {
-            message: "已取消".to_string(),
-        });
-        return Ok(task_id);
-    }
     match result {
         Ok(()) => {
             done_guard.outcome = "completed";
@@ -442,5 +486,131 @@ mod tests {
         unregister_chat_stream(&mut ids, "stream-a");
         unregister_chat_stream(&mut ids, "stream-b");
         assert!(ids.is_empty());
+    }
+
+    #[test]
+    fn register_and_drop_clear_cancel_while_still_holding_registry_lock() {
+        // The exact R-072 window was `clear_cancel` running AFTER the
+        // CHAT_STREAMS guard had been dropped. `try_lock` inside the callback
+        // must fail (we already hold the lock), proving it cannot interleave
+        // with another stream's register/drop critical section.
+        let registry = Mutex::new(HashSet::new());
+        let cancels = std::sync::Mutex::new(HashSet::new());
+        {
+            let mut ids = registry.lock();
+            assert!(register_chat_stream_and_clear_cancel(
+                &mut ids,
+                "task-r072",
+                || {
+                    assert!(
+                        registry.try_lock().is_none(),
+                        "register must still hold CHAT_STREAMS during clear_cancel"
+                    );
+                    cancels.lock().unwrap().remove("task-r072");
+                },
+            ));
+        }
+        assert!(registry.lock().contains("task-r072"));
+
+        // A stale Stop arrives just before the old stream's Drop.
+        cancels.lock().unwrap().insert("task-r072".to_string());
+        {
+            let mut ids = registry.lock();
+            unregister_chat_stream_and_clear_cancel(&mut ids, "task-r072", || {
+                assert!(
+                    registry.try_lock().is_none(),
+                    "drop must still hold CHAT_STREAMS during clear_cancel"
+                );
+                cancels.lock().unwrap().remove("task-r072");
+            });
+        }
+        assert!(!registry.lock().contains("task-r072"));
+        assert!(cancels.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn barrier_ordered_old_drop_vs_new_register_never_wipes_new_stop() {
+        use std::sync::{Arc, Barrier};
+        // Two threads released together by a Barrier so old Drop and new
+        // register race in both orders over many rounds. Whichever order the
+        // scheduler picks, once the new stream has registered, a subsequent
+        // Stop flag for that task_id must survive to the end of the round.
+        for _ in 0..64 {
+            let registry = Arc::new(Mutex::new(HashSet::new()));
+            let cancels = Arc::new(std::sync::Mutex::new(HashSet::new()));
+            let barrier = Arc::new(Barrier::new(2));
+            let task_id = "task-r072-race";
+
+            // Old stream A is live, with a stale cancel flag present.
+            registry.lock().insert(task_id.to_string());
+            cancels.lock().unwrap().insert(task_id.to_string());
+
+            std::thread::scope(|s| {
+                let registry_a = Arc::clone(&registry);
+                let cancels_a = Arc::clone(&cancels);
+                let barrier_a = Arc::clone(&barrier);
+                s.spawn(move || {
+                    barrier_a.wait();
+                    let mut ids = registry_a.lock();
+                    unregister_chat_stream_and_clear_cancel(&mut ids, task_id, || {
+                        cancels_a.lock().unwrap().remove(task_id);
+                    });
+                });
+
+                let registry_b = Arc::clone(&registry);
+                let cancels_b = Arc::clone(&cancels);
+                let barrier_b = Arc::clone(&barrier);
+                s.spawn(move || {
+                    barrier_b.wait();
+                    let ok = {
+                        let mut ids = registry_b.lock();
+                        register_chat_stream_and_clear_cancel(&mut ids, task_id, || {
+                            cancels_b.lock().unwrap().remove(task_id);
+                        })
+                    };
+                    if ok {
+                        // User clicks Stop AFTER the new stream registered.
+                        // Any point before this line that cleared cancels is
+                        // harmless; nothing from old A may run after this.
+                        cancels_b.lock().unwrap().insert(task_id.to_string());
+                    }
+                });
+            });
+
+            // Invariant independent of thread interleaving:
+            // - either B was rejected (B saw A still in registry -> A's drop
+            //   then removed the id and cleared the flag), or
+            // - B registered (A's drop must have finished its critical
+            //   section BEFORE B inserted, so B's post-register Stop flag is
+            //   still present).
+            let still_registered = registry.lock().contains(task_id);
+            let still_cancelled = cancels.lock().unwrap().contains(task_id);
+            assert_eq!(
+                still_registered, still_cancelled,
+                "registered={still_registered} cancelled={still_cancelled}: old Drop and new register interleaved"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn notify_one_permit_wakes_select_even_when_signalled_before_wait() {
+        // Channel-close / controller cancel can fire from the stream callback
+        // before `select!` polls `notified()`: `notify_one` (unlike
+        // `notify_waiters`) stores a permit so the branch fires immediately.
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+        stop_notify.notify_one();
+
+        let mut aborted = false;
+        tokio::select! {
+            _ = stop_notify.notified() => {
+                if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    aborted = true;
+                }
+            }
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+        }
+        assert!(aborted, "stopped notification must wake select immediately");
     }
 }

@@ -16,6 +16,17 @@ use crate::webview_manager::WebviewManager;
 /// stall the run for hours with no cancellation check in between.
 const MAX_WAIT_TIMEOUT_MS: u64 = 120_000;
 
+/// ARIA snapshot node budget — identical ceiling to the shared
+/// `get_aria_snapshot` command (`webview_manager::interaction::MAX_ARIA_NODES`),
+/// plus a minimum of 1 so `0` / negative inputs cannot disable or degenerate
+/// the tree walk (`0` in JS `opts.maxNodes || 400` otherwise silently becomes
+/// 400).
+const MAX_ARIA_NODES: u64 = 5_000;
+const MIN_ARIA_NODES: u64 = 1;
+const DEFAULT_ARIA_NODES: u64 = 400;
+
+const EXTRACT_TRUNCATED_NOTE: &str = "\n…(内容已截断)";
+
 /// Shared by the tool schema description test and the handler; the bridge's
 /// `findElement` clamp is asserted against the same value in registry tests.
 pub(super) const FIND_ELEMENT_MAX_TIMEOUT_MS: u64 = 120_000;
@@ -52,6 +63,30 @@ fn wait_was_cancelled(r: &serde_json::Value) -> bool {
     r.get("cancelled").and_then(|v| v.as_bool()) == Some(true)
 }
 
+fn clamp_aria_max_nodes(max_nodes: Option<u64>) -> u64 {
+    max_nodes
+        .unwrap_or(DEFAULT_ARIA_NODES)
+        .clamp(MIN_ARIA_NODES, MAX_ARIA_NODES)
+}
+
+/// `extract` model-facing text. Never silently drop the bridge's `truncated`
+/// flag: append an explicit tail notice so the model knows it is not looking at
+/// the full text. Bridge `extract` emits `truncated: true` iff `text.length >
+/// limit`; length alone is NOT a truncation signal (exactly 50,000 UTF-16 units
+/// is a complete, untruncated page).
+fn extract_result_text(r: &serde_json::Value) -> String {
+    let text = r.get("text").and_then(|t| t.as_str()).unwrap_or("");
+    let flagged = r
+        .get("truncated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut out = text.to_string();
+    if flagged && !out.ends_with(EXTRACT_TRUNCATED_NOTE.trim()) {
+        out.push_str(EXTRACT_TRUNCATED_NOTE);
+    }
+    out
+}
+
 pub(super) async fn run(
     ctx: &ToolCtx<'_>,
     tab_id: &str,
@@ -83,10 +118,7 @@ pub(super) async fn run(
             // STRING; unwrap one layer before reading `text`. Without this the
             // tool returned "" for every page.
             let r = crate::webview_manager::unwrap_json_string(r);
-            Ok(r.get("text")
-                .and_then(|t| t.as_str())
-                .unwrap_or("")
-                .to_string())
+            Ok(extract_result_text(&r))
         }
         "extract_all" | "extract_table" | "extract_links" | "extract_structured" => {
             // Pass the model's args object straight through to the bridge fn.
@@ -431,7 +463,7 @@ pub(super) async fn run(
             ))
         }
         "get_aria_snapshot" => {
-            let n = arg_u64(args, "max_nodes").unwrap_or(400);
+            let n = clamp_aria_max_nodes(arg_u64(args, "max_nodes"));
             let wv = state.tab_webview(tab_id)?;
             let r = crate::webview_manager::unwrap_json_string(
                 crate::webview_manager::eval_webview(
@@ -660,7 +692,68 @@ fn assert_verdict(expected: &str, actual: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{assert_verdict, js_truthy, FIND_ELEMENT_MAX_TIMEOUT_MS};
+    use super::{
+        assert_verdict, clamp_aria_max_nodes, extract_result_text, js_truthy,
+        EXTRACT_TRUNCATED_NOTE, FIND_ELEMENT_MAX_TIMEOUT_MS, MAX_ARIA_NODES,
+    };
+
+    /// Bridge `extract()` default source limit (50,000 UTF-16 code units).
+    const EXTRACT_DEFAULT_LIMIT_UTF16: usize = 50_000;
+
+    #[test]
+    fn aria_max_nodes_is_clamped_to_shared_bounds() {
+        assert_eq!(clamp_aria_max_nodes(None), 400);
+        assert_eq!(clamp_aria_max_nodes(Some(0)), 1);
+        assert_eq!(clamp_aria_max_nodes(Some(1)), 1);
+        assert_eq!(clamp_aria_max_nodes(Some(4_999)), 4_999);
+        assert_eq!(clamp_aria_max_nodes(Some(5_000)), 5_000);
+        assert_eq!(clamp_aria_max_nodes(Some(10_000_000)), 5_000);
+        assert_eq!(clamp_aria_max_nodes(Some(u64::MAX)), MAX_ARIA_NODES);
+    }
+
+    #[test]
+    fn extract_marks_bridge_truncation_and_source_limit() {
+        assert_eq!(
+            extract_result_text(&serde_json::json!({"text": "正文", "truncated": true})),
+            format!("正文{}", EXTRACT_TRUNCATED_NOTE)
+        );
+        assert_eq!(
+            extract_result_text(&serde_json::json!({"text": "正文"})),
+            "正文"
+        );
+        assert_eq!(
+            extract_result_text(&serde_json::json!({"text": "正文", "truncated": false})),
+            "正文"
+        );
+        // Exact source ceiling (50,000 UTF-16 units) with truncated false or
+        // omitted flag is a COMPLETE text — bridge only sets truncated when it
+        // actually sliced. Never guess truncation from length alone.
+        let full = "字".repeat(EXTRACT_DEFAULT_LIMIT_UTF16);
+        assert_eq!(
+            extract_result_text(&serde_json::json!({"text": full, "truncated": false})),
+            full
+        );
+        assert_eq!(
+            extract_result_text(&serde_json::json!({"text": full})),
+            full
+        );
+        // Explicit flag true appends once, never double-appends an existing note.
+        let over = "a".repeat(EXTRACT_DEFAULT_LIMIT_UTF16 + 10);
+        let marked = extract_result_text(&serde_json::json!({"text": over, "truncated": true}));
+        assert!(marked.starts_with(&over));
+        assert!(marked.ends_with(EXTRACT_TRUNCATED_NOTE));
+        let once = extract_result_text(&serde_json::json!({
+            "text": format!("{}{}", over, EXTRACT_TRUNCATED_NOTE),
+            "truncated": true,
+        }));
+        assert_eq!(once.matches(EXTRACT_TRUNCATED_NOTE.trim()).count(), 1);
+
+        let below = "x".repeat(EXTRACT_DEFAULT_LIMIT_UTF16 - 1);
+        assert_eq!(
+            extract_result_text(&serde_json::json!({"text": below})),
+            below
+        );
+    }
 
     #[test]
     fn js_truthiness_matches_page_assertions() {

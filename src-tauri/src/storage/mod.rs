@@ -23,8 +23,9 @@ pub(crate) fn backup_corrupt_value(
     what: &str,
 ) {
     log::error!("{what}: stored value failed to parse; backing it up to {key}.corrupt");
-    // Uses AppStore::update_map which only takes AppStore.io_lock (never
-    // STORE_WRITE_LOCK): safe whether or not the caller holds STORE_WRITE_LOCK.
+    // Uses AppStore::update_map which takes AppStore.io_lock + the cross-process
+    // lock file (never STORE_WRITE_LOCK): safe whether or not the caller holds
+    // STORE_WRITE_LOCK.
     if let Err(e) = store.update_map(|m| {
         m.insert(format!("{key}.corrupt"), raw);
         Ok(())

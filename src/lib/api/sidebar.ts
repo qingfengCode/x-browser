@@ -31,13 +31,18 @@ export function onPageAskAi(cb: (p: PageAskPayload) => void): Promise<UnlistenFn
   return listen<PageAskPayload>("xbr://page-ask-ai", (e) => cb(e.payload));
 }
 
-/** Take a selection that arrived before the sidebar listener was ready
- *  (cold start of the sidebar window). */
-export const takePendingPageAsk = (afterSeq?: number) =>
+/** Peek (read-only, never consumes) a selection pending in the backend slot
+ *  whose seq is strictly newer than `afterSeq` (cold start of the sidebar). */
+export const peekPendingPageAsk = (afterSeq?: number) =>
   invoke<PageAskPayload | null>(
-    "take_pending_page_ask",
+    "peek_pending_page_ask",
     afterSeq != null ? { afterSeq } : {},
   );
+
+/** Compare-and-ack: clears the backend slot only when it still holds `seq`
+ *  (an ack for an older seq never deletes a newer one). */
+export const ackPendingPageAsk = (seq: number) =>
+  invoke<boolean>("ack_pending_page_ask", { seq });
 
 // --- Standalone sidebar window ----------------------------------------------
 

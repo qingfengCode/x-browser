@@ -23,6 +23,7 @@ use crate::storage::SettingsState;
 use crate::webview_manager::WebviewManager;
 
 use super::params::*;
+use super::server::ListenerCancellation;
 
 /// The tab an MCP `tab_id` argument names, or `None` when it means "the
 /// active tab" — omitted, or blank (some clients send `""` for an unset
@@ -99,6 +100,16 @@ fn foreign_site_needs_confirm(target: &str, current_href: &str) -> bool {
     }
 }
 
+/// Pure comparison of `(label, href, exists)` snapshots captured before and
+/// immediately after a confirmation dialog. Only a target that exists in both
+/// snapshots with identical label and href counts as unchanged (R-007).
+fn target_snapshot_unchanged(
+    before: &(String, String, bool),
+    after: &(String, String, bool),
+) -> bool {
+    before.2 && after.2 && before.0 == after.0 && before.1 == after.1
+}
+
 /// Tools that touch the local file system; only offered in local mode
 /// (loopback bind). Hidden from `tools/list` otherwise, and every handler
 /// still gates calls as defense in depth.
@@ -116,6 +127,42 @@ pub(super) struct BrowserMcp {
     /// connection; changing `exposed_tools` restarts the listener so existing
     /// sessions cannot keep calling revoked tools.
     exposed: std::collections::HashSet<String>,
+    /// Whether the listener serving this handler was bound to loopback at
+    /// startup ("本地模式"). Snapshotted from the listener's own `cfg` at
+    /// construction — NEVER re-read from live `SettingsState.host`, which can
+    /// already hold a different config while an old listener is still serving
+    /// (or during the gap before a new listener binds).
+    local_mode: bool,
+    /// Cancellation for the listener this handler belongs to. Fired by
+    /// `stop_listener` so in-flight tool futures drop immediately even when
+    /// rmcp's session worker itself has not yet been closed.
+    listener_cancel: ListenerCancellation,
+    /// Unique automation owner id (uuid) for this handler instance. Reuses
+    /// `WebviewManager`'s per-owner script automation lease so `set_automation`
+    /// is reference-counted across sessions/agent runs and released when the
+    /// handler (session) drops.
+    automation_owner: String,
+    /// Refcount shared by clones of this `BrowserMcp` (clones share one
+    /// `automation_owner`); only the last reference dropping releases it.
+    lease_refs: std::sync::Arc<()>,
+}
+
+impl Drop for BrowserMcp {
+    fn drop(&mut self) {
+        // Clones share `lease_refs` and `automation_owner`; releasing on every
+        // intermediate clone drop would prematurely revoke an active session.
+        if std::sync::Arc::strong_count(&self.lease_refs) != 1 {
+            return;
+        }
+        if let Some(state) = self.app.try_state::<WebviewManager>() {
+            // Worker-thread safe (per-owner map under `script_lease`, eval
+            // dispatched outside locks — same path script runs use). If this
+            // owner never held a membership (`tool_schema` probe instance or
+            // `set_automation(false)`), the transition is `Unchanged` and does
+            // not touch the automation refcount or other owners.
+            state.script_automation_release_for_run(&self.automation_owner);
+        }
+    }
 }
 
 /// One predicate for bridge action envelopes. Handles `ok:false` (bridge refusals
@@ -132,7 +179,11 @@ fn action_value_failed(v: &serde_json::Value) -> bool {
 }
 
 impl BrowserMcp {
-    pub(super) fn new(app: AppHandle) -> Self {
+    pub(super) fn new(
+        app: AppHandle,
+        local_mode: bool,
+        listener_cancel: ListenerCancellation,
+    ) -> Self {
         // `tool_router()` registers every #[tool] handler; the registry is
         // kept alive by the router's internal Arc, so dropping it is fine.
         let _ = Self::tool_router();
@@ -147,7 +198,14 @@ impl BrowserMcp {
                     .collect()
             })
             .unwrap_or_default();
-        Self { app, exposed }
+        Self {
+            app,
+            exposed,
+            local_mode,
+            listener_cancel,
+            automation_owner: uuid::Uuid::new_v4().to_string(),
+            lease_refs: std::sync::Arc::new(()),
+        }
     }
 
     /// The tool router with non-exposed tools disabled: hidden from
@@ -174,12 +232,16 @@ impl BrowserMcp {
     /// classification comes from the tool registry
     /// (`registry::mcp_is_mutating`).
     ///
+    /// Returns `Ok(true)` when a confirmation dialog was actually shown and
+    /// allowed, `Ok(false)` when no dialog was needed (`Err` on refusal). All
+    /// `if let Err(r) = ...` call sites are unaffected by the `Ok` payload.
+    ///
     /// Standing dangers — a click whose text/href or a navigation URL matching
     /// 支付/删除/转账…, a `file:` target, a whole-profile wipe — confirm in
     /// EVERY mode, exactly like the agent's own tools; they used to be skipped
     /// entirely under Auto. When one applies the callers show THAT dialog
     /// instead of this one (one prompt, with the specific reason).
-    async fn exec_gate(&self, tool: &str, desc: &str) -> Result<(), CallToolResult> {
+    async fn exec_gate(&self, tool: &str, desc: &str) -> Result<bool, CallToolResult> {
         use crate::agent::exec_mode::ExecutionMode;
         let (mode, auto) = {
             let s = self.app.state::<SettingsState>();
@@ -190,7 +252,7 @@ impl BrowserMcp {
             )
         };
         if !crate::agent::tools::registry::mcp_is_mutating(tool) {
-            return Ok(());
+            return Ok(false);
         }
         let must_ask = match mode {
             ExecutionMode::Auto => false,
@@ -198,7 +260,7 @@ impl BrowserMcp {
             ExecutionMode::Whitelist => !auto.iter().any(|t| t == tool),
         };
         if !must_ask {
-            return Ok(());
+            return Ok(false);
         }
         let reason = if mode == ExecutionMode::Manual {
             "MCP 执行模式为「手动」：所有改动操作需在浏览器中确认"
@@ -207,6 +269,7 @@ impl BrowserMcp {
         };
         self.ask_user(tool, format!("MCP {tool} — {desc}"), reason)
             .await
+            .map(|()| true)
     }
 
     /// Pop the agent's confirm dialog for one MCP call and await the verdict.
@@ -225,6 +288,12 @@ impl BrowserMcp {
     /// client could double-click a 删除 button with no dialog at all — and a
     /// synthetic double click with no observable effect escalates to a REAL OS
     /// one.
+    ///
+    /// TOCTOU guard (R-007): whenever a confirmation dialog was shown and
+    /// allowed, re-read the target immediately after and compare `(label, href,
+    /// exists)` against the pre-dialog snapshot. A page that swapped `href` /
+    /// `formaction`, text or re-indexed elements while the user was deciding is
+    /// refused (`Err(CallToolResult)` -> `isError: true`) instead of clicked.
     async fn danger_gate_element(
         &self,
         tool: &str,
@@ -240,16 +309,37 @@ impl BrowserMcp {
         // The target is inspected first so a dangerous click gets ONE dialog
         // (the specific one) instead of two; when the bridge cannot be reached
         // the blanket gate still applies.
-        let danger = match read_target_info(&state, id, &eid_text).await {
-            Ok((label, href, _)) if click_is_dangerous(&label, &href) => {
-                let (reason, _) = confirm_reason(&label, &href, false);
-                Some((label, reason))
+        let before = read_target_info(&state, id, &eid_text).await.ok();
+        let danger = match &before {
+            Some((label, href, _)) if click_is_dangerous(label, href) => {
+                let (reason, _) = confirm_reason(label, href, false);
+                Some((label.clone(), reason))
             }
             _ => None,
         };
-        match danger {
-            Some((label, reason)) => self.ask_user(tool, label, &reason).await,
-            None => self.exec_gate(tool, desc).await,
+        let confirmed = match danger {
+            Some((label, reason)) => {
+                self.ask_user(tool, label, &reason).await?;
+                true
+            }
+            None => self.exec_gate(tool, desc).await?,
+        };
+        if !confirmed {
+            // Auto / whitelisted with no dialog shown: no user-approved snapshot
+            // to invalidate (benign dynamic labels must not cause false refusals).
+            return Ok(());
+        }
+        let after = read_target_info(&state, id, &eid_text).await.map_err(|e| {
+            Self::err(format!(
+                "确认后无法重新读取目标元素，已取消执行 ({e})。请重新获取页面状态后重试。"
+            ))
+        })?;
+        match before.as_ref() {
+            Some(snap) if target_snapshot_unchanged(snap, &after) => Ok(()),
+            _ => Err(Self::err(
+                "确认后目标元素已变化（文本、链接或存在状态与确认前不一致），为保护您未执行点击。请重新获取页面状态确认目标后重试。"
+                    .to_string(),
+            )),
         }
     }
 
@@ -413,39 +503,25 @@ impl BrowserMcp {
         CallToolResult::error(vec![ContentBlock::text(msg.into())])
     }
 
-    /// Whether the server is bound to loopback ("本地模式").
+    /// Whether THIS listener was bound to loopback ("本地模式") when started
+    /// (snapshot from startup `cfg`, not live `SettingsState.host`).
     fn is_local_mode(&self) -> bool {
-        let host = self
-            .app
-            .state::<SettingsState>()
-            .0
-            .lock()
-            .mcp_server
-            .host
-            .clone();
-        super::server::is_loopback_host(&host)
+        self.local_mode
     }
 
     /// File transfer tools touch the local file system (read arbitrary local
     /// files / write into the downloads folder), so they only run in local
-    /// mode — the MCP server bound to loopback. A LAN-bound server refuses
-    /// them rather than exposing the user's disk to remote clients.
+    /// mode — the MCP listener bound to loopback. A LAN-bound listener refuses
+    /// them rather than exposing the user's disk to remote clients, and its
+    /// decision is pinned to the listener's own startup snapshot (R-049).
     fn ensure_local_file_mode(&self) -> Result<(), CallToolResult> {
-        let host = self
-            .app
-            .state::<SettingsState>()
-            .0
-            .lock()
-            .mcp_server
-            .host
-            .clone();
-        if super::server::is_loopback_host(&host) {
+        if self.local_mode {
             Ok(())
         } else {
-            Err(Self::err(format!(
-                "本地文件功能仅在 MCP 本地模式（监听 127.0.0.1 / localhost）下可用；当前监听地址为 {}，请改为本地地址并重启服务。",
-                host
-            )))
+            Err(Self::err(
+                "本地文件功能仅在 MCP 本地模式（监听 127.0.0.1 / localhost）下可用；当前 MCP 监听器为非本地模式，如需本地文件功能请改为回环地址并重启服务。"
+                    .to_string(),
+            ))
         }
     }
 }
@@ -773,7 +849,7 @@ impl BrowserMcp {
     }
 
     #[tool(
-        description = "Wait until the page's network activity settles: no requests in flight and none completed within quiet_ms (default 800). Returns {idle, pending, sinceLast} — check `idle` before asserting or extracting."
+        description = "Wait until tracked fetch/XHR requests and response bodies settle (none in flight and no fetch/XHR completion or Resource Timing completion within quiet_ms, default 800). Scope excludes unfinished image/script/stylesheet downloads (trackedSubresources=false). Returns {idle, pending, sinceLast, scope, trackedSubresources}."
     )]
     async fn wait_for_network_idle(
         &self,
@@ -853,6 +929,26 @@ impl BrowserMcp {
             return Ok(r);
         }
         let id = self.resolve_tab(&tab_id)?;
+        // Synthetic `pressKey` dispatches keydown/keyup to the focused element:
+        // Enter (or a page keydown handler) on a focused 支付/删除 control is a
+        // destructive activation, so run the focused-element danger gate
+        // after `exec_gate` and before dispatch (R-013). `RunConfig::default()`
+        // inside `gate_real_input_focus_for_mcp` has `require_confirmation:
+        // false`, so non-dangerous focus never produces a second blanket prompt.
+        let desc = format!("按键 {}", preview_chars(&key, 64));
+        let state = self.app.state::<WebviewManager>();
+        let controller = self.app.state::<crate::agent::AgentController>();
+        if let Err(msg) = crate::agent::tools::interaction::gate_real_input_focus_for_mcp(
+            &self.app,
+            &state,
+            &controller,
+            &id,
+            &desc,
+        )
+        .await
+        {
+            return Ok(Self::err(msg));
+        }
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::press_key(state, id, key).await {
             Ok(v) => Ok(Self::json_checked(&v)),
@@ -1644,18 +1740,30 @@ impl BrowserMcp {
     }
 
     #[tool(
-        description = "Turn automation mode on/off for the whole browser. While on, console/network/dialog capture runs on every tab so get_console_messages / get_network_requests / get_dialogs see activity (agent runs enable it automatically). Turn it off when your session is done so manual browsing is unaffected. This is a plain switch: it does not interfere with an agent run's own capture, and calling it repeatedly is safe."
+        description = "Turn automation mode on/off for the whole browser. While on, console/network/dialog capture runs on every tab so get_console_messages / get_network_requests / get_dialogs see activity (agent runs enable it automatically). Turn it off when your session is done so manual browsing is unaffected. Lease-based per MCP connection: calling it repeatedly is idempotent, it does not interfere with an agent run's own capture, and its capture lease is released automatically when the session disconnects."
     )]
     async fn set_automation(
         &self,
         Parameters(AutomationParams { on }): Parameters<AutomationParams>,
     ) -> Result<CallToolResult, ErrorData> {
         let state = self.app.state::<WebviewManager>();
-        state.set_external_automation(on);
-        Ok(Self::text(if on {
-            "Automation mode ON: capturing console/network/dialogs on all tabs"
+        // Per-owner durable lease (`automation_owner` is unique per BrowserMcp
+        // / session): idempotent for the same owner, exempt from script idle
+        // expiry, and only takes/releases the global automation reference on ∅
+        // transitions, so it neither double-counts repeated calls nor disturbs
+        // agent runs.
+        state.script_automation_set_for_mcp(&self.automation_owner, on);
+        let held = state.script_automation_held();
+        Ok(Self::text(if on == held {
+            if held {
+                "Automation mode ON: capturing console/network/dialogs on all tabs".to_string()
+            } else {
+                "Automation mode OFF".to_string()
+            }
         } else {
-            "Automation mode OFF"
+            // Another session/run still holds the shared automation lease.
+            "Automation mode still ON (held by another active session/run); this session released its automation lease"
+                .to_string()
         }))
     }
 
@@ -1803,6 +1911,12 @@ impl BrowserMcp {
         let url = parsed.to_string();
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
+        // Share one Cookie/target preflight between confirmation and hop-0 send.
+        let preflight =
+            match crate::agent::tools::net::preflight_download_url(&state, &id, &url).await {
+                Ok(p) => p,
+                Err(e) => return Ok(Self::err(e)),
+            };
         // A dangerous URL always asks; carrying the tab's session cookies asks
         // too (the MCP download used to ship cookies with no dialog in Auto
         // mode); otherwise the execution mode decides.
@@ -1811,7 +1925,18 @@ impl BrowserMcp {
             if let Err(r) = self.ask_user("download", url.clone(), &reason).await {
                 return Ok(r);
             }
-        } else if crate::agent::tools::net::download_would_send_cookies(&state, &id, &url).await {
+        } else if preflight.proxy_dns_unpinned() {
+            if let Err(r) = self
+                .ask_user(
+                    "download",
+                    url.clone(),
+                    "代理会独立解析目标主机，无法固定已验证 IP；仍存在解析到内网风险（本地 DNS pin 不约束代理解析）",
+                )
+                .await
+            {
+                return Ok(r);
+            }
+        } else if preflight.has_cookies() {
             if let Err(r) = self
                 .ask_user(
                     "download",
@@ -1825,7 +1950,7 @@ impl BrowserMcp {
         } else if let Err(r) = self.exec_gate("download", "下载文件到本地").await {
             return Ok(r);
         }
-        match crate::agent::tools::net::download_url(
+        match crate::agent::tools::net::download_url_with_preflight(
             &self.app,
             &state,
             &id,
@@ -1833,6 +1958,7 @@ impl BrowserMcp {
             filename.as_deref().unwrap_or(""),
             None,
             &format!("mcp-download-{}", uuid::Uuid::new_v4().simple()),
+            preflight,
         )
         .await
         {
@@ -1954,11 +2080,17 @@ impl ServerHandler for BrowserMcp {
         // their Drop guards) and OS `type_text` (via `SeqAbortGuard`). Audit
         // recording below runs once for both arms.
         let ct = context.ct.clone();
+        let listener_ct = self.listener_cancel.clone();
         let router = self.exposed_router();
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         let result: Result<CallToolResponse, ErrorData> = tokio::select! {
             biased;
             _ = ct.cancelled() => Ok(CallToolResponse::Complete(Self::err("cancelled by client"))),
+            // Listener stop/restart (R-015): rmcp's `cancellation_token` closes
+            // SSE streams but does not cancel session `RequestContext.ct` by
+            // itself, so also race on our own listener token — dropping
+            // `router.call(tcc)` aborts the in-flight tool future right here.
+            _ = listener_ct.cancelled() => Ok(CallToolResponse::Complete(Self::err("cancelled: MCP listener stopped"))),
             r = router.call(tcc) => r,
         };
         let (ok, error) = match &result {
@@ -2377,5 +2509,181 @@ mod tests {
             preview_chars(&"x".repeat(100), 10),
             format!("{}…", "x".repeat(10))
         );
+    }
+
+    #[test]
+    fn target_snapshot_unchanged_compares_label_href_and_exists() {
+        let base = (
+            "查看商品".to_string(),
+            "https://shop.example/item/1".to_string(),
+            true,
+        );
+        assert!(target_snapshot_unchanged(&base, &base.clone()));
+        // Label swapped while dialog was open (e.g. to a pay button's text).
+        let label_changed = ("立即支付".to_string(), base.1.clone(), true);
+        assert!(!target_snapshot_unchanged(&base, &label_changed));
+        // href / formaction target swapped during confirmation.
+        let href_changed = (
+            base.0.clone(),
+            "https://shop.example/checkout/pay".to_string(),
+            true,
+        );
+        assert!(!target_snapshot_unchanged(&base, &href_changed));
+        // Element removed or id re-indexed to a non-existent target.
+        let gone = (base.0.clone(), base.1.clone(), false);
+        assert!(!target_snapshot_unchanged(&base, &gone));
+        assert!(!target_snapshot_unchanged(&gone, &base));
+        assert!(!target_snapshot_unchanged(&gone, &gone));
+    }
+
+    fn build_tools_test_app(mcp_cfg: crate::storage::config::McpServerSettings) -> tauri::App {
+        let mut mcp_cfg = mcp_cfg;
+        mcp_cfg.audit_log_persist = false;
+        let state = SettingsState::new();
+        state.0.lock().mcp_server = mcp_cfg;
+
+        let mut context = tauri::generate_context!();
+        context.config_mut().app.windows.clear();
+        context.config_mut().identifier = format!(
+            "com.xbrowser.mcp-tools-test.{}",
+            uuid::Uuid::new_v4().simple()
+        );
+
+        let builder = tauri::Builder::<tauri::Wry>::default();
+        #[cfg(any(windows, target_os = "linux"))]
+        let builder = builder.any_thread();
+
+        builder
+            .manage(state)
+            .manage(crate::webview_manager::WebviewManager::new())
+            .build(context)
+            .expect("build test app")
+    }
+
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "tao EventLoop requires the process main thread on macOS"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_mode_snapshot_ignores_later_settings_host_changes() {
+        let cfg = crate::storage::config::McpServerSettings {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            api_key: "local-mode-test-token-0123456789".into(),
+            ..Default::default()
+        };
+        let app = build_tools_test_app(cfg);
+        let handle = app.handle().clone();
+
+        // Listener started in local mode: stays local_mode for its lifetime even
+        // after SettingsState.host flips to 0.0.0.0 during a config edit.
+        let local_mcp = BrowserMcp::new(handle.clone(), true, ListenerCancellation::new());
+        handle.state::<SettingsState>().0.lock().mcp_server.host = "0.0.0.0".into();
+        assert!(local_mcp.is_local_mode());
+        assert!(local_mcp.ensure_local_file_mode().is_ok());
+
+        // Listener started in LAN mode: stays non-local even if SettingsState
+        // is later edited to 127.0.0.1 before the old listener is stopped.
+        let lan_mcp = BrowserMcp::new(handle.clone(), false, ListenerCancellation::new());
+        handle.state::<SettingsState>().0.lock().mcp_server.host = "127.0.0.1".into();
+        assert!(!lan_mcp.is_local_mode());
+        assert!(lan_mcp.ensure_local_file_mode().is_err());
+
+        drop(local_mcp);
+        drop(lan_mcp);
+        drop(app);
+    }
+
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "tao EventLoop requires the process main thread on macOS"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn set_automation_is_idempotent_per_owner_and_released_on_drop() {
+        let cfg = crate::storage::config::McpServerSettings {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            api_key: "automation-test-token-0123456789ab".into(),
+            ..Default::default()
+        };
+        let app = build_tools_test_app(cfg);
+        let handle = app.handle().clone();
+        let wm = handle.state::<WebviewManager>();
+        assert!(!wm.script_automation_held());
+        assert!(!wm.automation_active());
+
+        // Same BrowserMcp toggling on repeatedly is idempotent.
+        let a = BrowserMcp::new(handle.clone(), true, ListenerCancellation::new());
+        let other_instance = BrowserMcp::new(handle.clone(), true, ListenerCancellation::new());
+        assert_ne!(
+            a.automation_owner.as_str(),
+            other_instance.automation_owner.as_str(),
+            "automation_owner is per-instance uuid"
+        );
+        drop(other_instance);
+        for _ in 0..3 {
+            a.set_automation(Parameters(AutomationParams { on: true }))
+                .await
+                .expect("set_automation on");
+        }
+        assert!(wm.script_automation_held());
+        assert!(wm.automation_active());
+
+        // A second BrowserMcp (different session) holds its own lease.
+        let b = BrowserMcp::new(handle.clone(), true, ListenerCancellation::new());
+        b.set_automation(Parameters(AutomationParams { on: true }))
+            .await
+            .expect("b on");
+        // Releasing `a` once (its 3 `on` calls collapse to one membership)
+        // must NOT turn automation off while `b` still holds its lease.
+        a.set_automation(Parameters(AutomationParams { on: false }))
+            .await
+            .expect("a off");
+        assert!(wm.script_automation_held(), "b still holds automation");
+        assert!(wm.automation_active());
+        assert!(wm.script_automation_held());
+        drop(a);
+        assert!(
+            wm.script_automation_held(),
+            "dropping a never releases b's lease"
+        );
+
+        // Dropping `b` releases the last lease -> capture turns off.
+        drop(b);
+        assert!(
+            !wm.script_automation_held(),
+            "all owners dropped -> released"
+        );
+        assert!(!wm.automation_active());
+
+        // Clone shares owner; dropping a clone early must not release it, and
+        // dropping the last clone must release it without double-decrement.
+        let c = BrowserMcp::new(handle.clone(), true, ListenerCancellation::new());
+        c.set_automation(Parameters(AutomationParams { on: true }))
+            .await
+            .unwrap();
+        let c_clone = c.clone();
+        drop(c);
+        assert!(wm.script_automation_held(), "clone still alive keeps lease");
+        drop(c_clone);
+        assert!(
+            !wm.script_automation_held(),
+            "last clone drop releases lease"
+        );
+        assert!(!wm.automation_active());
+
+        // A fresh instance whose Drop runs without ever holding a lease is a
+        // pure no-op and must not disturb another active instance.
+        let d = BrowserMcp::new(handle.clone(), true, ListenerCancellation::new());
+        d.set_automation(Parameters(AutomationParams { on: true }))
+            .await
+            .unwrap();
+        let probe = BrowserMcp::new(handle.clone(), true, ListenerCancellation::new());
+        drop(probe);
+        assert!(wm.script_automation_held(), "unused-owner Drop is a no-op");
+        drop(d);
+        assert!(!wm.script_automation_held());
+
+        drop(app);
     }
 }

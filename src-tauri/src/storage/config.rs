@@ -7,12 +7,12 @@
 //! keyring at rest; `settings.json` (and `.bak`) only holds `keyring:` account
 //! references, never plaintext secrets.
 
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager};
 
 use super::store::AppStore;
 // Re-exported from `config` too so legacy `use super::config::open_store;`
@@ -162,17 +162,39 @@ pub(crate) enum StorePrepareOutcome {
     Missing,
     RestoredFromBackup,
     QuarantinedCorrupt,
+    /// Quarantine rename failed and the corrupt main file is still at `path`.
+    QuarantineFailed,
 }
 
-/// Startup preparation BEFORE the plugin `Store` loads `settings.json`.
+/// Whether `.bak` bytes are a usable settings recovery source: must be a JSON
+/// object and, when it carries `llm`, `llm` must parse as `Settings` with a
+/// structurally valid active/provider pair. Never judge `.bak` only by
+/// top-level `is_object` — a `.bak` whose `llm` is broken must not overwrite main.
+pub(crate) fn is_usable_bak_store_bytes(raw: &[u8]) -> bool {
+    let Ok(map) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(raw) else {
+        return false;
+    };
+    match map.get(SETTINGS_KEY) {
+        None => true,
+        Some(llm) => match parse_llm_settings(llm) {
+            Ok(s) => s.active.as_ref().is_none_or(|a| s.providers.contains_key(a)),
+            Err(_) => false,
+        },
+    }
+}
+
+/// Startup preparation BEFORE `AppStore` loads `settings.json`.
 ///
 /// A truncated / unparseable main file must not boot the app with empty
 /// settings (which would lose `credential_names` and orphan every keyring
-/// password on the first save). If `settings.json.bak` is a valid JSON object,
-/// move the corrupt main file aside and restore `.bak` into place atomically;
-/// only when `.bak` is also unusable do we quarantine the corrupt main file
-/// and start from defaults. A *missing* main file is not restored from `.bak`
-/// (deleting `settings.json` remains a way to reset).
+/// password on the first save). If `settings.json.bak` is usable
+/// (`is_usable_bak_store_bytes`), losslessly quarantine the corrupt main file
+/// by rename (bounded retry on transient Windows locks) and restore `.bak`
+/// into place atomically WITHOUT touching `.bak`; only when `.bak` is unusable
+/// do we quarantine the corrupt main file and start from defaults. A *missing*
+/// main file is not restored from `.bak` (deleting `settings.json` resets).
+/// If quarantine rename fails and main is still there, report `QuarantineFailed`
+/// and leave BOTH main and `.bak` untouched.
 pub(crate) fn prepare_store_path(path: &Path) -> StorePrepareOutcome {
     if !path.exists() {
         return StorePrepareOutcome::Missing;
@@ -182,15 +204,15 @@ pub(crate) fn prepare_store_path(path: &Path) -> StorePrepareOutcome {
             return StorePrepareOutcome::Healthy;
         }
     } else {
-        // Exists but unreadable right now (lock/AV): leave untouched, plugin
-        // may load or retry; never move an unreadable file blindly.
+        // Exists but unreadable right now (lock/AV): leave untouched, store
+        // open marks load_failed and retries; never move unreadable bytes blindly.
         return StorePrepareOutcome::Healthy;
     }
 
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let bak = bak_path_for(path);
     if let Ok(bak_bytes) = std::fs::read(&bak) {
-        if is_valid_store_object(&bak_bytes) {
+        if is_usable_bak_store_bytes(&bak_bytes) {
             match move_corrupt_main_aside(path) {
                 Ok(Some(backup)) => {
                     log::error!(
@@ -198,10 +220,10 @@ pub(crate) fn prepare_store_path(path: &Path) -> StorePrepareOutcome {
                         backup.display()
                     );
                 }
-                Ok(None) => {}
+                Ok(None) => return StorePrepareOutcome::Missing,
                 Err(e) => {
-                    log::error!("settings.json 另存失败: {e}，保留原文件不恢复");
-                    return StorePrepareOutcome::QuarantinedCorrupt;
+                    log::error!("settings.json 另存失败: {e}，保留原文件与 .bak 不恢复");
+                    return StorePrepareOutcome::QuarantineFailed;
                 }
             }
             match atomic_replace_bytes(path, &bak_bytes) {
@@ -210,7 +232,7 @@ pub(crate) fn prepare_store_path(path: &Path) -> StorePrepareOutcome {
                     return StorePrepareOutcome::RestoredFromBackup;
                 }
                 Err(e) => {
-                    log::error!(".bak 恢复写入失败: {e}");
+                    log::error!(".bak 恢复写入失败: {e}（原主文件已无损隔离）");
                     return StorePrepareOutcome::QuarantinedCorrupt;
                 }
             }
@@ -224,8 +246,11 @@ pub(crate) fn prepare_store_path(path: &Path) -> StorePrepareOutcome {
                 backup.display()
             );
         }
-        Ok(None) => {}
-        Err(e) => log::error!("settings.json 无法解析，且另存失败: {e}"),
+        Ok(None) => return StorePrepareOutcome::Missing,
+        Err(e) => {
+            log::error!("settings.json 无法解析，且另存失败: {e}；保留原文件");
+            return StorePrepareOutcome::QuarantineFailed;
+        }
     }
     prune_corrupt_backups(dir);
     StorePrepareOutcome::QuarantinedCorrupt
@@ -247,8 +272,35 @@ fn move_corrupt_main_aside(path: &Path) -> Result<Option<PathBuf>, std::io::Erro
         }
         candidate_secs += 1;
     };
-    std::fs::rename(path, &backup)?;
-    Ok(Some(backup))
+    // Bounded retry for transient Windows sharing/access-denied locks (AV,
+    // indexer, concurrent reader): 5 attempts, 20ms apart (<=80ms total sleep).
+    'quarantine: {
+        for attempt in 0..5u32 {
+            match std::fs::rename(path, &backup) {
+                Ok(()) if backup.exists() => break 'quarantine Ok(Some(backup)),
+                Ok(()) => {
+                    break 'quarantine Err(std::io::Error::other(
+                        "quarantine rename succeeded but backup file is missing",
+                    ));
+                }
+                Err(e) => {
+                    let original_gone = e.kind() == ErrorKind::NotFound
+                        && std::fs::symlink_metadata(path).is_err();
+                    if original_gone {
+                        break 'quarantine Ok(None);
+                    }
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    } else {
+                        // Never report quarantine success on failed rename: the
+                        // original file is still at `path` (or unverifiable).
+                        break 'quarantine Err(e);
+                    }
+                }
+            }
+        }
+        Err(std::io::Error::other("quarantine rename attempts exhausted"))
+    }
 }
 
 fn prune_corrupt_backups(dir: &Path) {
@@ -315,8 +367,9 @@ pub struct ProviderConfig {
     /// [`normalize_base_url`]).
     #[serde(default)]
     pub base_url: String,
-    /// API key (kept server-side).
-    #[serde(default)]
+    /// API key (kept server-side). Legacy snake_case `api_key` is accepted so
+    /// every field the secret scrubber rewrites also deserializes.
+    #[serde(default, alias = "api_key")]
     pub api_key: String,
     /// Default model id, e.g. `glm-4-plus` / `gpt-4o`.
     #[serde(default)]
@@ -373,7 +426,7 @@ pub struct McpServerConfig {
     #[serde(default)]
     pub url: String,
     /// Optional bearer token for authenticated servers (kept server-side).
-    #[serde(default)]
+    #[serde(default, alias = "api_key")]
     pub api_key: String,
 }
 
@@ -412,7 +465,7 @@ pub struct McpServerSettings {
     /// Bearer token required for requests. Auto-generated on first enable;
     /// empty = no auth required (only meaningful when the token was cleared
     /// explicitly by the user).
-    #[serde(default)]
+    #[serde(default, alias = "api_key")]
     pub api_key: String,
     /// Which tools the MCP server exposes to external clients. Empty = ALL
     /// tools (keeps pre-upgrade configs and old clients working). Names must
@@ -573,10 +626,10 @@ pub struct Settings {
     #[serde(default)]
     pub search_engine_url: Option<String>,
     /// External MCP servers (key → config) for the agent's MCP mode.
-    #[serde(default)]
+    #[serde(default, alias = "mcp_servers")]
     pub mcp_servers: std::collections::BTreeMap<String, McpServerConfig>,
     /// Local MCP server settings (this browser as an MCP server).
-    #[serde(default)]
+    #[serde(default, alias = "mcp_server")]
     pub mcp_server: McpServerSettings,
     /// Proxy configuration for browser tabs and backend HTTP clients.
     #[serde(default)]
@@ -894,18 +947,81 @@ fn sync_secrets_to_keyring(
     }
 }
 
+/// Collect every `keyring:` ref account referenced anywhere inside a stored
+/// `llm` JSON value (both via `Settings` + `for_each_secret_ref` and a raw
+/// string walk so partial / snake_case shapes are covered too).
+fn collect_refs_from_llm_json(v: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
+    fn walk(v: &serde_json::Value, out: &mut std::collections::BTreeSet<String>) {
+        match v {
+            serde_json::Value::String(s) => {
+                if let Some(r) = s
+                    .strip_prefix(KEYRING_REF_PREFIX)
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                {
+                    out.insert(r.to_string());
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    walk(item, out);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for val in map.values() {
+                    walk(val, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Ok(s) = serde_json::from_value::<Settings>(v.clone()) {
+        for_each_secret_ref(&s, &mut |_account, val| {
+            if let Some(ref_acct) = val
+                .strip_prefix(KEYRING_REF_PREFIX)
+                .filter(|r| !r.is_empty())
+            {
+                out.insert(ref_acct.to_string());
+            }
+        });
+    }
+    walk(v, out);
+}
+
+fn collect_bak_secret_refs(bak_file: &Path) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    if let Ok(raw) = std::fs::read(bak_file) {
+        if let Ok(map) = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&raw)
+        {
+            for key in [SETTINGS_KEY, "settings"] {
+                if let Some(llm) = map.get(key) {
+                    collect_refs_from_llm_json(llm, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Best-effort deletion of vault entries no longer referenced after a commit.
-/// `next_disk` is the exact disk form just committed: every `keyring:<ref>`
-/// account in it is LIVE and protected (exact account set, so shared refs are
-/// never deleted). Candidates are the previous versioned/base accounts, saved
-/// unread refs, and explicit-clear base accounts — deleted only when absent
-/// from `next_refs`. Runs ONLY after disk commit succeeds.
+/// `next_disk` is the exact disk form just committed, and `.bak` on disk was
+/// just refreshed to the previous main file: every `keyring:<ref>` account in
+/// EITHER is LIVE and protected (R-001: recovering from `.bak` must still find
+/// every referenced vault entry). Candidates are the previous versioned/base
+/// accounts, saved unread refs, explicit-clear base accounts, and accounts
+/// referenced by the pre-commit main / `.bak` — deleted only when absent from
+/// the protected set. Runs ONLY after disk commit succeeds.
+#[allow(clippy::too_many_arguments)]
 fn cleanup_removed_secrets(
     current: &Settings,
     next_disk: &Settings,
     prev_unread_refs: &std::collections::BTreeMap<String, String>,
     force_delete_bases: &std::collections::BTreeSet<String>,
+    prev_main_llm: Option<&serde_json::Value>,
+    prev_bak_refs: &std::collections::BTreeSet<String>,
+    store_path: &Path,
     secrets: &dyn SecretStore,
+    extra_protect_refs: &std::collections::BTreeSet<String>,
 ) {
     let mut next_refs = std::collections::BTreeSet::new();
     for_each_secret_ref(next_disk, &mut |account, val| {
@@ -918,6 +1034,10 @@ fn cleanup_removed_secrets(
             next_refs.insert(versioned_secret_account(account, val));
         }
     });
+    next_refs.extend(extra_protect_refs.iter().cloned());
+    // Protect refs still referenced by the backup written for this commit
+    // (or a pre-existing `.bak` if refreshing `.bak` failed).
+    next_refs.extend(collect_bak_secret_refs(&bak_path_for(store_path)));
 
     let mut candidates = std::collections::BTreeSet::new();
     for_each_secret_ref(current, &mut |account, val| {
@@ -932,6 +1052,10 @@ fn cleanup_removed_secrets(
             candidates.insert(versioned_secret_account(account, val));
         }
     });
+    if let Some(prev_llm) = prev_main_llm {
+        collect_refs_from_llm_json(prev_llm, &mut candidates);
+    }
+    candidates.extend(prev_bak_refs.iter().cloned());
     for (base, saved_ref) in prev_unread_refs {
         candidates.insert(base.clone());
         if !saved_ref.is_empty() {
@@ -955,13 +1079,160 @@ fn cleanup_removed_secrets(
     }
 }
 
-/// Structural redaction for a `llm` JSON object: any non-empty `apiKey` that
-/// is not already a `keyring:` ref is replaced by its canonical keyring ref
-/// (and sentinel values by `""`), so neither `settings.json`, `.bak` nor the
-/// plugin cache ever carries a plaintext secret. Reference strings contain
-/// no secret material.
+fn fold_secret_key_alias(obj: &mut serde_json::Map<String, serde_json::Value>) {
+    if let Some(snake) = obj.remove("api_key") {
+        let use_snake = match obj.get("apiKey") {
+            None => true,
+            Some(serde_json::Value::String(s))
+                if s.is_empty() && snake.as_str().is_some_and(|n| !n.is_empty()) =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if use_snake {
+            obj.insert("apiKey".to_string(), snake);
+        }
+    }
+}
+
+/// Parse an `llm` JSON object into `Settings`, folding every snake_case alias
+/// the secret scrubber visits (`api_key`, `mcp_servers`, `mcp_server`) into its
+/// camelCase field BEFORE serde runs so `scrub` output is 100% deserializable
+/// (and dual `apiKey` + `api_key` keys never trip serde's duplicate-field check).
+/// Once migrated and committed, serialization emits canonical camelCase only.
+pub(crate) fn parse_llm_settings(v: &serde_json::Value) -> Result<Settings, String> {
+    let mut norm = v.clone();
+    if let Some(root) = norm.as_object_mut() {
+        if let Some(snake) = root.remove("mcp_servers") {
+            if let Some(camel) = root.get_mut("mcpServers") {
+                if let (Some(cm), Some(sm)) = (camel.as_object_mut(), snake.as_object()) {
+                    for (k, val) in sm {
+                        cm.entry(k.clone()).or_insert_with(|| val.clone());
+                    }
+                } else if camel.is_null() {
+                    *camel = snake;
+                }
+            } else {
+                root.insert("mcpServers".to_string(), snake);
+            }
+        }
+        if let Some(snake) = root.remove("mcp_server") {
+            if let Some(camel) = root.get_mut("mcpServer") {
+                if let (Some(cm), Some(sm)) = (camel.as_object_mut(), snake.as_object()) {
+                    for (k, val) in sm {
+                        cm.entry(k.clone()).or_insert_with(|| val.clone());
+                    }
+                } else if camel.is_null() {
+                    *camel = snake;
+                }
+            } else {
+                root.insert("mcpServer".to_string(), snake);
+            }
+        }
+        if let Some(providers) = root.get_mut("providers").and_then(|p| p.as_object_mut()) {
+            for p in providers.values_mut() {
+                if let Some(pm) = p.as_object_mut() {
+                    fold_secret_key_alias(pm);
+                }
+            }
+        }
+        if let Some(servers) = root.get_mut("mcpServers").and_then(|m| m.as_object_mut()) {
+            for m in servers.values_mut() {
+                if let Some(mm) = m.as_object_mut() {
+                    fold_secret_key_alias(mm);
+                }
+            }
+        }
+        if let Some(local) = root.get_mut("mcpServer").and_then(|m| m.as_object_mut()) {
+            fold_secret_key_alias(local);
+        }
+    }
+    serde_json::from_value::<Settings>(norm).map_err(|e| e.to_string())
+}
+
+/// Write `plaintext` into its content-addressed versioned vault account (unless
+/// already present with identical value) and VERIFY `get_secret` returns that
+/// exact plaintext. Returns the verified vault account name, or `None` when the
+/// vault write/read failed — callers must NEVER write a `keyring:` ref on `None`.
+fn ensure_plaintext_in_vault_verified(
+    account: &str,
+    plaintext: &str,
+    secrets: &dyn SecretStore,
+) -> Option<String> {
+    if plaintext.is_empty() || plaintext == KEY_SENTINEL || plaintext.starts_with(KEYRING_REF_PREFIX) {
+        return None;
+    }
+    let vacct = versioned_secret_account(account, plaintext);
+    let already_ok =
+        matches!(secrets.get_secret(&vacct), Ok(Some(existing)) if existing == plaintext);
+    if !already_ok {
+        if let Err(e) = secrets.set_secret(&vacct, plaintext) {
+            log::error!("密钥写入钥匙串失败 ({vacct}): {e}");
+            return None;
+        }
+    }
+    match secrets.get_secret(&vacct) {
+        Ok(Some(existing)) if existing == plaintext => Some(vacct),
+        Ok(_) => {
+            log::error!("密钥写入钥匙串后校验未通过 ({vacct})");
+            None
+        }
+        Err(e) => {
+            log::error!("密钥写入钥匙串后读取校验失败 ({vacct}): {e}");
+            None
+        }
+    }
+}
+
+/// Visit every secret field in an `llm` JSON object (`apiKey` and legacy /
+/// hand-written `api_key`, plus snake_case `mcp_servers` / `mcp_server`
+/// containers) with its keyring base account (R-029).
+fn for_each_llm_secret_field_mut(
+    llm: &mut serde_json::Value,
+    mut f: impl FnMut(&mut serde_json::Value, &str),
+) {
+    if let Some(providers) = llm.get_mut("providers").and_then(|v| v.as_object_mut()) {
+        for (id, p) in providers.iter_mut() {
+            let account = provider_secret_account(id);
+            for key in ["apiKey", "api_key"] {
+                if let Some(ak) = p.get_mut(key) {
+                    f(ak, &account);
+                }
+            }
+        }
+    }
+    for container in ["mcpServers", "mcp_servers"] {
+        if let Some(servers) = llm.get_mut(container).and_then(|v| v.as_object_mut()) {
+            for (id, m) in servers.iter_mut() {
+                let account = mcp_client_secret_account(id);
+                for key in ["apiKey", "api_key"] {
+                    if let Some(ak) = m.get_mut(key) {
+                        f(ak, &account);
+                    }
+                }
+            }
+        }
+    }
+    for container in ["mcpServer", "mcp_server"] {
+        if let Some(m) = llm.get_mut(container) {
+            for key in ["apiKey", "api_key"] {
+                if let Some(ak) = m.get_mut(key) {
+                    f(ak, MCP_LOCAL_SECRET_ACCOUNT);
+                }
+            }
+        }
+    }
+}
+
+/// Structural redaction for a `llm` JSON object: any non-empty `apiKey` /
+/// `api_key` that is not already a `keyring:` ref is replaced by its canonical
+/// versioned keyring ref (and sentinel values by `""`), so neither
+/// `settings.json`, `.bak` nor the cache ever carries a plaintext secret.
+/// Callers only run this on maps whose secrets are already in the vault (or
+/// hold secret scrubbing off otherwise). Reference strings contain no secret.
 fn scrub_llm_value_refs(llm: &mut serde_json::Value) {
-    fn scrub_field(v: &mut serde_json::Value, account: String) {
+    for_each_llm_secret_field_mut(llm, |v, account| {
         let replace = match v.as_str() {
             Some(s) if s.is_empty() || s.starts_with(KEYRING_REF_PREFIX) => None,
             Some(s) if s == KEY_SENTINEL => Some(String::new()),
@@ -971,38 +1242,47 @@ fn scrub_llm_value_refs(llm: &mut serde_json::Value) {
             // produced backups that resolved to nothing after recovery.
             Some(s) => Some(format!(
                 "{KEYRING_REF_PREFIX}{}",
-                versioned_secret_account(&account, s)
+                versioned_secret_account(account, s)
             )),
             None => None,
         };
         if let Some(rep) = replace {
             *v = serde_json::Value::String(rep);
         }
-    }
-    if let Some(providers) = llm.get_mut("providers").and_then(|v| v.as_object_mut()) {
-        for (id, p) in providers.iter_mut() {
-            if let Some(ak) = p.get_mut("apiKey") {
-                scrub_field(ak, provider_secret_account(id));
-            }
-        }
-    }
-    if let Some(servers) = llm.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
-        for (id, m) in servers.iter_mut() {
-            if let Some(ak) = m.get_mut("apiKey") {
-                scrub_field(ak, mcp_client_secret_account(id));
-            }
-        }
-    }
-    if let Some(ak) = llm.get_mut("mcpServer").and_then(|m| m.get_mut("apiKey")) {
-        scrub_field(ak, MCP_LOCAL_SECRET_ACCOUNT.to_string());
-    }
+    });
 }
 
-/// Text-level redaction of `"apiKey"` / `"api_key"` string values for corrupt
-/// or truncated JSON files that no longer parse. Works on raw text: replaces
-/// non-empty values (except `keyring:` refs and the scrub sentinel) with `""`
-/// and leaves every non-secret byte untouched. Safe on truncated strings.
-pub(crate) fn redact_secret_fields_in_text(text: &str) -> String {
+/// Vault-backed variant of `scrub_llm_value_refs` for historical `.bak`
+/// scrubbing (R-001): a plaintext value is written to its versioned vault
+/// account (and verified present) BEFORE being replaced by its `keyring:`
+/// reference. If the vault write/read fails, that field keeps its plaintext in
+/// `.bak` so `.bak` never points at a non-existent vault entry.
+fn scrub_llm_value_refs_with_vault(llm: &mut serde_json::Value, secrets: &dyn SecretStore) {
+    for_each_llm_secret_field_mut(llm, |v, account| {
+        let Some(s) = v.as_str() else {
+            return;
+        };
+        if s.is_empty() || s.starts_with(KEYRING_REF_PREFIX) {
+            return;
+        }
+        if s == KEY_SENTINEL {
+            *v = serde_json::Value::String(String::new());
+            return;
+        }
+        if let Some(vacct) = ensure_plaintext_in_vault_verified(account, s, secrets) {
+            *v = serde_json::Value::String(format!("{KEYRING_REF_PREFIX}{vacct}"));
+        } else {
+            log::error!("备份中的密钥未能入库并验证；保留原值，不写入空串或悬空引用");
+        }
+    });
+}
+
+/// Text-level redaction of `"apiKey"` / `"api_key"` string values. Kept for
+/// non-destructive tests / inspection only: NEVER use on the only surviving
+/// copy of user data (quarantine snapshots or `backup_corrupt_value`), where
+/// blanking `""` destroys the sole copy of an un-vaulted key.
+#[cfg(test)]
+fn redact_secret_fields_in_text(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -1102,6 +1382,7 @@ pub(crate) fn redact_secret_fields_in_text(text: &str) -> String {
     out
 }
 
+#[cfg(test)]
 fn utf8_char_len(first_byte: u8) -> usize {
     if first_byte < 0x80 {
         1
@@ -1116,34 +1397,39 @@ fn utf8_char_len(first_byte: u8) -> usize {
     }
 }
 
-/// After a successful keyring migration, scrub pre-existing `.bak` and
-/// `settings-corrupt-*.json` files on disk IN PLACE (atomic rewrite, never
-/// deleting user files) so historical plaintext API keys don't linger in
-/// scattered backup copies. `.bak` keeps keyring references so recovery still
-/// resolves keys from the OS vault.
-fn sanitize_secret_backups_on_disk(dir: &Path) -> usize {
+/// After a successful keyring migration, scrub a parseable pre-existing `.bak`
+/// IN PLACE (atomic rewrite) so historical plaintext API keys don't linger in
+/// the live recovery backup. `.bak` keeps keyring references so recovery still
+/// resolves keys from the OS vault: any historical plaintext in `.bak` is
+/// written into its versioned vault account AND read-verified BEFORE the `.bak`
+/// is replaced with refs (and kept verbatim if the vault refuses it) (R-001).
+///
+/// NEVER touch `settings-corrupt-*.json` quarantine files here: they are the
+/// lossless, immutable byte-for-byte isolation of a corrupt main file and may
+/// hold the ONLY surviving copy of a key (`sk-only-copy`). Never blank them to
+/// `""` and never rewrite them in place. Unparseable `.bak` text is likewise
+/// left untouched rather than blanking unknown keys.
+fn sanitize_secret_backups_on_disk(dir: &Path, secrets: &dyn SecretStore) -> usize {
     let mut rewritten = 0;
     let bak = dir.join(format!("{STORE_FILE}.bak"));
     if let Ok(raw) = std::fs::read_to_string(&bak) {
-        let redacted =
-            match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) {
-                Ok(mut map) => {
-                    if let Some(llm) = map.get_mut("llm") {
-                        scrub_llm_value_refs(llm);
-                    }
-                    serde_json::to_string_pretty(&map).unwrap_or_else(|_| raw.clone())
+        if let Ok(mut map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw)
+        {
+            let before = serde_json::to_value(&map).ok();
+            for key in [SETTINGS_KEY, "settings"] {
+                if let Some(llm) = map.get_mut(key) {
+                    scrub_llm_value_refs_with_vault(llm, secrets);
                 }
-                Err(_) => redact_secret_fields_in_text(&raw),
-            };
-        if redacted != raw && atomic_replace_bytes(&bak, redacted.as_bytes()).is_ok() {
-            rewritten += 1;
-        }
-    }
-    for (_, path) in corrupt_backups(dir) {
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            let redacted = redact_secret_fields_in_text(&raw);
-            if redacted != raw && atomic_replace_bytes(&path, redacted.as_bytes()).is_ok() {
-                rewritten += 1;
+            }
+            let after = serde_json::to_value(&map).ok();
+            // Only rewrite when scrubbing actually changed the parsed map,
+            // avoiding gratuitous .bak mtime churn on pretty-print differences.
+            if before != after {
+                if let Ok(redacted) = serde_json::to_string_pretty(&map) {
+                    if atomic_replace_bytes(&bak, redacted.as_bytes()).is_ok() {
+                        rewritten += 1;
+                    }
+                }
             }
         }
     }
@@ -1174,53 +1460,143 @@ pub(crate) fn clean_store_map_for_disk(
 /// plaintext secret (not empty / sentinel / `keyring:` ref). Used by `AppStore`
 /// when healing an initial read failure: such keys must be migrated before any
 /// unrelated transaction scrubs them into dangling references.
+fn llm_json_has_plaintext_secret(llm: &serde_json::Value) -> bool {
+    let mut probe = llm.clone();
+    let mut found = false;
+    for_each_llm_secret_field_mut(&mut probe, |v, _| {
+        if v.as_str().is_some_and(|s| {
+            !s.is_empty() && s != KEY_SENTINEL && !s.starts_with(KEYRING_REF_PREFIX)
+        }) {
+            found = true;
+        }
+    });
+    found
+}
+
 pub(crate) fn llm_value_has_plaintext_secret(
     map: &serde_json::Map<String, serde_json::Value>,
 ) -> bool {
-    fn is_plain_secret(v: Option<&serde_json::Value>) -> bool {
-        v.and_then(|v| v.as_str()).is_some_and(|s| {
-            !s.is_empty() && s != KEY_SENTINEL && !s.starts_with(KEYRING_REF_PREFIX)
-        })
+    // Walk the EXACT same field/container set that `scrub_llm_value_refs`
+    // rewrites (including snake_case `api_key` / `mcp_servers` / `mcp_server`
+    // legacy shapes). A narrower check let an unrelated store write scrub
+    // hand-written snake_case secrets into keyring refs that were never
+    // migrated to the vault, destroying the plaintext.
+    for key in [SETTINGS_KEY, "settings"] {
+        if let Some(llm) = map.get(key) {
+            if llm_json_has_plaintext_secret(llm) {
+                return true;
+            }
+        }
     }
-    fn entry_has_secret(entry: &serde_json::Value) -> bool {
-        is_plain_secret(entry.get("apiKey")) || is_plain_secret(entry.get("api_key"))
-    }
-    let Some(llm) = map.get(SETTINGS_KEY) else {
-        return false;
-    };
-    let section_has = |key: &str| {
-        llm.get(key)
-            .and_then(|v| v.as_object())
-            .is_some_and(|obj| obj.values().any(entry_has_secret))
-    };
-    section_has("providers")
-        || section_has("mcpServers")
-        || llm.get("mcpServer").is_some_and(entry_has_secret)
+    false
 }
 
-/// Write `new_bytes` to `path` atomically, keeping a `.bak` of the previous
-/// file when the previous file is a valid JSON object (never overwrite a good
-/// `.bak` with a corrupt main file). With `scrub_bak` the copy's `llm` secrets
-/// are turned into `keyring:` references first, so the `.bak` never carries a
-/// plaintext secret; it is `false` only while a failed keyring migration has
-/// the main file (and therefore its backup) in legacy plaintext form. `.bak`
+/// Extract plaintext secrets from arbitrary JSON (without requiring `Settings`
+/// to deserialize — e.g. one provider has `maxRounds: -1` while another
+/// provider's `apiKey` holds a sole-copy plaintext `sk-main-only`) and write
+/// each into its content-addressed versioned vault account, verifying readback.
+/// Returns `(verified_vaccts, all_verified)`. Never mutates `root` and never
+/// logs secret values.
+fn migrate_raw_json_plaintexts_to_vault(
+    root: &serde_json::Value,
+    secrets: &dyn SecretStore,
+) -> (std::collections::BTreeSet<String>, bool) {
+    let mut protect = std::collections::BTreeSet::new();
+    let mut all_verified = true;
+    let mut visit = |node: &serde_json::Value| {
+        let mut probe = node.clone();
+        for_each_llm_secret_field_mut(&mut probe, |v, account| {
+            let Some(s) = v.as_str() else {
+                return;
+            };
+            if s.is_empty() || s == KEY_SENTINEL || s.starts_with(KEYRING_REF_PREFIX) {
+                return;
+            }
+            match ensure_plaintext_in_vault_verified(account, s, secrets) {
+                Some(vacct) => {
+                    protect.insert(vacct);
+                }
+                None => {
+                    all_verified = false;
+                    log::error!(
+                        "原始配置中的明文凭据未能写入并验证钥匙串 ({account})；无损隔离原件仍保留"
+                    );
+                }
+            }
+        });
+    };
+    visit(root);
+    if let Some(llm) = root.get(SETTINGS_KEY) {
+        visit(llm);
+    }
+    if let Some(llm) = root.get("settings") {
+        visit(llm);
+    }
+    (protect, all_verified)
+}
+
+/// Read-only sweep of lossless `settings-corrupt-*.json` quarantine files:
+/// writes any surviving plaintext secrets into verified versioned vault
+/// entries WITHOUT modifying or deleting any quarantine file. Covers a
+/// truncated main file quarantined by `prepare_store_path` before `AppStore`
+/// existed (its plaintext is then resolvable from the vault as well as from
+/// the immutable quarantine bytes).
+fn migrate_quarantined_plaintexts_to_vault(
+    dir: &Path,
+    secrets: &dyn SecretStore,
+) -> std::collections::BTreeSet<String> {
+    let mut all_protect = std::collections::BTreeSet::new();
+    for (_, path) in corrupt_backups(dir) {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                let (p, _ok) = migrate_raw_json_plaintexts_to_vault(&v, secrets);
+                all_protect.extend(p);
+            }
+        }
+    }
+    all_protect
+}
+
+/// Default `llm` JSON in disk form (pure defaults, no secrets).
+pub(crate) fn default_llm_disk_json() -> serde_json::Value {
+    serde_json::to_value(settings_to_disk_unread(
+        &Settings::default(),
+        &std::collections::BTreeMap::new(),
+    ))
+    .unwrap_or_else(|_| serde_json::json!({"active": null, "providers": {}}))
+}
+
+/// Atomically replace `<main>.bak` with `bytes` (never touches main).
+pub(crate) fn write_store_backup_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_replace_bytes(&bak_path_for(path), bytes)
+}
+
+/// Write `new_bytes` to `path` atomically. When `rotate_backup` is true, keeps a
+/// `.bak` of the previous file if it is a valid JSON object (never overwrite a
+/// good `.bak` with a corrupt main file). When `rotate_backup` is false, `.bak`
+/// is left completely untouched (non-`llm` writes or `from_bak` recovery).
+/// With `scrub_bak` the copy's `llm` secrets are turned into `keyring:`
+/// references first; it is `false` only while secret scrubbing is held. `.bak`
 /// failure only logs a warning; failure of the main atomic replacement is
 /// returned and leaves both the old main file and `.bak` valid.
 pub(crate) fn write_store_file_with_backup(
     path: &Path,
     new_bytes: &[u8],
     scrub_bak: bool,
+    rotate_backup: bool,
 ) -> Result<(), String> {
-    if let Ok(old_raw) = std::fs::read(path) {
-        if let Ok(mut old_map) =
-            serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&old_raw)
-        {
-            if scrub_bak {
-                scrub_store_map_secret_keys(&mut old_map);
-            }
-            if let Ok(bak_bytes) = serde_json::to_vec_pretty(&old_map) {
-                if let Err(e) = atomic_replace_bytes(&bak_path_for(path), &bak_bytes) {
-                    log::warn!("updating settings.json.bak failed (main write continues): {e}");
+    if rotate_backup {
+        if let Ok(old_raw) = std::fs::read(path) {
+            if let Ok(mut old_map) =
+                serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&old_raw)
+            {
+                if scrub_bak {
+                    scrub_store_map_secret_keys(&mut old_map);
+                }
+                if let Ok(bak_bytes) = serde_json::to_vec_pretty(&old_map) {
+                    if let Err(e) = write_store_backup_bytes(path, &bak_bytes) {
+                        log::warn!("updating settings.json.bak failed (main write continues): {e}");
+                    }
                 }
             }
         }
@@ -1286,6 +1662,9 @@ where
 /// Testable with `AppStore::open_at_path`, a real `SettingsState` and a
 /// `MockSecretStore` — no `AppHandle` or OS keyring involved. Caller holds
 /// `STORE_WRITE_LOCK` in production.
+/// Test-only no-clears wrapper around the settings commit core (production
+/// callers use `persist_settings_locked_with_clears` / `commit_settings_transaction_inner`).
+#[cfg(test)]
 pub(crate) fn commit_settings_transaction(
     current: &Settings,
     next: &Settings,
@@ -1294,13 +1673,15 @@ pub(crate) fn commit_settings_transaction(
     secrets: &dyn SecretStore,
     tolerate_keyring_errors: bool,
 ) -> Result<(), String> {
-    commit_settings_transaction_with_clears(
+    commit_settings_transaction_inner(
         current,
         next,
         store,
         mirror,
         secrets,
         tolerate_keyring_errors,
+        &std::collections::BTreeSet::new(),
+        false,
         &std::collections::BTreeSet::new(),
     )
 }
@@ -1322,6 +1703,37 @@ fn commit_settings_transaction_with_clears(
     tolerate_keyring_errors: bool,
     force_delete_bases: &std::collections::BTreeSet<String>,
 ) -> Result<(), String> {
+    commit_settings_transaction_inner(
+        current,
+        next,
+        store,
+        mirror,
+        secrets,
+        tolerate_keyring_errors,
+        force_delete_bases,
+        false,
+        &std::collections::BTreeSet::new(),
+    )
+}
+
+/// Core settings commit with `.bak` rotation control and extra GC protection:
+/// - `preserve_backup = true` commits main WITHOUT rotating `.bak` (mandatory
+///   for `from_bak` recovery so the just-quarantined corrupt main never
+///   replaces the good `.bak`).
+/// - `extra_protect_refs` are vault accounts (extracted from quarantined raw
+///   main JSON) protected from this commit's post-GC deletion.
+#[allow(clippy::too_many_arguments)]
+fn commit_settings_transaction_inner(
+    current: &Settings,
+    next: &Settings,
+    store: &AppStore,
+    mirror: &SettingsState,
+    secrets: &dyn SecretStore,
+    tolerate_keyring_errors: bool,
+    force_delete_bases: &std::collections::BTreeSet<String>,
+    preserve_backup: bool,
+    extra_protect_refs: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
     let prev_unread_refs = mirror.unread_secret_refs();
     let mut effective_unread = prev_unread_refs.clone();
     for base in force_delete_bases {
@@ -1340,21 +1752,39 @@ fn commit_settings_transaction_with_clears(
     sync_secrets_to_keyring(next, secrets, tolerate_keyring_errors)?;
     let next_disk = settings_to_disk_unread(next, &effective_unread);
     let disk_value = serde_json::to_value(&next_disk).map_err(|e| e.to_string())?;
-    run_store_transaction(store, |candidate| {
+    // Capture the pre-commit `.bak` refs and current main disk `llm` BEFORE the
+    // transaction (if it rotates `.bak`), so secrets still referenced by either
+    // can be considered for GC once NEITHER main nor the new `.bak` references them.
+    let prev_main_llm = store.get(SETTINGS_KEY);
+    let prev_bak_refs = collect_bak_secret_refs(&bak_path_for(store.path()));
+    store.update_map_with_options(preserve_backup, |candidate| {
         candidate.insert(SETTINGS_KEY.to_string(), disk_value);
         Ok(())
     })?;
     *mirror.0.lock() = next.clone();
     mirror.set_unread_secret_refs(effective_unread);
-    // From here the cache's `llm` entry is pure references to vault entries
-    // that exist, so unrelated store transactions may scrub it again.
-    store.resume_secret_scrub();
+    store.set_secret_retry_needed(!mirror.unread_secret_refs().is_empty());
+    // Resume secret scrubbing ONLY when the committed cache's `llm` entry holds
+    // no unmigrated plaintext — never unconditionally after a recovery commit.
+    let committed_has_plaintext = store
+        .get(SETTINGS_KEY)
+        .as_ref()
+        .is_some_and(llm_json_has_plaintext_secret);
+    if committed_has_plaintext {
+        store.hold_secret_scrub();
+    } else {
+        store.resume_secret_scrub();
+    }
     cleanup_removed_secrets(
         current,
         &next_disk,
         &prev_unread_refs,
         force_delete_bases,
+        prev_main_llm.as_ref(),
+        &prev_bak_refs,
+        store.path(),
         secrets,
+        extra_protect_refs,
     );
     Ok(())
 }
@@ -1390,6 +1820,10 @@ fn persist_settings_locked_with_clears(
         .try_state::<SettingsState>()
         .ok_or("settings state unavailable")?;
     let store = open_store(app).ok_or("store unavailable")?;
+    // Last line of defense (R-027): never persist while the mirror is still an
+    // unsynced post-failure default. Setters must ALSO sync BEFORE constructing
+    // `next` from `current` (see `ensure_mirror_for_setter`).
+    ensure_mirror_for_setter(app, &store)?;
     commit_settings_transaction_with_clears(
         current,
         next,
@@ -1401,48 +1835,132 @@ fn persist_settings_locked_with_clears(
     )
 }
 
-/// Read `Settings` (disk form: refs or legacy plaintext) from `AppStore`'s
-/// `llm` entry, falling back to `settings.json.bak` when `llm` is absent or
-/// fails `Settings` deserialization. Returns `(settings, loaded_from_bak)`.
-fn load_raw(app: &AppHandle, store: &AppStore) -> (Settings, bool) {
-    if let Some(v) = store.get(SETTINGS_KEY) {
-        match serde_json::from_value::<Settings>(v.clone()) {
-            Ok(s) => return (s, false),
-            Err(e) => {
-                if let Some(bak_s) = load_llm_from_bak(app) {
-                    log::warn!("settings.json 的 llm 字段解析失败（{e}），已从 .bak 恢复配置");
-                    return (bak_s, true);
-                }
-                // The `llm` value failed to parse and `.bak` has no usable
-                // copy. Back up the unparseable snapshot (with secrets
-                // redacted) before falling back to defaults.
-                backup_corrupt_value(app, &v, &e.to_string());
-                return (Settings::default(), false);
-            }
-        }
-    }
-    if let Some(bak_s) = load_llm_from_bak(app) {
-        log::warn!("settings.json 缺少 llm 配置，已从 .bak 恢复");
-        return (bak_s, true);
-    }
-    (Settings::default(), false)
+enum LoadRawDecision {
+    Main(Settings),
+    Bak {
+        settings: Settings,
+        corrupt_main: Option<(serde_json::Value, String)>,
+    },
+    Default {
+        corrupt_main: Option<(serde_json::Value, String)>,
+    },
 }
 
-fn load_llm_from_bak(app: &AppHandle) -> Option<Settings> {
-    let path = store_file_path(app)?;
-    let raw = std::fs::read(bak_path_for(&path)).ok()?;
+/// Pure decision for `load_raw` (unit-testable without `AppHandle`):
+/// - R-030: when the main `settings.json` does NOT exist on disk (user deleted
+///   it to reset, or an unrecoverable file was quarantined aside), return
+///   defaults and NEVER restore from `.bak`.
+/// - A present main file whose `llm` key is ABSENT also returns defaults (never
+///   `.bak`): this store always writes a complete map including `llm`, so a
+///   missing `llm` in a valid main file (e.g. written after user deletion)
+///   means reset — resurrecting `.bak` here undoes the user's reset. The
+///   caller persists default `llm` to main (and resets `.bak`) at startup.
+/// - Only when `llm` is PRESENT but fails `Settings` parsing (and `.bak` has a
+///   structurally valid `Settings`) may `.bak` supply `llm`; `corrupt_main` is
+///   reported so the caller losslessly backs it up BEFORE adopting `.bak`.
+fn decide_load_raw(
+    main_file_exists: bool,
+    llm_raw: Option<serde_json::Value>,
+    bak_llm: Option<Settings>,
+) -> LoadRawDecision {
+    if !main_file_exists {
+        return LoadRawDecision::Default { corrupt_main: None };
+    }
+    match llm_raw {
+        Some(v) => match parse_llm_settings(&v) {
+            Ok(s) => LoadRawDecision::Main(s),
+            Err(reason) => {
+                if let Some(settings) = bak_llm {
+                    LoadRawDecision::Bak {
+                        settings,
+                        corrupt_main: Some((v, reason)),
+                    }
+                } else {
+                    LoadRawDecision::Default {
+                        corrupt_main: Some((v, reason)),
+                    }
+                }
+            }
+        },
+        None => LoadRawDecision::Default { corrupt_main: None },
+    }
+}
+
+/// Read `Settings` (disk form: refs or legacy plaintext) from `AppStore`'s
+/// `llm` entry. Falls back to a usable `settings.json.bak` ONLY when the main
+/// file exists AND `llm` is present but fails `Settings` parsing (R-030).
+/// Losslessly snapshots any unparseable `llm` value BEFORE returning `.bak` or
+/// defaults — never blanking its secrets. Returns `(settings, from_bak)`.
+pub(crate) fn load_raw(store: &AppStore) -> (Settings, bool) {
+    let main_file_exists = std::fs::symlink_metadata(store.path()).is_ok();
+    let llm_raw = store.get(SETTINGS_KEY);
+    let need_bak = main_file_exists
+        && llm_raw
+            .as_ref()
+            .is_some_and(|v| parse_llm_settings(v).is_err());
+    let bak_llm = if need_bak {
+        load_llm_from_bak_path(store.path())
+    } else {
+        None
+    };
+    let had_llm = llm_raw.is_some();
+    match decide_load_raw(main_file_exists, llm_raw, bak_llm) {
+        LoadRawDecision::Main(s) => (s, false),
+        LoadRawDecision::Bak {
+            settings,
+            corrupt_main,
+        } => {
+            if let Some((v, reason)) = corrupt_main {
+                // R-031: losslessly back up the unparseable `llm` BEFORE adopting `.bak`.
+                backup_corrupt_value(store.path(), &v, &reason);
+            }
+            log::warn!("settings.json 的 llm 字段解析失败，已无损备份原值并从 .bak 恢复配置");
+            (settings, true)
+        }
+        LoadRawDecision::Default { corrupt_main } => {
+            if let Some((v, reason)) = corrupt_main {
+                // The `llm` value failed to parse and `.bak` has no usable copy:
+                // keep a lossless snapshot of the raw value before defaults.
+                backup_corrupt_value(store.path(), &v, &reason);
+            } else if had_llm {
+                log::warn!("settings.json 的 llm 字段无效，使用默认配置");
+            }
+            (Settings::default(), false)
+        }
+    }
+}
+
+fn load_llm_from_bak_path(main_path: &Path) -> Option<Settings> {
+    let raw = std::fs::read(bak_path_for(main_path)).ok()?;
+    if !is_usable_bak_store_bytes(&raw) {
+        return None;
+    }
     let map: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&raw).ok()?;
-    serde_json::from_value::<Settings>(map.get(SETTINGS_KEY)?.clone()).ok()
+    let llm = map.get(SETTINGS_KEY)?;
+    if llm.is_null() {
+        return None;
+    }
+    parse_llm_settings(llm).ok()
 }
 
 /// Dump an unparseable `llm` value to `settings-corrupt-<ts>.json` next to
-/// `settings.json` (best-effort, atomic write, secrets redacted).
-fn backup_corrupt_value(app: &AppHandle, v: &serde_json::Value, reason: &str) {
-    eprintln!(
-        "[settings] llm value failed to parse ({}); backed up (secrets redacted) before reset",
-        reason
+/// `settings.json` LOSSLESSLY (atomic write, original JSON content preserved,
+/// NEVER redacted/blanked). The value failed `Settings` parsing and may still
+/// hold the ONLY surviving plaintext key (`sk-only-copy`); separate
+/// vault-first migration is attempted by startup sync without touching this
+/// lossless snapshot. Callers are warned (without logging secret values) that
+/// the snapshot may contain un-migrated secrets so it is kept recoverable.
+fn backup_corrupt_value(store_path: &Path, v: &serde_json::Value, reason: &str) {
+    let has_plaintext = llm_json_has_plaintext_secret(v);
+    log::warn!(
+        "llm 字段解析失败 ({reason})；已无损隔离到 settings-corrupt 快照（明文未置空，含明文={has_plaintext}）"
     );
-    let Some(dir) = store_file_path(app).and_then(|p| p.parent().map(Path::to_path_buf)) else {
+    if has_plaintext {
+        eprintln!(
+            "[settings] warning: quarantined corrupt llm snapshot may contain unmigrated plaintext secrets; kept losslessly for recovery"
+        );
+    }
+    let Some(dir) = store_path.parent().map(Path::to_path_buf) else {
         return;
     };
     let _ = std::fs::create_dir_all(&dir);
@@ -1451,13 +1969,13 @@ fn backup_corrupt_value(app: &AppHandle, v: &serde_json::Value, reason: &str) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let body = serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string());
-    write_corrupt_backup(&dir, ts as i64, &redact_secret_fields_in_text(&body));
+    write_corrupt_backup(&dir, ts as i64, &body);
 }
 
 /// The `settings-corrupt-<secs>.json` snapshots in `dir`, newest first.
 /// Only regular files with exactly that name shape are listed — the prune
 /// below deletes nothing else.
-fn corrupt_backups(dir: &std::path::Path) -> Vec<(i64, std::path::PathBuf)> {
+pub(crate) fn corrupt_backups(dir: &std::path::Path) -> Vec<(i64, std::path::PathBuf)> {
     let Ok(read) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -1482,26 +2000,35 @@ fn corrupt_backups(dir: &std::path::Path) -> Vec<(i64, std::path::PathBuf)> {
     found
 }
 
-/// Write one snapshot (unless one of the kept ones already holds the same
-/// content) and drop everything past [`CORRUPT_BACKUPS_KEEP`]. Uses atomic
-/// replacement and redacts secret fields so corrupt dumps never add new
-/// plaintext keys to disk.
+/// Write one LOSSLESS snapshot (verbatim `body` — never redacted/blanked, so a
+/// sole surviving key is never destroyed), skipping duplicates already in the
+/// newest kept snapshots and avoiding filename collisions within the same
+/// second, then drop everything past [`CORRUPT_BACKUPS_KEEP`].
 fn write_corrupt_backup(dir: &std::path::Path, secs: i64, body: &str) {
-    let body = redact_secret_fields_in_text(body);
     let existing = corrupt_backups(dir);
     let already_saved = existing
         .iter()
         .take(CORRUPT_BACKUPS_KEEP)
         .any(|(_, path)| std::fs::read_to_string(path).is_ok_and(|text| text == body));
     if !already_saved {
-        let _ = atomic_replace_bytes(
-            &dir.join(format!(
-                "{CORRUPT_BACKUP_PREFIX}{secs}{CORRUPT_BACKUP_SUFFIX}"
-            )),
-            body.as_bytes(),
-        );
+        let mut candidate_secs = secs.max(0);
+        let path = loop {
+            let p = dir.join(format!(
+                "{CORRUPT_BACKUP_PREFIX}{candidate_secs}{CORRUPT_BACKUP_SUFFIX}"
+            ));
+            if !p.exists() {
+                break p;
+            }
+            candidate_secs = candidate_secs.saturating_add(1);
+        };
+        if let Err(e) = atomic_replace_bytes(&path, body.as_bytes()) {
+            log::error!("写入无损隔离快照失败: {e}");
+        }
     }
     // Prune even on a skipped write: older builds accumulated one file per launch.
+    // Never let pruning delete the snapshot we just wrote (it sorts newest when
+    // secs is current wall-clock; for small synthetic secs only prune if more
+    // than KEEP exist AND our write succeeded into an unused high slot).
     for (_, path) in corrupt_backups(dir).into_iter().skip(CORRUPT_BACKUPS_KEEP) {
         let _ = std::fs::remove_file(path);
     }
@@ -1510,7 +2037,7 @@ fn write_corrupt_backup(dir: &std::path::Path, secs: i64, body: &str) {
 /// Initialize the in-memory mirror from disk (or `.bak`) at startup, resolve
 /// `keyring:` references and migrate legacy plaintext secrets into the OS
 /// keyring, then atomically rewrite `settings.json` with references only and
-/// sanitize historical `.bak` / `settings-corrupt-*.json` plaintext copies.
+/// sanitize historical `.bak` plaintext (quarantine snapshots stay immutable).
 pub fn init_settings(app: &AppHandle) {
     let secrets = KeyringSecretStore;
     init_settings_with_store(app, &secrets);
@@ -1525,10 +2052,12 @@ pub(crate) fn init_settings_with_store(app: &AppHandle, secrets: &dyn SecretStor
         return;
     };
     let _ = sync_settings_from_store_locked(app, &state, &store, secrets);
-    // A transient read failure at startup leaves the mirror stale (and the
-    // disk keys untouched). Keep retrying in the background so a later
-    // recovery also reloads settings + migrates secrets before any user write.
-    let needs_retry = store.is_load_failed();
+    // A transient read failure at startup leaves the mirror stale, and a
+    // transient vault read failure leaves unread refs. Keep retrying in the
+    // background in BOTH cases so recovery reloads real keys without restart.
+    let needs_retry = store.is_load_failed()
+        || store.settings_mirror_stale()
+        || store.secret_retry_needed();
     drop(_guard);
     if needs_retry {
         spawn_retry_settings_init(app);
@@ -1544,31 +2073,141 @@ fn sync_settings_from_store_locked(
     store: &AppStore,
     secrets: &dyn SecretStore,
 ) -> bool {
-    if store.is_load_failed() && !store.try_heal_initial_load() {
-        return false;
-    }
-    let was_stale = store.settings_mirror_stale();
-    let (loaded, from_bak) = load_raw(app, store);
-    let ok = startup_secret_pass(store, state, loaded, from_bak, secrets);
-    store.mark_settings_mirror_synced();
-    if was_stale {
-        // Recovered after a transient startup read failure: tell any window
-        // that loaded defaults meanwhile to reload the real settings.
+    let unread_before = state.unread_secret_accounts().len();
+    let (ok, was_stale) = sync_settings_mirror_from_store(store, state, secrets);
+    let unread_after = state.unread_secret_accounts().len();
+    if (was_stale && !store.settings_mirror_stale()) || unread_after < unread_before {
+        // Recovered after a transient startup read failure or unread keyring
+        // read: tell any window that saw defaults/sentinels to reload.
         let _ = app.emit("xbr://settings-changed", ());
-    }
-    if ok {
-        if let Some(dir) = store_file_path(app).and_then(|p| p.parent().map(Path::to_path_buf)) {
-            sanitize_secret_backups_on_disk(&dir);
-        }
     }
     ok
 }
 
+/// Persist a reset full main map (keeping non-`llm` keys such as bookmarks,
+/// with default `llm`) and write the SAME bytes to `.bak` so an old `.bak`
+/// cannot resurrect pre-reset providers/keys on a later corruption.
+fn persist_default_llm_reset(store: &AppStore) {
+    let default_llm = default_llm_disk_json();
+    let res = store.update_map_with_options(true, |candidate| {
+        candidate.insert(SETTINGS_KEY.to_string(), default_llm);
+        Ok(())
+    });
+    match res {
+        Ok(()) => {
+            if let Ok(bytes) = std::fs::read(store.path()) {
+                if let Err(e) = write_store_backup_bytes(store.path(), &bytes) {
+                    log::warn!("reset default llm: syncing .bak failed: {e}");
+                }
+            }
+        }
+        Err(e) => log::error!("persist default llm after reset failed: {e}"),
+    }
+}
+
+/// `AppHandle`-free core of `sync_settings_from_store_locked` (unit-testable
+/// with `MockSecretStore`). Returns `(secret_pass_ok, was_stale)`; on the
+/// unreadable-store early return `was_stale` is false and nothing is touched.
+/// Unread secret refs set `secret_retry_needed` (retryable by background task
+/// and `ensure_settings_synced_with_store_locked`) without blocking settings
+/// writes on unrelated fields or clobbering user-entered keys on retry.
+fn sync_settings_mirror_from_store(
+    store: &AppStore,
+    state: &SettingsState,
+    secrets: &dyn SecretStore,
+) -> (bool, bool) {
+    let was_load_failed = store.is_load_failed();
+    if was_load_failed && !store.try_heal_initial_load() {
+        return (false, false);
+    }
+    let was_stale = store.settings_mirror_stale();
+
+    // Targeted unread-key retry on an already-populated mirror: only fill keys
+    // that are STILL EMPTY in memory (never overwrite a user-entered new key).
+    if !was_stale && !was_load_failed && store.secret_retry_needed() {
+        let remaining = heal_unread_secrets_in_mirror(state, secrets);
+        let ok = remaining == 0;
+        store.set_secret_retry_needed(!ok);
+        if ok {
+            store.mark_settings_mirror_synced();
+        }
+        return (ok, was_stale);
+    }
+
+    let main_file_missing_before = std::fs::symlink_metadata(store.path()).is_err();
+    let raw_main_llm = store.get(SETTINGS_KEY);
+    let llm_missing_before = raw_main_llm.is_none();
+
+    // Before `load_raw` snapshots bad `llm` and before any `from_bak` commit
+    // replaces main, extract plaintext secrets from raw JSON (paths visited by
+    // `for_each_llm_secret_field_mut` — works even when one unrelated field
+    // like `maxRounds: -1` breaks `Settings` parse) into verified versioned
+    // vault entries. Quarantine files themselves are NEVER modified.
+    let mut extra_protect = std::collections::BTreeSet::new();
+    if let Some(raw_llm) = &raw_main_llm {
+        let (p, all_verified) = migrate_raw_json_plaintexts_to_vault(raw_llm, secrets);
+        extra_protect.extend(p);
+        if !all_verified {
+            store.hold_secret_scrub();
+        }
+    }
+    if let Some(dir) = store.path().parent() {
+        extra_protect.extend(migrate_quarantined_plaintexts_to_vault(dir, secrets));
+    }
+
+    let (loaded, from_bak) = load_raw(store);
+    let ok =
+        startup_secret_pass_with_protect(store, state, loaded, from_bak, secrets, &extra_protect);
+    // The mirror now holds data read from a readable store (not a blind
+    // post-failure default): allow setters to run; unread refs stay protected
+    // on disk by `unread_refs` and drive background retries via
+    // `secret_retry_needed`. Never mark synced unconditionally on unread.
+    store.mark_settings_mirror_synced();
+    store.set_secret_retry_needed(!state.unread_secret_refs().is_empty());
+    if ok {
+        if main_file_missing_before || llm_missing_before {
+            persist_default_llm_reset(store);
+        }
+        if let Some(dir) = store.path().parent() {
+            sanitize_secret_backups_on_disk(dir, secrets);
+        }
+    }
+    (ok, was_stale)
+}
+
+/// Pure core used by setters and `MockSecretStore` tests: never hand back a
+/// stale default mirror for a write — sync first and refuse if still stale.
+fn synced_settings_for_write(
+    store: &AppStore,
+    state: &SettingsState,
+    secrets: &dyn SecretStore,
+) -> Result<Settings, String> {
+    if store.settings_mirror_stale() || store.secret_retry_needed() {
+        let _ = sync_settings_mirror_from_store(store, state, secrets);
+    }
+    if store.settings_mirror_stale() {
+        return Err("settings.json 当前无法读取，已拒绝基于默认配置覆盖磁盘设置".to_string());
+    }
+    Ok(state.0.lock().clone())
+}
+
+/// AppHandle wrapper for setters under `STORE_WRITE_LOCK` (R-027): runs the
+/// canonical `ensure_settings_synced_with_store_locked` and fails closed when
+/// the mirror is still unsynced so callers never clone a default `current`.
+fn ensure_mirror_for_setter(app: &AppHandle, store: &AppStore) -> Result<(), String> {
+    ensure_settings_synced_with_store_locked(app, store);
+    if store.settings_mirror_stale() {
+        return Err("settings.json 当前无法读取，已拒绝基于默认配置覆盖磁盘设置".to_string());
+    }
+    Ok(())
+}
+
 /// Called under `STORE_WRITE_LOCK` before any settings read/write: if the
 /// startup read failed but the file is readable again (or a prior write healed
-/// the cache), reload the mirror + migrate secrets BEFORE using the mirror.
+/// the cache), or unread secret refs still need re-reading, sync BEFORE using
+/// the mirror.
 pub(crate) fn ensure_settings_synced_with_store_locked(app: &AppHandle, store: &AppStore) {
-    if !store.settings_mirror_stale() {
+    if !store.settings_mirror_stale() && !store.secret_retry_needed() {
         return;
     }
     let Some(state) = app.try_state::<SettingsState>() else {
@@ -1587,14 +2226,19 @@ fn spawn_retry_settings_init(app: &AppHandle) {
                 let Some(store) = open_store(&app) else {
                     break;
                 };
-                if !store.settings_mirror_stale() {
+                let needs_retry = store.is_load_failed()
+                    || store.settings_mirror_stale()
+                    || store.secret_retry_needed();
+                if !needs_retry {
                     break;
                 }
                 if let Some(state) = app.try_state::<SettingsState>() {
                     let _ =
                         sync_settings_from_store_locked(&app, &state, &store, &KeyringSecretStore);
                 }
-                !store.settings_mirror_stale()
+                !(store.is_load_failed()
+                    || store.settings_mirror_stale()
+                    || store.secret_retry_needed())
             };
             if done {
                 break;
@@ -1603,21 +2247,114 @@ fn spawn_retry_settings_init(app: &AppHandle) {
     });
 }
 
+fn secret_field_mut_by_base<'a>(s: &'a mut Settings, base: &str) -> Option<&'a mut String> {
+    if base == MCP_LOCAL_SECRET_ACCOUNT {
+        return Some(&mut s.mcp_server.api_key);
+    }
+    if let Some(id) = base.strip_prefix("provider:") {
+        if let Some(p) = s.providers.get_mut(id) {
+            return Some(&mut p.api_key);
+        }
+    }
+    if let Some(id) = base.strip_prefix("mcp-client:") {
+        if let Some(m) = s.mcp_servers.get_mut(id) {
+            return Some(&mut m.api_key);
+        }
+    }
+    None
+}
+
+/// Re-read unread vault refs from `secrets` and fill ONLY in-memory secret
+/// fields that are still `""` — a non-empty key already entered/saved by the
+/// user is NEVER overwritten. Removes healed entries from `unread_refs` and
+/// returns how many unread accounts remain unreadable (`Err`).
+///
+/// Locking: no vault I/O is done while holding any `SettingsState` mutex; the
+/// `state.0` guard is dropped before locking `state.1` (never nested, never
+/// reversed). Does not touch `AppStore.io_lock` or disk, so safe to call from
+/// read paths (`active_provider`, `get_settings`) without lock-order inversion.
+fn heal_unread_secrets_in_mirror(state: &SettingsState, secrets: &dyn SecretStore) -> usize {
+    let unread = state.unread_secret_refs();
+    if unread.is_empty() {
+        return 0;
+    }
+    let mut outcomes: Vec<(String, Option<String>)> = Vec::new();
+    for (base, ref_acct) in &unread {
+        match secrets.get_secret(ref_acct) {
+            Ok(Some(real)) => outcomes.push((base.clone(), Some(real))),
+            Ok(None) => outcomes.push((base.clone(), None)),
+            Err(_) => {}
+        }
+    }
+    if !outcomes.is_empty() {
+        {
+            let mut m = state.0.lock();
+            for (base, val) in &outcomes {
+                if let Some(v) = val {
+                    if let Some(field) = secret_field_mut_by_base(&mut m, base) {
+                        if field.is_empty() {
+                            *field = v.clone();
+                        }
+                    }
+                }
+            }
+        }
+        let mut u = state.1.lock();
+        for (base, _) in &outcomes {
+            u.remove(base);
+        }
+        return u.len();
+    }
+    state.1.lock().len()
+}
+
+/// Inline opportunistic re-read for backend getters when unread refs exist.
+/// Never blocks on `STORE_WRITE_LOCK` / `io_lock`; uses `KeyringSecretStore`.
+fn inline_heal_unread_secrets_for_app(app: &AppHandle, state: &SettingsState) {
+    if state.unread_secret_refs().is_empty() {
+        return;
+    }
+    let remaining = heal_unread_secrets_in_mirror(state, &KeyringSecretStore);
+    if remaining == 0 {
+        if let Some(store) = open_store(app) {
+            store.set_secret_retry_needed(false);
+            store.mark_settings_mirror_synced();
+        }
+    }
+}
+
 /// The secret half of [`init_settings_with_store`], free of the `AppHandle` so
 /// the failure branches are unit-testable. Resolves references and migrates
 /// legacy plaintext into the vault, mirrors the real values, then rewrites
 /// `settings.json` in pure reference form — unless the keyring could not take
-/// or give every secret. Then NOTHING is rewritten: the file keeps its
-/// plaintext / references for the next launch to retry, and (for a failed
-/// write) secret scrubbing stays off, so a later unrelated store transaction
-/// (a bookmark, a template) cannot turn an unmigrated key into a reference
-/// that resolves to nothing. Returns whether the keyring round-tripped.
+/// or give every secret. When `from_bak` is true, the commit preserves the
+/// original good `.bak` (`preserve_backup = true`) so the corrupt main file is
+/// NEVER rotated over `.bak`. Test entry with empty extra protection set.
+#[cfg(test)]
 fn startup_secret_pass(
     store: &AppStore,
     mirror: &SettingsState,
     loaded: Settings,
     from_bak: bool,
     secrets: &dyn SecretStore,
+) -> bool {
+    startup_secret_pass_with_protect(
+        store,
+        mirror,
+        loaded,
+        from_bak,
+        secrets,
+        &std::collections::BTreeSet::new(),
+    )
+}
+
+fn startup_secret_pass_with_protect(
+    store: &AppStore,
+    mirror: &SettingsState,
+    loaded: Settings,
+    from_bak: bool,
+    secrets: &dyn SecretStore,
+    extra_protect_refs: &std::collections::BTreeSet<String>,
 ) -> bool {
     let (resolved, report) = resolve_and_migrate_secrets(loaded, secrets);
     *mirror.0.lock() = resolved.clone();
@@ -1633,20 +2370,29 @@ fn startup_secret_pass(
     }
     if !report.unread_accounts.is_empty() {
         log::error!(
-            "有 {} 个密钥引用无法从系统钥匙串读取（{}），磁盘引用保持不变，下次启动重试",
+            "有 {} 个密钥引用无法从系统钥匙串读取（{}），磁盘引用保持不变并继续重试",
             report.unread_accounts.len(),
             report.unread_accounts.join(", ")
         );
     }
+    store.set_secret_retry_needed(!report.unread_accounts.is_empty());
     if !report.failed_accounts.is_empty() || !report.unread_accounts.is_empty() {
         return false;
     }
 
     let needs_persist = report.migrated_plaintext > 0 || report.had_refs || from_bak;
     if needs_persist {
-        if let Err(e) =
-            commit_settings_transaction(&resolved, &resolved, store, mirror, secrets, false)
-        {
+        if let Err(e) = commit_settings_transaction_inner(
+            &resolved,
+            &resolved,
+            store,
+            mirror,
+            secrets,
+            false,
+            &std::collections::BTreeSet::new(),
+            from_bak,
+            extra_protect_refs,
+        ) {
             log::error!("重写引用形式的 settings.json 失败: {e}");
             // The disk still holds legacy plaintext the vault may not have
             // accepted: keep scrub off so unrelated writes cannot turn it
@@ -1670,16 +2416,30 @@ fn startup_secret_pass(
 /// Return all providers (with empty api_key field, for safety) and the active id.
 /// We send back the provider list but scrub API keys to avoid leaking them to
 /// the frontend UI; keys are only ever used server-side.
+/// Async on the wire exactly as before (`invoke("get_settings")`); the
+/// `STORE_WRITE_LOCK` wait, keyring migration reads and disk `.bak` / fsync IO
+/// run on a blocking worker so the main/UI thread never blocks on them
+/// (R-032). `State` is looked up inside `spawn_blocking` rather than carried
+/// across threads.
 #[tauri::command]
-pub fn get_settings(app: tauri::AppHandle, state: State<'_, SettingsState>) -> SettingsView {
-    {
-        let _guard = STORE_WRITE_LOCK.lock();
-        if let Some(store) = open_store(&app) {
-            ensure_settings_synced_with_store_locked(&app, &store);
+pub async fn get_settings(app: AppHandle) -> SettingsView {
+    tauri::async_runtime::spawn_blocking(move || {
+        {
+            let _guard = STORE_WRITE_LOCK.lock();
+            if let Some(store) = open_store(&app) {
+                ensure_settings_synced_with_store_locked(&app, &store);
+            }
         }
-    }
-    let unread = state.unread_secret_accounts();
-    settings_view(&state.0.lock(), &unread)
+        if let Some(state) = app.try_state::<SettingsState>() {
+            inline_heal_unread_secrets_for_app(&app, &state);
+            let unread = state.unread_secret_accounts();
+            settings_view(&state.0.lock(), &unread)
+        } else {
+            settings_view(&Settings::default(), &std::collections::BTreeSet::new())
+        }
+    })
+    .await
+    .unwrap_or_else(|_| settings_view(&Settings::default(), &std::collections::BTreeSet::new()))
 }
 
 /// The frontend-facing copy of `s`: API keys replaced by the sentinel, every
@@ -1918,53 +2678,194 @@ pub fn set_active_provider(app: &AppHandle, id: String) -> Result<(), String> {
     let state = app
         .try_state::<SettingsState>()
         .ok_or("settings state unavailable")?;
-    let current = state.0.lock().clone();
-    if !current.providers.contains_key(&id) {
-        return Err(format!("未知的模型配置：{}", id));
+    let store = open_store(app).ok_or("store unavailable")?;
+    // R-027: sync a stale post-failure mirror BEFORE cloning `current`.
+    ensure_mirror_for_setter(app, &store)?;
+    let changed = set_active_provider_inner(&store, state.inner(), &KeyringSecretStore, &id)?;
+    drop(_guard);
+    if changed {
+        let _ = app.emit("xbr://settings-changed", ());
     }
-    if current.active.as_deref() == Some(id.as_str()) {
-        return Ok(());
+    Ok(())
+}
+
+/// Cross-instance-safe field-level settings commit:
+/// - Inside `store.update_map` (holding `AppStore.io_lock` + cross-process file
+///   lock, reading the LATEST on-disk map) re-reads latest `llm` JSON and
+///   resolves its refs so `patch` applies ONLY its target field(s) onto the
+///   freshest disk settings — never overwriting another instance's newly
+///   committed provider/key/mcpServers with a stale local `SettingsState` clone.
+/// - Syncs `next`'s versioned secrets to `secrets` BEFORE writing disk; on any
+///   error inside the closure or on disk write failure, candidate, cache and
+///   mirror are all left unchanged.
+/// - After disk commit succeeds, updates `state` mirror + `unread_refs` to the
+///   merged result and runs post-commit GC (protecting new `.bak` refs).
+///
+/// Lock order: caller may hold `STORE_WRITE_LOCK`; inside takes `io_lock` ->
+/// `StoreFileLock` -> vault calls (NO `SettingsState` mutex held inside closure);
+/// `state.0` and `state.1` locks taken briefly AFTER `update_map` returns.
+struct FieldPatchOutcome<R> {
+    ret: R,
+    next: Settings,
+    next_disk: Settings,
+    effective_unread: std::collections::BTreeMap<String, String>,
+    disk_current: Settings,
+    disk_llm_json: Option<serde_json::Value>,
+    wrote: bool,
+}
+
+fn commit_llm_field_patch<R, F>(
+    store: &AppStore,
+    state: &SettingsState,
+    secrets: &dyn SecretStore,
+    patch: F,
+) -> Result<R, String>
+where
+    F: Fn(&Settings) -> Result<(R, Settings, bool), String>,
+{
+    let fallback = synced_settings_for_write(store, state, secrets)?;
+    let prev_unread_refs = state.unread_secret_refs();
+    let prev_bak_refs = collect_bak_secret_refs(&bak_path_for(store.path()));
+
+    let outcome: FieldPatchOutcome<R> =
+        store.update_map_with_options(false, |candidate| {
+            let disk_llm_json = candidate.get(SETTINGS_KEY).cloned();
+            let (disk_current, mut effective_unread) = match &disk_llm_json {
+                Some(v) => {
+                    let parsed = parse_llm_settings(v)?;
+                    let (r, report) = resolve_and_migrate_secrets(parsed, secrets);
+                    if !report.failed_accounts.is_empty() {
+                        store.hold_secret_scrub();
+                    }
+                    let mut u = report.unread_refs;
+                    // Keep any previously known unread ref not present in this parse too.
+                    for (k, v) in &prev_unread_refs {
+                        u.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                    (r, u)
+                }
+                None => (fallback.clone(), prev_unread_refs.clone()),
+            };
+            let (ret, next, should_write) = patch(&disk_current)?;
+            sync_secrets_to_keyring(&next, secrets, false)?;
+            let mut nonempty_bases = std::collections::BTreeSet::new();
+            for_each_secret_ref(&next, &mut |account, val| {
+                if !val.is_empty() && val != KEY_SENTINEL {
+                    nonempty_bases.insert(account.to_string());
+                }
+            });
+            effective_unread.retain(|base, _| !nonempty_bases.contains(base));
+            let next_disk = settings_to_disk_unread(&next, &effective_unread);
+            let wrote = should_write;
+            if wrote {
+                let disk_value =
+                    serde_json::to_value(&next_disk).map_err(|e| e.to_string())?;
+                candidate.insert(SETTINGS_KEY.to_string(), disk_value);
+            }
+            Ok(FieldPatchOutcome {
+                ret,
+                next,
+                next_disk,
+                effective_unread,
+                disk_current,
+                disk_llm_json,
+                wrote,
+            })
+        })?;
+
+    *state.0.lock() = outcome.next;
+    state.set_unread_secret_refs(outcome.effective_unread);
+    store.mark_settings_mirror_synced();
+    if outcome.wrote {
+        store.resume_secret_scrub();
+        cleanup_removed_secrets(
+            &outcome.disk_current,
+            &outcome.next_disk,
+            &prev_unread_refs,
+            &std::collections::BTreeSet::new(),
+            outcome.disk_llm_json.as_ref(),
+            &prev_bak_refs,
+            store.path(),
+            secrets,
+            &std::collections::BTreeSet::new(),
+        );
     }
-    let mut next = current.clone();
-    next.active = Some(id);
-    persist_settings_locked(app, &current, &next, &KeyringSecretStore, false)?;
+    Ok(outcome.ret)
+}
+
+/// Core of `set_active_provider` free of `AppHandle` for unit tests with a
+/// `MockSecretStore`. Returns `Ok(false)` when `id` was already active.
+fn set_active_provider_inner(
+    store: &AppStore,
+    state: &SettingsState,
+    secrets: &dyn SecretStore,
+    id: &str,
+) -> Result<bool, String> {
+    commit_llm_field_patch(store, state, secrets, |disk_current| {
+        if !disk_current.providers.contains_key(id) {
+            return Err(format!("未知的模型配置：{id}"));
+        }
+        if disk_current.active.as_deref() == Some(id) {
+            return Ok((false, disk_current.clone(), false));
+        }
+        let mut next = disk_current.clone();
+        next.active = Some(id.to_string());
+        Ok((true, next, true))
+    })
+}
+
+/// Update the local MCP server settings in memory and persist them. A token
+/// that is still the scrubbed sentinel ("••••••") keeps the existing value.
+pub fn set_mcp_server_settings(app: &AppHandle, cfg: McpServerSettings) -> Result<(), String> {
+    let _guard = STORE_WRITE_LOCK.lock();
+    let state = app
+        .try_state::<SettingsState>()
+        .ok_or("settings state unavailable")?;
+    let store = open_store(app).ok_or("store unavailable")?;
+    // R-027: sync a stale post-failure mirror BEFORE cloning `current`.
+    ensure_mirror_for_setter(app, &store)?;
+    let library = crate::storage::skill_library::skill_library_snapshot(app);
+    let lib_init = crate::storage::skill_library::skill_library_initialized(app);
+    set_mcp_server_settings_inner(
+        &store,
+        state.inner(),
+        &KeyringSecretStore,
+        cfg,
+        &library,
+        lib_init,
+    )?;
     drop(_guard);
     let _ = app.emit("xbr://settings-changed", ());
     Ok(())
 }
 
-/// Update the local MCP server settings in memory and persist them. A token
-/// that is still the scrubbed sentinel ("••••••") keeps the existing value.
-pub fn set_mcp_server_settings(app: &AppHandle, mut cfg: McpServerSettings) -> Result<(), String> {
-    let _guard = STORE_WRITE_LOCK.lock();
-    let state = app
-        .try_state::<SettingsState>()
-        .ok_or("settings state unavailable")?;
-    // Apply to a copy, persist FIRST (keyring write -> atomic tmp+rename disk
-    // write -> AppStore cache + SettingsState), and only update the in-memory
-    // mirror after the disk write succeeded.
-    let current = state.0.lock().clone();
-    if cfg.api_key == KEY_SENTINEL {
-        cfg.api_key = current.mcp_server.api_key.clone();
-    }
-    if cfg.api_key.starts_with(KEYRING_REF_PREFIX) {
-        return Err("令牌不能是钥匙串引用串，请重新输入或生成令牌".into());
-    }
-    normalize_mcp_server(&mut cfg)?;
-    let library = crate::storage::skill_library::skill_library_snapshot(app);
-    let lib_init = crate::storage::skill_library::skill_library_initialized(app);
-    let mut next = current.clone();
-    next.mcp_server = cfg;
-    normalize_exposed_skills_for_save(
-        &mut next.mcp_server.exposed_skills,
-        lib_init,
-        &library,
-        &current.mcp_server.exposed_skills,
-    );
-    persist_settings_locked(app, &current, &next, &KeyringSecretStore, false)?;
-    drop(_guard);
-    let _ = app.emit("xbr://settings-changed", ());
-    Ok(())
+fn set_mcp_server_settings_inner(
+    store: &AppStore,
+    state: &SettingsState,
+    secrets: &dyn SecretStore,
+    cfg: McpServerSettings,
+    library: &[crate::storage::skill_library::SkillLibraryItem],
+    lib_init: bool,
+) -> Result<(), String> {
+    commit_llm_field_patch(store, state, secrets, |disk_current| {
+        let mut mcp = cfg.clone();
+        if mcp.api_key == KEY_SENTINEL {
+            mcp.api_key = disk_current.mcp_server.api_key.clone();
+        }
+        if mcp.api_key.starts_with(KEYRING_REF_PREFIX) {
+            return Err("令牌不能是钥匙串引用串，请重新输入或生成令牌".into());
+        }
+        normalize_mcp_server(&mut mcp)?;
+        normalize_exposed_skills_for_save(
+            &mut mcp.exposed_skills,
+            lib_init,
+            library,
+            &disk_current.mcp_server.exposed_skills,
+        );
+        let mut next = disk_current.clone();
+        next.mcp_server = mcp;
+        Ok(((), next, true))
+    })
 }
 
 /// Persist the workspace directory (script panel) in memory and on disk.
@@ -1973,13 +2874,26 @@ pub fn set_workspace_dir(app: &AppHandle, dir: String) -> Result<(), String> {
     let state = app
         .try_state::<SettingsState>()
         .ok_or("settings state unavailable")?;
-    let current = state.0.lock().clone();
-    let mut next = current.clone();
-    next.workspace_dir = Some(dir);
-    persist_settings_locked(app, &current, &next, &KeyringSecretStore, false)?;
+    let store = open_store(app).ok_or("store unavailable")?;
+    // R-027: sync a stale post-failure mirror BEFORE cloning `current`.
+    ensure_mirror_for_setter(app, &store)?;
+    set_workspace_dir_inner(&store, state.inner(), &KeyringSecretStore, dir)?;
     drop(_guard);
     let _ = app.emit("xbr://settings-changed", ());
     Ok(())
+}
+
+fn set_workspace_dir_inner(
+    store: &AppStore,
+    state: &SettingsState,
+    secrets: &dyn SecretStore,
+    dir: String,
+) -> Result<(), String> {
+    commit_llm_field_patch(store, state, secrets, |disk_current| {
+        let mut next = disk_current.clone();
+        next.workspace_dir = Some(dir.clone());
+        Ok(((), next, true))
+    })
 }
 
 /// Save the full settings object from the frontend. API keys: `KEY_SENTINEL`
@@ -2000,11 +2914,23 @@ pub fn set_workspace_dir(app: &AppHandle, dir: String) -> Result<(), String> {
 ///    cache + `SettingsState` + keyring refs, broadcast again, and try to
 ///    re-apply the old runtime. Only when rollback itself fails do we report
 ///    "配置已部分生效" — otherwise `Err` strictly means rolled back / not applied.
+/// Tauri command argument name MUST stay `settings` (frontend invokes
+/// `save_settings` with `{ settings }`). Payload is raw JSON so top-level
+/// fields that were OMITTED preserve `current` instead of being overwritten by
+/// serde `#[serde(default)]` defaults (which used to wipe `mcpServers`, clear
+/// local MCP token, reset proxy/agentExec/searchEngineUrl and blank `model`).
 #[tauri::command]
 pub async fn save_settings(
     app: AppHandle,
-    settings: Settings,
+    settings: serde_json::Value,
 ) -> Result<(), crate::error::AppError> {
+    // Serialize full settings saves against `apply_mcp_server` (which also
+    // holds this lock and may persist an auto-generated token): held from
+    // before ANY persistence through `apply_if_changed` and failure rollback.
+    // Lock order: mcp_config_write_lock -> lifecycle_lock / STORE_WRITE_LOCK.
+    // Never acquire this lock inside `save_settings_inner` or `apply_if_changed`
+    // (would re-enter and deadlock).
+    let _mcp_cfg_guard = crate::mcp::mcp_config_write_lock().lock().await;
     let app2 = app.clone();
     let (previous, committed_mcp) =
         tauri::async_runtime::spawn_blocking(move || save_settings_inner(&app2, settings))
@@ -2094,6 +3020,8 @@ fn rollback_settings_inner(
     expected_committed_mcp: &McpServerSettings,
 ) -> Result<(), String> {
     let _guard = STORE_WRITE_LOCK.lock();
+    let store = open_store(app).ok_or("store unavailable")?;
+    ensure_mirror_for_setter(app, &store)?;
     let current_now = app
         .try_state::<SettingsState>()
         .map(|s| s.0.lock().clone())
@@ -2184,33 +3112,220 @@ fn explicit_unread_clears(
             out.insert(base);
         }
     }
+    if prev_unread_refs.contains_key(MCP_LOCAL_SECRET_ACCOUNT)
+        && incoming.mcp_server.api_key.is_empty()
+    {
+        out.insert(MCP_LOCAL_SECRET_ACCOUNT.to_string());
+    }
     out
 }
 
 /// Merge + normalize + atomic commit inside `STORE_WRITE_LOCK`. Returns the
 /// pre-save `previous` settings so async `save_settings` can roll back to
 /// them if `apply_if_changed` fails after commit.
+fn merge_json_object_onto(
+    base: &serde_json::Value,
+    patch: &serde_json::Value,
+) -> Result<serde_json::Value, crate::error::AppError> {
+    let patch_obj = patch
+        .as_object()
+        .ok_or_else(|| crate::error::AppError::invalid("配置分段必须是 JSON 对象"))?;
+    let mut merged = base.as_object().cloned().unwrap_or_default();
+    for (k, v) in patch_obj {
+        merged.insert(k.clone(), v.clone());
+    }
+    Ok(serde_json::Value::Object(merged))
+}
+
+/// Build a full `Settings` from a sparse top-level JSON payload WITHOUT
+/// sentinel backfill (caller runs `merge_settings` next):
+/// - Top-level key ABSENT -> inherit `current`'s section untouched (inherited
+///   provider / MCP server keys are marked `KEY_SENTINEL` so they neither clear
+///   keys nor drop `unread_refs` during `explicit_unread_clears`).
+/// - `providers` / `mcpServers` PRESENT -> whole-map replacement (`{}` clears).
+///   Omitted provider `model` inherits `current` same-id `model` (validated
+///   non-empty later by `merge_settings`, never silently written as `""`);
+///   omitted item `apiKey` defaults to `KEY_SENTINEL` (keep current key).
+/// - `mcpServer` / `proxy` / `agentExec` PRESENT -> field-level overlay onto
+///   `current`'s section (explicit `apiKey: ""` clears token; omitted inner
+///   fields like port / exposedTools are not reset to serde defaults).
+fn sparse_effective_settings(
+    current: &Settings,
+    raw: &serde_json::Value,
+) -> Result<Settings, crate::error::AppError> {
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| crate::error::AppError::invalid("settings 必须是 JSON 对象"))?;
+    let mut effective = current.clone();
+
+    if let Some(pv) = obj.get("providers") {
+        let pmap = pv
+            .as_object()
+            .ok_or_else(|| crate::error::AppError::invalid("providers 必须是对象"))?;
+        let mut providers = std::collections::BTreeMap::new();
+        for (id, item) in pmap {
+            let item_obj = item
+                .as_object()
+                .ok_or_else(|| crate::error::AppError::invalid(format!("模型配置「{id}」必须是对象")))?;
+            let mut norm = serde_json::Map::new();
+            for (k, v) in item_obj {
+                norm.insert(k.clone(), v.clone());
+            }
+            fold_secret_key_alias(&mut norm);
+            if !norm.contains_key("apiKey") {
+                norm.insert("apiKey".to_string(), serde_json::json!(KEY_SENTINEL));
+            }
+            if !norm.contains_key("model") {
+                if let Some(cur) = current.providers.get(id) {
+                    norm.insert("model".to_string(), serde_json::json!(cur.model));
+                }
+            }
+            let p: ProviderConfig = serde_json::from_value(serde_json::Value::Object(norm))
+                .map_err(|e| crate::error::AppError::invalid(format!("模型配置「{id}」无效：{e}")))?;
+            providers.insert(id.clone(), p);
+        }
+        effective.providers = providers;
+    } else {
+        for p in effective.providers.values_mut() {
+            p.api_key = KEY_SENTINEL.to_string();
+        }
+    }
+    // Sparse/save contract: never persist an empty `model` silently (missing
+    // `model` inherited current same-id model above; still empty -> reject).
+    for (id, p) in &effective.providers {
+        if p.model.trim().is_empty() {
+            return Err(crate::error::AppError::invalid(format!(
+                "模型配置{} 的模型名称（model）不能为空",
+                provider_label(id, p)
+            )));
+        }
+    }
+
+    let mcp_val = obj.get("mcpServers").or_else(|| obj.get("mcp_servers"));
+    if let Some(mv) = mcp_val {
+        let mmap = mv
+            .as_object()
+            .ok_or_else(|| crate::error::AppError::invalid("mcpServers 必须是对象"))?;
+        let mut servers = std::collections::BTreeMap::new();
+        for (id, item) in mmap {
+            let item_obj = item
+                .as_object()
+                .ok_or_else(|| crate::error::AppError::invalid(format!("MCP 服务器「{id}」必须是对象")))?;
+            let mut norm = serde_json::Map::new();
+            for (k, v) in item_obj {
+                norm.insert(k.clone(), v.clone());
+            }
+            fold_secret_key_alias(&mut norm);
+            if !norm.contains_key("apiKey") {
+                norm.insert("apiKey".to_string(), serde_json::json!(KEY_SENTINEL));
+            }
+            let m: McpServerConfig = serde_json::from_value(serde_json::Value::Object(norm))
+                .map_err(|e| crate::error::AppError::invalid(format!("MCP 服务器「{id}」无效：{e}")))?;
+            servers.insert(id.clone(), m);
+        }
+        effective.mcp_servers = servers;
+    } else {
+        for m in effective.mcp_servers.values_mut() {
+            m.api_key = KEY_SENTINEL.to_string();
+        }
+    }
+
+    if let Some(av) = obj.get("active") {
+        effective.active = if av.is_null() {
+            None
+        } else if let Some(s) = av.as_str() {
+            Some(s.to_string())
+        } else {
+            return Err(crate::error::AppError::invalid("active 必须是字符串或 null"));
+        };
+    }
+
+    if let Some(ms) = obj.get("mcpServer").or_else(|| obj.get("mcp_server")) {
+        let mut ms_norm = serde_json::Map::new();
+        let ms_obj = ms
+            .as_object()
+            .ok_or_else(|| crate::error::AppError::invalid("mcpServer 必须是对象"))?;
+        for (k, v) in ms_obj {
+            ms_norm.insert(k.clone(), v.clone());
+        }
+        fold_secret_key_alias(&mut ms_norm);
+        let merged = merge_json_object_onto(
+            &serde_json::to_value(&current.mcp_server).unwrap_or_default(),
+            &serde_json::Value::Object(ms_norm),
+        )?;
+        effective.mcp_server = serde_json::from_value(merged)
+            .map_err(|e| crate::error::AppError::invalid(format!("mcpServer 无效：{e}")))?;
+    }
+
+    if let Some(px) = obj.get("proxy") {
+        let merged = merge_json_object_onto(
+            &serde_json::to_value(&current.proxy).unwrap_or_default(),
+            px,
+        )?;
+        effective.proxy = serde_json::from_value(merged)
+            .map_err(|e| crate::error::AppError::invalid(format!("proxy 无效：{e}")))?;
+    }
+
+    if let Some(ae) = obj.get("agentExec") {
+        let merged = merge_json_object_onto(
+            &serde_json::to_value(&current.agent_exec).unwrap_or_default(),
+            ae,
+        )?;
+        effective.agent_exec = serde_json::from_value(merged)
+            .map_err(|e| crate::error::AppError::invalid(format!("agentExec 无效：{e}")))?;
+    }
+
+    if let Some(se) = obj.get("searchEngineUrl") {
+        effective.search_engine_url = if se.is_null() {
+            None
+        } else if let Some(s) = se.as_str() {
+            Some(s.to_string())
+        } else {
+            return Err(crate::error::AppError::invalid(
+                "searchEngineUrl 必须是字符串或 null".to_string(),
+            ));
+        };
+    }
+
+    Ok(effective)
+}
+
+/// Pure sparse-merge entry point: apply ONLY top-level fields present in `raw`
+/// onto `current`, preserving omitted sections (`mcpServers`, `mcpServer`
+/// token, `proxy`, `agentExec`, `searchEngineUrl`, `workspaceDir`) and existing
+/// same-id `model` when a sparse provider omits `model`. Shares
+/// `merge_settings` validation / sentinel / normalization rules. `workspaceDir`
+/// is owned by `set_workspace_dir` and always preserved here.
+pub fn merge_sparse_settings(
+    current: &Settings,
+    raw: &serde_json::Value,
+) -> Result<Settings, crate::error::AppError> {
+    let effective = sparse_effective_settings(current, raw)?;
+    let mut merged = current.clone();
+    merge_settings(&mut merged, effective)?;
+    Ok(merged)
+}
+
 fn save_settings_inner(
     app: &AppHandle,
-    settings: Settings,
+    settings: serde_json::Value,
 ) -> Result<(Settings, McpServerSettings), crate::error::AppError> {
     let state = app
         .try_state::<SettingsState>()
         .ok_or("settings state unavailable")?;
     let _guard = STORE_WRITE_LOCK.lock();
-    if let Some(store) = open_store(app) {
-        ensure_settings_synced_with_store_locked(app, &store);
-    }
+    let store = open_store(app).ok_or_else(|| crate::error::AppError::io("store unavailable"))?;
+    ensure_mirror_for_setter(app, &store).map_err(crate::error::AppError::from)?;
     let current = state.0.lock().clone();
-    // M41: inspect RAW incoming keys BEFORE merge/sentinel backfill for unread
-    // accounts. UI sends KEY_SENTINEL for "keep" (view shows sentinel for unread
-    // accounts) and `""` for explicit clear; omitting an unread provider/MCP id
-    // removes it and must clean its saved vault reference after commit.
+    // M41: inspect PRE-sentinel-backfill incoming keys BEFORE merge so omitted
+    // sections (inherited with KEY_SENTINEL) keep unread refs while explicit
+    // `""` / `{}` clear them. Top-level absent sections never wipe current.
     let prev_unread_refs = state.unread_secret_refs();
-    let explicit_cleared_unread = explicit_unread_clears(&current, &settings, &prev_unread_refs);
+    let effective = sparse_effective_settings(&current, &settings)?;
+    let explicit_cleared_unread = explicit_unread_clears(&current, &effective, &prev_unread_refs);
 
     let mut next = current.clone();
-    merge_settings(&mut next, settings)?;
+    merge_settings(&mut next, effective)?;
     let library = crate::storage::skill_library::skill_library_snapshot(app);
     let lib_init = crate::storage::skill_library::skill_library_initialized(app);
     normalize_exposed_skills_for_save(
@@ -2283,6 +3398,55 @@ pub(crate) fn normalize_base_url(raw: &str) -> Result<String, String> {
     Ok(format!("{url}{}", &trimmed[split..]))
 }
 
+fn canonical_http_url(raw: &str, strip_chat_endpoint: bool) -> Option<String> {
+    let mut url = url::Url::parse(raw.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().unwrap_or("").is_empty() {
+        return None;
+    }
+    // Remove explicit default port (`Url` also normalizes this for special
+    // schemes, doing it explicitly keeps identity clear and version-proof).
+    let known_default = match url.scheme() {
+        "http" => Some(80u16),
+        "https" => Some(443u16),
+        _ => None,
+    };
+    if let Some(p) = url.port() {
+        if Some(p) == known_default {
+            let _ = url.set_port(None);
+        }
+    }
+    // Fragments are never sent in HTTP requests.
+    url.set_fragment(None);
+    if strip_chat_endpoint {
+        // Operate on PATH only (`Url::set_path` preserves query separately) so
+        // `/chat/completions` or trailing `/` inside a query value is never cut.
+        const ENDPOINT: &str = "/chat/completions";
+        let mut path = url.path().trim_end_matches('/').to_string();
+        if path.to_ascii_lowercase().ends_with(ENDPOINT) {
+            path = path[..path.len() - ENDPOINT.len()].trim_end_matches('/').to_string();
+        }
+        url.set_path(&path);
+    }
+    Some(url.as_str().to_string())
+}
+
+/// Canonical provider endpoint identity matching `llm::openai::chat_completions_url`
+/// path rules: lowercase scheme/host (via `Url`), default port removed, fragment
+/// ignored, path trailing `/` and trailing `/chat/completions` stripped from the
+/// PATH ONLY (never from query), query (`api-version`, …) preserved. Invalid /
+/// non-http(s) / empty-host strings get a distinct non-aliasing fallback.
+pub(crate) fn canonical_base_url(raw: &str) -> String {
+    canonical_http_url(raw, true).unwrap_or_else(|| format!("invalid:{}", raw.trim()))
+}
+
+/// Canonical external MCP endpoint identity: `Url`-normalized scheme/host and
+/// default port, fragment removed, query and PATH trailing slash PRESERVED
+/// (`/mcp` and `/mcp/` are different routes and must NOT be folded).
+/// Exported `pub(crate)` for `agent::mcp_client::test_mcp_server` sentinel check.
+pub(crate) fn canonical_mcp_url(raw: &str) -> String {
+    canonical_http_url(raw, false).unwrap_or_else(|| format!("invalid:{}", raw.trim()))
+}
+
 /// The manual-proxy precondition of `proxy::webview_args`: backend HTTP and
 /// WebView2 now both fail closed on an unusable Manual proxy (never silently
 /// fall back to system/direct), and rejecting it at save time surfaces the
@@ -2291,16 +3455,11 @@ fn validate_proxy(proxy: &ProxySettings) -> Result<(), crate::error::AppError> {
     if proxy.mode != ProxyMode::Manual {
         return Ok(());
     }
-    let usable = !proxy.host.trim().is_empty()
-        && proxy.port != 0
-        && url::Host::parse(proxy.host.trim()).is_ok();
-    if usable {
-        Ok(())
-    } else {
-        Err(crate::error::AppError::invalid(
-            "手动代理的主机或端口无效（主机须是 IP 或域名，端口 1-65535）",
-        ))
-    }
+    // Keep save-time validation identical to runtime validation: otherwise a
+    // scheme such as `ftp` can be persisted and later fail closed on every tab.
+    crate::proxy::manual_proxy_url(proxy)
+        .map(|_| ())
+        .map_err(|e| crate::error::AppError::invalid(format!("手动代理配置无效：{e}")))
 }
 
 /// Fold the settings the frontend sent onto `current` (the in-memory mirror
@@ -2364,7 +3523,23 @@ fn merge_settings(
             )));
         }
     }
-    for (k, m) in settings.mcp_servers.iter() {
+    for (k, m) in settings.mcp_servers.iter_mut() {
+        let parsed_url = url::Url::parse(m.url.trim()).map_err(|_| {
+            crate::error::AppError::invalid(format!(
+                "MCP 服务器「{k}」的 URL 不是合法的 http/https 地址"
+            ))
+        })?;
+        if !matches!(parsed_url.scheme(), "http" | "https")
+            || parsed_url.host_str().unwrap_or("").is_empty()
+        {
+            return Err(crate::error::AppError::invalid(format!(
+                "MCP 服务器「{k}」的 URL 必须是 http/https 地址"
+            )));
+        }
+        // Store the canonical URL (lowercase scheme/host, default port removed,
+        // fragment removed, path trailing slash preserved) so comparison and
+        // the URL actually connected to are identical.
+        m.url = canonical_mcp_url(&m.url);
         if m.api_key.starts_with(KEYRING_REF_PREFIX) {
             return Err(crate::error::AppError::invalid(format!(
                 "MCP 服务器「{k}」的密钥格式无效，请重新输入密钥"
@@ -2378,6 +3553,34 @@ fn merge_settings(
     }
 
     validate_proxy(&settings.proxy)?;
+
+    // R-003: KEY_SENTINEL ("unchanged key") may ONLY reuse an existing key when
+    // the target endpoint is unchanged. Otherwise the old credential would be
+    // sent to a different host/path. Validate BEFORE mutating `current` so a
+    // rejected save leaves `current` untouched.
+    for (k, v) in settings.providers.iter() {
+        if v.api_key == KEY_SENTINEL {
+            if let Some(existing) = current.providers.get(k) {
+                if canonical_base_url(&v.base_url) != canonical_base_url(&existing.base_url) {
+                    return Err(crate::error::AppError::invalid(format!(
+                        "模型配置{} 的 Base URL 已变更，不能沿用原 API Key，请重新输入 API Key",
+                        provider_label(k, v)
+                    )));
+                }
+            }
+        }
+    }
+    for (k, m) in settings.mcp_servers.iter() {
+        if m.api_key == KEY_SENTINEL {
+            if let Some(existing) = current.mcp_servers.get(k) {
+                if canonical_mcp_url(&m.url) != canonical_mcp_url(&existing.url) {
+                    return Err(crate::error::AppError::invalid(format!(
+                        "MCP 服务器「{k}」的 URL 已变更，不能沿用原密钥，请重新输入密钥"
+                    )));
+                }
+            }
+        }
+    }
 
     // Preserve API keys that the UI scrubbed (`KEY_SENTINEL` = unchanged).
     // Explicit `""` = user cleared the key (falls through to insert `""` and
@@ -2464,6 +3667,9 @@ fn merge_settings(
 /// Look up the active provider config (with real API key) for backend use.
 pub fn active_provider(app: &AppHandle) -> Option<ProviderConfig> {
     let state = app.try_state::<SettingsState>()?;
+    // Unread keys left as "" by a transient vault read failure get an inline
+    // re-read chance here so LLM calls recover without waiting for restart.
+    inline_heal_unread_secrets_for_app(app, &state);
     let s = state.0.lock();
     let active = s.active.as_ref()?;
     s.providers.get(active).cloned()
@@ -2474,6 +3680,7 @@ pub fn active_provider(app: &AppHandle) -> Option<ProviderConfig> {
 /// mutating the global `active` field.
 pub fn provider_by_id(app: &AppHandle, id: &str) -> Option<ProviderConfig> {
     let state = app.try_state::<SettingsState>()?;
+    inline_heal_unread_secrets_for_app(app, &state);
     let s = state.0.lock();
     s.providers.get(id).cloned()
 }
@@ -2489,6 +3696,9 @@ pub fn search_template(app: &AppHandle) -> String {
 /// All configured external MCP servers (with real keys) for backend use.
 /// Returns (id, config) pairs.
 pub fn mcp_servers(app: &AppHandle) -> Vec<(String, McpServerConfig)> {
+    if let Some(state) = app.try_state::<SettingsState>() {
+        inline_heal_unread_secrets_for_app(app, &state);
+    }
     app.try_state::<SettingsState>()
         .map(|s| s.0.lock().mcp_servers.clone())
         .unwrap_or_default()
@@ -2563,6 +3773,23 @@ mod tests {
 
     fn json_of(s: &Settings) -> serde_json::Value {
         serde_json::to_value(s).expect("settings serialize")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn mcp_config_write_lock_is_shared_and_mutually_exclusive() {
+        // `save_settings` holds this exact shared mutex across persist +
+        // `apply_if_changed` + rollback so `apply_mcp_server` token persistence
+        // cannot interleave with a full save. Verify singleton mutual exclusion.
+        let guard = crate::mcp::mcp_config_write_lock().lock().await;
+        assert!(
+            crate::mcp::mcp_config_write_lock().try_lock().is_err(),
+            "shared MCP config lock must exclude concurrent holders"
+        );
+        drop(guard);
+        let guard2 = crate::mcp::mcp_config_write_lock()
+            .try_lock()
+            .expect("lock released after guard drop");
+        drop(guard2);
     }
 
     // --- agent execution-mode settings (#11) -----------------------------------
@@ -2676,6 +3903,113 @@ mod tests {
         merge_settings(&mut current, sent).expect("valid settings merge");
         assert_eq!(current.providers["p1"].api_key, "sk-real");
         assert_eq!(current.mcp_servers["m1"].api_key, "tok");
+    }
+
+    #[test]
+    fn r003_sentinel_reuse_rejected_when_provider_or_mcp_endpoint_changes() {
+        let mut current = Settings::default();
+        current.providers.insert(
+            "p1".into(),
+            ProviderConfig {
+                api_key: "sk-real".into(),
+                ..provider("https://api.openai.com/v1")
+            },
+        );
+        current.mcp_servers.insert(
+            "m1".into(),
+            McpServerConfig {
+                name: "m".into(),
+                url: "http://127.0.0.1:9999/mcp".into(),
+                api_key: "tok".into(),
+            },
+        );
+
+        // Equivalent after normalization: trailing slash / full endpoint suffix
+        // on provider; whitespace + ignored fragment on MCP url (path trailing
+        // slash is NOT folded) -> sentinel still allowed.
+        let mut keep_equiv = current.clone();
+        let sent_equiv = Settings {
+            providers: [(
+                "p1".to_string(),
+                ProviderConfig {
+                    api_key: KEY_SENTINEL.into(),
+                    ..provider(" https://api.openai.com/v1/chat/completions/ ")
+                },
+            )]
+            .into_iter()
+            .collect(),
+            mcp_servers: [(
+                "m1".to_string(),
+                McpServerConfig {
+                    name: "m".into(),
+                    url: "  http://127.0.0.1:9999/mcp#tools  ".into(),
+                    api_key: KEY_SENTINEL.into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Settings::default()
+        };
+        merge_settings(&mut keep_equiv, sent_equiv.clone()).expect("same endpoint keeps key");
+        assert_eq!(keep_equiv.providers["p1"].api_key, "sk-real");
+        assert_eq!(keep_equiv.mcp_servers["m1"].api_key, "tok");
+
+        // MCP path trailing slash is a DIFFERENT route (`/mcp/` vs `/mcp`):
+        // sentinel reuse must be rejected.
+        let mut sent_slash_m = sent_equiv.clone();
+        sent_slash_m.mcp_servers.get_mut("m1").unwrap().url =
+            "http://127.0.0.1:9999/mcp/".into();
+        let mut cur_for_slash = current.clone();
+        assert_eq!(
+            merge_settings(&mut cur_for_slash, sent_slash_m)
+                .unwrap_err()
+                .code,
+            AppErrorCode::InvalidInput
+        );
+
+        // Provider Base URL changed + sentinel: rejected InvalidInput and
+        // `current` is NOT partially mutated.
+        let before = json_of(&current);
+        let mut sent_bad_p = sent_equiv.clone();
+        sent_bad_p.providers.get_mut("p1").unwrap().base_url = "https://evil.example/v1".into();
+        let err = merge_settings(&mut current, sent_bad_p).unwrap_err();
+        assert_eq!(err.code, AppErrorCode::InvalidInput);
+        assert!(err.message.contains("API Key"), "{err}");
+        assert_eq!(json_of(&current), before, "rejected merge changes nothing");
+
+        // MCP URL changed (different host or port) + sentinel: rejected.
+        let mut sent_bad_m = sent_equiv.clone();
+        sent_bad_m.mcp_servers.get_mut("m1").unwrap().url = "https://evil.example/mcp".into();
+        let err = merge_settings(&mut current, sent_bad_m).unwrap_err();
+        assert_eq!(err.code, AppErrorCode::InvalidInput);
+        assert!(err.message.contains("重新输入密钥"), "{err}");
+        assert_eq!(json_of(&current), before);
+
+        // New typed API key with the new Base URL (NOT sentinel) is accepted.
+        let mut sent_new_key = sent_equiv.clone();
+        {
+            let p = sent_new_key.providers.get_mut("p1").unwrap();
+            p.base_url = "https://new-host.example/v1".into();
+            p.api_key = "sk-brand-new".into();
+        }
+        sent_new_key.mcp_servers.get_mut("m1").unwrap().api_key = "tok-brand-new".into();
+        let mut applied = current.clone();
+        merge_settings(&mut applied, sent_new_key).expect("typed new keys save fine");
+        assert_eq!(applied.providers["p1"].api_key, "sk-brand-new");
+        assert_eq!(applied.mcp_servers["m1"].api_key, "tok-brand-new");
+
+        // Brand-new provider id with sentinel (nothing stored for it yet):
+        // resolves to empty key (no key to leak, never sentinel on disk).
+        let mut sent_new_id = Settings::default();
+        sent_new_id.providers.insert(
+            "fresh".into(),
+            ProviderConfig {
+                api_key: KEY_SENTINEL.into(),
+                ..provider("https://api.openai.com/v1")
+            },
+        );
+        merge_settings(&mut current, sent_new_id).expect("new id with sentinel merges to empty");
+        assert_eq!(current.providers["fresh"].api_key, "");
     }
 
     // --- base URL (#63) ---------------------------------------------------------
@@ -2863,6 +4197,14 @@ mod tests {
             let err = validate_proxy(&manual).unwrap_err();
             assert_eq!(err.code, AppErrorCode::InvalidInput);
         }
+        manual.host = "127.0.0.1".into();
+        manual.port = 7890;
+        manual.scheme = "ftp".into();
+        assert_eq!(
+            validate_proxy(&manual).unwrap_err().code,
+            AppErrorCode::InvalidInput,
+            "unsupported manual proxy scheme must be rejected at save time"
+        );
 
         // System / Off need no host or port: the form sends 0 for an empty port.
         for mode in [ProxyMode::System, ProxyMode::Off] {
@@ -2885,6 +4227,24 @@ mod tests {
         let err = merge_settings(&mut current, sent).unwrap_err();
         assert_eq!(err.code, AppErrorCode::InvalidInput);
         assert_eq!(current.proxy.mode, ProxyMode::System, "nothing was written");
+    }
+
+    #[test]
+    fn merge_rejects_invalid_external_mcp_url() {
+        let mut current = Settings::default();
+        let mut sent = incoming(&[("p1", "https://api.example.com/v1")]);
+        sent.mcp_servers.insert(
+            "m1".into(),
+            McpServerConfig {
+                name: "bad".into(),
+                url: "ftp://example.com/mcp".into(),
+                api_key: String::new(),
+            },
+        );
+        assert_eq!(
+            merge_settings(&mut current, sent).unwrap_err().code,
+            AppErrorCode::InvalidInput
+        );
     }
 
     // --- lenient parsing of older / hand-edited configs (#63) ------------------
@@ -3519,7 +4879,8 @@ mod persistence_l15_tests {
             &std::fs::read(bak_path_for(&path)).unwrap()
         ));
 
-        // Missing main is NOT auto-resurrected from .bak (explicit reset works).
+        // R-030: Missing main is NOT auto-resurrected from .bak (explicit reset
+        // works); load_raw likewise returns defaults when main file is absent.
         std::fs::remove_file(&path).unwrap();
         assert_eq!(prepare_store_path(&path), StorePrepareOutcome::Missing);
         assert!(!path.exists());
@@ -3603,22 +4964,17 @@ mod persistence_l15_tests {
         )
         .unwrap();
         assert!(
-            sanitize_secret_backups_on_disk(&dir) >= 2,
-            "legacy backups were rewritten"
+            sanitize_secret_backups_on_disk(&dir, &secrets) >= 1,
+            "legacy plaintext .bak was rewritten with vault-backed refs"
         );
 
-        // Disk + .bak + all corrupt backups contain NO plaintext secrets.
-        for p in std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-        {
+        // Main + `.bak` contain NO plaintext secrets, and `.bak` refs resolve.
+        for p in [path.clone(), bak_path_for(&path)] {
             let text = std::fs::read_to_string(&p).unwrap();
             for secret in [
                 "sk-live-plaintext-1",
                 "remote-mcp-key-777",
                 "local-mcp-token-999",
-                "sk-truncated-xyz",
             ] {
                 assert!(
                     !text.contains(secret),
@@ -3627,8 +4983,21 @@ mod persistence_l15_tests {
                 );
             }
         }
-        // Backup files still exist (redacted, not deleted).
-        assert!(dir.join("settings-corrupt-100.json").exists());
+        let bak_resolved = assert_bak_refs_resolve(&bak_path_for(&path), &secrets);
+        assert_eq!(bak_resolved.providers["p1"].api_key, "sk-live-plaintext-1");
+
+        // Quarantine `settings-corrupt-*.json` files are IMMUTABLE lossless
+        // isolation: never blanked, never rewritten in place by sanitizer.
+        assert_eq!(
+            std::fs::read_to_string(dir.join("settings-corrupt-100.json")).unwrap(),
+            legacy_text,
+            "complete quarantined legacy file preserved byte-for-byte"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("settings-corrupt-99.json")).unwrap(),
+            "{\"llm\":{\"providers\":{\"p1\":{\"apiKey\":\"sk-truncated-xyz\"",
+            "truncated sole-copy snapshot never blanked to empty"
+        );
         assert!(bak_path_for(&path).exists());
 
         let disk_map = raw_disk_map(&path);
@@ -3750,11 +5119,12 @@ mod persistence_l15_tests {
             disk_llm.providers["p1"].api_key, "sk-keep-p1",
             "a key the vault refused must not become a reference to nothing"
         );
-        // The backup written by that transaction stays just as recoverable.
-        let bak_llm: Settings =
-            serde_json::from_value(raw_disk_map(&bak_path_for(&path))[SETTINGS_KEY].clone())
-                .unwrap();
-        assert_eq!(bak_llm.providers["p1"].api_key, "sk-keep-p1");
+        // Non-llm bookmark write does NOT rotate `.bak` (issue 6 contract):
+        // no `.bak` was rotated in with the failed-migration plaintext.
+        assert!(
+            !bak_path_for(&path).exists(),
+            "non-llm write must not create/rotate .bak"
+        );
 
         // Launch 2: the vault works again → the retry migrates both keys.
         let healed = MockSecretStore::with_pairs(&[("provider:p2", "sk-keep-p2")]);
@@ -4022,36 +5392,54 @@ mod persistence_l15_tests {
         );
         assert_eq!(mirror.0.lock().providers.len(), 2);
 
-        // Now succeed: p2 & m1 removed, p1 explicitly cleared -> all three vault entries gone.
+        // Now succeed: p2 & m1 removed, p1 explicitly cleared. Main disk drops
+        // those references immediately, but `.bak` now holds v1 (previous main)
+        // and STILL references them (R-001): their vault entries are protected
+        // for one backup generation so recovering from `.bak` never loses keys.
         let mut next = current.clone();
         merge_settings(&mut next, sent).unwrap();
         commit_settings_transaction(&current, &next, store.as_ref(), &mirror, &secrets, false)
             .unwrap();
-        assert_eq!(
-            secrets.get(&vacct("provider:p1", "sk-p1")),
-            None,
-            "explicit \"\" clears versioned keyring entry"
-        );
-        assert_eq!(
-            secrets.get(&vacct("provider:p2", "sk-p2")),
-            None,
-            "deleted provider cleans versioned keyring entry"
-        );
-        assert_eq!(
-            secrets.get(&vacct("mcp-client:m1", "tok-m1")),
-            None,
-            "removed MCP server cleans versioned keyring entry"
-        );
-        assert_eq!(
-            secrets.get(&vacct("mcp-server:local", "local-token-xyz")),
-            None,
-            "cleared local token deletes versioned keyring entry"
-        );
+        for (vac, plain) in [
+            (vacct("provider:p1", "sk-p1"), "sk-p1"),
+            (vacct("provider:p2", "sk-p2"), "sk-p2"),
+            (vacct("mcp-client:m1", "tok-m1"), "tok-m1"),
+            (
+                vacct("mcp-server:local", "local-token-xyz"),
+                "local-token-xyz",
+            ),
+        ] {
+            assert_eq!(
+                secrets.get(&vac).as_deref(),
+                Some(plain),
+                "still referenced by new .bak -> vault entry retained for backup recovery"
+            );
+        }
         assert_eq!(mirror.0.lock().providers["p1"].api_key, "");
         assert_eq!(
             raw_disk_map(&path)[SETTINGS_KEY]["providers"]["p1"]["apiKey"],
             ""
         );
+
+        // Next commit rotates `.bak` to v2 (which no longer references any of
+        // them): once NEITHER main NOR `.bak` references them, GC deletes them.
+        let cur3 = mirror.0.lock().clone();
+        let mut v3 = cur3.clone();
+        v3.search_engine_url = Some("https://gc-trigger.test/?q={}".into());
+        commit_settings_transaction(&cur3, &v3, store.as_ref(), &mirror, &secrets, false).unwrap();
+        for vac in [
+            vacct("provider:p1", "sk-p1"),
+            vacct("provider:p2", "sk-p2"),
+            vacct("mcp-client:m1", "tok-m1"),
+            vacct("mcp-server:local", "local-token-xyz"),
+        ] {
+            assert_eq!(
+                secrets.get(&vac),
+                None,
+                "unreferenced by both main and rotated .bak -> cleaned after commit"
+            );
+        }
+        assert_eq!(mirror.0.lock().providers["p1"].api_key, "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4187,10 +5575,23 @@ mod persistence_l15_tests {
             secrets.get(&vacct("provider:p1", "sk-before")).as_deref(),
             Some("sk-before")
         );
+        // R-001: `.bak` was just refreshed to `failed_new` (v2), which still
+        // references p2's `sk-after` — so the vault entry is retained so `.bak`
+        // recovery can resolve p2's key.
+        assert_eq!(
+            secrets.get(&vacct("provider:p2", "sk-after")).as_deref(),
+            Some("sk-after"),
+            "p2 key still referenced by .bak after rollback -> kept"
+        );
+        // Once a later commit rotates `.bak` past `failed_new`, GC removes it.
+        let mut later = mirror.0.lock().clone();
+        later.search_engine_url = Some("https://rotate-bak.test/?q={}".into());
+        commit_settings_transaction(&previous, &later, store.as_ref(), &mirror, &secrets, false)
+            .unwrap();
         assert_eq!(
             secrets.get(&vacct("provider:p2", "sk-after")),
             None,
-            "rolled-back provider's unreferenced versioned entry was cleaned"
+            "rolled-back provider's versioned entry cleaned once .bak no longer references it"
         );
 
         let apply_err = crate::error::AppError::new(AppErrorCode::InvalidInput, "端口被占用");
@@ -4474,10 +5875,13 @@ mod persistence_l15_tests {
             raw_disk_map(&path)[SETTINGS_KEY]["providers"]["p1"]["apiKey"],
             vref("provider:p1", "sk-new-p1")
         );
+        // R-001: old p1/p2 entries are still referenced by the new `.bak`
+        // (previous main) right after commit, so they stay alive; once a later
+        // commit moves `.bak` past them they are cleaned up.
         assert_eq!(
-            secrets.get(&vacct("provider:p1", "sk-old-p1")),
-            None,
-            "unreferenced old versioned entry cleaned only AFTER commit"
+            secrets.get(&vacct("provider:p1", "sk-old-p1")).as_deref(),
+            Some("sk-old-p1"),
+            "old entry still referenced by .bak is protected"
         );
         let loaded2: Settings =
             serde_json::from_value(raw_disk_map(&path)[SETTINGS_KEY].clone()).unwrap();
@@ -4562,11 +5966,15 @@ mod persistence_l15_tests {
         failed_new.providers.get_mut("p1").unwrap().api_key = "sk-rollback-failed-new".into();
         commit_settings_transaction(&previous, &failed_new, &store, &mirror, &secrets, false)
             .unwrap();
-        // Forward cleanup removed the old versioned entry because disk no
-        // longer referenced it; rollback must re-create it and verify write.
-        assert_eq!(secrets.get(&vacct("provider:p1", "sk-rollback-old")), None);
-        let disk_before_rb = std::fs::read(&path).unwrap();
+        // R-001: the new `.bak` (previous main) still references the old entry,
+        // so forward cleanup KEEPS it alive for backup recovery.
         let old_vacct = vacct("provider:p1", "sk-rollback-old");
+        assert_eq!(secrets.get(&old_vacct).as_deref(), Some("sk-rollback-old"));
+        // Drop it from the mock vault explicitly (simulating external keyring
+        // loss) to exercise H08's rollback re-create + strict write-failure path.
+        secrets.delete_secret(&old_vacct).unwrap();
+        assert_eq!(secrets.get(&old_vacct), None);
+        let disk_before_rb = std::fs::read(&path).unwrap();
         secrets.fail_set_for(&old_vacct);
         assert!(
             commit_settings_transaction(&failed_new, &previous, &store, &mirror, &secrets, false)
@@ -4745,10 +6153,13 @@ mod persistence_l15_tests {
             raw_disk_map(&path)[SETTINGS_KEY]["providers"]["p1"]["apiKey"],
             ""
         );
+        // R-001: main no longer references p1 and unread state is cleared, but
+        // the new `.bak` (step-1 main) still references `p1_saved_acct`, so its
+        // vault entry is retained for backup recovery (cleaned once `.bak` moves on).
         assert_eq!(
-            secrets.get(&p1_saved_acct),
-            None,
-            "cleared unread vault entry deleted"
+            secrets.get(&p1_saved_acct).as_deref(),
+            Some("vault-p1-secret"),
+            "cleared unread vault entry retained while .bak still references it"
         );
         assert!(!mirror.unread_secret_accounts().contains("provider:p1"));
         assert_eq!(
@@ -4827,15 +6238,18 @@ mod persistence_l15_tests {
             &clears_replace,
         )
         .unwrap();
+        // Step 4's `.bak` is step-2 main (still `keyring:provider:p2`), so the
+        // legacy p2 account is still protected by `.bak` for one more commit.
         assert_eq!(
-            secrets.get("provider:p2"),
-            None,
-            "superseded unread ref vault entry cleaned"
+            secrets.get("provider:p2").as_deref(),
+            Some("legacy-p2-secret"),
+            "superseded unread ref still referenced by .bak -> retained"
         );
         assert!(!mirror.unread_secret_accounts().contains("provider:p2"));
         assert_eq!(mirror.0.lock().providers["p2"].api_key, "sk-new-p2-key");
 
-        // 5) Remove unread MCP server m1 from map: vault ref cleaned too.
+        // 5) Remove unread MCP server m1 from map: unread state cleared in memory;
+        // vault entries still referenced by `.bak` stay protected until `.bak` rotates.
         let cur5 = mirror.0.lock().clone();
         let mut sent_remove = cur5.clone();
         sent_remove.mcp_servers.remove("m1");
@@ -4854,12 +6268,22 @@ mod persistence_l15_tests {
             &clears_remove,
         )
         .unwrap();
-        assert_eq!(secrets.get(&m1_saved_acct), None);
         assert!(mirror.unread_secret_accounts().is_empty());
         assert!(raw_disk_map(&path)[SETTINGS_KEY]["mcpServers"]
             .as_object()
             .unwrap()
             .is_empty());
+
+        // 6) One more non-secret commit rotates `.bak` to step-5 main (which
+        // references neither p1_saved_acct, legacy provider:p2 nor m1_saved_acct):
+        // now all three unreferenced vault entries are cleaned.
+        let cur6 = mirror.0.lock().clone();
+        let mut next6 = cur6.clone();
+        next6.search_engine_url = Some("https://final-gc.test/?q={}".into());
+        commit_settings_transaction(&cur6, &next6, &store, &mirror, &secrets, false).unwrap();
+        assert_eq!(secrets.get(&p1_saved_acct), None);
+        assert_eq!(secrets.get("provider:p2"), None);
+        assert_eq!(secrets.get(&m1_saved_acct), None);
 
         // Next launch resolves cleanly with no dangling refs.
         let final_disk: Settings =
@@ -4936,5 +6360,1239 @@ mod persistence_l15_tests {
         merge_settings(&mut current, valid).unwrap();
         assert_eq!(current.active.as_deref(), Some("p1"));
         assert!(!current.providers.contains_key("existing"));
+    }
+
+    // --- R-001: .bak refs & vault-before-ref GC lifecycle -----------------------
+
+    fn assert_bak_refs_resolve(bak_file: &Path, secrets: &dyn SecretStore) -> Settings {
+        let bak_text = std::fs::read_to_string(bak_file).expect("read .bak");
+        let map: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&bak_text).expect("parse .bak map");
+        let bak_llm = map[SETTINGS_KEY].clone();
+        let bak_settings: Settings = serde_json::from_value(bak_llm).expect("parse .bak Settings");
+        let (resolved, report) = resolve_and_migrate_secrets(bak_settings, secrets);
+        assert!(
+            report.unread_accounts.is_empty() && report.failed_accounts.is_empty(),
+            "every .bak ref must be readable from vault: {:?}",
+            report.unread_accounts
+        );
+        let mut refs = std::collections::BTreeSet::new();
+        collect_refs_from_llm_json(&map[SETTINGS_KEY], &mut refs);
+        for r in refs {
+            assert!(
+                secrets.get_secret(&r).ok().flatten().is_some(),
+                ".bak reference keyring:{r} must exist in vault (no dangling refs)"
+            );
+        }
+        resolved
+    }
+
+    #[test]
+    fn r001_rotation_keeps_old_secret_while_bak_references_it_then_gc_collects() {
+        let dir = temp_test_dir("r001-rotate");
+        let path = dir.join(STORE_FILE);
+        let store = AppStore::open_at_path(path.clone());
+        let mirror = SettingsState::new();
+        let secrets = MockSecretStore::new();
+        let bak_file = bak_path_for(&path);
+
+        // v1(A): initial commit.
+        let v1 = incoming_one("p1", "sk-key-A");
+        commit_settings_transaction(
+            &Settings::default(),
+            &v1,
+            store.as_ref(),
+            &mirror,
+            &secrets,
+            false,
+        )
+        .unwrap();
+        let vacct_a = vacct("provider:p1", "sk-key-A");
+        let vacct_b = vacct("provider:p1", "sk-key-B");
+
+        // v2(B): rotate key A -> B.
+        let mut v2 = mirror.0.lock().clone();
+        v2.providers.get_mut("p1").unwrap().api_key = "sk-key-B".into();
+        commit_settings_transaction(&v1, &v2, store.as_ref(), &mirror, &secrets, false).unwrap();
+
+        assert_eq!(
+            secrets.get(&vacct_a).as_deref(),
+            Some("sk-key-A"),
+            "A must NOT be deleted while .bak still references A"
+        );
+        assert_eq!(secrets.get(&vacct_b).as_deref(), Some("sk-key-B"));
+        // Recovering from `.bak` right now yields v1 with working key A!
+        let recovered = assert_bak_refs_resolve(&bak_file, &secrets);
+        assert_eq!(recovered.providers["p1"].api_key, "sk-key-A");
+
+        // v3(B unchanged, other field edit): `.bak` becomes v2 (refs B only),
+        // so A is no longer referenced by main OR `.bak` and gets GC'd.
+        let v3_base = mirror.0.lock().clone();
+        let mut v3 = v3_base.clone();
+        v3.search_engine_url = Some("https://gc.test/s?q={}".into());
+        commit_settings_transaction(&v3_base, &v3, store.as_ref(), &mirror, &secrets, false)
+            .unwrap();
+        assert_eq!(
+            secrets.get(&vacct_a),
+            None,
+            "A cleaned once neither main nor .bak references it"
+        );
+        assert_eq!(secrets.get(&vacct_b).as_deref(), Some("sk-key-B"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r001_sanitize_plaintext_bak_writes_vault_first_and_recovers_plaintext_a() {
+        let dir = temp_test_dir("r001-sanitize-bak");
+        let path = dir.join(STORE_FILE);
+        let bak_file = bak_path_for(&path);
+        let secrets = MockSecretStore::new();
+
+        // Historical `.bak` holds plaintext A for p1 (and snake_case api_key on
+        // p_snake) that vault has NEVER seen; main has unrelated settings.
+        let bak_llm = serde_json::json!({
+            "active": "p1",
+            "providers": {
+                "p1": { "name": "p", "baseUrl": "https://a.test/v1", "apiKey": "sk-plaintext-A" },
+                "p_snake": { "name": "s", "baseUrl": "https://s.test/v1", "api_key": "sk-snake-in-bak" }
+            },
+            "mcpServers": {
+                "m1": { "name": "m", "url": "https://m.test/mcp", "apiKey": "tok-plaintext-M1" }
+            }
+        });
+        let mut bak_map = serde_json::Map::new();
+        bak_map.insert(SETTINGS_KEY.into(), bak_llm);
+        std::fs::write(&bak_file, serde_json::to_vec_pretty(&bak_map).unwrap()).unwrap();
+        std::fs::write(&path, br#"{"llm":{"active":null,"providers":{}}}"#).unwrap();
+
+        // Failure case first: vault refuses writing A -> .bak must NOT get a
+        // dangling `keyring:` ref for A (plaintext kept rather than lost).
+        secrets.fail_set_for(&vacct("provider:p1", "sk-plaintext-A"));
+        assert!(sanitize_secret_backups_on_disk(&dir, &secrets) >= 1);
+        let after_fail = std::fs::read_to_string(&bak_file).unwrap();
+        assert!(
+            after_fail.contains("sk-plaintext-A"),
+            "failed vault write leaves plaintext A instead of dangling ref: {after_fail}"
+        );
+        assert!(
+            secrets
+                .get(&vacct("provider:p1", "sk-plaintext-A"))
+                .is_none(),
+            "vault never received A"
+        );
+        // m1 (not failed) WAS written to vault before replacing with its ref.
+        assert_eq!(
+            secrets
+                .get(&vacct("mcp-client:m1", "tok-plaintext-M1"))
+                .as_deref(),
+            Some("tok-plaintext-M1")
+        );
+
+        // Vault heals -> second sanitize writes A into versioned vault account
+        // and replaces A with its ref. Now `.bak` recovers A without plaintext.
+        secrets.state.lock().fail_set_accounts.clear();
+        sanitize_secret_backups_on_disk(&dir, &secrets);
+        let healed_bak_text = std::fs::read_to_string(&bak_file).unwrap();
+        assert!(
+            !healed_bak_text.contains("sk-plaintext-A"),
+            "{healed_bak_text}"
+        );
+        assert!(
+            !healed_bak_text.contains("tok-plaintext-M1"),
+            "{healed_bak_text}"
+        );
+        assert!(
+            !healed_bak_text.contains("sk-snake-in-bak"),
+            "{healed_bak_text}"
+        );
+        assert_eq!(
+            secrets
+                .get(&vacct("provider:p1", "sk-plaintext-A"))
+                .as_deref(),
+            Some("sk-plaintext-A")
+        );
+        assert_eq!(
+            secrets
+                .get(&vacct("provider:p_snake", "sk-snake-in-bak"))
+                .as_deref(),
+            Some("sk-snake-in-bak"),
+            "snake_case api_key plaintext also written to vault before ref"
+        );
+
+        // Simulate main corrupt -> prepare_store_path restores .bak -> load_raw
+        // + secret resolution recovers plaintext A from vault!
+        std::fs::write(&path, b"{corrupt-main").unwrap();
+        assert_eq!(
+            prepare_store_path(&path),
+            StorePrepareOutcome::RestoredFromBackup
+        );
+        let store = AppStore::open_at_path(path.clone());
+        let (loaded, _) = load_raw(&store);
+        let (resolved, report) = resolve_and_migrate_secrets(loaded, &secrets);
+        assert!(report.unread_accounts.is_empty());
+        assert_eq!(resolved.providers["p1"].api_key, "sk-plaintext-A");
+        assert_eq!(resolved.mcp_servers["m1"].api_key, "tok-plaintext-M1");
+
+        // Dangling Ok(None) semantics in resolve_and_migrate_secrets are intact:
+        // a reference the vault truly does not have still clears to "" (not error).
+        let dangling = Settings {
+            providers: [(
+                "gone".into(),
+                provider_cfg("https://x.test/v1", "keyring:provider:gone-vacct"),
+            )]
+            .into_iter()
+            .collect(),
+            ..Settings::default()
+        };
+        let (d_resolved, d_report) = resolve_and_migrate_secrets(dangling, &secrets);
+        assert_eq!(d_resolved.providers["gone"].api_key, "");
+        assert!(d_report.unread_accounts.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- R-027: setters heal load_failed mirror before building `next` ----------
+
+    #[test]
+    fn r027_setters_after_load_failed_heal_preserve_providers_mcp_and_active() {
+        let dir = temp_test_dir("r027-heal-setters");
+        let path = dir.join(STORE_FILE);
+
+        // Persist a rich original config via normal settings commit so vault
+        // holds versioned secrets and disk holds keyring refs.
+        let mut original = incoming_one("p1", "sk-p1-real");
+        original.active = Some("p1".into());
+        original
+            .providers
+            .insert("p2".into(), provider_cfg("https://b.test/v1", "sk-p2-real"));
+        original.mcp_servers.insert(
+            "m1".into(),
+            McpServerConfig {
+                name: "search".into(),
+                url: "https://mcp.test/mcp".into(),
+                api_key: "tok-m1-real".into(),
+            },
+        );
+        original.mcp_server = mcp_cfg(false, "local-token-1234567890", 16699);
+        original.workspace_dir = Some("D:/old-workspace".into());
+        let seed_secrets = MockSecretStore::new();
+        let seed_store = AppStore::open_at_path(path.clone());
+        let seed_mirror = SettingsState::new();
+        commit_settings_transaction(
+            &Settings::default(),
+            &original,
+            &seed_store,
+            &seed_mirror,
+            &seed_secrets,
+            false,
+        )
+        .unwrap();
+        drop(seed_store);
+
+        // 1) set_workspace_dir_inner on a store with failed initial load and
+        // an EMPTY default mirror: heals mirror first -> preserves everything.
+        let store1 = AppStore::new_with_load_state(path.clone(), serde_json::Map::new(), true);
+        let mirror1 = SettingsState::new();
+        assert!(store1.is_load_failed() && store1.settings_mirror_stale());
+        set_workspace_dir_inner(&store1, &mirror1, &seed_secrets, "D:/new-workspace".into())
+            .unwrap();
+        {
+            let m = mirror1.0.lock();
+            assert_eq!(m.active.as_deref(), Some("p1"));
+            assert_eq!(m.providers.len(), 2);
+            assert_eq!(m.providers["p1"].api_key, "sk-p1-real");
+            assert_eq!(m.mcp_servers["m1"].api_key, "tok-m1-real");
+            assert_eq!(m.mcp_server.api_key, "local-token-1234567890");
+            assert_eq!(m.workspace_dir.as_deref(), Some("D:/new-workspace"));
+        }
+
+        // 2) set_active_provider_inner on another fresh load_failed store:
+        // switches active to p2 without losing p1/mcp/providers on disk.
+        let store2 = AppStore::new_with_load_state(path.clone(), serde_json::Map::new(), true);
+        let mirror2 = SettingsState::new();
+        assert!(
+            set_active_provider_inner(&store2, &mirror2, &seed_secrets, "p2").unwrap(),
+            "active changed"
+        );
+        // Also no-op branch on stale store must still heal mirror, not return
+        // Ok(false) while mirror is empty.
+        assert!(!set_active_provider_inner(&store2, &mirror2, &seed_secrets, "p2").unwrap());
+
+        // 3) set_mcp_server_settings_inner with sentinel token on a fresh
+        // load_failed store: local token backfilled from HEALED mirror, and
+        // providers / mcp_servers / active survive on disk + fresh read.
+        let store3 = AppStore::new_with_load_state(path.clone(), serde_json::Map::new(), true);
+        let mirror3 = SettingsState::new();
+        let mut mcp_in = mcp_cfg(false, KEY_SENTINEL, 17777);
+        mcp_in.host = "127.0.0.1".into();
+        set_mcp_server_settings_inner(&store3, &mirror3, &seed_secrets, mcp_in, &[], false)
+            .unwrap();
+
+        let fresh_store = AppStore::open_at_path(path.clone());
+        let (disk_raw, from_bak) = load_raw(&fresh_store);
+        assert!(!from_bak);
+        let (disk_s, _) = resolve_and_migrate_secrets(disk_raw, &seed_secrets);
+        assert_eq!(disk_s.active.as_deref(), Some("p2"));
+        assert_eq!(disk_s.providers.len(), 2);
+        assert_eq!(disk_s.providers["p1"].api_key, "sk-p1-real");
+        assert_eq!(disk_s.providers["p2"].api_key, "sk-p2-real");
+        assert_eq!(disk_s.mcp_servers["m1"].api_key, "tok-m1-real");
+        assert_eq!(disk_s.mcp_server.port, 17777);
+        assert_eq!(disk_s.mcp_server.api_key, "local-token-1234567890");
+        assert_eq!(disk_s.workspace_dir.as_deref(), Some("D:/new-workspace"));
+
+        // 4) Unreadable disk + default stale mirror: setters REFUSE and never
+        // overwrite disk with defaults.
+        let bad_path = dir.join("still-broken.json");
+        std::fs::write(&bad_path, b"{unparseable-json").unwrap();
+        let bad_store =
+            AppStore::new_with_load_state(bad_path.clone(), serde_json::Map::new(), true);
+        let bad_mirror = SettingsState::new();
+        assert!(set_workspace_dir_inner(
+            &bad_store,
+            &bad_mirror,
+            &seed_secrets,
+            "D:/should-not-land".into()
+        )
+        .is_err());
+        assert!(set_active_provider_inner(&bad_store, &bad_mirror, &seed_secrets, "p1").is_err());
+        assert_eq!(
+            std::fs::read(&bad_path).unwrap(),
+            b"{unparseable-json".to_vec(),
+            "refused setter left unreadable file byte-for-byte untouched"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- R-029: scrub covers api_key and never writes dangling refs --------------
+
+    #[test]
+    fn r029_scrub_handles_snake_case_api_key_and_writes_only_vault_backed_refs() {
+        let mut llm = serde_json::json!({
+            "providers": {
+                "p1": { "name": "a", "baseUrl": "https://a.test/v1", "api_key": "sk-snake-p1" },
+                "p2": { "apiKey": "sk-camel-p2", "api_key": "tok-both" },
+                "p3": { "apiKey": "keyring:provider:p3-existing", "api_key": KEY_SENTINEL },
+                "p4": { "api_key": "" }
+            },
+            "mcpServers": {
+                "m1": { "apiKey": "tok-camel-m1" },
+                "m2": { "api_key": "tok-snake-m2" }
+            },
+            "mcpServer": { "api_key": "local-snake-token" },
+            "mcp_servers": {
+                "m3": { "apiKey": "tok-snake-container" }
+            },
+            "mcp_server": { "apiKey": "local-snake-container-token" }
+        });
+        scrub_llm_value_refs(&mut llm);
+
+        assert_eq!(
+            llm["providers"]["p1"]["api_key"],
+            serde_json::json!(vref("provider:p1", "sk-snake-p1"))
+        );
+        assert_eq!(
+            llm["providers"]["p2"]["apiKey"],
+            serde_json::json!(vref("provider:p2", "sk-camel-p2"))
+        );
+        assert_eq!(
+            llm["providers"]["p2"]["api_key"],
+            serde_json::json!(vref("provider:p2", "tok-both"))
+        );
+        assert_eq!(
+            llm["providers"]["p3"]["apiKey"],
+            serde_json::json!("keyring:provider:p3-existing")
+        );
+        assert_eq!(llm["providers"]["p3"]["api_key"], serde_json::json!(""));
+        assert_eq!(llm["providers"]["p4"]["api_key"], serde_json::json!(""));
+        assert_eq!(
+            llm["mcpServers"]["m2"]["api_key"],
+            serde_json::json!(vref("mcp-client:m2", "tok-snake-m2"))
+        );
+        assert_eq!(
+            llm["mcpServer"]["api_key"],
+            serde_json::json!(vref("mcp-server:local", "local-snake-token"))
+        );
+        assert_eq!(
+            llm["mcp_servers"]["m3"]["apiKey"],
+            serde_json::json!(vref("mcp-client:m3", "tok-snake-container"))
+        );
+        assert_eq!(
+            llm["mcp_server"]["apiKey"],
+            serde_json::json!(vref("mcp-server:local", "local-snake-container-token"))
+        );
+        // Non-secret fields preserved; no plaintext remains anywhere.
+        assert_eq!(
+            llm["providers"]["p1"]["baseUrl"],
+            serde_json::json!("https://a.test/v1")
+        );
+        for secret in [
+            "sk-snake-p1",
+            "sk-camel-p2",
+            "tok-both",
+            "tok-camel-m1",
+            "tok-snake-m2",
+            "local-snake-token",
+            "tok-snake-container",
+            "local-snake-container-token",
+        ] {
+            assert!(!llm.to_string().contains(secret), "plaintext {secret} left");
+        }
+
+        // The plaintext detector used to guard AppStore scrubbing must cover
+        // the same snake_case shapes the scrubber rewrites.
+        let mut raw_map = serde_json::Map::new();
+        raw_map.insert(
+            SETTINGS_KEY.into(),
+            serde_json::json!({ "mcp_servers": { "m3": { "api_key": "tok-snake-m3" } } }),
+        );
+        assert!(llm_value_has_plaintext_secret(&raw_map));
+        let mut ref_map = serde_json::Map::new();
+        ref_map.insert(
+            SETTINGS_KEY.into(),
+            serde_json::json!({ "mcp_servers": { "m3": { "api_key": vref("mcp-client:m3", "x") } } }),
+        );
+        assert!(!llm_value_has_plaintext_secret(&ref_map));
+
+        // Vault-backed scrub (`.bak` sanitizer path) guarantees EVERY ref it
+        // writes exists in the vault — zero dangling refs.
+        let secrets = MockSecretStore::new();
+        let mut with_plain = serde_json::json!({
+            "providers": { "p1": { "api_key": "sk-vault-backed-p1" } },
+            "mcpServers": { "m1": { "api_key": "tok-vault-backed-m1" } }
+        });
+        scrub_llm_value_refs_with_vault(&mut with_plain, &secrets);
+        let mut refs = std::collections::BTreeSet::new();
+        collect_refs_from_llm_json(&with_plain, &mut refs);
+        assert!(refs.len() >= 2);
+        for r in refs {
+            assert!(secrets.get(&r).is_some(), "ref keyring:{r} exists in vault");
+        }
+    }
+
+    // --- R-030 / R-031: load_raw missing-main vs corrupt-llm and .bak backup -----
+
+    fn disk_settings_with_p1(key: &str) -> Settings {
+        incoming_one("p1", key)
+    }
+
+    #[test]
+    fn r030_missing_main_resets_to_default_even_when_bak_exists() {
+        let dir = temp_test_dir("r030-missing-main");
+        let path = dir.join(STORE_FILE);
+        let bak_s = disk_settings_with_p1("keyring:provider:p1-bak-ref");
+        let mut bak_map = serde_json::Map::new();
+        bak_map.insert(SETTINGS_KEY.into(), serde_json::to_value(&bak_s).unwrap());
+        bak_map.insert(
+            "bookmarks".into(),
+            serde_json::json!([{"title": "from-bak"}]),
+        );
+        let write_old_bak = |path: &Path| {
+            std::fs::write(
+                bak_path_for(path),
+                serde_json::to_vec_pretty(&bak_map).unwrap(),
+            )
+            .unwrap();
+        };
+        write_old_bak(&path);
+
+        // 1) User deletes settings.json -> startup writes full default main
+        // (with default llm) AND neutralizes old `.bak` -> later bookmark write
+        // -> reopen NEVER resurrects old provider / key.
+        assert_eq!(prepare_store_path(&path), StorePrepareOutcome::Missing);
+        let store = AppStore::open_at_path(path.clone());
+        assert!(!store.is_load_failed());
+        let secrets = MockSecretStore::new();
+        let mirror = SettingsState::new();
+        let (ok, _) = sync_settings_mirror_from_store(&store, &mirror, &secrets);
+        assert!(ok);
+        assert!(path.exists(), "startup persists full default main on reset");
+        let disk_after_reset = raw_disk_map(&path);
+        assert!(disk_after_reset.get(SETTINGS_KEY).is_some());
+        assert!(disk_after_reset[SETTINGS_KEY]["providers"]
+            .as_object()
+            .unwrap()
+            .is_empty());
+        // Old `.bak` no longer carries the old provider.
+        assert!(!std::fs::read_to_string(bak_path_for(&path))
+            .unwrap()
+            .contains("p1-bak-ref"));
+
+        // Non-llm bookmark write must not drop llm or revive `.bak`.
+        store
+            .update_map(|m| {
+                m.insert("bookmarks".into(), serde_json::json!([{"title": "new-bm"}]));
+                Ok(())
+            })
+            .unwrap();
+        let reopened = AppStore::open_at_path(path.clone());
+        let (loaded_after_bm, from_bak_after_bm) = load_raw(&reopened);
+        assert!(!from_bak_after_bm);
+        assert!(loaded_after_bm.providers.is_empty());
+        assert!(loaded_after_bm.active.is_none());
+
+        // Pure decision helper: missing main OR missing `llm` never uses `.bak`.
+        assert!(matches!(
+            decide_load_raw(false, None, Some(bak_s.clone())),
+            LoadRawDecision::Default { corrupt_main: None }
+        ));
+        assert!(matches!(
+            decide_load_raw(true, None, Some(bak_s.clone())),
+            LoadRawDecision::Default { corrupt_main: None }
+        ));
+
+        // 2) Existing valid JSON main without `llm` -> default llm persisted,
+        // bookmarks preserved, old `.bak` providers never resurrected.
+        write_old_bak(&path);
+        std::fs::write(&path, b"{\"bookmarks\":[{\"title\":\"local\"}]}").unwrap();
+        assert_eq!(prepare_store_path(&path), StorePrepareOutcome::Healthy);
+        let store_existing = AppStore::open_at_path(path.clone());
+        let mirror_existing = SettingsState::new();
+        let (ok2, _) =
+            sync_settings_mirror_from_store(&store_existing, &mirror_existing, &secrets);
+        assert!(ok2);
+        let (loaded_existing, from_bak_existing) = load_raw(&store_existing);
+        assert!(!from_bak_existing);
+        assert!(loaded_existing.providers.is_empty());
+        assert_eq!(
+            raw_disk_map(&path)["bookmarks"],
+            serde_json::json!([{"title": "local"}]),
+            "non-llm keys on existing main preserved when backfilling default llm"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r031_corrupt_llm_is_backed_up_before_adopting_bak_and_quarantined_when_no_bak() {
+        // Case 1: main exists, llm fails Settings parse, usable `.bak` exists.
+        let dir = temp_test_dir("r031-bak-backup");
+        let path = dir.join(STORE_FILE);
+        let bak_s = disk_settings_with_p1("keyring:provider:p1-good");
+        let mut bak_map = serde_json::Map::new();
+        bak_map.insert(SETTINGS_KEY.into(), serde_json::to_value(&bak_s).unwrap());
+        std::fs::write(
+            bak_path_for(&path),
+            serde_json::to_vec_pretty(&bak_map).unwrap(),
+        )
+        .unwrap();
+
+        let main_with_bad_llm = serde_json::json!({
+            "llm": { "providers": "not-a-map", "apiKey": "sk-corrupt-secret-999" },
+            "bookmarks": [{"title": "keep-me"}]
+        });
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&main_with_bad_llm).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prepare_store_path(&path), StorePrepareOutcome::Healthy);
+        let store = AppStore::open_at_path(path.clone());
+        let (loaded, from_bak) = load_raw(&store);
+        assert!(from_bak, "adopted llm from .bak");
+        assert_eq!(loaded.providers["p1"].api_key, "keyring:provider:p1-good");
+
+        let snaps = corrupt_backups(&dir);
+        assert_eq!(
+            snaps.len(),
+            1,
+            "corrupt llm snapshotted even though .bak recovery succeeded: {snaps:?}"
+        );
+        let snap_text = std::fs::read_to_string(&snaps[0].1).unwrap();
+        assert!(snap_text.contains("not-a-map"), "{snap_text}");
+        assert!(
+            snap_text.contains("sk-corrupt-secret-999"),
+            "corrupt snapshot is LOSSLESS — never blank sole-copy plaintext: {snap_text}"
+        );
+        // Main file on disk untouched by load_raw (caller decides commit).
+        assert_eq!(
+            raw_disk_map(&path)["bookmarks"][0]["title"],
+            serde_json::json!("keep-me")
+        );
+
+        // Case 2: corrupt llm and NO usable `.bak` -> still backed up, default returned.
+        let dir2 = temp_test_dir("r031-default-backup");
+        let path2 = dir2.join(STORE_FILE);
+        std::fs::write(
+            &path2,
+            serde_json::to_vec_pretty(&main_with_bad_llm).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prepare_store_path(&path2), StorePrepareOutcome::Healthy);
+        let store2 = AppStore::open_at_path(path2);
+        let (loaded2, from_bak2) = load_raw(&store2);
+        assert!(!from_bak2);
+        assert!(loaded2.providers.is_empty());
+        let snaps2 = corrupt_backups(&dir2);
+        assert_eq!(snaps2.len(), 1);
+        let snap2 = std::fs::read_to_string(&snaps2[0].1).unwrap();
+        assert!(snap2.contains("not-a-map"));
+        assert!(snap2.contains("sk-corrupt-secret-999"));
+
+        // Case 3: main file itself is unparseable JSON and `.bak` is valid ->
+        // prepare_store_path restores `.bak` into main and load_raw reads main.
+        std::fs::write(&path, b"{\"llm\": truncated").unwrap();
+        assert_eq!(
+            prepare_store_path(&path),
+            StorePrepareOutcome::RestoredFromBackup
+        );
+        let store3 = AppStore::open_at_path(path);
+        let (loaded3, from_bak3) = load_raw(&store3);
+        assert!(!from_bak3);
+        assert_eq!(loaded3.providers["p1"].api_key, "keyring:provider:p1-good");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+}
+
+#[cfg(test)]
+mod review_20261227_fix_tests {
+    use super::*;
+    use crate::error::AppErrorCode;
+
+    fn p_cfg(url: &str, key: &str) -> ProviderConfig {
+        ProviderConfig {
+            name: "p".into(),
+            format: ApiFormat::Openai,
+            base_url: url.into(),
+            api_key: key.into(),
+            model: "model-x".into(),
+            max_rounds: 0,
+            max_output_tokens: 0,
+            context_length: 0,
+            request_timeout: 0,
+            multimodal: false,
+            thinking: ThinkingMode::Auto,
+        }
+    }
+
+    fn vacct(base: &str, plain: &str) -> String {
+        versioned_secret_account(base, plain)
+    }
+
+    fn vref(base: &str, plain: &str) -> String {
+        format!("{KEYRING_REF_PREFIX}{}", vacct(base, plain))
+    }
+
+    // 1) snake_case api_key / mcp_servers / mcp_server aliases are scrubbed AND
+    // deserialized, migrated to vault refs, and survive non-llm writes/reopen.
+    #[test]
+    fn snake_case_and_camel_case_secrets_survive_full_startup_and_reopen() {
+        let dir = temp_test_dir("alias-e2e");
+        let path = dir.join(STORE_FILE);
+        let mixed_llm = serde_json::json!({
+            "active": "p1",
+            "providers": {
+                "p1": { "name": "p1", "baseUrl": "https://a.test/v1", "api_key": "sk-snake-p1", "model": "model-x" },
+                "p2": { "name": "p2", "baseUrl": "https://b.test/v1", "apiKey": "sk-camel-p2", "model": "model-x" }
+            },
+            "mcp_servers": {
+                "m_snake": { "name": "ms", "url": "http://127.0.0.1:9001/mcp", "api_key": "tok-snake-m" }
+            },
+            "mcpServers": {
+                "m_camel": { "name": "mc", "url": "http://127.0.0.1:9002/mcp", "apiKey": "tok-camel-m" }
+            },
+            "mcp_server": { "enabled": false, "host": "127.0.0.1", "port": 16699, "api_key": "local-snake-tok" }
+        });
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "llm": mixed_llm,
+                "bookmarks": [{"title": "keep"}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Direct serde aliases also work (scrub set subset of deserializable set).
+        let direct: Settings = serde_json::from_value(serde_json::json!({
+            "providers": { "p1": { "baseUrl": "https://a.test/v1", "api_key": "k" } },
+            "mcp_servers": { "m1": { "url": "http://x.test/mcp", "api_key": "t" } },
+            "mcp_server": { "api_key": "lt" }
+        }))
+        .unwrap();
+        assert_eq!(direct.providers["p1"].api_key, "k");
+        assert_eq!(direct.mcp_servers["m1"].api_key, "t");
+        assert_eq!(direct.mcp_server.api_key, "lt");
+
+        let secrets = MockSecretStore::new();
+        let store = AppStore::open_at_path(path.clone());
+        let mirror = SettingsState::new();
+        let (ok, _) = sync_settings_mirror_from_store(&store, &mirror, &secrets);
+        assert!(ok, "mixed snake/camel secrets must migrate cleanly");
+        {
+            let m = mirror.0.lock();
+            assert_eq!(m.providers["p1"].api_key, "sk-snake-p1");
+            assert_eq!(m.providers["p2"].api_key, "sk-camel-p2");
+            assert_eq!(m.mcp_servers["m_snake"].api_key, "tok-snake-m");
+            assert_eq!(m.mcp_servers["m_camel"].api_key, "tok-camel-m");
+            assert_eq!(m.mcp_server.api_key, "local-snake-tok");
+        }
+
+        // Main file only has parseable vault refs (canonical camelCase).
+        let disk_text = std::fs::read_to_string(&path).unwrap();
+        for s in ["sk-snake-p1", "sk-camel-p2", "tok-snake-m", "tok-camel-m", "local-snake-tok"] {
+            assert!(!disk_text.contains(s), "plaintext {s} left on disk: {disk_text}");
+        }
+        let main_map = raw_disk_map_for_test(&path);
+        let main_llm = main_map.get(SETTINGS_KEY).unwrap();
+        let main_s = parse_llm_settings(main_llm).expect("main llm parses as Settings");
+        assert_eq!(main_s.providers["p1"].api_key, vref("provider:p1", "sk-snake-p1"));
+        assert_eq!(main_s.providers["p2"].api_key, vref("provider:p2", "sk-camel-p2"));
+        assert_eq!(main_s.mcp_servers["m_snake"].api_key, vref("mcp-client:m_snake", "tok-snake-m"));
+        assert_eq!(main_s.mcp_servers["m_camel"].api_key, vref("mcp-client:m_camel", "tok-camel-m"));
+        assert_eq!(main_s.mcp_server.api_key, vref("mcp-server:local", "local-snake-tok"));
+        let (resolved_main, rep_main) = resolve_and_migrate_secrets(main_s.clone(), &secrets);
+        assert!(rep_main.unread_accounts.is_empty());
+        assert_eq!(resolved_main.providers["p1"].api_key, "sk-snake-p1");
+        assert_eq!(resolved_main.mcp_server.api_key, "local-snake-tok");
+
+        // Non-llm store write then reopen -> both keys still resolve.
+        store
+            .update_map(|m| {
+                m.insert("linkage_enabled".into(), serde_json::json!(true));
+                Ok(())
+            })
+            .unwrap();
+        let reopened = AppStore::open_at_path(path.clone());
+        let (loaded2, from_bak2) = load_raw(&reopened);
+        assert!(!from_bak2);
+        let (resolved2, rep2) = resolve_and_migrate_secrets(loaded2, &secrets);
+        assert!(rep2.failed_accounts.is_empty() && rep2.unread_accounts.is_empty());
+        assert_eq!(resolved2.providers["p1"].api_key, "sk-snake-p1");
+        assert_eq!(resolved2.providers["p2"].api_key, "sk-camel-p2");
+        assert_eq!(reopened.get("linkage_enabled"), Some(serde_json::json!(true)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn raw_disk_map_for_test(path: &Path) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    // 2) Truncated main with sole-copy key + `.bak` = `{}` -> quarantine keeps
+    // original bytes (or vault-verified ref), never `""`; sanitizer never touches it.
+    #[test]
+    fn truncated_sole_copy_quarantine_is_never_blanked_or_modified() {
+        let dir = temp_test_dir("sole-copy-quarantine");
+        let path = dir.join(STORE_FILE);
+        std::fs::write(&path, "{\"llm\":{\"providers\":{\"p1\":{\"apiKey\":\"sk-only-copy\"").unwrap();
+        std::fs::write(bak_path_for(&path), b"{}").unwrap();
+
+        let outcome = prepare_store_path(&path);
+        // `.bak` = `{}` is a usable default-settings backup: prepare moves the
+        // corrupt main losslessly aside FIRST, then restores `.bak` to main.
+        assert_eq!(outcome, StorePrepareOutcome::RestoredFromBackup);
+        let snaps = corrupt_backups(&dir);
+        assert_eq!(snaps.len(), 1, "one lossless quarantine snapshot");
+        let before_sanitize = std::fs::read(&snaps[0].1).unwrap();
+        assert!(String::from_utf8_lossy(&before_sanitize).contains("sk-only-copy"));
+
+        let secrets = MockSecretStore::new();
+        let store = AppStore::open_at_path(path.clone());
+        let mirror = SettingsState::new();
+        let (ok, _) = sync_settings_mirror_from_store(&store, &mirror, &secrets);
+        assert!(ok);
+
+        // Quarantine file byte-identical after startup sanitizer + secret pass.
+        let after_sanitize = std::fs::read(&snaps[0].1).unwrap();
+        assert_eq!(before_sanitize, after_sanitize, "quarantine file immutable");
+        assert!(String::from_utf8_lossy(&after_sanitize).contains("sk-only-copy"));
+        assert!(!String::from_utf8_lossy(&after_sanitize).contains("\"apiKey\":\"\""));
+
+        // Lossless `backup_corrupt_value` path also never writes `""` for plaintext.
+        let v: serde_json::Value = serde_json::json!({
+            "providers": { "p9": { "apiKey": "sk-only-copy-2", "maxRounds": -1 } }
+        });
+        backup_corrupt_value(&path, &v, "maxRounds negative");
+        let found_second = corrupt_backups(&dir).iter().any(|(_, p)| {
+            std::fs::read_to_string(p)
+                .is_ok_and(|t| t.contains("sk-only-copy-2") && !t.contains("\"apiKey\":\"\""))
+        });
+        assert!(found_second, "backup_corrupt_value snapshot retains plaintext");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 3) Bad maxRounds + plaintext sk-main-only in main + good `.bak` -> startup
+    // preserves good `.bak`, migrates sk-main-only to verified vault, survives
+    // bookmark write and later main corruption + reload.
+    #[test]
+    fn bad_llm_bak_recovery_preserves_bak_and_migrates_main_only_key() {
+        let dir = temp_test_dir("from-bak-preserve");
+        let path = dir.join(STORE_FILE);
+        let bak = bak_path_for(&path);
+
+        // Good `.bak` referencing vault-held key for p_good.
+        let good_plain = "sk-good-bak-key";
+        let good_vacct = vacct("provider:p_good", good_plain);
+        let secrets = MockSecretStore::with_pairs(&[(good_vacct.as_str(), good_plain)]);
+        let mut bak_llm = Settings {
+            active: Some("p_good".into()),
+            ..Settings::default()
+        };
+        bak_llm.providers.insert(
+            "p_good".into(),
+            p_cfg("https://good.test/v1", &format!("{KEYRING_REF_PREFIX}{good_vacct}")),
+        );
+        std::fs::write(
+            &bak,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "llm": serde_json::to_value(&bak_llm).unwrap(),
+                "bookmarks": [{"title": "good-bm"}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let bak_bytes_before = std::fs::read(&bak).unwrap();
+
+        // Bad main: p1.maxRounds = -1 fails Settings parse, p2 has sole plaintext.
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "llm": {
+                    "active": "p1",
+                    "providers": {
+                        "p1": { "baseUrl": "https://a.test/v1", "maxRounds": -1, "model": "m" },
+                        "p2": { "baseUrl": "https://b.test/v1", "apiKey": "sk-main-only", "model": "m" }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(prepare_store_path(&path), StorePrepareOutcome::Healthy);
+
+        let store = AppStore::open_at_path(path.clone());
+        let mirror = SettingsState::new();
+        let (ok, _) = sync_settings_mirror_from_store(&store, &mirror, &secrets);
+        assert!(ok);
+        assert_eq!(
+            std::fs::read(&bak).unwrap(),
+            bak_bytes_before,
+            "from_bak commit must NOT rotate corrupt main over good .bak"
+        );
+        assert_eq!(
+            secrets.get(&vacct("provider:p2", "sk-main-only")).as_deref(),
+            Some("sk-main-only"),
+            "sk-main-only migrated into versioned vault despite bad maxRounds"
+        );
+
+        // Bookmark write does not disturb `.bak`.
+        store
+            .update_map(|m| {
+                m.insert("bookmarks".into(), serde_json::json!([{"title": "user-bm"}]));
+                Ok(())
+            })
+            .unwrap();
+
+        // Simulate main corruption again -> load recovers from good `.bak`.
+        std::fs::write(&path, b"{broken-again").unwrap();
+        assert_eq!(
+            prepare_store_path(&path),
+            StorePrepareOutcome::RestoredFromBackup
+        );
+        let store2 = AppStore::open_at_path(path.clone());
+        let (loaded2, _) = load_raw(&store2);
+        let (resolved2, rep2) = resolve_and_migrate_secrets(loaded2, &secrets);
+        assert!(rep2.unread_accounts.is_empty());
+        assert_eq!(resolved2.active.as_deref(), Some("p_good"));
+        assert_eq!(resolved2.providers["p_good"].api_key, good_plain);
+
+        // sk-main-only remains recoverable (vault versioned account + lossless snapshot).
+        assert_eq!(
+            secrets.get(&vacct("provider:p2", "sk-main-only")).as_deref(),
+            Some("sk-main-only")
+        );
+        let any_snapshot_has_key = corrupt_backups(&dir).iter().any(|(_, p)| {
+            std::fs::read_to_string(p).is_ok_and(|t| t.contains("sk-main-only"))
+        });
+        assert!(any_snapshot_has_key, "lossless quarantine snapshot still holds key");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Also: `.bak` with broken llm is NOT a usable recovery source even if main
+    // llm is broken or main JSON is corrupt.
+    #[test]
+    fn bad_llm_bak_is_rejected_as_recovery_source() {
+        let dir = temp_test_dir("bad-bak-llm");
+        let path = dir.join(STORE_FILE);
+        let bak = bak_path_for(&path);
+        std::fs::write(
+            &bak,
+            br#"{"llm":{"active":"p1","providers":{"p1":{"baseUrl":"https://a.test/v1","maxRounds":-1}}}}"#,
+        )
+        .unwrap();
+        assert!(!is_usable_bak_store_bytes(&std::fs::read(&bak).unwrap()));
+        assert!(load_llm_from_bak_path(&path).is_none());
+
+        // Unparseable main + bad-llm `.bak` -> no restore from bad `.bak`.
+        std::fs::write(&path, b"{bad-json-main").unwrap();
+        assert_ne!(
+            prepare_store_path(&path),
+            StorePrepareOutcome::RestoredFromBackup
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 4) Explicit delete -> startup -> bookmark -> reopen contract is covered by
+    // updated r030_missing_main_resets_to_default_even_when_bak_exists.
+
+    // 5) Sparse save_settings payload preserves omitted sections; explicit
+    // `{}` / `""` clear/update per contract; missing model inherits current.
+    #[test]
+    fn sparse_save_settings_preserves_omitted_and_clears_explicit() {
+        let mut current = Settings {
+            active: Some("p1".into()),
+            search_engine_url: Some("https://s.test?q={}".into()),
+            workspace_dir: Some("D:/ws".into()),
+            ..Settings::default()
+        };
+        current.providers.insert(
+            "p1".into(),
+            ProviderConfig {
+                api_key: "sk-p1".into(),
+                model: "keep-model".into(),
+                ..p_cfg("https://api.openai.com/v1", "sk-p1")
+            },
+        );
+        current.mcp_servers.insert(
+            "m1".into(),
+            McpServerConfig {
+                name: "m".into(),
+                url: "http://127.0.0.1:9000/mcp".into(),
+                api_key: "m-tok".into(),
+            },
+        );
+        current.mcp_server = McpServerSettings {
+            enabled: false,
+            host: "127.0.0.1".into(),
+            port: 17777,
+            api_key: "local-tok-keep".into(),
+            ..Default::default()
+        };
+        current.proxy = ProxySettings {
+            mode: ProxyMode::Manual,
+            scheme: "http".into(),
+            host: "127.0.0.1".into(),
+            port: 7891,
+        };
+        current.agent_exec = AgentExecSettings {
+            mode: crate::agent::exec_mode::ExecutionMode::Manual,
+            auto_approve: vec!["click".into()],
+        };
+
+        let sparse = serde_json::json!({
+            "active": "p1",
+            "providers": { "p1": { "baseUrl": "https://api.openai.com/v1", "apiKey": "••••••" } }
+        });
+        let next = merge_sparse_settings(&current, &sparse).expect("sparse merge ok");
+        assert_eq!(next.providers["p1"].model, "keep-model");
+        assert_eq!(next.providers["p1"].api_key, "sk-p1");
+        assert_eq!(next.mcp_servers.len(), 1, "mcpServers preserved");
+        assert_eq!(next.mcp_servers["m1"].api_key, "m-tok");
+        assert_eq!(next.mcp_server.api_key, "local-tok-keep");
+        assert_eq!(next.mcp_server.port, 17777);
+        assert_eq!(
+            serde_json::to_value(&next.proxy).unwrap(),
+            serde_json::to_value(&current.proxy).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&next.agent_exec).unwrap(),
+            serde_json::to_value(&current.agent_exec).unwrap()
+        );
+        assert_eq!(next.search_engine_url.as_deref(), Some("https://s.test?q={}"));
+        assert_eq!(next.workspace_dir.as_deref(), Some("D:/ws"));
+
+        // Explicit mcpServers {} clears map; explicit mcpServer apiKey "" clears token.
+        let explicit_clear = serde_json::json!({
+            "mcpServers": {},
+            "mcpServer": { "apiKey": "" }
+        });
+        let cleared = merge_sparse_settings(&current, &explicit_clear).expect("explicit clear ok");
+        assert!(cleared.mcp_servers.is_empty());
+        assert_eq!(cleared.mcp_server.api_key, "");
+        assert_eq!(cleared.mcp_server.port, 17777, "omitted port on mcpServer preserved");
+        assert!(cleared.providers.contains_key("p1"), "omitted providers preserved");
+
+        // Partial mcpServer without apiKey does NOT clear token; omitted model on
+        // NEW provider errors rather than silently writing empty model.
+        let partial_mcp = merge_sparse_settings(
+            &current,
+            &serde_json::json!({ "mcpServer": { "enabled": false } }),
+        )
+        .unwrap();
+        assert_eq!(partial_mcp.mcp_server.api_key, "local-tok-keep");
+
+        let missing_model_err = merge_sparse_settings(
+            &current,
+            &serde_json::json!({
+                "providers": { "brand-new": { "baseUrl": "https://x.test/v1" } }
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(missing_model_err.code, AppErrorCode::InvalidInput);
+        let explicit_empty_model_err = merge_sparse_settings(
+            &current,
+            &serde_json::json!({
+                "providers": { "p1": { "baseUrl": "https://api.openai.com/v1", "model": "  " } }
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(explicit_empty_model_err.code, AppErrorCode::InvalidInput);
+    }
+
+    // 6) A -> B rotation, bookmark write keeps `.bak` at A; next settings commit
+    // rotates `.bak` off A and GC collects A's vault entry.
+    #[test]
+    fn non_llm_update_map_keeps_bak_ref_to_a_until_next_settings_commit() {
+        let dir = temp_test_dir("gc-non-llm-bak");
+        let path = dir.join(STORE_FILE);
+        let store = AppStore::open_at_path(path.clone());
+        let mirror = SettingsState::new();
+        let secrets = MockSecretStore::new();
+
+        let mut v1 = Settings {
+            active: Some("p1".into()),
+            ..Default::default()
+        };
+        v1.providers.insert("p1".into(), p_cfg("https://a.test/v1", "sk-key-A"));
+        commit_settings_transaction(&Settings::default(), &v1, &store, &mirror, &secrets, false)
+            .unwrap();
+        let mut v2 = mirror.0.lock().clone();
+        v2.providers.get_mut("p1").unwrap().api_key = "sk-key-B".into();
+        commit_settings_transaction(&v1, &v2, &store, &mirror, &secrets, false).unwrap();
+
+        let bak = bak_path_for(&path);
+        assert!(std::fs::read_to_string(&bak).unwrap().contains(&vref("provider:p1", "sk-key-A")));
+        let vacct_a = vacct("provider:p1", "sk-key-A");
+        assert_eq!(secrets.get(&vacct_a).as_deref(), Some("sk-key-A"));
+
+        // Bookmark update_map: main llm unchanged -> `.bak` untouched, A protected.
+        let bak_bytes = std::fs::read(&bak).unwrap();
+        store
+            .update_map(|m| {
+                m.insert("bookmarks".into(), serde_json::json!([{"id": 1}]));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(std::fs::read(&bak).unwrap(), bak_bytes, ".bak still references A");
+        assert_eq!(secrets.get(&vacct_a).as_deref(), Some("sk-key-A"));
+
+        // Next settings commit rotates `.bak` to main(B) -> A unreferenced -> GC.
+        let cur3 = mirror.0.lock().clone();
+        let mut v3 = cur3.clone();
+        v3.search_engine_url = Some("https://s.test/?q={}".into());
+        commit_settings_transaction(&cur3, &v3, &store, &mirror, &secrets, false).unwrap();
+        assert_eq!(secrets.get(&vacct_a), None, "A collected once out of main and .bak");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 7) Unread keyring ref: first startup fails get_secret -> retry_needed set,
+    // background/ensure retry path heals without restart and fills key; user
+    // new non-empty key is never overwritten by late heal.
+    #[test]
+    fn unread_secret_retry_heals_and_never_overwrites_user_new_key() {
+        let dir = temp_test_dir("unread-retry");
+        let path = dir.join(STORE_FILE);
+        let plain1 = "sk-vault-original-p1";
+        let plain2 = "sk-vault-original-p2";
+        let va1 = vacct("provider:p1", plain1);
+        let va2 = vacct("provider:p2", plain2);
+        let secrets = MockSecretStore::with_pairs(&[
+            (va1.as_str(), plain1),
+            (va2.as_str(), plain2),
+        ]);
+        secrets.fail_get_for(&va1);
+        secrets.fail_get_for(&va2);
+
+        let mut on_disk = Settings {
+            active: Some("p1".into()),
+            ..Settings::default()
+        };
+        on_disk.providers.insert("p1".into(), p_cfg("https://a.test/v1", &vref("provider:p1", plain1)));
+        on_disk.providers.insert("p2".into(), p_cfg("https://b.test/v1", &vref("provider:p2", plain2)));
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&serde_json::json!({ "llm": on_disk })).unwrap(),
+        )
+        .unwrap();
+
+        let store = AppStore::open_at_path(path.clone());
+        let mirror = SettingsState::new();
+        let (ok1, _) = sync_settings_mirror_from_store(&store, &mirror, &secrets);
+        assert!(!ok1);
+        assert!(store.secret_retry_needed(), "unread refs must keep retry flag set");
+        assert!(!store.settings_mirror_stale(), "mirror itself loaded from disk");
+        assert_eq!(mirror.0.lock().providers["p1"].api_key, "");
+
+        // Vault heals p1 -> retry via sync_settings_mirror_from_store recovers it
+        // into memory and removes only p1 from unread set.
+        secrets.heal_get_for(&va1);
+        let (ok2, _) = sync_settings_mirror_from_store(&store, &mirror, &secrets);
+        assert!(!ok2, "p2 still unread -> retry still needed");
+        assert_eq!(mirror.0.lock().providers["p1"].api_key, plain1);
+        assert!(mirror.unread_secret_refs().contains_key("provider:p2"));
+        assert!(!mirror.unread_secret_refs().contains_key("provider:p1"));
+        assert!(store.secret_retry_needed());
+
+        // User enters a NEW non-empty key for p2 in memory before late vault heal
+        // of old p2 ref: heal must not overwrite it.
+        mirror.0.lock().providers.get_mut("p2").unwrap().api_key = "sk-user-typed-new-p2".into();
+        secrets.heal_get_for(&va2);
+        let (ok3, _) = sync_settings_mirror_from_store(&store, &mirror, &secrets);
+        assert!(ok3);
+        assert_eq!(
+            mirror.0.lock().providers["p2"].api_key,
+            "sk-user-typed-new-p2",
+            "late heal never overwrites user-entered non-empty key"
+        );
+        assert!(mirror.unread_secret_refs().is_empty());
+        assert!(!store.secret_retry_needed());
+
+        // Also verify a committed user replacement on unread key survives retry:
+        // fresh unread on p1 then commit new key via transaction.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unread_user_committed_new_key_survives_late_retry() {
+        let dir = temp_test_dir("unread-commit-new");
+        let path = dir.join(STORE_FILE);
+        let old_plain = "sk-old-unread";
+        let old_vacct = vacct("provider:p1", old_plain);
+        let secrets = MockSecretStore::with_pairs(&[(old_vacct.as_str(), old_plain)]);
+        secrets.fail_get_for(&old_vacct);
+
+        let mut s = Settings::default();
+        s.providers.insert("p1".into(), p_cfg("https://a.test/v1", &vref("provider:p1", old_plain)));
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&serde_json::json!({ "llm": s })).unwrap(),
+        )
+        .unwrap();
+        let store = AppStore::open_at_path(path.clone());
+        let mirror = SettingsState::new();
+        let (ok, _) = sync_settings_mirror_from_store(&store, &mirror, &secrets);
+        assert!(!ok && store.secret_retry_needed());
+
+        // User saves new non-empty key while old ref unread.
+        let current = mirror.0.lock().clone();
+        let mut next = current.clone();
+        next.providers.get_mut("p1").unwrap().api_key = "sk-user-replacement".into();
+        commit_settings_transaction(&current, &next, &store, &mirror, &secrets, false).unwrap();
+        assert!(!mirror.unread_secret_refs().contains_key("provider:p1"));
+
+        secrets.heal_get_for(&old_vacct);
+        let (ok2, _) = sync_settings_mirror_from_store(&store, &mirror, &secrets);
+        assert!(ok2);
+        assert_eq!(mirror.0.lock().providers["p1"].api_key, "sk-user-replacement");
+        assert!(!store.secret_retry_needed());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 8) Field-level setters merge onto latest disk llm written by another
+    // instance instead of overwriting whole llm from stale local mirror.
+    #[test]
+    fn field_setters_merge_latest_disk_llm_across_instances() {
+        let dir = temp_test_dir("field-setter-cross-instance");
+        let path = dir.join(STORE_FILE);
+        let store_a = AppStore::open_at_path(path.clone());
+        let mirror_a = SettingsState::new();
+        let secrets = MockSecretStore::new();
+
+        let mut initial = Settings::default();
+        initial.providers.insert("p1".into(), p_cfg("https://a.test/v1", "sk-p1-init"));
+        commit_settings_transaction(&Settings::default(), &initial, &store_a, &mirror_a, &secrets, false)
+            .unwrap();
+        // Load mirror_a with initial state; now another instance writes B.
+        let other_store = AppStore::open_at_path(path.clone());
+        let other_mirror = SettingsState::new();
+        let mut by_b = initial.clone();
+        // B picks p1 and creates p_new; stale A then picks p_new (not a no-op
+        // on latest disk, so must commit true and merge B's provider/key).
+        by_b.active = Some("p1".into());
+        by_b.providers.get_mut("p1").unwrap().api_key = "sk-p1-from-B".into();
+        by_b.providers.insert("p_new".into(), p_cfg("https://new.test/v1", "sk-new-from-B"));
+        commit_settings_transaction(&initial, &by_b, &other_store, &other_mirror, &secrets, false)
+            .unwrap();
+
+        // Stale mirror_a (does not know B's providers/key) sets workspace + active.
+        assert!(set_workspace_dir_inner(&store_a, &mirror_a, &secrets, "D:/ws-new".into()).is_ok());
+        assert!(set_active_provider_inner(&store_a, &mirror_a, &secrets, "p_new").unwrap());
+
+        let fresh = AppStore::open_at_path(path.clone());
+        let (disk_raw, _) = load_raw(&fresh);
+        let (resolved, rep) = resolve_and_migrate_secrets(disk_raw, &secrets);
+        assert!(rep.unread_accounts.is_empty());
+        assert_eq!(resolved.workspace_dir.as_deref(), Some("D:/ws-new"));
+        assert_eq!(resolved.active.as_deref(), Some("p_new"));
+        assert!(resolved.providers.contains_key("p_new"), "B's provider not lost");
+        assert_eq!(resolved.providers["p1"].api_key, "sk-p1-from-B", "B's key not rolled back");
+        let ma = mirror_a.0.lock();
+        assert_eq!(ma.providers["p1"].api_key, "sk-p1-from-B");
+        assert!(ma.providers.contains_key("p_new"));
+        assert_eq!(ma.workspace_dir.as_deref(), Some("D:/ws-new"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 9) URL canonicalization equivalence / non-equivalence for base & MCP URLs.
+    #[test]
+    fn canonical_base_and_mcp_urls_match_http_semantics() {
+        let base_a = canonical_base_url("https://api.example.com/v1");
+        assert_eq!(base_a, canonical_base_url("HTTPS://API.EXAMPLE.COM:443/v1/"));
+        assert_eq!(base_a, canonical_base_url("https://api.example.com/v1/chat/completions"));
+        assert_eq!(base_a, canonical_base_url("https://api.example.com/v1#frag"));
+        assert_ne!(base_a, canonical_base_url("https://other.example.com/v1"));
+        assert_ne!(base_a, canonical_base_url("https://api.example.com/v2"));
+        assert_ne!(
+            base_a,
+            canonical_base_url("https://api.example.com/v1?api-version=2024-06-01")
+        );
+        assert_ne!(
+            canonical_base_url("https://api.example.com/v1?api-version=1"),
+            canonical_base_url("https://api.example.com/v1?api-version=2")
+        );
+        // Query containing '/chat/completions/' or trailing '/' must not be trimmed.
+        assert_eq!(
+            canonical_base_url("https://x.test/v1?next=/chat/completions/"),
+            canonical_base_url("https://X.TEST:443/v1?next=/chat/completions/#f")
+        );
+        assert_ne!(
+            canonical_base_url("https://x.test/v1?next=/chat/completions/"),
+            canonical_base_url("https://x.test/v1?next=/chat/completions")
+        );
+
+        // MCP URL: trailing slash kept as distinct route.
+        assert_ne!(canonical_mcp_url("https://h.test/mcp"), canonical_mcp_url("https://h.test/mcp/"));
+        assert_eq!(
+            canonical_mcp_url("HTTPS://H.TEST:443/mcp#frag"),
+            canonical_mcp_url("https://h.test/mcp")
+        );
+        assert_eq!(
+            canonical_mcp_url("  http://127.0.0.1:8080/mcp?token=a  "),
+            canonical_mcp_url("http://127.0.0.1:8080/mcp?token=a")
+        );
+        assert_ne!(
+            canonical_mcp_url("http://127.0.0.1:8080/mcp?token=a"),
+            canonical_mcp_url("http://127.0.0.1:8080/mcp?token=b")
+        );
+
+        // Sentinel acceptance end-to-end via merge_settings for equivalent URLs.
+        let mut current = Settings::default();
+        current.providers.insert(
+            "p1".into(),
+            p_cfg("https://api.example.com/v1", "sk-key"),
+        );
+        let mut sent = current.clone();
+        sent.providers.get_mut("p1").unwrap().base_url =
+            "HTTPS://API.EXAMPLE.COM:443/v1/chat/completions/#frag".into();
+        sent.providers.get_mut("p1").unwrap().api_key = KEY_SENTINEL.into();
+        merge_settings(&mut current, sent).expect("equivalent base URL allows sentinel");
+        assert_eq!(current.providers["p1"].api_key, "sk-key");
     }
 }

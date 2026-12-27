@@ -37,76 +37,182 @@ use tauri::{
 pub const SIDEBAR_LABEL: &str = "sidebar";
 pub const SIDEBAR_WIDTH: f64 = 380.0;
 
-/// Last page→AI selection that arrived before the sidebar webview had its
-/// listener registered. Stored as `(seq, payload)` where `seq` is also embedded
-/// in `payload["seq"]` and sent on the live event. The frontend pulls with
-/// `after_seq = last_seen_seq`, so a delayed cold-start response can never
-/// overwrite a newer live selection, and `take` never consumes a newer slot
-/// than the caller asked for.
+/// Latest page→AI selection (live or cold-start), stored as `(seq, payload)`
+/// where `seq` is also embedded in `payload["seq"]` and sent on the live event.
+///
+/// Delivery is peek/ack: `remember_page_ask` always stores the newest seq here,
+/// `peek_pending_page_ask` clones it without consuming, and only
+/// `ack_pending_page_ask(seq)` clears it — and only when the slot still holds
+/// that exact seq. A sidebar that unmounts or reloads its JS realm before acking
+/// therefore leaves the selection in the slot for the next instance to peek.
 static PENDING_PAGE_ASK: std::sync::LazyLock<parking_lot::Mutex<Option<(u64, serde_json::Value)>>> =
     std::sync::LazyLock::new(|| parking_lot::Mutex::new(None));
 static NEXT_PAGE_ASK_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub fn remember_page_ask(mut payload: serde_json::Value, store_slot: bool) -> serde_json::Value {
+pub fn remember_page_ask(mut payload: serde_json::Value, _store_slot: bool) -> serde_json::Value {
     let seq = NEXT_PAGE_ASK_SEQ
         .fetch_add(1, Ordering::SeqCst)
         .saturating_add(1);
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("seq".to_string(), serde_json::json!(seq));
     }
+    // Always retain the newest seq in the slot until acked by seq. `_store_slot`
+    // only ever hinted whether a cold-start slot was needed; retaining live
+    // deliveries too (cleared by the listener's ack) closes the window where
+    // the live event fired before the sidebar's listener finished registering.
     let mut slot = PENDING_PAGE_ASK.lock();
-    if store_slot {
-        *slot = Some((seq, payload.clone()));
-    } else {
-        // A live sidebar window's listener gets the event directly; don't leave
-        // an already-delivered quote in the slot to replay on a future remount.
-        *slot = None;
-    }
+    store_slot_if_newer(&mut slot, seq, payload.clone());
     drop(slot);
     payload
 }
 
-/// Take the pending slot iff its sequence is strictly newer than `after_seq`
-/// (atomic compare-and-take under the slot lock). Without `after_seq`, takes
-/// whatever is pending.
-fn take_slot_if_newer(
+/// Store `(seq, payload)` iff the slot is empty or holds a strictly smaller
+/// seq. Never overwrites a newer slot with a late older writer.
+fn store_slot_if_newer(
     slot: &mut Option<(u64, serde_json::Value)>,
+    seq: u64,
+    payload: serde_json::Value,
+) {
+    let should_store = match slot.as_ref() {
+        Some((cur_seq, _)) => *cur_seq < seq,
+        None => true,
+    };
+    if should_store {
+        *slot = Some((seq, payload));
+    }
+}
+
+/// Read-only clone of the slot when its seq is strictly newer than `after_seq`
+/// (or any pending seq when `after_seq` is `None`). Never consumes the slot.
+fn peek_slot_if_newer(
+    slot: &Option<(u64, serde_json::Value)>,
     after_seq: Option<u64>,
 ) -> Option<serde_json::Value> {
     let min_seq = after_seq.unwrap_or(0);
-    let newer = slot.as_ref().is_some_and(|(seq, _)| *seq > min_seq);
-    if newer {
-        slot.take().map(|(_, payload)| payload)
+    slot.as_ref()
+        .filter(|(seq, _)| *seq > min_seq)
+        .map(|(_, payload)| payload.clone())
+}
+
+/// Compare-and-ack: remove the slot ONLY when it currently holds exactly `seq`.
+/// Returns true iff the slot was cleared; an ack for seq1 never deletes seq2.
+fn ack_slot_if_matches(slot: &mut Option<(u64, serde_json::Value)>, seq: u64) -> bool {
+    if slot.as_ref().is_some_and(|(cur_seq, _)| *cur_seq == seq) {
+        *slot = None;
+        true
     } else {
-        None
+        false
     }
 }
 
 #[tauri::command]
-pub fn take_pending_page_ask(after_seq: Option<u64>) -> Option<serde_json::Value> {
-    take_slot_if_newer(&mut PENDING_PAGE_ASK.lock(), after_seq)
+pub fn peek_pending_page_ask(after_seq: Option<u64>) -> Option<serde_json::Value> {
+    let slot = PENDING_PAGE_ASK.lock();
+    peek_slot_if_newer(&slot, after_seq)
+}
+
+#[tauri::command]
+pub fn ack_pending_page_ask(seq: u64) -> bool {
+    ack_slot_if_matches(&mut PENDING_PAGE_ASK.lock(), seq)
 }
 
 #[cfg(test)]
 mod page_ask_tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
-    fn conditional_take_never_consumes_or_replays_older_slot() {
-        let mut slot = Some((2, serde_json::json!({ "text": "P2", "seq": 2 })));
-        // Caller already saw seq 2 live: does not take or clear slot.
-        assert!(take_slot_if_newer(&mut slot, Some(2)).is_none());
-        assert!(slot.is_some());
-        // Caller last saw seq 1: atomically takes seq 2; a second pull sees none.
-        let got = take_slot_if_newer(&mut slot, Some(1)).unwrap();
-        assert_eq!(got["text"], "P2");
-        assert!(take_slot_if_newer(&mut slot, Some(1)).is_none());
-        // Slot holds newer seq 3; caller at seq 1 would only get 3, never 1.
-        slot = Some((3, serde_json::json!({ "text": "P3", "seq": 3 })));
+    fn peek_does_not_consume_and_next_mount_peeks_until_apply_then_ack() {
+        let mut slot: Option<(u64, serde_json::Value)> = None;
+        store_slot_if_newer(&mut slot, 1, json!({ "text": "P1", "seq": 1 }));
+
+        // Mount A peeks: it gets seq 1, and the slot is NOT consumed.
+        let peeked_by_a = peek_slot_if_newer(&slot, Some(0)).unwrap();
+        assert_eq!(peeked_by_a["text"], "P1");
         assert_eq!(
-            take_slot_if_newer(&mut slot, Some(2)).unwrap()["text"],
-            "P3"
+            peek_slot_if_newer(&slot, Some(0)).unwrap()["text"],
+            "P1",
+            "peek is read-only and repeatable"
         );
+        // after_seq already >= slot seq returns None without touching slot.
+        assert!(peek_slot_if_newer(&slot, Some(1)).is_none());
+        assert!(slot.is_some());
+
+        // Mount A unmounts/crashes before ack → mount B still peeks seq 1.
+        let peeked_by_b = peek_slot_if_newer(&slot, Some(0)).unwrap();
+        assert_eq!(peeked_by_b, peeked_by_a);
+
+        // B applies first, then acks seq 1: slot is now cleared and ack is idempotent.
+        assert!(ack_slot_if_matches(&mut slot, peeked_by_b["seq"].as_u64().unwrap()));
+        assert!(slot.is_none());
+        assert!(!ack_slot_if_matches(&mut slot, 1));
+        assert!(peek_slot_if_newer(&slot, Some(0)).is_none());
+    }
+
+    #[test]
+    fn ack_seq1_never_removes_live_seq2_and_seq2_ack_clears() {
+        let mut slot: Option<(u64, serde_json::Value)> = None;
+        store_slot_if_newer(&mut slot, 1, json!({ "text": "P1", "seq": 1 }));
+        let stale_peek = peek_slot_if_newer(&slot, Some(0)).unwrap();
+
+        // Live seq 2 arrives and is remembered in the slot before any ack of seq 1.
+        store_slot_if_newer(&mut slot, 2, json!({ "text": "P2", "seq": 2 }));
+        assert_eq!(peek_slot_if_newer(&slot, Some(0)).unwrap()["seq"], 2);
+
+        // Late ack for seq 1 (from an old peek or live dedup path) must NOT delete seq 2.
+        assert!(!ack_slot_if_matches(
+            &mut slot,
+            stale_peek["seq"].as_u64().unwrap()
+        ));
+        assert_eq!(slot.as_ref().unwrap().0, 2);
+        assert_eq!(slot.as_ref().unwrap().1["text"], "P2");
+
+        // Ack for seq 2 itself clears the slot.
+        assert!(ack_slot_if_matches(&mut slot, 2));
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn older_seq_never_overwrites_newer_slot_and_live_remember_keeps_slot() {
+        let mut slot: Option<(u64, serde_json::Value)> = None;
+        store_slot_if_newer(&mut slot, 5, json!({ "text": "P5", "seq": 5 }));
+        store_slot_if_newer(&mut slot, 3, json!({ "text": "P3-old", "seq": 3 }));
+        store_slot_if_newer(&mut slot, 5, json!({ "text": "P5-dup", "seq": 5 }));
+        assert_eq!(slot.as_ref().unwrap().1["text"], "P5");
+
+        store_slot_if_newer(&mut slot, 6, json!({ "text": "P6", "seq": 6 }));
+        assert_eq!(slot.as_ref().unwrap().0, 6);
+
+        // `remember_page_ask` always writes the slot (even when `_store_slot` is
+        // false, i.e. a live sidebar was believed present). This is the only
+        // test touching global PENDING_PAGE_ASK; never hold its lock across a
+        // command/helper call that re-locks it.
+        *PENDING_PAGE_ASK.lock() = None;
+        let p_live = remember_page_ask(json!({ "text": "live" }), false);
+        let live_seq = p_live["seq"].as_u64().unwrap();
+        assert!(live_seq > 0);
+        assert_eq!(
+            peek_pending_page_ask(Some(0)).unwrap()["text"],
+            "live",
+            "store_slot=false must still leave an ackable copy in the slot"
+        );
+
+        // A larger seq lands in the slot; replaying the smaller `p_live` cannot
+        // clobber it, and acking `live_seq` cannot delete the newer slot.
+        {
+            let mut guard = PENDING_PAGE_ASK.lock();
+            store_slot_if_newer(
+                &mut guard,
+                live_seq + 10,
+                json!({ "text": "newer", "seq": live_seq + 10 }),
+            );
+            store_slot_if_newer(&mut guard, live_seq, p_live);
+            assert_eq!(guard.as_ref().unwrap().0, live_seq + 10);
+        }
+        assert!(!ack_pending_page_ask(live_seq));
+        assert_eq!(peek_pending_page_ask(None).unwrap()["text"], "newer");
+        assert!(ack_pending_page_ask(live_seq + 10));
+        assert!(peek_pending_page_ask(None).is_none());
     }
 }
 

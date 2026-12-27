@@ -49,7 +49,13 @@ struct McpConnection {
     api_key: String,
     /// Tools as advertised by the server (original, unprefixed names).
     tools: Vec<rmcp::model::Tool>,
+    /// Monotonic connect generation: a failed in-flight call only evicts its own
+    /// connection generation, never a newer connection another task installed.
+    instance_id: u64,
 }
+
+static NEXT_CONNECTION_INSTANCE_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
 
 /// Registry of live MCP client connections (Tauri state).
 #[derive(Default)]
@@ -114,9 +120,13 @@ fn conn_matches_config(conn: &McpConnection, cfg: &McpServerConfig) -> bool {
 /// Approval-cache key for a `mcp_…` wire name. Resolves the wire name through
 /// the process-lifetime binding table FIRST (never re-minted from today's live
 /// `conns` map, M16), then keys the approval by the real `(server_id, tool_name)`
-/// plus current endpoint URL and credential fingerprint. Returns `None` when
-/// the name was never issued or the target is not currently connected/matching
-/// settings — callers fail closed rather than keying a guess.
+/// plus current endpoint URL and credential fingerprint. If the cached transport
+/// closed or no longer matches settings (e.g. mid-turn disconnect), attempts ONE
+/// recovery pass before computing the key — `tools::execute_tool` checks
+/// `approval_key` BEFORE calling `call_tool_cancellable`, so returning `None` on a
+/// dead transport would otherwise prevent in-turn recovery entirely. Returns
+/// `None` when the name was never issued or recovery cannot reach the target;
+/// callers fail closed rather than keying a guess.
 pub(crate) async fn approval_key(app: &AppHandle, wire_name: &str) -> Option<String> {
     let state = app.try_state::<McpClientState>()?;
     let (server_id, real_tool) = {
@@ -129,10 +139,30 @@ pub(crate) async fn approval_key(app: &AppHandle, wire_name: &str) -> Option<Str
         .into_iter()
         .find(|(id, _)| id == &server_id)
         .map(|(_, c)| c)?;
+    ensure_cached_tool_connection(&state.conns, &server_id, &cfg, &real_tool, || {
+        ensure_connected(app)
+    })
+    .await
+    .ok()?;
+
+    // Re-check binding + live settings AFTER recovery awaits: key identity is
+    // (endpoint URL, server id, real tool, api-key fingerprint), so reconnecting
+    // the same config keeps the key identical while any url/key edit changes it
+    // and is caught by the caller's TOCTOU comparison.
+    {
+        let bindings = state.wire_names.lock();
+        if bindings.resolve(wire_name) != Some((server_id.as_str(), real_tool.as_str())) {
+            return None;
+        }
+    }
+    let cfg_now = mcp_servers(app)
+        .into_iter()
+        .find(|(id, _)| id == &server_id)
+        .map(|(_, c)| c)?;
     {
         let guard = state.conns.lock().await;
         let conn = guard.get(&server_id)?;
-        if !conn_matches_config(conn, &cfg)
+        if !conn_matches_config(conn, &cfg_now)
             || !conn
                 .tools
                 .iter()
@@ -142,10 +172,10 @@ pub(crate) async fn approval_key(app: &AppHandle, wire_name: &str) -> Option<Str
         }
     }
     Some(approval_key_for_config(
-        &cfg.url,
+        &cfg_now.url,
         &server_id,
         &real_tool,
-        &cfg.api_key,
+        &cfg_now.api_key,
     ))
 }
 
@@ -312,6 +342,9 @@ const MAX_SCHEMA_DEPTH: usize = 16;
 /// Single timeout budget for an external MCP `tools/call` (owned here — do NOT
 /// wrap `call_tool` in another equal-duration timeout at the dispatch layer).
 pub(crate) const MCP_CALL_TIMEOUT_SECS: u64 = 60;
+/// Backstop for one pre-dispatch reconnect pass (each connect is 30s-bounded in
+/// parallel; extra headroom covers waiting on the single-flight `ensure` gate).
+const MCP_RECONNECT_TIMEOUT_SECS: u64 = 35;
 /// Per-page timeout for `tools/list` during connect; lower than the outer 30s
 /// connect budget so rmcp cancellation fires before the whole connect drops.
 const LIST_PAGE_TIMEOUT_SECS: u64 = 20;
@@ -519,13 +552,14 @@ const SCHEMA_MAP_KEYS: [&str; 5] = [
 /// JSON Schema keywords whose value is an array of child schemas.
 const SCHEMA_ARRAY_KEYS: [&str; 4] = ["allOf", "anyOf", "oneOf", "prefixItems"];
 /// JSON Schema keywords whose value is a single child schema.
-const SCHEMA_SINGLE_KEYS: [&str; 11] = [
+const SCHEMA_SINGLE_KEYS: [&str; 12] = [
     "items",
     "additionalItems",
     "additionalProperties",
     "unevaluatedProperties",
     "unevaluatedItems",
     "contains",
+    "contentSchema",
     "not",
     "if",
     "then",
@@ -538,6 +572,11 @@ const SCHEMA_SINGLE_KEYS: [&str; 11] = [
 /// node budget) so `build_tool_schemas` can skip ONLY that tool and warn.
 ///
 /// - root is always `"type": "object"` with `properties` unless `$ref` is used;
+/// - known literal JSON Schema keywords are type-checked on EVERY emitted schema
+///   node (including root): invalid `required`/`type`/`enum`/`$ref`/numeric or
+///   integer bound types return `None` so `build_tool_schemas` skips ONLY that
+///   tool instead of letting a strict provider reject the whole tool table;
+///   `const`/`default`/`examples` (and array `enum` items) stay literal JSON values;
 /// - boolean sub-schemas (`"items": true`, boolean `properties`/`anyOf`/`$defs`
 ///   entries, etc.) become safe `{}` objects, except `additionalProperties: false`
 ///   which strict providers understand and existing tests rely on;
@@ -618,14 +657,87 @@ fn normalize_schema_object(
                 normalize_schema_value(value, depth + 1, budget, keep_false)?,
             );
         } else {
-            // Non-schema keywords (`type`, `required`, `enum`, `uniqueItems`,
-            // `readOnly`, `$ref`, …) keep their literal values (booleans here are
-            // keyword flags/values, NOT boolean sub-schemas). Bounded by raw bytes.
+            // Non-sub-schema keywords keep literal values (booleans in `enum`,
+            // `const`, `default`, `uniqueItems`, … are keyword values, NOT child
+            // schemas — never run them through `normalize_schema_value`). Known
+            // keywords must still have valid JSON Schema types or strict gateways
+            // (OpenAI/Anthropic) reject the ENTIRE tools array. Bounded by bytes.
             take_schema_budget(budget)?;
+            if !schema_literal_keyword_is_valid(key, value) {
+                return Err(());
+            }
             out.insert(key.clone(), value.clone());
         }
     }
     Ok(out)
+}
+
+fn is_json_schema_primitive_type(name: &str) -> bool {
+    matches!(
+        name,
+        "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
+    )
+}
+
+fn schema_type_keyword_is_valid(value: &serde_json::Value) -> bool {
+    if let Some(name) = value.as_str() {
+        return is_json_schema_primitive_type(name);
+    }
+    if let Some(items) = value.as_array() {
+        if items.is_empty() {
+            return false;
+        }
+        let mut seen = HashSet::with_capacity(items.len());
+        return items.iter().all(|item| {
+            item.as_str()
+                .is_some_and(|s| is_json_schema_primitive_type(s) && seen.insert(s))
+        });
+    }
+    false
+}
+
+/// Validate literal (non-sub-schema) values of known JSON Schema keywords.
+/// Unknown/extension keywords stay permissive (`true`) and are cloned verbatim,
+/// subject to the raw/normalized byte budgets. Every `true` arm below returns a
+/// value strict OpenAI/Anthropic-compatible gateways can accept for that keyword.
+fn schema_literal_keyword_is_valid(key: &str, value: &serde_json::Value) -> bool {
+    match key {
+        "required" => value.as_array().is_some_and(|items| {
+            let mut seen = HashSet::with_capacity(items.len());
+            items
+                .iter()
+                .all(|item| item.as_str().is_some_and(|s| seen.insert(s)))
+        }),
+        "type" => schema_type_keyword_is_valid(value),
+        // `enum` is an array of arbitrary JSON values (never child schemas);
+        // `{}`/`null`/strings are invalid enum declarations, whereas `const`,
+        // `default` and `examples` are preserved as arbitrary literal JSON.
+        "enum" => value.as_array().is_some_and(|items| !items.is_empty()),
+        "$ref" | "$id" | "$anchor" | "$dynamicAnchor" | "$dynamicRef" | "$comment" => {
+            value.is_string()
+        }
+        "multipleOf" => value
+            .as_f64()
+            .is_some_and(|n| n.is_finite() && n > 0.0),
+        "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" => value.is_number(),
+        "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties" | "maxProperties"
+        | "minContains" | "maxContains" => value.as_u64().is_some(),
+        "pattern" | "format" | "$schema" | "title" | "description" | "contentEncoding"
+        | "contentMediaType" => value.is_string(),
+        "examples" => value.is_array(),
+        "dependentRequired" => value.as_object().is_some_and(|deps| {
+            deps.values().all(|v| {
+                v.as_array().is_some_and(|items| {
+                    let mut seen = HashSet::with_capacity(items.len());
+                    items
+                        .iter()
+                        .all(|item| item.as_str().is_some_and(|s| seen.insert(s)))
+                })
+            })
+        }),
+        "uniqueItems" | "readOnly" | "writeOnly" | "deprecated" => value.is_boolean(),
+        _ => true,
+    }
 }
 
 fn normalize_schema_value(
@@ -859,8 +971,175 @@ where
     F: std::future::Future<Output = ()> + Send,
 {
     let state = app.state::<McpClientState>();
+    call_tool_with_bindings(
+        &state.conns,
+        &state.wire_names,
+        full_name,
+        args,
+        cancel,
+        || mcp_servers(app).into_iter().collect(),
+        || ensure_connected(app),
+    )
+    .await
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedConnectionState {
+    Missing,
+    ConfigMismatch,
+    TransportClosed,
+    Ready,
+}
+
+/// Pure pre-dispatch decision: reconnect before sending ONLY from cache/transport
+/// state (never in response to an already-dispatched tool result or error).
+fn should_reconnect_before_send(state: CachedConnectionState) -> bool {
+    !matches!(state, CachedConnectionState::Ready)
+}
+
+fn cached_connection_state(
+    conn: Option<&McpConnection>,
+    cfg: &McpServerConfig,
+) -> CachedConnectionState {
+    match conn {
+        None => CachedConnectionState::Missing,
+        Some(conn) if conn.url != cfg.url || conn.api_key != cfg.api_key => {
+            CachedConnectionState::ConfigMismatch
+        }
+        Some(conn) if conn.running.is_transport_closed() => CachedConnectionState::TransportClosed,
+        Some(_) => CachedConnectionState::Ready,
+    }
+}
+
+/// Ensure a cached connection for `(server_id, cfg)` exists, matches settings,
+/// has an open transport and still advertises `tool_name`. Evicts stale cached
+/// entries and runs at most ONE reconnect pass per invocation (delegated to the
+/// single-flight `ensure_connected` in production). Strictly pre-dispatch: this
+/// never sends, retries or replays a tool request.
+async fn ensure_cached_tool_connection<R, RFut>(
+    conns: &tokio::sync::Mutex<HashMap<String, McpConnection>>,
+    server_id: &str,
+    cfg: &McpServerConfig,
+    tool_name: &str,
+    reconnect: R,
+) -> Result<(), String>
+where
+    R: FnOnce() -> RFut,
+    RFut: std::future::Future<Output = Result<Vec<String>, String>>,
+{
+    let needs_reconnect = {
+        let mut guard = conns.lock().await;
+        let state_kind = cached_connection_state(guard.get(server_id), cfg);
+        let needs = should_reconnect_before_send(state_kind);
+        if needs
+            && guard
+                .get(server_id)
+                .is_some_and(|conn| !conn_matches_config(conn, cfg))
+        {
+            // Evict ONLY the stale/mismatched entry observed under this lock;
+            // a concurrently installed healthy connection is never removed.
+            guard.remove(server_id);
+        }
+        needs
+    };
+
+    let warnings = if needs_reconnect {
+        match tokio::time::timeout(Duration::from_secs(MCP_RECONNECT_TIMEOUT_SECS), reconnect())
+            .await
+        {
+            Ok(Ok(warnings)) => warnings,
+            Ok(Err(err)) => {
+                return Err(format!(
+                    "MCP 服务器「{}」连接已断开或配置已变更，自动重连失败（未发送工具请求）: {}",
+                    crate::truncate_utf8(&cfg.name, 60),
+                    truncate_tool_error(crate::llm::openai::redact_urls(&err))
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "MCP 服务器「{}」自动重连超时（{}s，未发送工具请求）",
+                    crate::truncate_utf8(&cfg.name, 60),
+                    MCP_RECONNECT_TIMEOUT_SECS
+                ));
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let guard = conns.lock().await;
+    let Some(conn) = guard
+        .get(server_id)
+        .filter(|conn| conn_matches_config(conn, cfg))
+    else {
+        let detail = if warnings.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ": {}",
+                truncate_tool_error(crate::llm::openai::redact_urls(&warnings.join("；")))
+            )
+        };
+        return Err(format!(
+            "MCP 服务器「{}」当前连接不可用（离线或配置已变更），本次未发送工具请求{}",
+            crate::truncate_utf8(&cfg.name, 60),
+            detail
+        ));
+    };
+    if !conn.tools.iter().any(|t| t.name.as_ref() == tool_name) {
+        return Err(format!(
+            "外部服务器「{}」已不再提供工具 `{}`（连接恢复后工具列表可能已变化），本次未发送请求",
+            crate::truncate_utf8(&cfg.name, 60),
+            crate::truncate_utf8(tool_name, 80)
+        ));
+    }
+    Ok(())
+}
+
+/// Remove `server_id` from the cache ONLY if it is still the exact connection
+/// generation whose transport failed. Used after `TransportClosed` so the NEXT
+/// tool call reconnects even if `is_transport_closed()` has not propagated yet;
+/// the failed call itself is NEVER replayed.
+async fn evict_connection_instance(
+    conns: &tokio::sync::Mutex<HashMap<String, McpConnection>>,
+    server_id: &str,
+    instance_id: u64,
+) {
+    let mut guard = conns.lock().await;
+    if guard
+        .get(server_id)
+        .is_some_and(|conn| conn.instance_id == instance_id)
+    {
+        guard.remove(server_id);
+    }
+}
+
+struct McpToolCallError {
+    message: String,
+    transport_closed: bool,
+}
+
+/// AppHandle-free core of [`call_tool_inner`] so pre-dispatch recovery and
+/// single-attempt semantics are testable with mock connections. `reconnect` is
+/// called at most once, strictly before dispatch, and only when the cached
+/// connection is missing, closed, or mismatched with live settings.
+async fn call_tool_with_bindings<F, C, R, RFut>(
+    conns: &tokio::sync::Mutex<HashMap<String, McpConnection>>,
+    wire_names: &parking_lot::Mutex<WireNameBindings>,
+    full_name: &str,
+    args: serde_json::Value,
+    cancel: F,
+    current_configs: C,
+    reconnect: R,
+) -> Result<String, String>
+where
+    F: std::future::Future<Output = ()> + Send,
+    C: Fn() -> HashMap<String, McpServerConfig>,
+    R: FnOnce() -> RFut,
+    RFut: std::future::Future<Output = Result<Vec<String>, String>>,
+{
     let (server_id, tool_name) = {
-        let bindings = state.wire_names.lock();
+        let bindings = wire_names.lock();
         bindings
             .resolve(full_name)
             .map(|(s, t)| (s.to_string(), t.to_string()))
@@ -872,7 +1151,7 @@ where
         )
     })?;
 
-    let cfg = mcp_servers(app)
+    let cfg = current_configs()
         .into_iter()
         .find(|(id, _)| id == &server_id)
         .map(|(_, c)| c)
@@ -883,18 +1162,55 @@ where
             )
         })?;
 
-    let client_peer: rmcp::service::Peer<RoleClient> = {
-        let guard = state.conns.lock().await;
-        let conn = guard.get(&server_id).ok_or_else(|| {
+    tokio::pin!(cancel);
+    let recovery = ensure_cached_tool_connection(conns, &server_id, &cfg, &tool_name, reconnect);
+    tokio::pin!(recovery);
+    tokio::select! {
+        biased;
+        _ = cancel.as_mut() => {
+            return Err(format!(
+                "MCP 工具 `{}` 在恢复连接期间被取消（未发送工具请求）",
+                crate::truncate_utf8(full_name, 80)
+            ));
+        }
+        result = recovery.as_mut() => result?,
+    };
+
+    // Binding rows are tombstoned insert-only, but verify explicitly that awaits
+    // during recovery never re-pointed this wire name to another target.
+    {
+        let bindings = wire_names.lock();
+        if bindings.resolve(full_name) != Some((server_id.as_str(), tool_name.as_str())) {
+            return Err(format!(
+                "MCP 工具 `{}` 的绑定在连接恢复期间发生变化，本次未发送请求",
+                crate::truncate_utf8(full_name, 80)
+            ));
+        }
+    }
+
+    let live_cfg = current_configs()
+        .into_iter()
+        .find(|(id, _)| id == &server_id)
+        .map(|(_, c)| c)
+        .ok_or_else(|| {
             format!(
-                "MCP 服务器「{}」当前未连接或暂时离线，未发送工具请求",
-                crate::truncate_utf8(&cfg.name, 60)
+                "MCP 工具所属服务器（id={}）在恢复连接期间已从配置中移除，本次未发送请求",
+                crate::truncate_utf8(&server_id, 60)
             )
         })?;
-        if !conn_matches_config(conn, &cfg) {
+
+    let (client_peer, instance_id): (rmcp::service::Peer<RoleClient>, u64) = {
+        let guard = conns.lock().await;
+        let Some(conn) = guard.get(&server_id) else {
             return Err(format!(
-                "MCP 服务器「{}」的连接配置已变更或连接已断开，本次未发送请求；请重试以刷新连接",
-                crate::truncate_utf8(&cfg.name, 60)
+                "MCP 服务器「{}」当前未连接或暂时离线，未发送工具请求",
+                crate::truncate_utf8(&live_cfg.name, 60)
+            ));
+        };
+        if !conn_matches_config(conn, &live_cfg) {
+            return Err(format!(
+                "MCP 服务器「{}」的连接在发送前断开或配置已变更，本次未发送请求；下一次调用将自动重连",
+                crate::truncate_utf8(&live_cfg.name, 60)
             ));
         }
         if !conn
@@ -909,9 +1225,40 @@ where
         }
         // Clone the Peer handle and DROP the registry lock before awaiting:
         // holding it across the network round-trip serialized EVERY MCP tool call.
-        conn.running.peer().clone()
+        (conn.running.peer().clone(), conn.instance_id)
     };
 
+    match execute_tool_on_peer(full_name, &tool_name, &client_peer, args, cancel.as_mut()).await {
+        Ok(text) => Ok(text),
+        Err(failure) => {
+            if failure.transport_closed {
+                // NEVER replay here: `handle.rx` failing with TransportClosed (or
+                // a failed send attempt) cannot prove the server didn't execute.
+                // Evicting this exact generation makes the NEXT tool call's
+                // pre-send check reconnect instead.
+                evict_connection_instance(conns, &server_id, instance_id).await;
+            }
+            Err(failure.message)
+        }
+    }
+}
+
+/// Single-attempt `tools/call` on an already-validated `Peer`. Contains NO
+/// reconnect and NO retry loop by construction: business errors (`isError`,
+/// JSON-RPC `McpError`), timeouts and transport failures all return after ONE
+/// request attempt. `transport_closed` on the error only authorizes the caller
+/// to evict the cache entry for subsequent calls.
+async fn execute_tool_on_peer<F>(
+    full_name: &str,
+    tool_name: &str,
+    client_peer: &rmcp::service::Peer<RoleClient>,
+    args: serde_json::Value,
+    cancel: F,
+) -> Result<String, McpToolCallError>
+where
+    F: std::future::Future<Output = ()> + Send,
+{
+    let tool_name = tool_name.to_string();
     let params = match args {
         serde_json::Value::Object(map) => {
             CallToolRequestParams::new(tool_name.clone()).with_arguments(map)
@@ -933,16 +1280,23 @@ where
     // `reset_timeout_on_progress = false` and creates no progress watcher and
     // no subscription channel, making `notify_cancelled` equivalent to
     // `RequestHandle::cancel` for cleanup.
-    let handle = client_peer
+    let handle = match client_peer
         .send_cancellable_request(request, PeerRequestOptions::no_options())
         .await
-        .map_err(|e| {
-            format!(
-                "调用 {} 发送失败: {}",
-                full_name,
-                truncate_tool_error(crate::llm::openai::redact_urls(&e.to_string()))
-            )
-        })?;
+    {
+        Ok(handle) => handle,
+        Err(e) => {
+            let transport_closed = matches!(e, ServiceError::TransportClosed);
+            return Err(McpToolCallError {
+                message: format!(
+                    "调用 {} 发送失败: {}",
+                    full_name,
+                    truncate_tool_error(crate::llm::openai::redact_urls(&e.to_string()))
+                ),
+                transport_closed,
+            });
+        }
+    };
     let peer = handle.peer.clone();
     let request_id = handle.id.clone();
     let mut drop_guard = InFlightMcpCancelGuard {
@@ -985,27 +1339,46 @@ where
     // grace) the notification on timeout/cancel — do not send a duplicate.
     drop_guard.armed = false;
     let Some(raw) = raw else {
-        if cancelled_by_user.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(tool_cancelled_message(full_name));
-        }
-        return Err(tool_timeout_message(full_name));
+        return Err(McpToolCallError {
+            message: if cancelled_by_user.load(std::sync::atomic::Ordering::SeqCst) {
+                tool_cancelled_message(full_name)
+            } else {
+                tool_timeout_message(full_name)
+            },
+            transport_closed: false,
+        });
     };
-    let server_result = raw.map_err(|e| {
-        format!(
-            "调用 {} 失败: {}",
-            full_name,
-            truncate_tool_error(crate::llm::openai::redact_urls(&e.to_string()))
-        )
-    })?;
+    let server_result = match raw {
+        Ok(result) => result,
+        Err(e) => {
+            let transport_closed = matches!(e, ServiceError::TransportClosed);
+            return Err(McpToolCallError {
+                message: format!(
+                    "调用 {} 失败: {}",
+                    full_name,
+                    truncate_tool_error(crate::llm::openai::redact_urls(&e.to_string()))
+                ),
+                transport_closed,
+            });
+        }
+    };
     // Same matching as rmcp `call_tool_once` (which itself uses `no_options()`
     // and has no timeout / cancellation on timeout).
     let resp = match server_result {
         ServerResult::CallToolResult(result) => CallToolResponse::Complete(result),
         ServerResult::InputRequiredResult(result) => CallToolResponse::InputRequired(result),
         ServerResult::CreateTaskResult(result) => CallToolResponse::Task(result),
-        _ => return Err(format!("{} 返回了未知结果类型", full_name)),
+        _ => {
+            return Err(McpToolCallError {
+                message: format!("{} 返回了未知结果类型", full_name),
+                transport_closed: false,
+            })
+        }
     };
-    map_call_tool_response(full_name, resp)
+    map_call_tool_response(full_name, resp).map_err(|message| McpToolCallError {
+        message,
+        transport_closed: false,
+    })
 }
 
 /// Best-effort `notifications/cancelled` if the future awaiting an in-flight
@@ -1125,6 +1498,14 @@ fn map_call_tool_response(full_name: &str, resp: CallToolResponse) -> Result<Str
 /// the server's settings `id`, otherwise the handshake goes out WITH the
 /// sentinel and fails auth (same contract as `test_provider`). Before the
 /// `id` parameter existed every re-test of a saved server failed.
+/// Sentinel key reuse allowed only for the same canonical MCP endpoint
+/// (scheme/host/default-port normalized, fragment ignored, path trailing slash
+/// preserved because `/mcp` and `/mcp/` can be different routes).
+fn mcp_url_identity_matches(stored_url: &str, requested_url: &str) -> bool {
+    crate::storage::config::canonical_mcp_url(stored_url)
+        == crate::storage::config::canonical_mcp_url(requested_url)
+}
+
 #[tauri::command]
 pub async fn test_mcp_server(app: AppHandle, params: TestMcpParams) -> TestMcpResult {
     // The scrubbed sentinel may only be resolved back to the stored secret for
@@ -1138,7 +1519,7 @@ pub async fn test_mcp_server(app: AppHandle, params: TestMcpParams) -> TestMcpRe
                 .map(|(_, cfg)| cfg)
         });
         match stored {
-            Some(server) if server.url.trim() != params.url.trim() => {
+            Some(server) if !mcp_url_identity_matches(&server.url, &params.url) => {
                 return TestMcpResult {
                     ok: false,
                     tools: vec![],
@@ -1312,6 +1693,7 @@ async fn connect_inner(
         url: cfg.url.clone(),
         api_key: cfg.api_key.clone(),
         tools,
+        instance_id: NEXT_CONNECTION_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     })
 }
 
@@ -1500,16 +1882,19 @@ fn render_call_result(result: &rmcp::model::CallToolResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        approval_key_for_config, build_tool_schemas, candidate_wire_name, collect_paginated_tools,
-        external_servers_fingerprint, map_call_tool_response, name_hash, normalize_input_schema,
-        run_with_timeout_and_cancel, tool_cancelled_message, tool_timeout_message, TestMcpParams,
-        WireNameBindings, MAX_DESCRIPTION_BYTES, MAX_EXTERNAL_TOOLS, MAX_EXTERNAL_TOOL_BYTES,
-        MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, MAX_TOOL_NAME_LEN, MAX_TOOL_SCHEMA_BYTES,
-        MCP_CALL_TIMEOUT_SECS, MCP_TOOL_PREFIX, SCHEMA_ARRAY_KEYS, SCHEMA_MAP_KEYS,
-        SCHEMA_SINGLE_KEYS,
+        approval_key_for_config, build_tool_schemas, cached_connection_state,
+        call_tool_with_bindings, candidate_wire_name, collect_paginated_tools,
+        execute_tool_on_peer, external_servers_fingerprint, map_call_tool_response, name_hash,
+        normalize_input_schema, run_with_timeout_and_cancel, should_reconnect_before_send,
+        tool_cancelled_message, tool_timeout_message, CachedConnectionState, McpClientHandler,
+        McpConnection, TestMcpParams, WireNameBindings, MAX_DESCRIPTION_BYTES, MAX_EXTERNAL_TOOLS,
+        MAX_EXTERNAL_TOOL_BYTES, MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, MAX_TOOL_NAME_LEN,
+        MAX_TOOL_SCHEMA_BYTES, MCP_CALL_TIMEOUT_SECS, MCP_TOOL_PREFIX, SCHEMA_ARRAY_KEYS,
+        SCHEMA_MAP_KEYS, SCHEMA_SINGLE_KEYS,
     };
     use serde_json::{json, Map, Value};
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -2618,5 +3003,1017 @@ mod tests {
         })
         .await;
         assert!(more_err.is_err());
+    }
+
+    #[test]
+    fn mcp_sentinel_url_identity_keeps_route_slash_but_ignores_fragment_and_default_port() {
+        use super::mcp_url_identity_matches;
+        assert!(mcp_url_identity_matches(
+            "https://gateway.example.com/mcp",
+            " HTTPS://GATEWAY.EXAMPLE.COM:443/mcp#ignored "
+        ));
+        assert!(!mcp_url_identity_matches(
+            "https://gateway.example.com/mcp",
+            "https://gateway.example.com/mcp/"
+        ));
+        assert!(!mcp_url_identity_matches(
+            "https://gateway.example.com/mcp?a=1",
+            "https://gateway.example.com/mcp?a=2"
+        ));
+        assert!(!mcp_url_identity_matches(
+            "https://gateway.example.com/mcp",
+            "https://evil.example.com/mcp"
+        ));
+    }
+
+    #[test]
+    fn invalid_literal_keywords_skip_only_bad_tools() {
+        let bad_schemas = vec![
+            (
+                "req_string",
+                json!({"type":"object","required":"q","properties":{"q":{"type":"string"}}}),
+            ),
+            (
+                "req_non_str_item",
+                json!({"type":"object","required":["q", 1]}),
+            ),
+            ("req_null", json!({"type":"object","required":null})),
+            ("req_dup", json!({"type":"object","required":["q","q"]})),
+            (
+                "req_nested_bad",
+                json!({"type":"object","properties":{"sub":{"type":"object","properties":{"x":{"type":"string"}},"required":"x"}}}),
+            ),
+            (
+                "enum_object",
+                json!({"type":"object","properties":{"m":{"type":"string","enum":{}}}}),
+            ),
+            ("enum_string", json!({"type":"object","enum":"abc"})),
+            ("enum_null", json!({"type":"object","enum":null})),
+            ("ref_number_root", json!({"$ref":1})),
+            (
+                "ref_nested_bool",
+                json!({"type":"object","properties":{"m":{"$ref":true}}}),
+            ),
+            ("type_number_root", json!({"type":1})),
+            (
+                "type_null_nested",
+                json!({"type":"object","properties":{"m":{"type":null}}}),
+            ),
+            (
+                "type_mixed_array",
+                json!({"type":"object","properties":{"m":{"type":["string", 3]}}}),
+            ),
+            (
+                "type_empty_array",
+                json!({"type":"object","properties":{"m":{"type":[]}}}),
+            ),
+            (
+                "min_number_str",
+                json!({"type":"object","properties":{"n":{"type":"number","minimum":"0"}}}),
+            ),
+            (
+                "max_number_bool",
+                json!({"type":"object","properties":{"n":{"maximum":true}}}),
+            ),
+            (
+                "excl_min_null",
+                json!({"type":"object","properties":{"n":{"exclusiveMinimum":null}}}),
+            ),
+            (
+                "excl_max_obj",
+                json!({"type":"object","properties":{"n":{"exclusiveMaximum":{}}}}),
+            ),
+            (
+                "min_len_neg",
+                json!({"type":"object","properties":{"s":{"type":"string","minLength":-1}}}),
+            ),
+            (
+                "max_len_float",
+                json!({"type":"object","properties":{"s":{"type":"string","maxLength":2.5}}}),
+            ),
+            (
+                "min_items_str",
+                json!({"type":"object","properties":{"a":{"type":"array","minItems":"1"}}}),
+            ),
+            (
+                "max_items_neg",
+                json!({"type":"object","properties":{"a":{"maxItems":-5}}}),
+            ),
+            (
+                "min_props_null",
+                json!({"type":"object","minProperties":null}),
+            ),
+            (
+                "max_props_float",
+                json!({"type":"object","maxProperties":3.2}),
+            ),
+            (
+                "pattern_number",
+                json!({"type":"object","properties":{"s":{"pattern":42}}}),
+            ),
+            (
+                "unique_items_str",
+                json!({"type":"object","uniqueItems":"yes"}),
+            ),
+            (
+                "multiple_of_zero",
+                json!({"type":"object","properties":{"n":{"multipleOf":0}}}),
+            ),
+            (
+                "multiple_of_negative_nested",
+                json!({"type":"object","properties":{"sub":{"type":"object","properties":{"n":{"type":"number","multipleOf":-0.5}}}}}),
+            ),
+            ("desc_number", json!({"type":"object","description":123})),
+            ("title_array", json!({"type":"object","title":[]})),
+            ("examples_string", json!({"type":"object","examples":"abc"})),
+            (
+                "dependent_required_string_value",
+                json!({"type":"object","dependentRequired":{"a":"b"}}),
+            ),
+            (
+                "dependent_required_non_string_item",
+                json!({"type":"object","dependentRequired":{"a":["b", 1]}}),
+            ),
+            (
+                "dependent_required_dup_item",
+                json!({"type":"object","dependentRequired":{"a":["b","b"]}}),
+            ),
+            ("enum_empty_array", json!({"type":"object","properties":{"x":{"enum":[]}}})),
+            (
+                "id_number",
+                json!({"type":"object","properties":{"x":{"$id":42}}}),
+            ),
+        ];
+        let mut srv_bad_tools = Vec::new();
+        for (name, schema) in &bad_schemas {
+            assert!(
+                normalize_input_schema(schema.as_object().unwrap()).is_none(),
+                "{name} must be rejected by normalize_input_schema"
+            );
+            srv_bad_tools.push(remote_tool(name, "invalid schema", schema.clone()));
+        }
+
+        let good_ok = remote_tool(
+            "good_ok",
+            "normal nested schema",
+            json!({
+                "type": "object",
+                "required": ["q"],
+                "additionalProperties": true,
+                "properties": {
+                    "q": {
+                        "type": "string",
+                        "minLength": 0,
+                        "maxLength": 128,
+                        "enum": ["a", "b"],
+                        "default": "a",
+                        "examples": ["a", "b"]
+                    },
+                    "flag": { "type": "boolean", "const": true, "default": false },
+                    "mode": { "enum": ["x", true, false, 0, null, {"k": [1, true]}] },
+                    "n": {
+                        "type": ["number", "null"],
+                        "minimum": 0,
+                        "maximum": 100,
+                        "exclusiveMinimum": -1,
+                        "exclusiveMaximum": 101,
+                        "multipleOf": 0.5
+                    },
+                    "tags": {
+                        "type": "array",
+                        "minItems": 0,
+                        "maxItems": 10,
+                        "items": { "type": "string" },
+                        "prefixItems": [{ "type": "integer", "minimum": 1 }]
+                    },
+                    "child": {
+                        "type": "object",
+                        "required": ["id"],
+                        "properties": { "id": { "type": "string" } },
+                        "additionalProperties": false
+                    },
+                    "choice": {
+                        "anyOf": [{ "type": "string" }, { "type": "integer" }],
+                        "not": { "type": "null" }
+                    }
+                }
+            }),
+        );
+        srv_bad_tools.push(good_ok);
+
+        let good_bool_positions = remote_tool(
+            "good_boolean_positions",
+            "boolean child schemas normalized",
+            json!({
+                "type": "object",
+                "properties": {
+                    "p_true": true,
+                    "p_false": false,
+                    "arr": { "type": "array", "items": true, "prefixItems": [false, true], "contains": true, "contentSchema": true },
+                    "strWithContentSchema": { "type": "string", "contentEncoding": "json", "contentSchema": { "type": "object", "properties": { "k": { "type": "string" } } } },
+                    "comp": { "anyOf": [true, false], "oneOf": [false], "allOf": [true, { "type": "object" }] },
+                    "neg": { "not": true, "if": true, "then": false, "else": true },
+                    "maps": {
+                        "patternProperties": { "^x": true },
+                        "dependentSchemas": { "a": false },
+                        "$defs": { "t": true },
+                        "definitions": { "f": false }
+                    },
+                    "ap": { "additionalProperties": true }
+                },
+                "additionalProperties": true
+            }),
+        );
+        let good_ref = remote_tool(
+            "good_ref",
+            "string ref and defs",
+            json!({
+                "$ref": "#/$defs/Item",
+                "$defs": {
+                    "Item": {
+                        "type": "object",
+                        "required": ["id"],
+                        "properties": { "id": { "type": "string", "minLength": 1 } }
+                    }
+                }
+            }),
+        );
+
+        let snapshot = vec![
+            ("srv_bool".to_string(), vec![good_bool_positions]),
+            ("srv_bad".to_string(), srv_bad_tools),
+            ("srv_ref".to_string(), vec![good_ref]),
+        ];
+        let mut bindings = WireNameBindings::default();
+        let out = build_tool_schemas(
+            snapshot,
+            MAX_EXTERNAL_TOOLS,
+            MAX_EXTERNAL_TOOL_BYTES,
+            &mut bindings,
+        );
+
+        assert_eq!(
+            out.tools.len(),
+            3,
+            "only the three valid tools should be emitted: {out:?}"
+        );
+        assert!(out.budget_dropped.is_empty(), "{:?}", out.budget_dropped);
+        assert_eq!(
+            out.schema_dropped,
+            vec![("srv_bad".to_string(), bad_schemas.len())],
+            "every invalid tool is counted as a schema drop, never a budget drop"
+        );
+
+        let mut seen_real_names = Vec::new();
+        for tool in &out.tools {
+            assert_clean_schema_positions(&tool.function.parameters);
+            assert_eq!(tool.function.parameters["type"], json!("object"));
+            let (_, real_tool) = bindings.resolve(&tool.function.name).unwrap();
+            if let Some(req) = tool.function.parameters.get("required") {
+                assert!(
+                    req.as_array()
+                        .is_some_and(|a| a.iter().all(Value::is_string)),
+                    "wire required must be string array: {req}"
+                );
+            }
+            seen_real_names.push(real_tool.to_string());
+        }
+        seen_real_names.sort();
+        assert_eq!(
+            seen_real_names,
+            vec!["good_boolean_positions", "good_ok", "good_ref"]
+        );
+        // Rejected tools were never interned into the binding table either.
+        for (bad_name, _) in &bad_schemas {
+            assert!(
+                bindings
+                    .resolve(&candidate_wire_name("srv_bad", bad_name))
+                    .is_none(),
+                "bad tool {bad_name} must not get a wire binding"
+            );
+        }
+
+        let good_ok_out = out
+            .tools
+            .iter()
+            .find(|t| bindings.resolve(&t.function.name).map(|(_, r)| r) == Some("good_ok"))
+            .unwrap();
+        let p = &good_ok_out.function.parameters;
+        assert_eq!(
+            p["additionalProperties"],
+            json!({}),
+            "true converts to open object schema"
+        );
+        assert_eq!(p["required"], json!(["q"]));
+        assert_eq!(p["properties"]["q"]["enum"], json!(["a", "b"]));
+        assert_eq!(p["properties"]["q"]["default"], json!("a"));
+        assert_eq!(p["properties"]["q"]["examples"], json!(["a", "b"]));
+        assert_eq!(p["properties"]["q"]["minLength"], json!(0));
+        assert_eq!(p["properties"]["q"]["maxLength"], json!(128));
+        assert_eq!(p["properties"]["flag"]["const"], json!(true));
+        assert_eq!(p["properties"]["flag"]["default"], json!(false));
+        assert_eq!(
+            p["properties"]["mode"]["enum"],
+            json!(["x", true, false, 0, null, {"k": [1, true]}]),
+            "enum literal values (including booleans) are values, not child schemas"
+        );
+        assert_eq!(p["properties"]["n"]["type"], json!(["number", "null"]));
+        assert_eq!(p["properties"]["n"]["minimum"], json!(0));
+        assert_eq!(p["properties"]["n"]["exclusiveMinimum"], json!(-1));
+        assert_eq!(p["properties"]["n"]["exclusiveMaximum"], json!(101));
+        assert_eq!(p["properties"]["tags"]["minItems"], json!(0));
+        assert_eq!(p["properties"]["tags"]["maxItems"], json!(10));
+        assert_eq!(p["properties"]["tags"]["items"]["type"], json!("string"));
+        assert_eq!(
+            p["properties"]["tags"]["prefixItems"][0]["type"],
+            json!("integer")
+        );
+        assert_eq!(p["properties"]["child"]["required"], json!(["id"]));
+        assert_eq!(
+            p["properties"]["choice"]["anyOf"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(p["properties"]["choice"]["not"]["type"], json!("null"));
+
+        let bool_out = out
+            .tools
+            .iter()
+            .find(|t| {
+                bindings.resolve(&t.function.name).map(|(_, r)| r) == Some("good_boolean_positions")
+            })
+            .unwrap();
+        assert_eq!(
+            bool_out.function.parameters["additionalProperties"],
+            json!({})
+        );
+        assert_eq!(
+            bool_out.function.parameters["properties"]["arr"]["items"],
+            json!({})
+        );
+        assert_eq!(
+            bool_out.function.parameters["properties"]["comp"]["anyOf"],
+            json!([{}, {}])
+        );
+
+        let ref_out = out
+            .tools
+            .iter()
+            .find(|t| bindings.resolve(&t.function.name).map(|(_, r)| r) == Some("good_ref"))
+            .unwrap();
+        assert_eq!(ref_out.function.parameters["$ref"], json!("#/$defs/Item"));
+        assert_eq!(
+            ref_out.function.parameters["$defs"]["Item"]["required"],
+            json!(["id"])
+        );
+        assert_eq!(
+            ref_out.function.parameters["$defs"]["Item"]["properties"]["id"]["minLength"],
+            json!(1)
+        );
+    }
+
+    // --- R-067 mock connection tests ---------------------------------------
+
+    struct MockTransport {
+        tx: tokio::sync::mpsc::UnboundedSender<rmcp::model::ClientJsonRpcMessage>,
+        rx: tokio::sync::mpsc::UnboundedReceiver<rmcp::model::ServerJsonRpcMessage>,
+    }
+
+    impl rmcp::transport::Transport<rmcp::service::RoleClient> for MockTransport {
+        type Error = std::io::Error;
+
+        fn send(
+            &mut self,
+            item: rmcp::model::ClientJsonRpcMessage,
+        ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
+            let out = self.tx.send(item).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "mock transport closed")
+            });
+            std::future::ready(out)
+        }
+
+        fn receive(
+            &mut self,
+        ) -> impl std::future::Future<Output = Option<rmcp::model::ServerJsonRpcMessage>> + Send
+        {
+            self.rx.recv()
+        }
+
+        fn close(&mut self) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    struct MockServer {
+        incoming: tokio::sync::mpsc::UnboundedReceiver<rmcp::model::ClientJsonRpcMessage>,
+        outgoing: Option<tokio::sync::mpsc::UnboundedSender<rmcp::model::ServerJsonRpcMessage>>,
+    }
+
+    impl MockServer {
+        fn send_result(&self, result: rmcp::model::ServerResult, id: rmcp::model::RequestId) {
+            self.outgoing
+                .as_ref()
+                .expect("mock server still connected")
+                .send(rmcp::model::ServerJsonRpcMessage::response(result, id))
+                .expect("mock client transport still listening");
+        }
+
+        fn send_tool_text(&self, text: &str, is_error: bool, id: rmcp::model::RequestId) {
+            let res = if is_error {
+                rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(text)])
+            } else {
+                rmcp::model::CallToolResult::success(vec![rmcp::model::ContentBlock::text(text)])
+            };
+            self.send_result(rmcp::model::ServerResult::CallToolResult(res), id);
+        }
+
+        async fn next_call(&mut self) -> (rmcp::model::RequestId, Value, String) {
+            loop {
+                let msg = tokio::time::timeout(Duration::from_secs(2), self.incoming.recv())
+                    .await
+                    .expect("timed out waiting for MCP client tool request")
+                    .expect("MCP client transport closed before tool request");
+                if let Some((rmcp::model::ClientRequest::CallToolRequest(call), id)) =
+                    msg.into_request()
+                {
+                    let args = call
+                        .params
+                        .arguments
+                        .map(Value::Object)
+                        .unwrap_or_else(|| json!({}));
+                    let tool_name = call.params.name.to_string();
+                    return (id, args, tool_name);
+                }
+            }
+        }
+
+        fn disconnect(&mut self) {
+            // Drop the sole server->transport sender: MockTransport::receive sees
+            // EOF, rmcp's service loop exits, and peer tx closes.
+            self.outgoing = None;
+        }
+
+        fn assert_no_more_requests(&mut self) {
+            assert!(
+                self.incoming.try_recv().is_err(),
+                "no additional tool request may be replayed/sent"
+            );
+        }
+    }
+
+    fn mock_cfg(url: &str) -> crate::storage::config::McpServerConfig {
+        crate::storage::config::McpServerConfig {
+            name: "Web Search".to_string(),
+            url: url.to_string(),
+            api_key: "key-1".to_string(),
+        }
+    }
+
+    async fn mock_connection(
+        cfg: &crate::storage::config::McpServerConfig,
+        tool_names: &[&str],
+    ) -> (McpConnection, MockServer) {
+        let (out_tx, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+        let (in_tx, in_rx) = tokio::sync::mpsc::unbounded_channel();
+        let transport = MockTransport {
+            tx: out_tx,
+            rx: in_rx,
+        };
+
+        let connect_fut = rmcp::serve_client(McpClientHandler, transport);
+        let handshake_fut = async {
+            let msg = tokio::time::timeout(Duration::from_secs(2), incoming.recv())
+                .await
+                .expect("initialize request timeout")
+                .expect("transport closed before initialize");
+            let (req, id) = msg.into_request().expect("expected initialize request");
+            assert!(matches!(
+                req,
+                rmcp::model::ClientRequest::InitializeRequest(_)
+            ));
+            let init_result = rmcp::model::InitializeResult::new(
+                serde_json::from_value(json!({"tools": {}})).unwrap(),
+            );
+            in_tx
+                .send(rmcp::model::ServerJsonRpcMessage::response(
+                    rmcp::model::ServerResult::InitializeResult(init_result),
+                    id,
+                ))
+                .expect("send initialize result");
+            let note = tokio::time::timeout(Duration::from_secs(2), incoming.recv())
+                .await
+                .expect("initialized notification timeout")
+                .expect("transport closed before initialized notification");
+            assert!(
+                note.into_notification().is_some(),
+                "expected initialized notification after initialize response"
+            );
+        };
+        let (running, ()) = tokio::join!(connect_fut, handshake_fut);
+        let running = running.expect("mock MCP client handshake succeeds");
+        let tools = tool_names
+            .iter()
+            .map(|name| remote_tool(name, "mock tool", json!({"type": "object"})))
+            .collect();
+        let instance_id =
+            super::NEXT_CONNECTION_INSTANCE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (
+            McpConnection {
+                running,
+                url: cfg.url.clone(),
+                api_key: cfg.api_key.clone(),
+                tools,
+                instance_id,
+            },
+            MockServer {
+                incoming,
+                outgoing: Some(in_tx),
+            },
+        )
+    }
+
+    async fn wait_transport_closed(conn: &McpConnection) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !conn.running.is_transport_closed() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("transport must report closed after mock server EOF");
+    }
+
+    #[test]
+    fn should_reconnect_before_send_pure_table() {
+        for (state, expected) in [
+            (CachedConnectionState::Missing, true),
+            (CachedConnectionState::ConfigMismatch, true),
+            (CachedConnectionState::TransportClosed, true),
+            (CachedConnectionState::Ready, false),
+        ] {
+            assert_eq!(should_reconnect_before_send(state), expected, "{state:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_connection_state_classifies_transport_closed_and_mismatch() {
+        let cfg = mock_cfg("https://one.example.com/mcp");
+        let other_cfg = mock_cfg("https://two.example.com/mcp");
+        assert_eq!(
+            cached_connection_state(None, &cfg),
+            CachedConnectionState::Missing
+        );
+
+        let (live_conn, mut live_server) = mock_connection(&cfg, &["search"]).await;
+        assert_eq!(
+            cached_connection_state(Some(&live_conn), &cfg),
+            CachedConnectionState::Ready
+        );
+        assert_eq!(
+            cached_connection_state(Some(&live_conn), &other_cfg),
+            CachedConnectionState::ConfigMismatch
+        );
+        live_server.disconnect();
+        wait_transport_closed(&live_conn).await;
+        assert_eq!(
+            cached_connection_state(Some(&live_conn), &cfg),
+            CachedConnectionState::TransportClosed
+        );
+    }
+
+    #[tokio::test]
+    async fn transport_closed_before_dispatch_evicts_and_reconnects_once() {
+        let cfg = mock_cfg("https://one.example.com/mcp");
+        let (old_conn, mut old_server) = mock_connection(&cfg, &["search"]).await;
+        old_server.disconnect();
+        drop(old_server);
+        wait_transport_closed(&old_conn).await;
+
+        let conns = tokio::sync::Mutex::new(HashMap::from([("srv1".to_string(), old_conn)]));
+        let wire_names = parking_lot::Mutex::new(WireNameBindings::default());
+        let wire = wire_names.lock().intern("srv1", "search").unwrap();
+        let configs = HashMap::from([("srv1".to_string(), cfg.clone())]);
+
+        let (fresh_conn, mut fresh_server) = mock_connection(&cfg, &["search"]).await;
+        let reconnect_calls = Arc::new(AtomicUsize::new(0));
+        let saw_evicted = Arc::new(AtomicBool::new(false));
+        let mut fresh_slot = Some(fresh_conn);
+
+        let reconnect = {
+            let calls = Arc::clone(&reconnect_calls);
+            let saw_evicted = Arc::clone(&saw_evicted);
+            let conns_ref = &conns;
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let fresh_conn = fresh_slot.take().expect("reconnect at most once");
+                async move {
+                    let mut guard = conns_ref.lock().await;
+                    saw_evicted.store(!guard.contains_key("srv1"), Ordering::SeqCst);
+                    guard.insert("srv1".to_string(), fresh_conn);
+                    Ok(Vec::new())
+                }
+            }
+        };
+
+        let run = async {
+            let call_fut = call_tool_with_bindings(
+                &conns,
+                &wire_names,
+                &wire,
+                json!({"q": "rust"}),
+                std::future::pending::<()>(),
+                || configs.clone(),
+                reconnect,
+            );
+            let server_fut = async {
+                let (id, args, name) = fresh_server.next_call().await;
+                assert_eq!(name, "search");
+                assert_eq!(args, json!({"q": "rust"}));
+                fresh_server.send_tool_text("hello from new conn", false, id);
+            };
+            tokio::join!(call_fut, server_fut)
+        };
+        let (res, ()) = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("recovered call must finish promptly");
+        assert_eq!(res.unwrap(), "hello from new conn");
+        assert_eq!(reconnect_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            saw_evicted.load(Ordering::SeqCst),
+            "stale entry must be evicted before reconnect"
+        );
+        fresh_server.assert_no_more_requests();
+        assert_eq!(wire_names.lock().resolve(&wire), Some(("srv1", "search")));
+    }
+
+    #[tokio::test]
+    async fn config_mismatch_reconnects_without_sending_to_stale_endpoint() {
+        let old_cfg = mock_cfg("https://old.example.com/mcp");
+        let new_cfg = mock_cfg("https://new.example.com/mcp");
+        let (old_conn, mut old_server) = mock_connection(&old_cfg, &["search"]).await;
+        assert_eq!(
+            cached_connection_state(Some(&old_conn), &new_cfg),
+            CachedConnectionState::ConfigMismatch
+        );
+
+        let conns = tokio::sync::Mutex::new(HashMap::from([("srv1".to_string(), old_conn)]));
+        let wire_names = parking_lot::Mutex::new(WireNameBindings::default());
+        let wire = wire_names.lock().intern("srv1", "search").unwrap();
+        let configs = HashMap::from([("srv1".to_string(), new_cfg.clone())]);
+
+        let (new_conn, mut new_server) = mock_connection(&new_cfg, &["search"]).await;
+        let mut new_slot = Some(new_conn);
+        let reconnect_calls = Arc::new(AtomicUsize::new(0));
+        let reconnect = {
+            let calls = Arc::clone(&reconnect_calls);
+            let conns_ref = &conns;
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let conn = new_slot.take().unwrap();
+                async move {
+                    conns_ref.lock().await.insert("srv1".to_string(), conn);
+                    Ok(Vec::new())
+                }
+            }
+        };
+
+        let run = async {
+            let call_fut = call_tool_with_bindings(
+                &conns,
+                &wire_names,
+                &wire,
+                json!({}),
+                std::future::pending::<()>(),
+                || configs.clone(),
+                reconnect,
+            );
+            let server_fut = async {
+                let (id, _, _) = new_server.next_call().await;
+                new_server.send_tool_text("new endpoint", false, id);
+            };
+            tokio::join!(call_fut, server_fut)
+        };
+        let (res, ()) = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("config-mismatch recovery must finish");
+        assert_eq!(res.unwrap(), "new endpoint");
+        assert_eq!(reconnect_calls.load(Ordering::SeqCst), 1);
+        old_server.assert_no_more_requests();
+        new_server.assert_no_more_requests();
+    }
+
+    #[tokio::test]
+    async fn reconnect_failure_or_missing_tool_fails_closed_once_without_sending() {
+        let cfg = mock_cfg("https://one.example.com/mcp");
+        let (dead_conn, mut dead_server) = mock_connection(&cfg, &["search"]).await;
+        dead_server.disconnect();
+        wait_transport_closed(&dead_conn).await;
+
+        let conns = tokio::sync::Mutex::new(HashMap::from([("srv1".to_string(), dead_conn)]));
+        let wire_names = parking_lot::Mutex::new(WireNameBindings::default());
+        let wire = wire_names.lock().intern("srv1", "search").unwrap();
+        let configs = HashMap::from([("srv1".to_string(), cfg.clone())]);
+
+        // 1) Reconnect itself fails: called ONCE (no retry loop), clear error, nothing sent.
+        let reconnect_calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&reconnect_calls);
+        let err = call_tool_with_bindings(
+            &conns,
+            &wire_names,
+            &wire,
+            json!({}),
+            std::future::pending::<()>(),
+            || configs.clone(),
+            move || {
+                calls_cb.fetch_add(1, Ordering::SeqCst);
+                async move { Err("handshake refused".to_string()) }
+            },
+        )
+        .await
+        .expect_err("failed reconnect must not send tool call");
+        assert_eq!(reconnect_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            err.contains("Web Search") && err.contains("重连失败"),
+            "{err}"
+        );
+        assert!(err.contains("未发送"), "{err}");
+        assert!(err.contains("handshake refused"), "{err}");
+        assert!(conns.lock().await.get("srv1").is_none());
+
+        // 2) ensure_connected partial success (Ok(warnings) from OTHER servers) but
+        // target has no usable connection: must still fail without sending.
+        let partial_err = call_tool_with_bindings(
+            &conns,
+            &wire_names,
+            &wire,
+            json!({}),
+            std::future::pending::<()>(),
+            || configs.clone(),
+            || async { Ok(vec!["srv1 handshake failed".to_string()]) },
+        )
+        .await
+        .expect_err("partial success without target conn must fail closed");
+        assert!(
+            partial_err.contains("未发送") && partial_err.contains("srv1 handshake failed"),
+            "{partial_err}"
+        );
+
+        // 3) Reconnect returns a connection whose refreshed list dropped `search`:
+        // do not send `search` to it.
+        let (conn_other_tools, mut server_other_tools) =
+            mock_connection(&cfg, &["other_tool"]).await;
+        let mut slot = Some(conn_other_tools);
+        let conns_ref = &conns;
+        let err3 = call_tool_with_bindings(
+            &conns,
+            &wire_names,
+            &wire,
+            json!({}),
+            std::future::pending::<()>(),
+            || configs.clone(),
+            move || {
+                let conn = slot.take().unwrap();
+                async move {
+                    conns_ref.lock().await.insert("srv1".to_string(), conn);
+                    Ok(Vec::new())
+                }
+            },
+        )
+        .await
+        .expect_err("tool no longer advertised after reconnect must fail closed");
+        assert!(
+            err3.contains("提供工具") && err3.contains("未发送"),
+            "{err3}"
+        );
+        server_other_tools.assert_no_more_requests();
+    }
+
+    #[tokio::test]
+    async fn business_and_protocol_errors_never_replay_or_evict_connection() {
+        let cfg = mock_cfg("https://one.example.com/mcp");
+        let (conn, mut server) = mock_connection(&cfg, &["search"]).await;
+        let instance_id = conn.instance_id;
+        let conns = tokio::sync::Mutex::new(HashMap::from([("srv1".to_string(), conn)]));
+        let wire_names = parking_lot::Mutex::new(WireNameBindings::default());
+        let wire = wire_names.lock().intern("srv1", "search").unwrap();
+        let configs = HashMap::from([("srv1".to_string(), cfg.clone())]);
+
+        let reconnect_calls = Arc::new(AtomicUsize::new(0));
+
+        // 1) MCP isError=true result: maps to Err, single request, no reconnect.
+        let calls_1 = Arc::clone(&reconnect_calls);
+        let run1 = async {
+            let call_fut = call_tool_with_bindings(
+                &conns,
+                &wire_names,
+                &wire,
+                json!({"q": "first"}),
+                std::future::pending::<()>(),
+                || configs.clone(),
+                move || {
+                    calls_1.fetch_add(1, Ordering::SeqCst);
+                    async move { Err("must not reconnect".to_string()) }
+                },
+            );
+            let script = async {
+                let (id, _, _) = server.next_call().await;
+                server.send_tool_text("quota exceeded", true, id);
+            };
+            tokio::join!(call_fut, script).0
+        };
+        let err1 = tokio::time::timeout(Duration::from_secs(5), run1)
+            .await
+            .unwrap()
+            .expect_err("isError result must be Err");
+        assert!(err1.contains("quota exceeded"), "{err1}");
+        server.assert_no_more_requests();
+
+        // 2) JSON-RPC error response (ServiceError::McpError, NOT transport closed):
+        // single request, connection kept in cache, no reconnect.
+        let calls_2 = Arc::clone(&reconnect_calls);
+        let run2 = async {
+            let call_fut = call_tool_with_bindings(
+                &conns,
+                &wire_names,
+                &wire,
+                json!({"q": "second"}),
+                std::future::pending::<()>(),
+                || configs.clone(),
+                move || {
+                    calls_2.fetch_add(1, Ordering::SeqCst);
+                    async move { Err("must not reconnect".to_string()) }
+                },
+            );
+            let script = async {
+                let (id, _, _) = server.next_call().await;
+                server
+                    .outgoing
+                    .as_ref()
+                    .unwrap()
+                    .send(rmcp::model::ServerJsonRpcMessage::error(
+                        rmcp::model::ErrorData::internal_error("backend boom", None),
+                        Some(id),
+                    ))
+                    .unwrap();
+            };
+            tokio::join!(call_fut, script).0
+        };
+        let err2 = tokio::time::timeout(Duration::from_secs(5), run2)
+            .await
+            .unwrap()
+            .expect_err("JSON-RPC error must be Err");
+        assert!(err2.contains("backend boom"), "{err2}");
+        server.assert_no_more_requests();
+
+        // 3) Subsequent business call on the SAME connection succeeds without reconnect.
+        let calls_3 = Arc::clone(&reconnect_calls);
+        let run3 = async {
+            let call_fut = call_tool_with_bindings(
+                &conns,
+                &wire_names,
+                &wire,
+                json!({"q": "third"}),
+                std::future::pending::<()>(),
+                || configs.clone(),
+                move || {
+                    calls_3.fetch_add(1, Ordering::SeqCst);
+                    async move { Err("must not reconnect".to_string()) }
+                },
+            );
+            let script = async {
+                let (id, _, _) = server.next_call().await;
+                server.send_tool_text("still healthy", false, id);
+            };
+            tokio::join!(call_fut, script).0
+        };
+        let ok3 = tokio::time::timeout(Duration::from_secs(5), run3)
+            .await
+            .unwrap()
+            .expect("business error must not poison healthy connection");
+        assert_eq!(ok3, "still healthy");
+        server.assert_no_more_requests();
+
+        assert_eq!(
+            reconnect_calls.load(Ordering::SeqCst),
+            0,
+            "no reconnect on business/protocol errors"
+        );
+        assert_eq!(
+            conns.lock().await.get("srv1").map(|c| c.instance_id),
+            Some(instance_id),
+            "healthy connection must not be evicted after business/protocol errors"
+        );
+    }
+
+    #[tokio::test]
+    async fn transport_close_mid_call_is_not_replayed_and_next_call_recovers() {
+        let cfg = mock_cfg("https://one.example.com/mcp");
+        let (conn1, mut server1) = mock_connection(&cfg, &["search"]).await;
+        let conns = tokio::sync::Mutex::new(HashMap::from([("srv1".to_string(), conn1)]));
+        let wire_names = parking_lot::Mutex::new(WireNameBindings::default());
+        let wire = wire_names.lock().intern("srv1", "search").unwrap();
+        let configs = HashMap::from([("srv1".to_string(), cfg.clone())]);
+
+        let reconnect_calls = Arc::new(AtomicUsize::new(0));
+        let calls_1 = Arc::clone(&reconnect_calls);
+
+        // Call 1: server receives the tool request (possible side effect!) and then
+        // transport closes WITHOUT responding. Must fail ONCE — no auto replay.
+        let run1 = async {
+            let call_fut = call_tool_with_bindings(
+                &conns,
+                &wire_names,
+                &wire,
+                json!({"q": "side-effect"}),
+                std::future::pending::<()>(),
+                || configs.clone(),
+                move || {
+                    calls_1.fetch_add(1, Ordering::SeqCst);
+                    async move { Err("must not reconnect mid-call".to_string()) }
+                },
+            );
+            let script = async {
+                let (_id, args, name) = server1.next_call().await;
+                assert_eq!(name, "search");
+                assert_eq!(args, json!({"q": "side-effect"}));
+                server1.disconnect();
+            };
+            tokio::join!(call_fut, script).0
+        };
+        let err1 = tokio::time::timeout(Duration::from_secs(5), run1)
+            .await
+            .expect("mid-call transport close must terminate promptly")
+            .expect_err("transport closed mid-call must return Err, not replay");
+        assert!(
+            err1.contains("失败") || err1.contains("Transport closed"),
+            "{err1}"
+        );
+        assert_eq!(
+            reconnect_calls.load(Ordering::SeqCst),
+            0,
+            "no reconnect/replay of an already-dispatched call"
+        );
+        assert!(
+            conns.lock().await.get("srv1").is_none(),
+            "failed transport generation must be evicted so the NEXT call reconnects"
+        );
+
+        // Call 2 (same turn, next tool call, same issued wire name): pre-send check
+        // sees missing entry, reconnects ONCE, and dispatches once on new transport.
+        let (conn2, mut server2) = mock_connection(&cfg, &["search"]).await;
+        let mut slot2 = Some(conn2);
+        let run2 = async {
+            let conns_ref = &conns;
+            let calls_2 = Arc::clone(&reconnect_calls);
+            let call_fut = call_tool_with_bindings(
+                conns_ref,
+                &wire_names,
+                &wire,
+                json!({"q": "after recovery"}),
+                std::future::pending::<()>(),
+                || configs.clone(),
+                move || {
+                    calls_2.fetch_add(1, Ordering::SeqCst);
+                    let conn = slot2.take().unwrap();
+                    async move {
+                        conns_ref.lock().await.insert("srv1".to_string(), conn);
+                        Ok(Vec::new())
+                    }
+                },
+            );
+            let script = async {
+                let (id, args, _) = server2.next_call().await;
+                assert_eq!(args, json!({"q": "after recovery"}));
+                server2.send_tool_text("second call ok", false, id);
+            };
+            tokio::join!(call_fut, script).0
+        };
+        let ok2 = tokio::time::timeout(Duration::from_secs(5), run2)
+            .await
+            .unwrap()
+            .expect("next tool call after failure must recover");
+        assert_eq!(ok2, "second call ok");
+        assert_eq!(reconnect_calls.load(Ordering::SeqCst), 1);
+        server2.assert_no_more_requests();
+        assert_eq!(wire_names.lock().resolve(&wire), Some(("srv1", "search")));
+    }
+
+    #[tokio::test]
+    async fn direct_send_on_closed_peer_fails_once_without_replay() {
+        let cfg = mock_cfg("https://one.example.com/mcp");
+        let (conn, mut server) = mock_connection(&cfg, &["search"]).await;
+        server.disconnect();
+        wait_transport_closed(&conn).await;
+
+        let failure = execute_tool_on_peer(
+            "mcp_wire",
+            "search",
+            conn.running.peer(),
+            json!({}),
+            std::future::pending::<()>(),
+        )
+        .await
+        .expect_err("send on closed transport must fail");
+        assert!(failure.transport_closed, "{:?}", failure.message);
+        assert!(failure.message.contains("发送失败"), "{}", failure.message);
+        server.assert_no_more_requests();
     }
 }

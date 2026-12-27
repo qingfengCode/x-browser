@@ -5,21 +5,46 @@
 use tauri::Manager;
 
 use super::events::AgentConfirmEvent;
-use super::util::{arg, confirm_wait, is_file_url, nav_confirm_reason, ConfirmOutcome};
+use super::util::{
+    arg, confirm_wait, is_file_url, nav_confirm_reason, ConfirmOutcome, TASK_CANCELLED_MSG,
+};
 use super::ToolCtx;
 use crate::llm::ToolCall;
 
 /// The tab reference a tab tool should act on, or `None` when the model
 /// omitted it (or sent only whitespace).
 ///
-/// `close_tab` documents "omit or empty = the current tab", but the shared
-/// resolver cannot express that: `resolve_tab_ref("")` falls through to its
-/// title-prefix match and hands back the FIRST tab with a title — an omitted
-/// id used to close the user's first tab instead of the run's current one.
-/// So callers resolve the current tab themselves in the `None` case.
+/// `close_tab` documents "omit or empty = the current tab", while the shared
+/// resolver rejects an empty reference outright — an omitted id must never be
+/// handed to prefix resolution (which historically picked the FIRST titled
+/// tab and closed the user's first tab). Callers resolve the current tab
+/// themselves in the `None` case, and `switch_tab` treats `None` as an error.
 pub(crate) fn explicit_tab_ref(raw: &str) -> Option<&str> {
     let t = raw.trim();
     (!t.is_empty()).then_some(t)
+}
+
+/// `switch_tab` REQUIRES an explicit reference — a missing `tab_id` is a
+/// parameter error (`Err`), never `Ok("switch_tab 需要...")` and never the
+/// first titled tab.
+fn required_switch_tab_ref(raw: &str) -> Result<&str, String> {
+    explicit_tab_ref(raw).ok_or_else(|| {
+        "switch_tab 需要 tab_id（标签页 id、序号或标题前缀）；未切换标签页。调用 list_tabs 查看可切换的标签页。"
+            .to_string()
+    })
+}
+
+/// Shared strict resolver for `switch_tab` and `close_tab`. Delegate DIRECTLY
+/// to `crate::webview_manager::resolve_tab_ref` so title-first then URL-prefix
+/// precedence, exact-id/index priority and uniqueness checks all live in ONE
+/// place on ONE tab snapshot (a duplicate local precheck used title∪url union
+/// and wrongly rejected a unique title prefix like "http" when another tab's
+/// URL also started with "http", and raced a second list_info() read).
+fn resolve_tool_tab_ref(
+    state: &crate::webview_manager::WebviewManager,
+    raw: &str,
+) -> Result<String, String> {
+    crate::webview_manager::resolve_tab_ref(state, raw)
 }
 
 /// Wait for a history navigation (back/forward) to actually settle.
@@ -225,57 +250,53 @@ pub(super) async fn run(
         "switch_tab" => {
             let tid = arg("tab_id");
             let wvm = app.state::<crate::webview_manager::WebviewManager>();
-            // An omitted / blank reference must NOT reach the shared resolver:
-            // its title-prefix match answers "" with the FIRST tab that has a
-            // title, so `switch_tab{}` silently rebound the run onto one of the
-            // user's own tabs and every later click landed there — the hazard
-            // `explicit_tab_ref` documents for close_tab.
-            let Some(tid) = explicit_tab_ref(&tid) else {
-                return Ok("switch_tab 需要 tab_id（标签页 id、序号或标题前缀）；调用 list_tabs 查看可切换的标签页。".into());
-            };
-            // Resolve the reference (id / index "0" = first / title prefix) so
-            // a model guessing "0" still lands on a real tab; on failure tell
-            // it the available tabs instead of leaving an invalid active id.
-            match crate::webview_manager::resolve_tab_ref(&wvm, tid) {
-                Ok(real) => {
-                    // Switching tabs redirects the run onto a page the user
-                    // may be actively using — honor the confirmation contract.
-                    if cfg.gate_required("switch_tab") {
-                        if let Err(msg) = super::util::maybe_confirm(
-                            app,
-                            controller,
-                            task_id,
-                            tab_id,
-                            step,
-                            tc_index,
-                            "switch_tab",
-                            &format!("切换到标签页 {}", real),
-                            "场景/执行模式要求所有操作需确认",
-                        )
-                        .await
-                        {
-                            return Ok(msg);
-                        }
+            // An omitted / blank reference is an `Err` (not Ok error text, and
+            // never the first titled tab).
+            let tid = required_switch_tab_ref(&tid)?;
+            // Strict shared resolution: exact id / 0-based index / unique
+            // prefix only; ambiguity and not-found propagate as `Err`.
+            let real = resolve_tool_tab_ref(&wvm, tid)?;
+            // Switching tabs redirects the run onto a page the user
+            // may be actively using — honor the confirmation contract.
+            if cfg.gate_required("switch_tab") {
+                if let Err(msg) = super::util::maybe_confirm(
+                    app,
+                    controller,
+                    task_id,
+                    tab_id,
+                    step,
+                    tc_index,
+                    "switch_tab",
+                    &format!("切换到标签页 {}", real),
+                    "场景/执行模式要求所有操作需确认",
+                )
+                .await
+                {
+                    if controller.is_cancelled(task_id) || msg == TASK_CANCELLED_MSG {
+                        return Err(TASK_CANCELLED_MSG.into());
                     }
-                    // activate_tab_inner is the single atomic state-machine
-                    // commit: it verifies the tab still exists, updates
-                    // active_id, places all webviews on the main thread and
-                    // emits the versioned active-changed / session update.
-                    if !crate::webview_manager::activate_tab_inner(&wvm, &real) {
-                        return Ok(format!("error: tab {} closed before activation", real));
-                    }
-                    // Rebind the loop's working tab so subsequent get_state/
-                    // click/etc. target the tab we just switched to. Record it
-                    // as an agent-owned tab too: follow_active_tab only follows
-                    // active tabs inside this set, and leaving the target out
-                    // made a user click back on the START tab silently rebind
-                    // the run away from the page the agent chose.
-                    *current_tab = real.clone();
-                    agent_tabs.insert(real.clone());
-                    Ok(format!("switched to tab {}", real))
+                    return Ok(msg);
                 }
-                Err(e) => Ok(format!("error: {}", e)),
             }
+            if controller.is_cancelled(task_id) {
+                return Err(TASK_CANCELLED_MSG.into());
+            }
+            // activate_tab_inner is the single atomic state-machine
+            // commit: it verifies the tab still exists, updates
+            // active_id, places all webviews on the main thread and
+            // emits the versioned active-changed / session update.
+            if !crate::webview_manager::activate_tab_inner(&wvm, &real) {
+                return Err(format!("tab {} closed before activation", real));
+            }
+            // Rebind the loop's working tab so subsequent get_state/
+            // click/etc. target the tab we just switched to. Record it
+            // as an agent-owned tab too: follow_active_tab only follows
+            // active tabs inside this set, and leaving the target out
+            // made a user click back on the START tab silently rebind
+            // the run away from the page the agent chose.
+            *current_tab = real.clone();
+            agent_tabs.insert(real.clone());
+            Ok(format!("switched to tab {}", real))
         }
         "new_tab" => {
             let url_val = arg("url");
@@ -325,11 +346,17 @@ pub(super) async fn run(
                 )
                 .await
                 {
+                    if controller.is_cancelled(task_id) || msg == TASK_CANCELLED_MSG {
+                        return Err(TASK_CANCELLED_MSG.into());
+                    }
                     return Ok(msg);
                 }
             }
             // Use the inner fn (not the async command): the agent loop already
             // runs on a worker thread, so add_child's main-thread dispatch is safe.
+            if controller.is_cancelled(task_id) {
+                return Err(TASK_CANCELLED_MSG.into());
+            }
             match crate::webview_manager::create_tab_inner(
                 app,
                 &wvm,
@@ -348,21 +375,18 @@ pub(super) async fn run(
                     agent_tabs.insert(res.id.clone());
                     Ok(format!("opened new tab {} (id: {})", url_val, res.id))
                 }
-                Err(e) => Ok(format!("failed to open tab: {}", e)),
+                Err(e) => Err(format!("failed to open tab: {}", e)),
             }
         }
         "close_tab" => {
             let tid = arg("tab_id");
             let wvm = app.state::<crate::webview_manager::WebviewManager>();
-            // Resolve the reference (id / index / title prefix) like switch_tab
-            // — except that an omitted / blank id means the CURRENT tab (the
-            // schema's contract), which must bypass the resolver (see
-            // `explicit_tab_ref`).
+            // Resolve the reference (id / index / unique title or URL prefix)
+            // via the SAME strict resolver as switch_tab — except that an
+            // omitted / blank id means the CURRENT tab (the schema's contract),
+            // which bypasses the resolver (see `explicit_tab_ref`).
             let real = match explicit_tab_ref(&tid) {
-                Some(r) => match crate::webview_manager::resolve_tab_ref(&wvm, r) {
-                    Ok(r) => r,
-                    Err(e) => return Ok(format!("error: {}", e)),
-                },
+                Some(r) => resolve_tool_tab_ref(&wvm, r)?,
                 None => tab_id.to_string(),
             };
             // Closing a tab destroys the page (and could target a tab the user
@@ -391,8 +415,14 @@ pub(super) async fn run(
                 )
                 .await
                 {
+                    if controller.is_cancelled(task_id) || msg == TASK_CANCELLED_MSG {
+                        return Err(TASK_CANCELLED_MSG.into());
+                    }
                     return Ok(msg);
                 }
+            }
+            if controller.is_cancelled(task_id) {
+                return Err(TASK_CANCELLED_MSG.into());
             }
             match crate::webview_manager::close_tab_inner(app, &wvm, &real).await {
                 Ok(()) => {
@@ -410,7 +440,7 @@ pub(super) async fn run(
                     }
                     Ok(format!("closed tab {}", real))
                 }
-                Err(e) => Ok(format!("failed to close tab: {}", e)),
+                Err(e) => Err(format!("failed to close tab: {}", e)),
             }
         }
         "list_tabs" => {
@@ -440,8 +470,18 @@ pub(super) async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{explicit_tab_ref, history_nav_result};
+    use super::{
+        explicit_tab_ref, history_nav_result, required_switch_tab_ref,
+    };
     use crate::agent::tools::util::is_file_url;
+
+    #[test]
+    fn switch_tab_missing_ref_is_an_error_not_ok_message() {
+        assert!(required_switch_tab_ref("").is_err());
+        assert!(required_switch_tab_ref("  \t ").is_err());
+        assert_eq!(required_switch_tab_ref(" tab-7 "), Ok("tab-7"));
+        assert_eq!(required_switch_tab_ref("0"), Ok("0"));
+    }
 
     #[test]
     fn history_nav_timeout_and_cancel_do_not_claim_load_finished() {

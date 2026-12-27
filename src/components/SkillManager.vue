@@ -18,12 +18,19 @@ defineProps<{
    *  pins a chip) — hides 使用 elsewhere instead of no-op'ing. */
   canUse: boolean;
 }>();
+type SkillDraft = { name: string; description: string; content: string };
+/** Completion callback handed to the owner with create/update events. The
+ *  owner persists the draft and calls `done(true)` ONLY once saved (e.g.
+ *  `addSkill`/`updateSkill` resolved true); on `done(false)` the form and its
+ *  inputs stay open and untouched so the user never loses their text. */
+type SaveDone = (ok: boolean) => void;
+
 const emit = defineEmits<{
   (e: "close"): void;
-  (e: "update", id: string, patch: { name: string; description: string; content: string }): void;
+  (e: "update", id: string, patch: SkillDraft, done?: SaveDone): void;
   (e: "remove", id: string): void;
   (e: "use", id: string): void;
-  (e: "create", draft: { name: string; description: string; content: string }): void;
+  (e: "create", draft: SkillDraft, done?: SaveDone): void;
 }>();
 
 const root = ref<HTMLElement | null>(null);
@@ -35,8 +42,31 @@ const draft = reactive({ name: "", description: "", content: "" });
 /** Blank-skill creator form at the top. */
 const creating = ref(false);
 const fresh = reactive({ name: "", description: "", content: "" });
+/** A save is in flight — guard against double submit while awaiting owner.
+ *  Derived from an in-flight count so one finishing save never clears
+ *  `saving` while another save is still running. */
+const saving = ref(false);
+let inFlightSaves = 0;
+/** Monotonic creator-form generation: a slow create completion must not clear
+ *  a creator the user collapsed/reopened while the save was in flight. */
+const createGen = ref(0);
+/** Monotonic edit-form generation: bumped on every open / cancel / reset of
+ *  the edit form so a slow save started in an earlier edit session cannot
+ *  close a freshly reopened editor (even for the SAME skill id). */
+const editGen = ref(0);
+
+function beginSave() {
+  inFlightSaves++;
+  saving.value = true;
+}
+
+function endSave() {
+  inFlightSaves = Math.max(0, inFlightSaves - 1);
+  if (inFlightSaves === 0) saving.value = false;
+}
 
 function startEdit(s: SavedSkill) {
+  editGen.value++;
   editId.value = s.id;
   openId.value = s.id;
   draft.name = s.name;
@@ -44,18 +74,51 @@ function startEdit(s: SavedSkill) {
   draft.content = s.content;
 }
 
-function saveEdit(id: string) {
-  emit("update", id, { ...draft });
+function cancelEdit() {
+  editGen.value++;
   editId.value = null;
 }
 
+function saveEdit(id: string) {
+  if (saving.value) return;
+  beginSave();
+  const genAtSave = editGen.value;
+  let settled = false;
+  const done: SaveDone = (ok) => {
+    if (settled) return;
+    settled = true;
+    endSave();
+    // Only close the exact edit session this save belongs to — the user may
+    // have hit 取消 and reopened the same (or another) skill meanwhile.
+    if (ok && editId.value === id && editGen.value === genAtSave) {
+      editId.value = null;
+    }
+  };
+  // AiSidebar's handler calls `done` asynchronously once persistence settles;
+  // never auto-close on a timer, or a slow backend write would drop the draft.
+  emit("update", id, { ...draft }, done);
+}
+
 function saveNew() {
+  if (saving.value) return;
   if (!fresh.name.trim() && !fresh.content.trim()) return;
-  emit("create", { ...fresh, name: fresh.name.trim() || "未命名技能" });
-  creating.value = false;
-  fresh.name = "";
-  fresh.description = "";
-  fresh.content = "";
+  beginSave();
+  const payload = { ...fresh, name: fresh.name.trim() || "未命名技能" };
+  const genAtSave = createGen.value;
+  let settled = false;
+  const done: SaveDone = (ok) => {
+    if (settled) return;
+    settled = true;
+    endSave();
+    if (ok && creating.value && createGen.value === genAtSave) {
+      creating.value = false;
+      createGen.value++;
+      fresh.name = "";
+      fresh.description = "";
+      fresh.content = "";
+    }
+  };
+  emit("create", payload, done);
 }
 
 function onDocDown(e: MouseEvent) {
@@ -73,19 +136,35 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocDown));
         v-if="!creating"
         class="mgr-btn"
         title="新建技能"
-        @click="creating = true"
-      ><Icon name="plus" :size="12" /> 新建</button>
-      <button v-else class="mgr-btn" @click="creating = false">收起</button>
+        @click="(createGen++, (creating = true))"
+      >
+        <Icon name="plus" :size="12" /> 新建
+      </button>
+      <button v-else class="mgr-btn" @click="(createGen++, (creating = false))">收起</button>
     </div>
 
     <!-- Blank-skill creator (manual skills enter the same library the
          model-summarized ones live in). -->
     <div v-if="creating" class="mgr-form">
       <input v-model="fresh.name" class="mgr-input" placeholder="技能名称" maxlength="40" />
-      <input v-model="fresh.description" class="mgr-input" placeholder="一句话描述（什么场景用）" maxlength="200" />
-      <textarea v-model="fresh.content" class="mgr-area" rows="5" placeholder="技能内容：可复用的操作步骤 / 指令（发送时填入输入框）"></textarea>
+      <input
+        v-model="fresh.description"
+        class="mgr-input"
+        placeholder="一句话描述（什么场景用）"
+        maxlength="200"
+      />
+      <textarea
+        v-model="fresh.content"
+        class="mgr-area"
+        rows="5"
+        placeholder="技能内容：可复用的操作步骤 / 指令（发送时填入输入框）"
+      ></textarea>
       <div class="mgr-row-end">
-        <button class="mgr-btn primary" :disabled="!fresh.name.trim() && !fresh.content.trim()" @click="saveNew">
+        <button
+          class="mgr-btn primary"
+          :disabled="saving || (!fresh.name.trim() && !fresh.content.trim())"
+          @click="saveNew"
+        >
           <Icon name="check" :size="12" /> 保存
         </button>
       </div>
@@ -96,11 +175,23 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocDown));
         <!-- Edit mode takes the card over; view mode is the compact row. -->
         <div v-if="editId === s.id" class="mgr-form">
           <input v-model="draft.name" class="mgr-input" placeholder="技能名称" maxlength="40" />
-          <input v-model="draft.description" class="mgr-input" placeholder="一句话描述" maxlength="200" />
-          <textarea v-model="draft.content" class="mgr-area" rows="7" placeholder="技能内容"></textarea>
+          <input
+            v-model="draft.description"
+            class="mgr-input"
+            placeholder="一句话描述"
+            maxlength="200"
+          />
+          <textarea
+            v-model="draft.content"
+            class="mgr-area"
+            rows="7"
+            placeholder="技能内容"
+          ></textarea>
           <div class="mgr-row-end">
-            <button class="mgr-btn primary" @click="saveEdit(s.id)"><Icon name="check" :size="12" /> 保存</button>
-            <button class="mgr-btn" @click="editId = null">取消</button>
+            <button class="mgr-btn primary" :disabled="saving" @click="saveEdit(s.id)">
+              <Icon name="check" :size="12" /> 保存
+            </button>
+            <button class="mgr-btn" @click="cancelEdit">取消</button>
           </div>
         </div>
         <template v-else>
@@ -119,8 +210,17 @@ onBeforeUnmount(() => document.removeEventListener("mousedown", onDocDown));
           <div v-if="s.description" class="mgr-desc">{{ s.description }}</div>
           <div v-if="openId === s.id" class="mgr-content">{{ s.content }}</div>
           <div class="mgr-actions">
-            <button v-if="canUse" class="mgr-btn" title="填入当前输入框 / 设为智能体技能" @click="emit('use', s.id)">使用</button>
-            <button class="mgr-btn" @click="startEdit(s)"><Icon name="edit" :size="11" /> 编辑</button>
+            <button
+              v-if="canUse"
+              class="mgr-btn"
+              title="填入当前输入框 / 设为智能体技能"
+              @click="emit('use', s.id)"
+            >
+              使用
+            </button>
+            <button class="mgr-btn" @click="startEdit(s)">
+              <Icon name="edit" :size="11" /> 编辑
+            </button>
             <button class="mgr-btn danger" title="删除技能" @click="emit('remove', s.id)">
               <Icon name="trash" :size="11" /> 删除
             </button>

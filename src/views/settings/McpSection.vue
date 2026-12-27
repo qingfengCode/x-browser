@@ -9,17 +9,38 @@ import type { McpServerConfig } from "../../lib/tauri";
 
 const props = defineProps<{ initialServers: Record<string, McpServerConfig> }>();
 
+const KEY_SENTINEL = "••••••";
 const mcpServers = reactive<Record<string, McpServerConfig>>({});
+// Original URLs by id at load time (R-003): only pre-existing ids are checked
+// for "URL changed but key is still the old scrubbed sentinel".
+const initialUrls: Record<string, string> = {};
 watch(
   () => props.initialServers,
   () => {
     for (const k of Object.keys(mcpServers)) delete mcpServers[k];
+    for (const k of Object.keys(initialUrls)) delete initialUrls[k];
     for (const [k, v] of Object.entries(props.initialServers)) {
       mcpServers[k] = { ...v };
+      initialUrls[k] = v.url ?? "";
     }
   },
   { immediate: true, deep: true },
 );
+
+// Match backend `canonical_mcp_url`: WHATWG-normalized scheme/host/default
+// port, fragment stripped (HTTP never sends it), path trailing slash and query
+// preserved (`/mcp` and `/mcp/` may route to different handlers).
+function normalizeUrl(raw: string): string {
+  const trimmed = (raw || "").trim();
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return trimmed;
+    u.hash = "";
+    return u.toString();
+  } catch {
+    return trimmed;
+  }
+}
 
 const mcpTest = reactive<Record<string, { msg: string; ok: boolean; tools: string[] }>>({});
 const mcpTestBusy = reactive<Record<string, boolean>>({});
@@ -55,8 +76,35 @@ async function testMcp(id: string) {
   }
 }
 
-/** Hand the local draft to the shell for saving (plain deep copy). */
+/** Hand the local draft to the shell for saving (plain deep copy).
+ *  Validates required http(s) URLs (R-061) and blocks endpoint edits that
+ *  would reuse a scrubbed key on a new server (R-003). */
 function collect(): Record<string, McpServerConfig> {
+  for (const [id, s] of Object.entries(mcpServers)) {
+    const label = (s.name || "").trim() || id;
+    const url = (s.url || "").trim();
+    if (!url) {
+      throw new Error(`MCP 服务器「${label}」的服务器 URL 不能为空`);
+    }
+    let protocol = "";
+    try {
+      protocol = new URL(url).protocol;
+    } catch {
+      throw new Error(`MCP 服务器「${label}」的服务器 URL 无效，必须是合法的 http(s) 地址`);
+    }
+    if (protocol !== "http:" && protocol !== "https:") {
+      throw new Error(`MCP 服务器「${label}」的服务器 URL 仅支持 http / https 协议`);
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(initialUrls, id) &&
+      normalizeUrl(initialUrls[id]) !== normalizeUrl(s.url) &&
+      s.apiKey === KEY_SENTINEL
+    ) {
+      throw new Error(
+        `MCP 服务器「${label}」的服务器 URL 已变更，请重新输入密钥（不能继续使用原打码密钥）`,
+      );
+    }
+  }
   return JSON.parse(JSON.stringify(mcpServers));
 }
 defineExpose({ collect });

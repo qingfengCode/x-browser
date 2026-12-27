@@ -1,13 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createPinia, setActivePinia } from "pinia";
 
-const {
-  listTabsSnapshot,
-  listTabs,
-  activeTab,
-  activateTab,
-  closeTab,
-} = vi.hoisted(() => ({
+const { listTabsSnapshot, listTabs, activeTab, activateTab, closeTab } = vi.hoisted(() => ({
   listTabsSnapshot: vi.fn(),
   listTabs: vi.fn(),
   activeTab: vi.fn(),
@@ -62,13 +56,7 @@ function deferred<T>() {
 describe("tabs store active versioning and ordering guards", () => {
   beforeEach(() => {
     setActivePinia(createPinia());
-    for (const fn of [
-      listTabsSnapshot,
-      listTabs,
-      activeTab,
-      activateTab,
-      closeTab,
-    ]) {
+    for (const fn of [listTabsSnapshot, listTabs, activeTab, activateTab, closeTab]) {
       fn.mockReset();
     }
     listTabsSnapshot.mockRejectedValue(new Error("command list_tabs_snapshot not found"));
@@ -237,5 +225,41 @@ describe("tabs store active versioning and ordering guards", () => {
     slowList.resolve([tab("a"), tab("b")]);
     await p;
     expect(s.activeId).toBe("b");
+  });
+
+  it("R-036: closeOthers re-reads pinned state per close and never closes target or newly pinned tabs", async () => {
+    const s = useTabsStore();
+    s.applyTabs({
+      rev: 1,
+      tabs: [tab("target"), tab("b"), tab("c"), tab("pinned", { pinned: true }), tab("gone")],
+    });
+    s.applyActive({ id: "target", rev: 1 });
+    listTabs.mockResolvedValue([tab("target"), tab("c"), tab("pinned")]);
+    activeTab.mockResolvedValue("target");
+
+    closeTab.mockImplementationOnce(async (closedId: string) => {
+      expect(closedId).toBe("b");
+      // While closing "b", user pins "c" and "gone" is closed elsewhere.
+      s.applyTabs({
+        rev: 2,
+        tabs: [
+          tab("target"),
+          tab("b"),
+          tab("c", { pinned: true }),
+          tab("pinned", { pinned: true }),
+          tab("gone"),
+        ],
+      });
+      s.tabs = s.tabs.filter((t) => t.id !== "gone");
+    });
+
+    await s.closeOthers("target");
+
+    expect(closeTab).toHaveBeenCalledTimes(1);
+    expect(closeTab).toHaveBeenCalledWith("b");
+    expect(closeTab.mock.calls.map((c) => c[0])).not.toContain("target");
+    expect(closeTab.mock.calls.map((c) => c[0])).not.toContain("c");
+    expect(closeTab.mock.calls.map((c) => c[0])).not.toContain("pinned");
+    expect(closeTab.mock.calls.map((c) => c[0])).not.toContain("gone");
   });
 });

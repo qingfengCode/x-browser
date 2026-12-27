@@ -127,10 +127,10 @@ pub(crate) async fn execute_tool(
             tc.function.name
         ));
     }
-    let args = match parse_tool_args(&tc.function.name, &tc.function.arguments) {
-        Ok(args) => args,
-        Err(msg) => return Ok(msg),
-    };
+    // Non-object / malformed JSON arguments are a tool error (`Err`), NOT an
+    // `Ok("...未执行...")` that chat paints as a green success card. Both loops
+    // format `Err` as `error: ...` for the model and mark `ok = false`.
+    let args = parse_tool_args(&tc.function.name, &tc.function.arguments)?;
 
     let ctx = ToolCtx {
         app,
@@ -156,6 +156,10 @@ pub(crate) async fn execute_tool(
         ));
     }
 
+    if controller.is_cancelled(task_id) {
+        return Err(util::TASK_CANCELLED_MSG.into());
+    }
+
     // Generic confirmation gate (registry-declared policy — see
     // [`registry::Confirm`]): under the scene's blanket
     // require_confirmation, every Scene-gated tool passes through the same
@@ -165,22 +169,44 @@ pub(crate) async fn execute_tool(
     // `if cfg.require_confirmation` blocks that were easy to forget when
     // adding a tool.
     if generic_gate_asks(cfg, &tc.function.name) {
-        let eids: Vec<String> = ["element_id", "from_id"]
-            .iter()
-            .filter_map(|k| {
-                args.get(k).map(|v| match v.as_str() {
-                    Some(s) => s.to_string(),
-                    None => v.to_string(),
-                })
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
+        let eids = generic_target_eids(&args);
         let eid_refs: Vec<&str> = eids.iter().map(|s| s.as_str()).collect();
         let tab_id: &str = current_tab;
+
+        // Read PRE-dialog target snapshots for three jobs at once:
+        // (1) card label shows real target text, not only IDs/coords;
+        // (2) card reason includes danger keyword reasons even when the
+        //     blanket scene reason triggered the prompt;
+        // (3) post-Allow TOCTOU comparison for `pre_asked` arms that must not
+        //     open a second dialog (`gate_dangerous_targets/point`).
+        let mut targets_before = Vec::with_capacity(eids.len());
+        let mut target_details: Vec<String> = Vec::new();
+        let mut danger_reasons: Vec<String> = Vec::new();
+        for eid in &eids {
+            let snap = util::read_target_info(state, tab_id, eid).await.ok();
+            if let Some(s) = &snap {
+                collect_snapshot_confirm_info(s, &mut target_details, &mut danger_reasons);
+            }
+            targets_before.push(snap);
+        }
+        let point_queries = generic_point_queries(&tc.function.name, &args);
+        let mut points_before = Vec::with_capacity(point_queries.len());
+        for q in &point_queries {
+            let snap = util::read_point_info(state, tab_id, *q).await.ok();
+            if let Some(s) = &snap {
+                collect_snapshot_confirm_info(s, &mut target_details, &mut danger_reasons);
+            }
+            points_before.push(snap);
+        }
+
         if !eid_refs.is_empty() {
             util::highlight_on(state, tab_id, &eid_refs).await;
         }
-        let label = confirm_label(&tc.function.name, &args);
+        let (label, reason) = generic_confirm_text(
+            &confirm_label(&tc.function.name, &args),
+            &target_details,
+            &danger_reasons,
+        );
         let verdict = util::maybe_confirm(
             app,
             controller,
@@ -190,15 +216,58 @@ pub(crate) async fn execute_tool(
             tc_index,
             &tc.function.name,
             &label,
-            "场景/执行模式要求所有操作需确认",
+            &reason,
         )
         .await;
         if !eid_refs.is_empty() {
             util::clear_highlight(state, tab_id).await;
         }
         if let Err(msg) = verdict {
+            if controller.is_cancelled(task_id) || msg == util::TASK_CANCELLED_MSG {
+                return Err(util::TASK_CANCELLED_MSG.into());
+            }
             return Ok(msg);
         }
+        if controller.is_cancelled(task_id) {
+            return Err(util::TASK_CANCELLED_MSG.into());
+        }
+
+        // Post-confirmation TOCTOU recheck after clear_highlight, before
+        // dispatch. Element-id targets must exist and keep their exact
+        // label/href/exists; point/focus snapshots must keep their exact tuple
+        // (`exists:false` = body focused is valid iff unchanged). Read errors
+        // fail closed because this call WAS confirmed under strict policy.
+        if !eids.is_empty() {
+            let mut after = Vec::with_capacity(eids.len());
+            for eid in &eids {
+                after.push(util::read_target_info(state, tab_id, eid).await.ok());
+            }
+            if controller.is_cancelled(task_id) {
+                return Err(util::TASK_CANCELLED_MSG.into());
+            }
+            if !util::target_snapshots_match(&targets_before, &after, true) {
+                return Ok(util::TARGET_CHANGED_REFUSAL.into());
+            }
+        }
+        if !point_queries.is_empty() {
+            let mut after = Vec::with_capacity(point_queries.len());
+            for q in &point_queries {
+                after.push(util::read_point_info(state, tab_id, *q).await.ok());
+            }
+            if controller.is_cancelled(task_id) {
+                return Err(util::TASK_CANCELLED_MSG.into());
+            }
+            if !util::target_snapshots_match(&points_before, &after, false) {
+                return Ok(util::TARGET_CHANGED_REFUSAL.into());
+            }
+        }
+    }
+
+    // Covers every tool group (including non-Scene net/file/MCP branches) right
+    // before dispatch — a Stop during confirmation or highlight cleanup never
+    // dispatches the confirmed action.
+    if controller.is_cancelled(task_id) {
+        return Err(util::TASK_CANCELLED_MSG.into());
     }
 
     let name = tc.function.name.as_str();
@@ -333,14 +402,19 @@ pub(crate) async fn execute_tool(
     // single exit path, so every tool benefits without per-tool plumbing.
     let result = util::spill_result(app, &tc.function.name, result).await;
 
-    // Follow the browser's active tab after a tool runs: e.g. clicking a
-    // target=_blank link opens a new tab which becomes active. Rebind the
-    // loop's working tab and note it in the result so the model knows it now
-    // operates on a different page. Only tabs in the run's `agent_tabs` set
-    // qualify — a manual user tab switch stays put.
-    if let Some(title) = crate::agent::react_loop::follow_active_tab(state, current_tab, agent_tabs)
-    {
-        return Ok(format!("{}（已切换至标签页「{}」）", result, title));
+    // Follow the browser's active tab ONLY after interaction tools that can
+    // open a tab (click / press_key / evaluate / search …) — pure read-only
+    // Observe/Net/Meta calls never consume popup marks or rebind to another
+    // run's/user's tab. Inside, following an unowned popup requires an exact
+    // `opener_tab_id == current_tab` match, freshness, non-user-initiated, and
+    // live target webview; a successful popup follow is inserted into
+    // `agent_tabs`. Tabs already in `agent_tabs` remain followable as before.
+    if matches!(registry::group_of(name), Some(registry::Group::Interaction)) {
+        if let Some(title) =
+            crate::agent::react_loop::follow_active_tab_from(state, current_tab, agent_tabs)
+        {
+            return Ok(format!("{}（已切换至标签页「{}」）", result, title));
+        }
     }
     Ok(result)
 }
@@ -477,6 +551,96 @@ pub(crate) fn confirm_policy(name: &str) -> registry::Confirm {
 /// has to run its own blanket dialog.
 pub(crate) fn generic_gate_asks(cfg: &RunConfig, name: &str) -> bool {
     cfg.gate_required(name) && matches!(confirm_policy(name), registry::Confirm::Scene)
+}
+
+/// Element-id arguments highlighted and labelled by the generic confirmation:
+/// `element_id`, `from_id` AND `to_id` (drag's destination can be a delete
+/// drop zone), deduplicated preserving order, null/blank skipped.
+fn generic_target_eids(args: &serde_json::Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for key in ["element_id", "from_id", "to_id"] {
+        let Some(v) = args.get(key) else {
+            continue;
+        };
+        if v.is_null() {
+            continue;
+        }
+        let s = match v {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        if !s.trim().is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Point / focused-element snapshots consulted by the generic confirmation
+/// for the coordinate / keyboard Scene tools whose in-arm danger gate skips a
+/// second prompt when `pre_asked`. Keeps those in-arm gates' danger reasons on
+/// the ONE dialog the user actually sees.
+fn generic_point_queries(name: &str, args: &serde_json::Value) -> Vec<Option<(f64, f64)>> {
+    let f = |k: &str| args.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+    match name {
+        "mouse_click" => vec![Some((f("x"), f("y")))],
+        "mouse_drag" => vec![Some((f("x1"), f("y1"))), Some((f("x2"), f("y2")))],
+        "key_press" | "type_text" | "press_key" => vec![None],
+        _ => Vec::new(),
+    }
+}
+
+fn collect_snapshot_confirm_info(
+    snap: &util::TargetSnapshot,
+    target_details: &mut Vec<String>,
+    danger_reasons: &mut Vec<String>,
+) {
+    let (label, href, _) = snap;
+    if !label.trim().is_empty() {
+        target_details.push(label.clone());
+    } else if !href.is_empty() {
+        target_details.push(href.clone());
+    }
+    if util::click_is_dangerous(label, href) {
+        let (reason, found) = util::confirm_reason(label, href, false);
+        danger_reasons.push(if found && !reason.is_empty() {
+            reason
+        } else {
+            "命中危险目标（危险链接或操作标签）".to_string()
+        });
+    }
+}
+
+/// Compose the generic confirmation card's `(label, reason)` from the base
+/// action description plus real target labels and danger keyword reasons.
+fn generic_confirm_text(
+    base_label: &str,
+    target_details: &[String],
+    danger_reasons: &[String],
+) -> (String, String) {
+    let mut details: Vec<&str> = Vec::new();
+    for d in target_details {
+        if !d.is_empty() && !details.contains(&d.as_str()) {
+            details.push(d.as_str());
+        }
+    }
+    let label = if details.is_empty() {
+        base_label.to_string()
+    } else {
+        format!("{}（目标：{}）", base_label, details.join(" / "))
+    };
+    let mut reasons: Vec<&str> = Vec::new();
+    for r in danger_reasons {
+        if !r.is_empty() && !reasons.contains(&r.as_str()) {
+            reasons.push(r.as_str());
+        }
+    }
+    let reason = if reasons.is_empty() {
+        "场景/执行模式要求所有操作需确认".to_string()
+    } else {
+        format!("{}；场景/执行模式要求所有操作需确认", reasons.join("；"))
+    };
+    (label, reason)
 }
 
 /// Human label for the generic confirmation dialog (the texts the per-tool
@@ -824,6 +988,66 @@ mod tests {
         ] {
             assert!(!is_plan_readonly_tool(blocked), "{blocked} must be blocked");
         }
+    }
+
+    #[test]
+    fn generic_gate_targets_dedupe_and_include_drag_destination() {
+        let ids = generic_target_eids(&json!({
+            "element_id": "e1",
+            "from_id": "e1",
+            "to_id": "e2",
+            "other": "ignored"
+        }));
+        assert_eq!(ids, vec!["e1", "e2"]);
+        assert_eq!(
+            generic_target_eids(&json!({"from_id": "n1", "to_id": "n2"})),
+            vec!["n1", "n2"]
+        );
+        assert_eq!(
+            generic_target_eids(&json!({"from_id": "same", "to_id": "same"})),
+            vec!["same"]
+        );
+        assert!(generic_target_eids(&json!({"element_id": null, "to_id": ""})).is_empty());
+
+        let points =
+            generic_point_queries("mouse_drag", &json!({"x1": 1, "y1": 2, "x2": 3, "y2": 4}));
+        assert_eq!(points, vec![Some((1.0, 2.0)), Some((3.0, 4.0))]);
+        assert_eq!(generic_point_queries("key_press", &json!({})), vec![None]);
+        assert!(generic_point_queries("fill", &json!({})).is_empty());
+    }
+
+    #[test]
+    fn generic_confirm_card_shows_real_labels_and_danger_reasons() {
+        let details = vec!["删除订单".to_string(), "确认弹窗".to_string()];
+        let reasons = vec!["命中危险关键词「删除」".to_string()];
+        let (label, reason) = generic_confirm_text("从 a 拖到 b", &details, &reasons);
+        assert!(
+            label.contains("从 a 拖到 b") && label.contains("删除订单"),
+            "{label}"
+        );
+        assert!(label.contains("确认弹窗"), "{label}");
+        assert!(reason.contains("命中危险关键词「删除」"), "{reason}");
+        assert!(reason.contains("场景/执行模式"), "{reason}");
+
+        // Duplicate labels/reasons are collapsed cleanly.
+        let (label, reason) = generic_confirm_text(
+            "双击",
+            &["支付".into(), "支付".into()],
+            &[
+                "命中危险关键词「pay」".into(),
+                "命中危险关键词「pay」".into(),
+            ],
+        );
+        assert_eq!(label, "双击（目标：支付）");
+        assert_eq!(
+            reason,
+            "命中危险关键词「pay」；场景/执行模式要求所有操作需确认"
+        );
+
+        // No target detail -> unchanged legacy label + blanket reason.
+        let (label, reason) = generic_confirm_text("向下滚动", &[], &[]);
+        assert_eq!(label, "向下滚动");
+        assert_eq!(reason, "场景/执行模式要求所有操作需确认");
     }
 
     /// A broken `arguments` string must come back as an error the model can

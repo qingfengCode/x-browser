@@ -212,4 +212,68 @@ describe("FindBar cross-tab race handling (M57)", () => {
     expect(clearFindMock.mock.calls.map((c) => c[0])).toContain("C");
     expect(second.wrapper.find(".status").text()).toBe("");
   });
+
+  it("R-081: A findInPage rejecting AFTER switch to B still clearFinds A and never disturbs B", async () => {
+    const { wrapper, tabs } = mountBar("A");
+    await wrapper.find("input").setValue("needle");
+    await drainAsync();
+    expect(findCalls.map((c) => c.id)).toEqual(["A"]);
+    const aFind = findCalls[0];
+
+    // Switch to B while A's findInPage is still pending.
+    tabs.activeId = "B";
+    await drainAsync();
+    const bFind = findCalls.find((c) => c.id === "B")!;
+    expect(bFind).toBeTruthy();
+
+    clearFindMock.mockClear();
+    // B finishes and shows its own count BEFORE A's late rejection lands.
+    bFind.d.resolve({ index: 2, count: 7 });
+    await drainAsync();
+    expect(wrapper.find(".status").text()).toBe("2/7");
+
+    clearFindMock.mockClear();
+    aFind.d.reject(new Error("A find failed late"));
+    await drainAsync();
+
+    expect(clearFindMock.mock.calls.map((c) => c[0])).toContain("A");
+    // B's highlights are NOT cleared and B's status stays intact.
+    expect(clearFindMock.mock.calls.map((c) => c[0])).not.toContain("B");
+    expect(wrapper.find(".status").text()).toBe("2/7");
+  });
+
+  it("R-081: stale rejection clearFind failure is swallowed (no unhandled rejection)", async () => {
+    const { wrapper, tabs } = mountBar("A");
+    await wrapper.find("input").setValue("old");
+    await drainAsync();
+    const aFind = findCalls[0];
+
+    tabs.activeId = "B";
+    await drainAsync();
+
+    clearFindMock.mockRejectedValue(new Error("tab closed"));
+    aFind.d.reject(new Error("stale find failed"));
+    await drainAsync();
+
+    expect(clearFindMock.mock.calls.map((c) => c[0])).toContain("A");
+  });
+
+  it("R-081: stale rejection on SAME tab does not clearFind when a newer query ran there", async () => {
+    const { wrapper } = mountBar("A");
+    await wrapper.find("input").setValue("a");
+    await drainAsync();
+    await wrapper.find("input").setValue("ab");
+    await drainAsync();
+    expect(findCalls.map((c) => c.q)).toEqual(["a", "ab"]);
+
+    findCalls[1].d.resolve({ index: 1, count: 3 });
+    await drainAsync();
+    expect(wrapper.find(".status").text()).toBe("1/3");
+
+    clearFindMock.mockClear();
+    findCalls[0].d.reject(new Error("older query failed late"));
+    await drainAsync();
+    expect(clearFindMock).not.toHaveBeenCalled();
+    expect(wrapper.find(".status").text()).toBe("1/3");
+  });
 });

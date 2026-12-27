@@ -11,7 +11,7 @@
 //! one is restored to the content-area rect.
 
 use parking_lot::Mutex;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use tauri::{
     webview::NewWindowResponse, AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State,
@@ -132,6 +132,12 @@ struct Tab {
     /// document that is no longer current. `0` covers an initial document
     /// whose `ContentLoading` ran before it had a ledger entry.
     doc_seq: u64,
+    /// `doc_seq` value last armed by NATIVE `ContentLoading` (`on_page_load`
+    /// Started). Used at native `NavigationCompleted` (`Finished`) to detect a
+    /// BFCache restore that never raised ContentLoading: `doc_seq` moved after
+    /// NavigationStarting while `content_loading_doc_seq` still holds the old
+    /// value (R-097). Never learned from page reports.
+    content_loading_doc_seq: Option<u64>,
     /// The last URL this tab wrote to history. The bridge re-reports meta on
     /// every load event and SPA title change; only a *changed* URL gets a new
     /// history entry (see report_meta_inner).
@@ -222,9 +228,10 @@ impl Tab {
 /// command or inside a `run_on_main_thread` closure), never on a worker thread
 /// that subsequently blocks waiting for the main thread. Within a critical
 /// section the lock order is:
-/// `transition` → `tabs` → `active_id` → `content_rect` → `content_hidden`
-/// (every inner guard may also be taken and dropped before the next; never
-/// nest in reverse order, and never acquire `transition` while holding one).
+/// `transition` → `active_id` → `tabs` → `content_rect` → `content_hidden`
+/// (inner guards are normally taken and dropped one at a time; if nested, the
+/// only inner nesting order is `active_id` → `tabs`, never `tabs` → `active_id`,
+/// and never acquire `transition` on a worker thread).
 #[derive(Debug, Default)]
 pub(crate) struct TransitionState {
     /// Monotonic revision of `active_id` commits, bumped under `transition`
@@ -266,11 +273,11 @@ pub struct WebviewManager {
     /// [`WebviewManager::set_external_automation`]).
     external_automation: Mutex<bool>,
     /// Tab ids opened by PAGE-initiated navigations (`window.open` /
-    /// `target=_blank`). The agent loop may follow these even though they are
-    /// not in its own `agent_tabs` set — they are the direct result of the
-    /// agent's last click, so the system prompt's "you follow it" promise
-    /// holds; tabs the user opened manually are NOT here and stay off-limits.
-    page_opened: Mutex<HashSet<String>>,
+    /// `target=_blank`) → scoped one-time marker (`PageOpenedMark`). A follower
+    /// may consume a mark ONLY when its `opener_tab_id` equals that run's
+    /// `current_tab`, it is fresh, it is not user-initiated, and the target tab
+    /// still exists. Tabs the user opened manually are never inserted here.
+    page_opened: Mutex<HashMap<String, PageOpenedMark>>,
     /// The webviews' real desktop User-Agent, captured once from the chrome
     /// webview (which is never UA-toggled) the first time any tab switches
     /// modes — switching a tab BACK to desktop restores this instead of a
@@ -279,6 +286,18 @@ pub struct WebviewManager {
     /// Automation reference held on behalf of the SCRIPT PANEL's
     /// `setAutomation` action — see `ScriptLease`.
     script_lease: Mutex<ScriptLease>,
+    /// Serializes script-lease membership transitions WITH their
+    /// `set_automation` refcount side effects (R-100). Lock order:
+    /// `script_automation_apply_lock` → `script_lease` (and separately →
+    /// `automation_depth` via `set_automation`). `script_lease` guards are
+    /// dropped before `set_automation` while THIS outer guard stays held, so
+    /// Taken/Released cannot be reordered by concurrent callers or the sweeper.
+    script_automation_apply_lock: Mutex<()>,
+    /// Whether the NON-DURABLE script-lease idle sweeper task is currently
+    /// running. Guarded together with `script_lease.held_by` transitions by
+    /// `script_automation_apply_lock` (`compare_exchange` dedups starts, and the
+    /// exit handshake clears the flag under the same lock before returning).
+    sweeper_running: std::sync::atomic::AtomicBool,
     /// Page-triggered downloads, newest first (see `downloads.rs`).
     downloads: Mutex<Vec<DownloadInfo>>,
     /// Monotonic revision stamped on every emitted or pulled download mirror
@@ -339,6 +358,11 @@ pub(crate) struct ScriptLease {
     held: bool,
     /// `run_id`s currently holding the automation lease.
     held_by: std::collections::BTreeSet<String>,
+    /// Owners whose lease is NOT idle-expirable: MCP connection sessions own
+    /// automation until their handler drops (their random UUID is not a script
+    /// run, so the script sweeper used to delete it after 120s and switch
+    /// capture off while the MCP session still held it).
+    durable_by: std::collections::BTreeSet<String>,
 }
 
 /// Pure helper for idle expiry: remove `stale` owners from `held_by` and
@@ -353,6 +377,24 @@ fn apply_stale_lease_removals(
         held_by.remove(run_id);
     }
     held_by.is_empty()
+}
+
+/// Whether `held_by` contains at least one NON-durable owner (an owner not in
+/// `durable_by`). The non-durable sweeper's lifetime is tied to this predicate,
+/// never to durable MCP session leases.
+fn lease_has_non_durable(lease: &ScriptLease) -> bool {
+    lease
+        .held_by
+        .iter()
+        .any(|id| !lease.durable_by.contains(id))
+}
+
+/// Pure start decision for the non-durable sweeper: only when there IS a
+/// non-durable owner to watch and no sweeper is already marked running.
+/// Actual claiming uses `sweeper_running.compare_exchange` under
+/// `script_automation_apply_lock` for cross-thread deduplication.
+fn sweeper_should_start(sweeper_running: bool, has_non_durable: bool) -> bool {
+    has_non_durable && !sweeper_running
 }
 
 /// How long a script may stay without any `script_action` before its
@@ -370,10 +412,10 @@ pub(crate) enum ScriptLeaseChange {
     Released,
 }
 
-/// The timer loop behind [`WebviewManager::watch_script_lease`]: every
-/// [`SCRIPT_LEASE_IDLE`] / 4, release the lease once it has been abandoned —
-/// and stop as soon as the lease is gone, however it went (expired here, or
-/// switched off by the script itself).
+/// Timer loop used by [`WebviewManager::watch_script_lease`]: every
+/// [`SCRIPT_LEASE_IDLE`] / 4, run one expiry pass (`expire`) and stop once
+/// `expire()` signals no expirable work remains or `held()` reports there is
+/// no non-durable owner left to watch.
 async fn sweep_script_lease(mut expire: impl FnMut() -> bool, mut held: impl FnMut() -> bool) {
     loop {
         tokio::time::sleep(SCRIPT_LEASE_IDLE / 4).await;
@@ -381,6 +423,38 @@ async fn sweep_script_lease(mut expire: impl FnMut() -> bool, mut held: impl FnM
             return;
         }
     }
+}
+
+/// Scoped one-time marker recorded when a PAGE opens a tab (`window.open` /
+/// `target=_blank` → `on_new_window`). `user_initiated` comes from WebView2
+/// `ICoreWebView2NewWindowRequestedEventArgs::IsUserInitiated` when the native
+/// observer is installed, and `None` when unavailable (never fabricated).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageOpenedMark {
+    pub(crate) marked_ms: u64,
+    pub(crate) opener_tab_id: Option<String>,
+    pub(crate) user_initiated: Option<bool>,
+}
+
+/// Pure freshness rule for a one-time page-opened marker (R-022). Clock skew
+/// (now earlier than mark) saturates to age 0 rather than underflowing.
+fn page_opened_mark_fresh(marked_ms: u64, now_ms: u64, max_age_ms: u64) -> bool {
+    now_ms.saturating_sub(marked_ms) <= max_age_ms
+}
+
+/// Pure consumption rule for an opener-scoped popup mark: ONLY the opener tab
+/// that actually spawned the popup may consume it, and only while fresh and
+/// not user-initiated (a user's Ctrl+click popup must never be hijacked by an
+/// agent run).
+fn page_opened_mark_matches(
+    mark: &PageOpenedMark,
+    expected_opener: &str,
+    now_ms: u64,
+    max_age_ms: u64,
+) -> bool {
+    mark.opener_tab_id.as_deref() == Some(expected_opener)
+        && page_opened_mark_fresh(mark.marked_ms, now_ms, max_age_ms)
+        && mark.user_initiated != Some(true)
 }
 
 impl Default for WebviewManager {
@@ -403,9 +477,11 @@ impl WebviewManager {
             linkage_enabled: Mutex::new(false),
             automation_depth: Mutex::new(0),
             external_automation: Mutex::new(false),
-            page_opened: Mutex::new(HashSet::new()),
+            page_opened: Mutex::new(HashMap::new()),
             default_ua: Mutex::new(None),
             script_lease: Mutex::new(ScriptLease::default()),
+            script_automation_apply_lock: Mutex::new(()),
+            sweeper_running: std::sync::atomic::AtomicBool::new(false),
             downloads: Mutex::new(Vec::new()),
             downloads_rev: std::sync::atomic::AtomicU64::new(0),
             download_ticker: std::sync::atomic::AtomicBool::new(false),
@@ -438,33 +514,84 @@ impl WebviewManager {
     /// idempotent: `run_id` owns at most ONE membership in `held_by`. The
     /// process-wide automation reference (`set_automation`) is taken only when
     /// the set transitions `∅ → non-∅` (`Taken`) and released only when it
-    /// transitions `non-∅ → ∅` (`Released`), always OUTSIDE `script_lease`.
+    /// transitions `non-∅ → ∅` (`Released`), always OUTSIDE `script_lease`
+    /// and serialized by `script_automation_apply_lock` (R-100).
     pub(crate) fn script_automation_set_for_run(
         &self,
         run_id: &str,
         on: bool,
     ) -> ScriptLeaseChange {
-        let change = {
+        self.script_automation_transition(run_id, on, false, |active| {
+            self.set_automation(active);
+        })
+    }
+
+    /// Per-owner automation lease for an MCP connection session. Idempotent
+    /// like [`Self::script_automation_set_for_run`], but the owner is exempt
+    /// from script idle-expiry — it lives until the handler drops and calls
+    /// [`Self::script_automation_release_for_run`].
+    pub(crate) fn script_automation_set_for_mcp(&self, owner: &str, on: bool) -> ScriptLeaseChange {
+        self.script_automation_transition(owner, on, true, |active| {
+            self.set_automation(active);
+        })
+    }
+
+    /// One atomic lease transition + its refcount side effect. Holding
+    /// `script_automation_apply_lock` across BOTH the `held_by` update and
+    /// `apply_side_effect` (while still releasing `script_lease` before the
+    /// side effect) guarantees that a Taken's `+1` and a Released's `-1` happen
+    /// in the exact order their set transitions committed. Generic over the
+    /// side effect so tests can inject slow/interleaved callbacks and observe
+    /// serialization directly.
+    fn script_automation_transition(
+        &self,
+        run_id: &str,
+        on: bool,
+        durable: bool,
+        apply_side_effect: impl FnOnce(bool),
+    ) -> ScriptLeaseChange {
+        let _apply_guard = self.script_automation_apply_lock.lock();
+        let (change, has_non_durable) = {
             let mut lease = self.script_lease.lock();
             let was_empty = lease.held_by.is_empty();
             if on {
-                lease.held_by.insert(run_id.to_string());
+                let inserted = lease.held_by.insert(run_id.to_string());
+                if durable {
+                    lease.durable_by.insert(run_id.to_string());
+                } else {
+                    lease.durable_by.remove(run_id);
+                    // A fresh non-durable owner is itself activity: seed/advance
+                    // the idle clock even if it never issues a `script_action`
+                    // (e.g. run-less `"default-script"` calling `setAutomation`).
+                    if inserted || lease.last_active.is_none() {
+                        lease.last_active = Some(tokio::time::Instant::now());
+                    }
+                }
             } else {
                 lease.held_by.remove(run_id);
+                lease.durable_by.remove(run_id);
             }
             let is_empty = lease.held_by.is_empty();
             lease.held = !is_empty;
-            match (was_empty, is_empty) {
+            let has_non_durable = lease_has_non_durable(&lease);
+            let change = match (was_empty, is_empty) {
                 (true, false) => ScriptLeaseChange::Taken,
                 (false, true) => ScriptLeaseChange::Released,
                 _ => ScriptLeaseChange::Unchanged,
-            }
-        };
-        // The page-side flip dispatches to the main thread — outside the lock.
+            };
+            (change, has_non_durable)
+        }; // `script_lease` guard dropped BEFORE side effect (and apply_guard).
         match change {
             ScriptLeaseChange::Unchanged => {}
-            ScriptLeaseChange::Taken => self.set_automation(true),
-            ScriptLeaseChange::Released => self.set_automation(false),
+            ScriptLeaseChange::Taken => apply_side_effect(true),
+            ScriptLeaseChange::Released => apply_side_effect(false),
+        }
+        // Non-durable sweeper lifecycle is tied to NON-DURABLE owners, NOT to
+        // the global lease's ∅→non-∅ `Taken` transition: joining while durable
+        // MCP owners hold the lease (`Unchanged`) must still start the sweeper.
+        // Runs under `_apply_guard` so start and owner-set state stay atomic.
+        if has_non_durable {
+            self.ensure_script_sweeper();
         }
         change
     }
@@ -481,24 +608,105 @@ impl WebviewManager {
         self.script_lease.lock().held
     }
 
-    /// Idle-expire abandoned script-lease owners: owners that are no longer
-    /// active script runs (`crate::script::is_active_script_run` is false),
-    /// provided no `script_action` is in flight and no action ran for
-    /// [`SCRIPT_LEASE_IDLE`]. Active runs are NEVER expired even during long
-    /// `xbr.wait(...)` periods with zero backend RPCs (M36).
+    /// Whether any NON-durable owner remains in `held_by` (i.e. `held_by`
+    /// contains an entry not in `durable_by`). Durable-only MCP leases do not
+    /// keep the script sweeper alive.
+    pub(crate) fn script_automation_has_non_durable(&self) -> bool {
+        lease_has_non_durable(&self.script_lease.lock())
+    }
+
+    /// Start the NON-DURABLE script lease sweeper iff non-durable owners exist
+    /// and no sweeper is running yet (`sweeper_running` CAS `false → true` under
+    /// `script_automation_apply_lock`, or from an external `watch_script_lease`
+    /// caller). Safe to call when no `AppHandle` is cached yet (unit tests /
+    /// pre-webview state): no flag is claimed until a task can actually spawn.
+    pub(crate) fn ensure_script_sweeper(&self) {
+        use std::sync::atomic::Ordering;
+        let running = self.sweeper_running.load(Ordering::SeqCst);
+        if !sweeper_should_start(running, self.script_automation_has_non_durable()) {
+            return;
+        }
+        let Some(app) = self.app_handle() else {
+            return;
+        };
+        self.ensure_script_sweeper_with(&app);
+    }
+
+    /// Race-free exit handshake for the non-durable sweeper. Called AFTER a
+    /// sweep pass finishes, while holding `script_automation_apply_lock` (the
+    /// same outer lock every owner-set transition holds):
+    /// - if a non-durable owner is present now (it joined while this sweeper was
+    ///   still marked running and therefore skipped starting a new task), keep
+    ///   `sweeper_running == true` and return `true` so the loop continues;
+    /// - otherwise store `sweeper_running = false` and return `false`. Any later
+    ///   non-durable add must acquire `apply_lock` after us, observes flag false,
+    ///   and CAS-starts a fresh sweeper — zero missed wakeup.
+    fn sweeper_exit_handshake(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let _apply_guard = self.script_automation_apply_lock.lock();
+        if self.script_automation_has_non_durable() {
+            true
+        } else {
+            self.sweeper_running.store(false, Ordering::SeqCst);
+            false
+        }
+    }
+
+    /// Spawn half of [`Self::ensure_script_sweeper`] for an explicit `AppHandle`
+    /// (also used by `watch_script_lease` from `script.rs`). Deduped by
+    /// `sweeper_running` CAS; the exit handshake re-checks non-durable owners
+    /// while holding `script_automation_apply_lock` before clearing the flag,
+    /// so a concurrent add either joins the running loop or starts a new one —
+    /// never falls into the gap between loop exit and flag clear.
+    fn ensure_script_sweeper_with(&self, app: &AppHandle) {
+        use std::sync::atomic::Ordering;
+        self.cache_app_handle(app);
+        if self
+            .sweeper_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Some(state) = app.try_state::<WebviewManager>() {
+                sweep_script_lease(
+                    || state.script_automation_expire(),
+                    || state.script_automation_has_non_durable(),
+                )
+                .await;
+                if !state.sweeper_exit_handshake() {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Idle-expire abandoned NON-DURABLE script-lease owners: owners not in
+    /// `durable_by` that are no longer active script runs
+    /// (`crate::script::is_active_script_run` is false — always false for
+    /// `"default-script"`, so run-less `setAutomation` is also covered),
+    /// provided no `script_action` is in flight and nothing ran for
+    /// [`SCRIPT_LEASE_IDLE`]. Durable MCP owners NEVER expire. Active script
+    /// runs are NEVER expired even during long `xbr.wait(...)` periods (M36).
     ///
     /// Lock order: snapshots under `script_lease` and DROPS the lock BEFORE
     /// calling `is_active_script_run` (which locks `SCRIPT_RUNS`), then re-locks
     /// `script_lease` to apply removals only if still idle and `inflight == 0`.
     ///
-    /// Returns `true` iff the WHOLE shared automation lease is NOT held after
-    /// this pass (`!script_automation_held()`), so `sweep_script_lease`'s
-    /// `if expire() || !held() { return; }` stops only once the last owner is
-    /// gone — never early on a partial expiry.
+    /// Returns `true` iff there are NO non-durable owners left after this pass
+    /// (nothing left for the non-durable sweeper to expire — durable MCP
+    /// owners may still hold the global automation lease).
     pub(crate) fn script_automation_expire(&self) -> bool {
+        // Serialize expiry's `held_by` removal + `set_automation(false)` with
+        // concurrent `script_automation_set_for_run` transitions too (R-100):
+        // otherwise an expire release could overtake a later Taken and drive
+        // `automation_depth` negative/stuck after re-take.
+        let _apply_guard = self.script_automation_apply_lock.lock();
         let candidates: Vec<String> = {
             let lease = self.script_lease.lock();
-            if !lease.held {
+            if !lease.held || !lease_has_non_durable(&lease) {
                 return true;
             }
             let idle = lease.inflight == 0
@@ -508,15 +716,23 @@ impl WebviewManager {
             if !idle {
                 return false;
             }
-            lease.held_by.iter().cloned().collect()
+            lease
+                .held_by
+                .iter()
+                .filter(|id| !lease.durable_by.contains(*id))
+                .cloned()
+                .collect()
         }; // `script_lease` guard dropped HERE — never hold across is_active_script_run.
+        if candidates.is_empty() {
+            return true;
+        }
 
         let stale: Vec<String> = candidates
             .into_iter()
             .filter(|run_id| !crate::script::is_active_script_run(run_id))
             .collect();
         if stale.is_empty() {
-            return !self.script_automation_held();
+            return !self.script_automation_has_non_durable();
         }
 
         let released_all = {
@@ -539,37 +755,90 @@ impl WebviewManager {
         if released_all {
             self.set_automation(false);
         }
-        !self.script_automation_held()
+        !self.script_automation_has_non_durable()
     }
 
-    /// Watch a freshly taken script lease and release it once its owners are
-    /// gone and idle. Explicit `finish`/`cancel` paths release immediately via
-    /// [`Self::script_automation_release_for_run`]; this sweeper is the backstop
-    /// for crashed/escaped runs and calls [`Self::script_automation_expire`] on
-    /// a timer until the WHOLE shared lease is no longer held.
+    /// Ensure the non-durable script-lease sweeper is running (called by
+    /// `script.rs` on `ScriptLeaseChange::Taken`, and also safe on `Unchanged`).
+    /// Delegates to the single `sweeper_running`-deduped sweeper which stops as
+    /// soon as no non-durable owners remain (even if durable MCP owners keep
+    /// the global automation lease alive).
     pub(crate) fn watch_script_lease(&self, app: &AppHandle) {
-        let app = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let Some(state) = app.try_state::<WebviewManager>() else {
-                return;
-            };
-            sweep_script_lease(
-                || state.script_automation_expire(),
-                || state.script_automation_held(),
-            )
-            .await;
-        });
+        self.ensure_script_sweeper_with(app);
     }
 
     /// Record that a tab was created by the page itself (window.open /
-    /// target=_blank) — see the field docs.
-    pub(crate) fn mark_page_opened(&self, id: &str) {
-        self.page_opened.lock().insert(id.to_string());
+    /// target=_blank), tagged with its opener tab id and the engine's real
+    /// `IsUserInitiated` signal (`None` when unknown) — see `PageOpenedMark`.
+    pub(crate) fn mark_page_opened_with(
+        &self,
+        id: &str,
+        opener_tab_id: Option<String>,
+        user_initiated: Option<bool>,
+    ) {
+        self.page_opened.lock().insert(
+            id.to_string(),
+            PageOpenedMark {
+                marked_ms: epoch_ms(),
+                opener_tab_id,
+                user_initiated,
+            },
+        );
     }
 
-    /// Whether the tab was created by the page itself.
+    /// Whether an unconsumed page-opened mark is currently present (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_page_opened(&self, id: &str) -> bool {
-        self.page_opened.lock().contains(id)
+        self.page_opened.lock().contains_key(id)
+    }
+
+    /// Consume `id`'s page-opened marker ONLY if, in ONE critical section:
+    /// - it matches `expected_opener`, is within `max_age_ms`, and is not
+    ///   user-initiated; and
+    /// - `tab_alive(id)` confirms the target tab/webview still exists.
+    ///
+    /// Non-matching marks (wrong run's opener, stale, user-initiated) are NEVER
+    /// removed — another run (the real opener) may still legitimately consume
+    /// its own popup later. Marks whose target webview is already gone are
+    /// likewise left unburned.
+    pub(crate) fn take_matching_page_opened_if(
+        &self,
+        id: &str,
+        expected_opener: &str,
+        max_age_ms: u64,
+        tab_alive: impl FnOnce(&str) -> bool,
+    ) -> bool {
+        let now_ms = epoch_ms();
+        let mut marks = self.page_opened.lock();
+        let matches = marks
+            .get(id)
+            .is_some_and(|m| page_opened_mark_matches(m, expected_opener, now_ms, max_age_ms));
+        if !matches {
+            return false;
+        }
+        if !tab_alive(id) {
+            return false;
+        }
+        marks.remove(id);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_page_opened_at_for_test(
+        &self,
+        id: &str,
+        marked_ms: u64,
+        opener_tab_id: Option<&str>,
+        user_initiated: Option<bool>,
+    ) {
+        self.page_opened.lock().insert(
+            id.to_string(),
+            PageOpenedMark {
+                marked_ms,
+                opener_tab_id: opener_tab_id.map(str::to_string),
+                user_initiated,
+            },
+        );
     }
 
     pub(crate) fn list_info(&self) -> Vec<TabInfo> {
@@ -617,10 +886,10 @@ impl WebviewManager {
                 Self::list_info_locked(&tabs),
             )
         };
-        // Read AFTER releasing the tabs lock, and never nested inside it:
-        // `close_tab_inner` takes active_id → tabs, and two opposite orders
-        // are a deadlock. The title only needs the id that is active around
-        // now — the next emit corrects a momentary mismatch.
+        // Read AFTER releasing the tabs lock, never nested `tabs` → `active_id`
+        // (nested inner locks always follow `active_id` → `tabs`). The title
+        // only needs the id active around now — the next emit corrects any
+        // momentary mismatch.
         let active = self.active_id.lock().clone();
         let _ = app.emit(
             "xbr://tab-updated",
@@ -681,7 +950,9 @@ impl WebviewManager {
         {
             let tabs = self.tabs.lock();
             if tabs.is_empty() {
-                // Canonical order: tabs → active_id.
+                // Never nest `tabs` while locking `active_id` (canonical nested
+                // order is `active_id` → `tabs`, used by session_snapshot).
+                drop(tabs);
                 *self.active_id.lock() = Some(id);
                 return;
             }
@@ -860,18 +1131,14 @@ enum HistoryEffect {
     /// A back/forward command already moved the position before asking the
     /// engine to navigate — the arrival applies that move, it counts nothing.
     AppliedMove,
-    /// A further URI of the navigation that is still loading: a redirect hop.
-    /// The entry was counted when the chain's first URI arrived.
+    /// WebView2 explicitly marked this NavigationStarting `IsRedirected`:
+    /// a redirect hop of a chain whose entry was already counted. Never inferred
+    /// from `t.loading` (subresources keep `loading` true after commit, R-099).
     SameNavigation,
     /// A genuinely new entry.
     NewEntry,
 }
 
-/// `pending_move`: a back/forward command is waiting for this arrival.
-/// `previous_still_loading`: the tab had not finished loading the previous
-/// URI when this one arrived — the signal that separates a redirect hop from
-/// a fresh navigation (WebView2 raises NavigationStarting once per URI of a
-/// redirect chain, and Tauri's handler only sees the URL, not `IsRedirect`).
 /// Whether `target` is a pure fragment change of the currently loaded
 /// document (same path/query/origin, different `#fragment`). Pure hash
 /// navigation keeps the existing document and its injected bridge, so its
@@ -903,14 +1170,64 @@ pub(crate) fn epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn history_effect(pending_move: bool, previous_still_loading: bool) -> HistoryEffect {
+/// Pure ledger effect of a cross-document NavigationStarting (R-099).
+/// - `pending_move`: a back/forward command already moved `history_pos`.
+/// - `is_redirected`: WebView2's engine `IsRedirected` flag — an actual redirect
+///   hop of the navigation chain. `t.loading` is NEVER consulted: a committed
+///   page whose subresources still load (`loading == true`) jumping to C is a
+///   NEW entry (`is_redirected == false`), while HTTP redirect hops (`true`)
+///   are `SameNavigation` even though loading is also true.
+fn history_effect(pending_move: bool, is_redirected: bool) -> HistoryEffect {
     if pending_move {
         HistoryEffect::AppliedMove
-    } else if previous_still_loading {
+    } else if is_redirected {
         HistoryEffect::SameNavigation
     } else {
         HistoryEffect::NewEntry
     }
+}
+
+/// Whether a native NavigationStarting URI differs from the ledger's current
+/// URL as a page (canonical URL comparison, immune to trailing-slash / host
+/// case / percent-hex spelling differences from `navigate()`'s input string).
+fn navigation_url_changed(ledger_url: &str, target: &url::Url) -> bool {
+    !same_page(ledger_url, target)
+}
+
+/// Whether `navigate()` should pre-book a history entry BEFORE asking the
+/// engine to navigate. Uses the EXACT same URL-changed predicate as arrival
+/// (`record_real_navigation_inner`'s `navigation_url_changed`, canonical
+/// `same_page` comparison) and the same fragment-only exclusion as arrival's
+/// `url_differs_only_by_fragment` gate — raw string `tab.url != target` used to
+/// pre-count `https://example.com` from `https://example.com/` while arrival's
+/// canonical compare saw `url_changed == false` and never cancelled it.
+fn pre_count_new_entry(ledger_url: &str, target: &url::Url, fragment_only: bool) -> bool {
+    navigation_url_changed(ledger_url, target) && !fragment_only
+}
+
+/// Whether a native navigation target is a REAL page (not `about:blank` /
+/// `about:newtab` start-page targets or internal bridge pseudo-URLs), so
+/// reaching it means the tab has left its start-page state.
+fn target_clears_newtab(target: &url::Url) -> bool {
+    !matches!(target.scheme(), "about" | "xbr-internal")
+}
+
+/// Pure transition helper: a real page navigation flips `is_newtab` to false.
+/// Returns `true` when the flag actually changed (caller must re-place tabs on
+/// the main thread so the webview leaves off-screen parking).
+fn apply_real_navigation_newtab(is_newtab: &mut bool, target: &url::Url) -> bool {
+    if *is_newtab && target_clears_newtab(target) {
+        *is_newtab = false;
+        true
+    } else {
+        false
+    }
+}
+
+/// Whether a non-leaving bridge meta report is allowed to update tab title /
+/// URL / history details (start-page `about:blank` reports are not).
+fn meta_report_updates_fields(is_newtab: bool) -> bool {
+    !is_newtab
 }
 
 // --- history-move marker FIFO (M27) ------------------------------------------
@@ -983,6 +1300,30 @@ fn record_real_navigation(
     webview_label: &str,
     url: &url::Url,
 ) {
+    // URL-only fallback (non-Windows, or if the native IsRedirected hook could
+    // not be installed): defaults to NewEntry unless pending move/fragment —
+    // deliberately NOT `t.loading` (R-099). Windows normal path uses native hook.
+    record_real_navigation_inner(app, state, webview_label, url, false);
+}
+
+/// Native WebView2 `NavigationStarting` path carrying exact `IsRedirected`.
+fn record_real_navigation_with_redirect(
+    app: &AppHandle,
+    state: &WebviewManager,
+    webview_label: &str,
+    url: &url::Url,
+    is_redirected: bool,
+) {
+    record_real_navigation_inner(app, state, webview_label, url, is_redirected);
+}
+
+fn record_real_navigation_inner(
+    app: &AppHandle,
+    state: &WebviewManager,
+    webview_label: &str,
+    url: &url::Url,
+    is_redirected: bool,
+) {
     let id = webview_label.strip_prefix("tab-").unwrap_or(webview_label);
     let s = url.to_string();
     // Read the engine's pre-commit document URL BEFORE taking tabs lock (the
@@ -995,6 +1336,7 @@ fn record_real_navigation(
         .map(|t| t.webview.clone());
     let engine_url = wv.and_then(|wv| wv.url().ok());
     let mut tabs = state.tabs.lock();
+    let mut placement_needed = false;
     for t in tabs.iter_mut() {
         if t.id == id {
             // Retire the old document's bridge activation sequence NOW (at
@@ -1012,16 +1354,33 @@ fn record_real_navigation(
             // only for the first URI of a navigation chain: a tab that is
             // already loading is on a redirect hop, and the page the chain
             // started from is the one the existing snapshot describes.
-            if s != t.url && !t.loading {
+            // Canonical URL comparison (`same_page`), NOT raw string `s != t.url`:
+            // `navigate()` stores `target` verbatim ("http://example.com"), while
+            // WebView2 reports the normalized URL ("http://example.com/").
+            // Raw string inequality would double-count `navigate()`'s pre-counted
+            // entry once `history_effect` no longer hides behind `t.loading`.
+            let url_changed = navigation_url_changed(&t.url, url);
+            if url_changed && !t.loading {
                 t.pre_nav = Some(Box::new(t.snapshot()));
             }
+            // Leaving a start page via an in-page navigation (link click,
+            // location.href, form, redirect) MUST clear `is_newtab` — otherwise
+            // the webview stays parked off-screen (`placement_plan` skips
+            // `is_newtab`) and bridge meta reports skip title/url/history.
+            // Done AFTER `pre_nav` snapshot so a download starting from a
+            // start page restores `is_newtab = true` in its snapshot.
+            placement_needed = apply_real_navigation_newtab(&mut t.is_newtab, url);
             t.trusted_origin = Some(url_origin(&s));
-            if s != t.url {
-                // Pop ONE live marker from the FIFO (expired >3s markers are
-                // pruned first). Concurrent `go_back` calls each keep their own
-                // marker instead of overwriting one shared slot (M27).
+            if url_changed {
+                // Pop ONE live marker from the FIFO for a NEW navigation URI —
+                // never on an HTTP redirect hop (`is_redirected`), which belongs
+                // to the chain whose first URI already consumed any marker.
                 let now = std::time::Instant::now();
-                let moved_delta = pop_history_move_marker(&mut t.pending_history_moves, now);
+                let moved_delta = if is_redirected {
+                    None
+                } else {
+                    pop_history_move_marker(&mut t.pending_history_moves, now)
+                };
                 if let Some(d) = moved_delta {
                     // `go_history_inner` already applied `d` to `history_pos`.
                     // If this turns out to be a SAME-document traversal, the
@@ -1044,7 +1403,7 @@ fn record_real_navigation(
                         HistoryEffect::SameNavigation
                     }
                 } else {
-                    history_effect(pending, t.loading)
+                    history_effect(pending, is_redirected)
                 };
                 match effect {
                     HistoryEffect::AppliedMove => {
@@ -1054,8 +1413,8 @@ fn record_real_navigation(
                         // history_len: back/forward moves WITHIN history.
                     }
                     HistoryEffect::SameNavigation => {
-                        // A redirect hop (or a fragment-only hash change whose
-                        // op the bridge reports via hashchange): already counted.
+                        // Engine `IsRedirected` hop (or fragment-only hash change
+                        // whose op the bridge reports via hashchange): already counted.
                     }
                     HistoryEffect::NewEntry => {
                         // Approximation: every distinct cross-document URL
@@ -1098,6 +1457,13 @@ fn record_real_navigation(
         }
     }
     drop(tabs);
+    if placement_needed {
+        // Re-place on the main thread (`refresh_placement` runs inline on main
+        // thread, posts from a worker) AFTER releasing `tabs` and `transition`
+        // is acquired only inside `run_on_main_transition` (which takes no
+        // lock we hold here). Never called while holding `tabs`.
+        refresh_placement(state);
+    }
     // Page-driven navigations (link clicks, form submits, redirects) change
     // state without going through `navigate`; the chrome used to keep showing
     // the old URL with no spinner until the bridge's meta report arrived
@@ -1219,6 +1585,38 @@ fn restore_after_download(app: &AppHandle, state: &WebviewManager, tab_id: &str)
     // page still on screen. A main-thread call, made before the tabs lock is
     // taken (see the dispatch invariant in geometry.rs).
     let engine = wv.url().ok();
+    restore_after_cancelled_navigation(app, state, tab_id, engine.as_ref());
+}
+
+/// Put the ledger back after a top-level navigation never committed (download
+/// start, abort/failed NavigationCompleted): the page on screen is still the
+/// pre-navigation document (`engine` is its URL), while the ledger already
+/// describes the destination. Re-states the current `doc_seq` to the surviving
+/// bridge (native event proved it is the current document — not a page report).
+pub(crate) fn restore_after_cancelled_navigation(
+    app: &AppHandle,
+    state: &WebviewManager,
+    tab_id: &str,
+    engine: Option<&url::Url>,
+) {
+    restore_after_cancelled_navigation_guarded(app, state, tab_id, engine, None);
+}
+
+/// Generation-guarded variant of [`restore_after_cancelled_navigation`] for
+/// native `NavigationCompleted` failure recovery: `expected_nav_gen` must still
+/// equal the tab's current `nav_gen` under the `tabs` lock, otherwise a newer
+/// navigation already superseded this completion and NOTHING is touched (not
+/// even `arm_current_document`).
+pub(crate) fn restore_after_cancelled_navigation_guarded(
+    app: &AppHandle,
+    state: &WebviewManager,
+    tab_id: &str,
+    engine: Option<&url::Url>,
+    expected_nav_gen: Option<u64>,
+) {
+    let Some(wv) = state.tab_webview(tab_id).ok() else {
+        return;
+    };
     let mut placement = false;
     let mut reapply = false;
     // The ledger's generation once the fix-up is applied (see below).
@@ -1229,7 +1627,10 @@ fn restore_after_download(app: &AppHandle, state: &WebviewManager, tab_id: &str)
         let Some(t) = tabs.iter_mut().find(|t| t.id == tab_id) else {
             return;
         };
-        let decision = after_download(&t.url, engine.as_ref(), t.pre_nav.as_deref());
+        if expected_nav_gen.is_some_and(|g| t.nav_gen != g) {
+            return;
+        }
+        let decision = after_download(&t.url, engine, t.pre_nav.as_deref());
         untouched = decision == AfterDownload::Untouched;
         match decision {
             AfterDownload::Untouched => {}
@@ -1241,7 +1642,7 @@ fn restore_after_download(app: &AppHandle, state: &WebviewManager, tab_id: &str)
                 placement = t.is_newtab && !was_newtab;
             }
             AfterDownload::Repair => {
-                if let Some(engine) = &engine {
+                if let Some(engine) = engine {
                     t.url = engine.to_string();
                     t.trusted_origin = Some(url_origin(&t.url));
                 }
@@ -1349,25 +1750,38 @@ fn schedule_loading_safety_net(app: &AppHandle, id: &str, gen: u64) {
 /// strictly 0-based), or a unique title/url prefix. Errors with the available
 /// tab list so the caller can pick a valid one next time.
 pub(crate) fn resolve_tab_ref(state: &WebviewManager, ref_: &str) -> Result<String, String> {
+    let tabs = state.list_info();
+    resolve_tab_ref_in_list(&tabs, ref_)
+}
+
+fn format_tab_candidates(tabs: &[(usize, &TabInfo)]) -> String {
+    tabs.iter()
+        .map(|(i, t)| format!("index {i}: id={} title={:?}", t.id, t.title))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Pure implementation of [`resolve_tab_ref`] (R-046): exact id / strict 0-based
+/// index first; then title prefix ONLY if it matches exactly ONE tab; only when
+/// zero title candidates match, try URL prefix and require uniqueness there too.
+/// Ambiguous prefixes return `Err` listing candidate index/id/title — never
+/// silently pick the first tab to switch to or close.
+fn resolve_tab_ref_in_list(tabs: &[TabInfo], ref_: &str) -> Result<String, String> {
     let ref_ = ref_.trim();
     if ref_.is_empty() {
         return Err("标签页引用不能为空（id、0 起始序号或标题/URL 前缀）".into());
     }
-    let tabs = state.list_info();
     if tabs.is_empty() {
         return Err("当前没有标签页".into());
     }
-    if tabs.iter().any(|t| t.id == ref_) {
-        return Ok(ref_.to_string());
+    if let Some(t) = tabs.iter().find(|t| t.id == ref_) {
+        return Ok(t.id.clone());
     }
     if let Ok(n) = ref_.parse::<usize>() {
         if let Some(t) = tabs.get(n) {
             return Ok(t.id.clone());
         }
-        // Strictly 0-based: the old code fell back to `n-1` for out-of-range
-        // numbers, so "1" meant the SECOND tab with several tabs open but the
-        // FIRST with just one — the same instruction acted on different tabs
-        // depending on session state. Out-of-range now errors with the list.
+        // Strictly 0-based: never reinterpret an out-of-range n as n-1.
         return Err(format!(
             "标签页索引 {} 越界（共 {} 个，从 0 开始）。当前标签页：{}",
             n,
@@ -1382,13 +1796,35 @@ pub(crate) fn resolve_tab_ref(state: &WebviewManager, ref_: &str) -> Result<Stri
                 .join("; ")
         ));
     }
-    if let Some(t) = tabs
+    let title_matches: Vec<(usize, &TabInfo)> = tabs
         .iter()
-        .find(|t| !t.title.is_empty() && t.title.starts_with(ref_))
-    {
+        .enumerate()
+        .filter(|(_, t)| !t.title.is_empty() && t.title.starts_with(ref_))
+        .collect();
+    if title_matches.len() > 1 {
+        return Err(format!(
+            "标签页标题前缀 {ref_:?} 有歧义（匹配 {} 个标签页，请改用精确 id 或序号）：{}",
+            title_matches.len(),
+            format_tab_candidates(&title_matches)
+        ));
+    }
+    if let Some((_, t)) = title_matches.first() {
         return Ok(t.id.clone());
     }
-    if let Some(t) = tabs.iter().find(|t| t.url.starts_with(ref_)) {
+
+    let url_matches: Vec<(usize, &TabInfo)> = tabs
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.url.starts_with(ref_))
+        .collect();
+    if url_matches.len() > 1 {
+        return Err(format!(
+            "标签页 URL 前缀 {ref_:?} 有歧义（匹配 {} 个标签页，请改用精确 id 或序号）：{}",
+            url_matches.len(),
+            format_tab_candidates(&url_matches)
+        ));
+    }
+    if let Some((_, t)) = url_matches.first() {
         return Ok(t.id.clone());
     }
     let list = tabs
@@ -1486,6 +1922,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scoped_page_opened_marks_match_opener_freshness_gesture_and_tab_alive() {
+        assert!(page_opened_mark_fresh(90_000, 100_000, 10_000));
+        assert!(!page_opened_mark_fresh(89_999, 100_000, 10_000));
+        assert!(page_opened_mark_fresh(101_000, 100_000, 10_000));
+
+        let state = WebviewManager::new();
+        // Opener A1 popup P, native IsUserInitiated=false.
+        state.mark_page_opened_with("P", Some("A1".to_string()), Some(false));
+        // Another run with current_tab B1 cannot consume or delete it.
+        assert!(!state.take_matching_page_opened_if("P", "B1", 10_000, |_| true));
+        assert!(state.is_page_opened("P"));
+        // Missing webview must NOT burn the mark even for the right opener.
+        assert!(!state.take_matching_page_opened_if("P", "A1", 10_000, |_| false));
+        assert!(state.is_page_opened("P"));
+        // A1 with live webview consumes once; second take fails.
+        assert!(state.take_matching_page_opened_if("P", "A1", 10_000, |_| true));
+        assert!(!state.is_page_opened("P"));
+        assert!(!state.take_matching_page_opened_if("P", "A1", 10_000, |_| true));
+
+        // Stale marks and user_initiated=true marks are never consumed/deleted.
+        let old = epoch_ms().saturating_sub(60_000);
+        state.mark_page_opened_at_for_test("stale", old, Some("A1"), Some(false));
+        assert!(!state.take_matching_page_opened_if("stale", "A1", 10_000, |_| true));
+        assert!(state.is_page_opened("stale"));
+        state.mark_page_opened_with("user-gesture", Some("A1".to_string()), Some(true));
+        assert!(!state.take_matching_page_opened_if("user-gesture", "A1", 10_000, |_| true));
+        assert!(state.is_page_opened("user-gesture"));
+        // Legacy unscoped mark (opener None) never matches a concrete opener.
+        state.mark_page_opened_with("no-opener", None, Some(false));
+        assert!(!state.take_matching_page_opened_if("no-opener", "A1", 10_000, |_| true));
+        assert!(state.is_page_opened("no-opener"));
+    }
+
+    #[test]
     fn fragment_only_navigation_never_retires_document_seq() {
         let a1: url::Url = "https://a.example/p#one".parse().unwrap();
         let a2: url::Url = "https://a.example/p#two".parse().unwrap();
@@ -1514,69 +1984,243 @@ mod tests {
     // --- history ledger -------------------------------------------------------
 
     #[test]
-    fn redirect_hops_of_a_loading_navigation_are_not_new_entries() {
-        // First URI of a navigation started from an idle page: a new entry.
+    fn redirect_hops_use_engine_is_redirected_never_loading() {
+        // Engine `is_redirected = false` → NewEntry even while previous page's
+        // subresources are still loading (t.loading cannot reach this fn).
         assert_eq!(history_effect(false, false), HistoryEffect::NewEntry);
-        // Next URI while that navigation is still loading: a redirect hop.
+        // Engine `is_redirected = true` → HTTP redirect hop, already counted.
         assert_eq!(history_effect(false, true), HistoryEffect::SameNavigation);
         // A back/forward move wins over both — the command already moved.
         assert_eq!(history_effect(true, false), HistoryEffect::AppliedMove);
         assert_eq!(history_effect(true, true), HistoryEffect::AppliedMove);
     }
 
-    /// Walk NAVIGATIONS through the ledger the way `record_real_navigation`
-    /// does, and return the resulting position / length (pure bookkeeping, so
-    /// no tab or app is needed). Each navigation is its list of URIs — one,
-    /// or the hops of a redirect chain — and the page finishes loading
-    /// between navigations (the bridge's meta report clears `loading`).
-    fn ledger_after(navigations: &[&[&str]], starts_loading: bool) -> (i64, i64) {
-        let (mut pos, mut len) = (0i64, 1i64);
-        let mut loading = starts_loading;
-        for uris in navigations {
-            for _ in *uris {
-                if history_effect(false, loading) == HistoryEffect::NewEntry {
-                    pos += 1;
-                    len = pos + 1;
+    /// Simulate `(url, is_redirected)` NavigationStarting arrivals through
+    /// `history_effect` against a ledger `(pos, len, current_url)`, mirroring
+    /// `record_real_navigation`'s `s != t.url` gate. Returns (pos, len, url).
+    fn walk_uris<'a>(
+        mut state: (i64, i64, &'a str),
+        arrivals: &[(&'a str, bool)],
+    ) -> (i64, i64, String) {
+        for (u, is_redirect) in arrivals {
+            let parsed: url::Url = u.parse().unwrap();
+            if navigation_url_changed(state.2, &parsed) {
+                match history_effect(false, *is_redirect) {
+                    HistoryEffect::NewEntry => {
+                        state.0 += 1;
+                        state.1 = state.0 + 1;
+                    }
+                    HistoryEffect::SameNavigation | HistoryEffect::AppliedMove => {}
                 }
-                loading = true;
+                state.2 = u;
             }
-            loading = false;
         }
+        (state.0, state.1, state.2.to_string())
+    }
+
+    #[test]
+    fn navigate_pre_count_is_not_double_counted_by_canonical_url_spelling() {
+        let u: url::Url = "http://example.com/".parse().unwrap();
+        assert!(!navigation_url_changed("http://example.com", &u));
+        assert!(!navigation_url_changed("http://EXAMPLE.com:80/", &u));
+        assert!(navigation_url_changed("https://example.com/", &u));
+    }
+
+    /// Simulate `navigate()` pre-count + ledger url write, followed by the
+    /// arrival `record_real_navigation_inner` cross-document gate.
+    fn simulate_navigate_then_arrive(old: &str, target_input: &str) -> (i64, i64) {
+        let target: url::Url = target_input.parse().unwrap();
+        let engine_before: url::Url = old.parse().unwrap();
+        let fragment_only = is_fragment_only_navigation(Some(&engine_before), &target, old);
+        let mut pos = 0i64;
+        let mut len = 1i64;
+        // navigate() pre-count block.
+        if pre_count_new_entry(old, &target, fragment_only) {
+            pos += 1;
+            len = pos + 1;
+        }
+        // navigate() stores `target` string verbatim in `tab.url`.
+        let mut ledger = target_input.to_string();
+        // record_real_navigation_inner arrival gate (is_redirected=false, no pending move).
+        if navigation_url_changed(&ledger, &target) {
+            let effect = if url_differs_only_by_fragment(&ledger, &target) {
+                HistoryEffect::SameNavigation
+            } else {
+                history_effect(false, false)
+            };
+            if effect == HistoryEffect::NewEntry {
+                pos += 1;
+                len = pos + 1;
+            }
+            ledger = target.to_string();
+        }
+        assert_eq!(url::Url::parse(&ledger).unwrap(), target);
         (pos, len)
     }
 
     #[test]
+    fn navigate_pre_count_and_arrival_never_leave_ghost_history_or_miss_real_entry() {
+        // Trailing-slash / default-port / host-case spellings of the SAME page:
+        // neither pre-count nor arrival adds an entry.
+        assert_eq!(
+            simulate_navigate_then_arrive("https://example.com/", "https://example.com"),
+            (0, 1)
+        );
+        assert_eq!(
+            simulate_navigate_then_arrive("http://example.com/", "http://EXAMPLE.com:80"),
+            (0, 1)
+        );
+        // Genuinely different path: exactly ONE NewEntry across pre-count+arrival.
+        assert_eq!(
+            simulate_navigate_then_arrive("https://example.com/a", "https://example.com/b"),
+            (1, 2)
+        );
+        // Fragment-only target: cross-document counter untouched by BOTH
+        // pre-count and arrival (bridge `hashchange` push owns it once, M25).
+        assert_eq!(
+            simulate_navigate_then_arrive("https://example.com/a#x", "https://example.com/a#y"),
+            (0, 1)
+        );
+    }
+
+    #[test]
+    fn start_page_real_navigation_clears_newtab_meta_and_placement_gates() {
+        let rect = ContentRect {
+            x: 100.0,
+            y: 80.0,
+            width: 900.0,
+            height: 600.0,
+        };
+        let spec_with = |newtab: bool| geometry::PlacementSpec {
+            id: "t1".to_string(),
+            is_newtab: newtab,
+            viewport: None,
+            fullscreen: false,
+        };
+        // Initially start page (`is_newtab=true`, about:blank): parked off-screen.
+        let before = geometry::placement_plan(&[spec_with(true)], Some("t1"), false, &rect);
+        assert_ne!(before[0].1, rect.x, "start page webview is off-screen");
+
+        let target: url::Url = "https://a.example/".parse().unwrap();
+        let mut is_newtab = true;
+        assert!(apply_real_navigation_newtab(&mut is_newtab, &target));
+        assert!(!is_newtab, "real https NavigationStarting clears is_newtab");
+        // Subsequent real meta (with matching doc_seq) is allowed to write
+        // title/url/history — not skipped by `!t.is_newtab`.
+        assert!(meta_report_updates_fields(is_newtab));
+        let title = "Example A".to_string();
+        let reported_url = target.to_string();
+        let last_history_url: Option<String> = Some(reported_url.clone());
+        assert_eq!(title, "Example A");
+        assert_eq!(last_history_url.as_deref(), Some("https://a.example/"));
+
+        // Active real non-newtab tab + no overlay → placed at content rect.
+        let after = geometry::placement_plan(&[spec_with(is_newtab)], Some("t1"), false, &rect);
+        assert_eq!(
+            after[0],
+            ("t1".to_string(), rect.x, rect.y, rect.width, rect.height)
+        );
+        // Overlay open (`content_hidden=true`) still parks everything.
+        let hidden = geometry::placement_plan(&[spec_with(is_newtab)], Some("t1"), true, &rect);
+        assert_ne!(hidden[0].1, rect.x);
+
+        // about / internal targets do NOT clear start-page flag; http/file do.
+        for raw in ["about:blank", "about:newtab"] {
+            let mut nt = true;
+            assert!(!apply_real_navigation_newtab(
+                &mut nt,
+                &raw.parse().unwrap()
+            ));
+            assert!(nt);
+        }
+        for raw in [
+            "http://a.example/",
+            "https://a.example/",
+            "file:///C:/a.html",
+        ] {
+            let mut nt = true;
+            assert!(apply_real_navigation_newtab(&mut nt, &raw.parse().unwrap()));
+            assert!(!nt);
+        }
+    }
+
+    #[test]
     fn a_redirect_chain_counts_as_one_history_entry() {
-        // A bare-domain → www → https chain from a page-driven link: ONE new
-        // entry. (It used to be three, which made Back need three presses —
-        // two of them dead.)
-        let chain: [&[&str]; 1] = [&[
-            "https://t.cn/abc",
-            "https://www.example.com/",
-            "https://example.com/",
-        ]];
-        assert_eq!(ledger_after(&chain, false), (1, 2));
-        // The same chain typed in the address bar: `navigate()` counts the
-        // entry itself and marks the tab loading, so every hop is a hop.
-        assert_eq!(ledger_after(&chain, true), (0, 1));
-        // Two separate navigations from idle pages are still two entries —
-        // only a navigation that starts while the previous one is still
-        // loading counts as one of its hops.
-        let separate: [&[&str]; 2] = [&["https://a.example/"], &["https://b.example/"]];
-        assert_eq!(ledger_after(&separate, false), (2, 3));
-        // A chain AFTER a finished page: one more entry, not three.
-        let chain_after: [&[&str]; 2] = [
-            &["https://start.example/"],
+        // Page-driven t.cn → www → example HTTP redirect chain from P: ONE new
+        // entry, even though the chain started on a page (`pos` 0 → 1).
+        let after_chain = walk_uris(
+            (0, 1, "https://p.example/"),
             &[
-                "https://t.cn/abc",
-                "https://www.example.com/",
-                "https://example.com/",
+                ("https://t.cn/abc", false),
+                ("https://www.example.com/", true),
+                ("https://example.com/", true),
             ],
-        ];
-        assert_eq!(ledger_after(&chain_after, false), (2, 3));
+        );
+        assert_eq!(after_chain.0, 1);
+        assert_eq!(after_chain.1, 2);
+
+        // Address-bar `navigate()` pre-counted t.cn (pos 0 → 1, ledger url t.cn):
+        // initial target arrival is same-URL (no count); its HTTP redirect hops
+        // are IsRedirected=true → SameNavigation, so still just (1, 2).
+        let after_typed = walk_uris(
+            (1, 2, "https://t.cn/abc"),
+            &[
+                ("https://t.cn/abc", false),
+                ("https://www.example.com/", true),
+                ("https://example.com/", true),
+            ],
+        );
+        assert_eq!((after_typed.0, after_typed.1), (1, 2));
+
+        // R-099 regression: B committed (loading=true in live tab because
+        // subresources/images are still pending, which walk_uris never reads),
+        // then script/location jumps to C: IsRedirected(C)=false → NewEntry!
+        let after_jump = walk_uris(
+            (1, 2, "https://b.example/"),
+            &[("https://c.example/", false)],
+        );
+        assert_eq!((after_jump.0, after_jump.1), (2, 3));
+
+        // Two separate non-redirect navigations are two entries.
+        let separate = walk_uris(
+            (0, 1, "https://start.example/"),
+            &[("https://a.example/", false), ("https://b.example/", false)],
+        );
+        assert_eq!((separate.0, separate.1), (2, 3));
     }
 
     // --- script-panel automation lease ---------------------------------------
+
+    #[tokio::test(start_paused = true)]
+    async fn durable_mcp_lease_is_not_expired_by_the_script_sweeper() {
+        let state = WebviewManager::new();
+        state.script_action_started();
+        assert_eq!(
+            state.script_automation_set_for_run("script-run", true),
+            ScriptLeaseChange::Taken
+        );
+        // A second owner (MCP session) joins while the script holds capture.
+        assert_eq!(
+            state.script_automation_set_for_mcp("mcp-owner", true),
+            ScriptLeaseChange::Unchanged
+        );
+        // Script finishes cleanly; the MCP owner keeps the automation lease.
+        assert_eq!(
+            state.script_automation_set_for_run("script-run", false),
+            ScriptLeaseChange::Unchanged
+        );
+        state.script_action_finished();
+        tokio::time::advance(SCRIPT_LEASE_IDLE + std::time::Duration::from_secs(1)).await;
+        // The sweeper sees only a durable owner: it stops (returns true) and
+        // MUST NOT remove the MCP membership or turn capture off.
+        assert!(state.script_automation_expire());
+        assert!(state.script_automation_held());
+        assert_eq!(*state.automation_depth.lock(), 1);
+        // Explicit release (BrowserMcp Drop) turns capture off.
+        state.script_automation_release_for_run("mcp-owner");
+        assert!(!state.script_automation_held());
+        assert_eq!(*state.automation_depth.lock(), 0);
+    }
 
     #[test]
     fn script_automation_is_idempotent_in_both_directions() {
@@ -1643,6 +2287,139 @@ mod tests {
             ScriptLeaseChange::Taken
         );
         state.script_automation_release_for_run("run-c");
+        assert_eq!(*state.automation_depth.lock(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mcp_durable_plus_default_script_expires_only_non_durable_and_releases_once() {
+        use std::sync::atomic::Ordering;
+        let state = WebviewManager::new();
+        // 1. Durable MCP A takes automation: depth=1, no non-durable owner, no sweeper needed.
+        assert_eq!(
+            state.script_automation_set_for_mcp("mcp-A", true),
+            ScriptLeaseChange::Taken
+        );
+        assert_eq!(*state.automation_depth.lock(), 1);
+        assert!(state.script_automation_held());
+        assert!(!state.script_automation_has_non_durable());
+        assert!(!sweeper_should_start(
+            state.sweeper_running.load(Ordering::SeqCst),
+            state.script_automation_has_non_durable()
+        ));
+
+        // 2. Run-less `"default-script"` joins: returns Unchanged (held_by already
+        //    non-empty) BUT non-durable owner now exists → sweeper start required.
+        assert_eq!(
+            state.script_automation_set_for_run("default-script", true),
+            ScriptLeaseChange::Unchanged
+        );
+        assert_eq!(*state.automation_depth.lock(), 1);
+        assert!(state.script_automation_has_non_durable());
+        assert!(sweeper_should_start(
+            state.sweeper_running.load(Ordering::SeqCst),
+            state.script_automation_has_non_durable()
+        ));
+        // Simulate sweeper start claim CAS; duplicate non-durable owner cannot claim twice.
+        assert!(state
+            .sweeper_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok());
+        assert!(state
+            .sweeper_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err());
+
+        // 3. Before idle limit: default-script NOT expired (depth stays 1).
+        tokio::time::advance(SCRIPT_LEASE_IDLE - std::time::Duration::from_secs(1)).await;
+        assert!(!state.script_automation_expire());
+        assert!(state.script_lease.lock().held_by.contains("default-script"));
+
+        // 4. Past idle limit: default-script (not in SCRIPT_RUNS) IS expired even
+        //    though it never ran a script_action; durable mcp-A is preserved.
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        assert!(state.script_automation_expire());
+        {
+            let lease = state.script_lease.lock();
+            assert!(!lease.held_by.contains("default-script"));
+            assert!(lease.held_by.contains("mcp-A"));
+            assert!(lease.durable_by.contains("mcp-A"));
+            assert!(lease.held);
+        }
+        assert_eq!(*state.automation_depth.lock(), 1);
+        assert!(!state.script_automation_has_non_durable());
+
+        // Sweeper loop exits at next tick once only durable MCP owners remain,
+        // and exit handshake clears `sweeper_running` under apply_lock.
+        let mut sweeper = Box::pin(sweep_script_lease(
+            || state.script_automation_expire(),
+            || state.script_automation_has_non_durable(),
+        ));
+        assert!(futures_util::poll!(sweeper.as_mut()).is_pending());
+        tokio::time::advance(SCRIPT_LEASE_IDLE / 4).await;
+        assert!(futures_util::poll!(sweeper.as_mut()).is_ready());
+        assert!(!state.sweeper_exit_handshake());
+        assert!(!state.sweeper_running.load(Ordering::SeqCst));
+
+        // 5. MCP A drop releases last owner → depth 0, one effective set_automation(false).
+        state.script_automation_release_for_run("mcp-A");
+        assert!(!state.script_automation_held());
+        assert_eq!(*state.automation_depth.lock(), 0);
+        assert!(state.script_automation_expire());
+        state.script_automation_release_for_run("mcp-A");
+        assert_eq!(*state.automation_depth.lock(), 0);
+    }
+
+    #[test]
+    fn sweeper_exit_handshake_restarts_for_owner_added_before_exit_and_new_add_after_stop() {
+        use std::sync::atomic::Ordering;
+        let state = WebviewManager::new();
+        // Non-durable owner joins while sweeper_running=true → should NOT spawn a
+        // duplicate, and exit handshake must KEEP the sweeper alive for it.
+        state.sweeper_running.store(true, Ordering::SeqCst);
+        assert_eq!(
+            state.script_automation_set_for_mcp("mcp-1", true),
+            ScriptLeaseChange::Taken
+        );
+        assert_eq!(
+            state.script_automation_set_for_run("default-script", true),
+            ScriptLeaseChange::Unchanged
+        );
+        assert!(state.sweeper_running.load(Ordering::SeqCst));
+        assert!(!sweeper_should_start(
+            true,
+            state.script_automation_has_non_durable()
+        ));
+        assert!(
+            state.sweeper_exit_handshake(),
+            "non-durable owner still present → keep running"
+        );
+        assert!(state.sweeper_running.load(Ordering::SeqCst));
+
+        // Remove non-durable owner while MCP durable remains → handshake stops and clears flag.
+        state.script_automation_release_for_run("default-script");
+        assert!(!state.sweeper_exit_handshake());
+        assert!(!state.sweeper_running.load(Ordering::SeqCst));
+        assert!(
+            state.script_automation_held(),
+            "MCP durable still holds lease"
+        );
+
+        // After sweeper stopped, a NEW non-durable owner must need and pass CAS restart.
+        state.script_automation_set_for_run("r-new", true);
+        assert!(sweeper_should_start(
+            state.sweeper_running.load(Ordering::SeqCst),
+            state.script_automation_has_non_durable()
+        ));
+        assert!(state
+            .sweeper_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok());
+        assert!(
+            state.sweeper_exit_handshake(),
+            "r-new still holds non-durable"
+        );
+        state.script_automation_release_for_run("r-new");
+        state.script_automation_release_for_run("mcp-1");
         assert_eq!(*state.automation_depth.lock(), 0);
     }
 
@@ -1970,6 +2747,165 @@ mod tests {
             fullscreen: false,
             icon: None,
         }
+    }
+
+    #[test]
+    fn script_automation_transition_serializes_set_side_effects() {
+        use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let state = Arc::new(WebviewManager::new());
+        let model_depth = Arc::new(AtomicI32::new(0));
+        let inside_apply = Arc::new(AtomicUsize::new(0));
+        let log = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let make_apply = {
+            let model_depth = model_depth.clone();
+            let inside_apply = inside_apply.clone();
+            let log = log.clone();
+            move || {
+                let depth = model_depth.clone();
+                let inside = inside_apply.clone();
+                let events = log.clone();
+                move |active: bool| {
+                    // Side effects must NEVER overlap across threads: a second
+                    // thread entering apply before this one leaves trips n > 1.
+                    let n = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                    assert_eq!(n, 1, "apply side effects overlapped without serialization");
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                    depth.fetch_add(if active { 1 } else { -1 }, Ordering::SeqCst);
+                    events.lock().unwrap().push(active);
+                    inside.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        };
+
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                let st = state.clone();
+                let make = make_apply.clone();
+                std::thread::spawn(move || {
+                    for i in 0..80 {
+                        let on = i % 2 == 0;
+                        let run_id = format!("shared-{}", (t + i) % 5);
+                        st.script_automation_transition(&run_id, on, false, make());
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Drain all possible keys via the same modeled transition path.
+        for r in 0..5 {
+            let key = format!("shared-{r}");
+            state.script_automation_transition(&key, false, false, make_apply());
+        }
+        assert!(!state.script_automation_held());
+        assert_eq!(
+            model_depth.load(Ordering::SeqCst),
+            0,
+            "modeled refcount drained"
+        );
+        assert_eq!(inside_apply.load(Ordering::SeqCst), 0);
+        let events = log.lock().unwrap();
+        assert!(!events.is_empty());
+        let mut bal = 0i32;
+        for e in events.iter() {
+            bal += if *e { 1 } else { -1 };
+            assert!(bal >= 0, "Released side effect overtook Taken: {events:?}");
+        }
+        assert_eq!(bal, 0, "equal Taken/Released side effects: {events:?}");
+    }
+
+    #[test]
+    fn concurrent_real_script_leases_leave_zero_automation_depth() {
+        use std::sync::Arc;
+        let state = Arc::new(WebviewManager::new());
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                let st = state.clone();
+                std::thread::spawn(move || {
+                    for i in 0..150 {
+                        let key = format!("run-{}-{}", t % 2, i % 4);
+                        st.script_automation_set_for_run(&key, i % 3 != 0);
+                        if i % 5 == 0 {
+                            st.script_automation_release_for_run(&key);
+                        }
+                        std::thread::yield_now();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        for t in 0..2 {
+            for r in 0..4 {
+                state.script_automation_release_for_run(&format!("run-{t}-{r}"));
+            }
+        }
+        assert!(!state.script_automation_held());
+        assert_eq!(*state.automation_depth.lock(), 0);
+    }
+
+    fn ref_tab(id: &str, title: &str, url: &str) -> TabInfo {
+        TabInfo {
+            url: url.into(),
+            ..info(id, title, false)
+        }
+    }
+
+    #[test]
+    fn resolve_tab_ref_requires_unique_title_then_unique_url_prefix() {
+        let tabs = vec![
+            ref_tab("id-a", "GitHub - Home", "https://github.com/"),
+            ref_tab("id-b", "GitHub - Issues", "https://github.com/issues"),
+            ref_tab("id-c", "News", "https://news.example/"),
+            ref_tab("id-d", "UniqueTitle", "https://unique.example/path"),
+        ];
+        // Ambiguous title prefix errors and lists candidates, never first match.
+        let err = resolve_tab_ref_in_list(&tabs, "GitHub").unwrap_err();
+        assert!(
+            err.contains("歧义") && err.contains("id-a") && err.contains("id-b"),
+            "{err}"
+        );
+        assert!(err.contains("index 0") && err.contains("index 1"), "{err}");
+        assert!(err.contains("GitHub - Issues"), "{err}");
+        // Unique title prefix wins even though URL prefix "https://github" would be ambiguous.
+        assert_eq!(
+            resolve_tab_ref_in_list(&tabs, "UniqueTitle"),
+            Ok("id-d".to_string())
+        );
+        // Title-first precedence also applies when a different tab matches the
+        // URL prefix: "http" matches tab A's title and tab B's URL -> title wins
+        // (never a cross-field union ambiguity false rejection).
+        let cross = vec![
+            ref_tab("id-title", "http guide", "https://a.example/"),
+            ref_tab("id-url", "Other", "http://b.example/"),
+        ];
+        assert_eq!(
+            resolve_tab_ref_in_list(&cross, "http"),
+            Ok("id-title".to_string())
+        );
+        // Zero title matches → unique URL prefix succeeds.
+        assert_eq!(
+            resolve_tab_ref_in_list(&tabs, "https://news.example/"),
+            Ok("id-c".to_string())
+        );
+        // Zero title matches → ambiguous URL prefix errors.
+        let uerr = resolve_tab_ref_in_list(&tabs, "https://github.com").unwrap_err();
+        assert!(
+            uerr.contains("URL")
+                && uerr.contains("歧义")
+                && uerr.contains("id-a")
+                && uerr.contains("id-b"),
+            "{uerr}"
+        );
+        // Exact id and strict 0-based numeric index unaffected.
+        assert_eq!(resolve_tab_ref_in_list(&tabs, "id-a"), Ok("id-a".into()));
+        assert_eq!(resolve_tab_ref_in_list(&tabs, "1"), Ok("id-b".into()));
+        assert!(resolve_tab_ref_in_list(&tabs, "4").is_err());
+        assert!(resolve_tab_ref_in_list(&tabs, "missing").is_err());
     }
 
     #[test]

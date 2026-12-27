@@ -65,6 +65,36 @@
     arrIndexOf: Array.prototype.indexOf,
     arrSlice: Array.prototype.slice,
     arrConcat: Array.prototype.concat,
+    arrJoin: Array.prototype.join,
+    arrReverse: Array.prototype.reverse,
+    arrMap: Array.prototype.map,
+    Map: window.Map,
+    WeakMap: window.WeakMap,
+    Set: window.Set,
+    mapGet: window.Map && window.Map.prototype && window.Map.prototype.get,
+    mapSet: window.Map && window.Map.prototype && window.Map.prototype.set,
+    mapDelete: window.Map && window.Map.prototype && window.Map.prototype.delete,
+    mapHas: window.Map && window.Map.prototype && window.Map.prototype.has,
+    mapClear: window.Map && window.Map.prototype && window.Map.prototype.clear,
+    mapForEach: window.Map && window.Map.prototype && window.Map.prototype.forEach,
+    weakMapGet: window.WeakMap && window.WeakMap.prototype && window.WeakMap.prototype.get,
+    weakMapSet: window.WeakMap && window.WeakMap.prototype && window.WeakMap.prototype.set,
+    weakMapHas: window.WeakMap && window.WeakMap.prototype && window.WeakMap.prototype.has,
+    weakMapDelete: window.WeakMap && window.WeakMap.prototype && window.WeakMap.prototype.delete,
+    setAdd: window.Set && window.Set.prototype && window.Set.prototype.add,
+    setHas: window.Set && window.Set.prototype && window.Set.prototype.has,
+    setDelete: window.Set && window.Set.prototype && window.Set.prototype.delete,
+    setClear: window.Set && window.Set.prototype && window.Set.prototype.clear,
+    setForEach: window.Set && window.Set.prototype && window.Set.prototype.forEach,
+    setTimeout: window.setTimeout,
+    clearTimeout: window.clearTimeout,
+    RegExp: window.RegExp,
+    regExpExec: window.RegExp && window.RegExp.prototype && window.RegExp.prototype.exec,
+    strReplace: window.String && window.String.prototype && window.String.prototype.replace,
+    strSlice: window.String && window.String.prototype && window.String.prototype.slice,
+    strCodePointAt: window.String && window.String.prototype && window.String.prototype.codePointAt,
+    setAttribute: window.Element && window.Element.prototype && window.Element.prototype.setAttribute,
+    removeAttribute: window.Element && window.Element.prototype && window.Element.prototype.removeAttribute,
     hasOwn: Object.prototype.hasOwnProperty,
     matches: window.Element && window.Element.prototype && window.Element.prototype.matches,
     closest: window.Element && window.Element.prototype && window.Element.prototype.closest,
@@ -92,6 +122,18 @@
       var td = window.Node && Object.getOwnPropertyDescriptor(window.Node.prototype, "textContent");
       if (td && typeof td.get === "function") NAT.textContentGet = td.get;
     } catch (e) {}
+    NAT.mapSizeGet = null;
+    NAT.inputTypeGet = null;
+    try {
+      var md = window.Map && window.Map.prototype
+        ? Object.getOwnPropertyDescriptor(window.Map.prototype, "size") : null;
+      if (md && typeof md.get === "function") NAT.mapSizeGet = md.get;
+    } catch (e) {}
+    try {
+      var itd = window.HTMLInputElement && window.HTMLInputElement.prototype
+        ? Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "type") : null;
+      if (itd && typeof itd.get === "function") NAT.inputTypeGet = itd.get;
+    } catch (e) {}
   })();
   // Invoke a snapshotted native function without touching `.call` or `.apply`
   // at call time: both Function.prototype properties can be replaced later by
@@ -118,6 +160,34 @@
   function hasOwnKey(obj, key) {
     try { return nativeCall(NAT.hasOwn, obj, key); } catch (e) { return false; }
   }
+  // Collection/timer helpers always go through init-time snapshots so page
+  // scripts replacing Map/WeakMap/Set.prototype methods or window timers after
+  // injection cannot redirect bridge lookups or suppress its bookkeeping.
+  function mapGet(m, k) { return nativeCall(NAT.mapGet, m, k); }
+  function mapSet(m, k, v) { return nativeCall(NAT.mapSet, m, k, v); }
+  function mapDelete(m, k) { return nativeCall(NAT.mapDelete, m, k); }
+  function mapHas(m, k) { return nativeCall(NAT.mapHas, m, k); }
+  function mapClear(m) { return nativeCall(NAT.mapClear, m); }
+  function mapForEach(m, fn) { return nativeCall(NAT.mapForEach, m, fn); }
+  function mapSize(m) { return NAT.mapSizeGet ? nativeCall(NAT.mapSizeGet, m) : 0; }
+  function weakGet(m, k) { return nativeCall(NAT.weakMapGet, m, k); }
+  function weakSet(m, k, v) { return nativeCall(NAT.weakMapSet, m, k, v); }
+  function weakDelete(m, k) { return nativeCall(NAT.weakMapDelete, m, k); }
+  function setAdd(s, v) { return nativeCall(NAT.setAdd, s, v); }
+  function setHas(s, v) { return nativeCall(NAT.setHas, s, v); }
+  function setClear(s) { return nativeCall(NAT.setClear, s); }
+  function setForEach(s, fn) { return nativeCall(NAT.setForEach, s, fn); }
+  function later(fn, ms) { return nativeCall(NAT.setTimeout, window, fn, ms); }
+  function clearLater(id) { if (id !== null && id !== undefined) nativeCall(NAT.clearTimeout, window, id); }
+  function setAttrNative(el, name, value) {
+    if (NAT.setAttribute) nativeCall(NAT.setAttribute, el, name, value);
+    else el.setAttribute(name, value);
+  }
+  function removeAttrNative(el, name) {
+    if (NAT.removeAttribute) nativeCall(NAT.removeAttribute, el, name);
+    else el.removeAttribute(name);
+  }
+  function pushOf(arr, v) { nativeCall(NAT.arrPush, arr, v); }
   function getAttr(el, name) {
     try {
       if (!el) return null;
@@ -151,13 +221,25 @@
     } catch (e) {}
     return el.getBoundingClientRect();
   }
-  function nativeClosest(el, selector) {
-    if (!el) return null;
-    try {
-      if (NAT.closest) return nativeCall(NAT.closest, el, selector);
-      if (typeof el.closest === "function") return el.closest(selector);
-    } catch (e) {}
-    return null;
+  function composedContains(container, node) {
+    if (!container || !node) return false;
+    var cur = node;
+    for (var i = 0; cur && i < 256; i++) {
+      if (cur === container) return true;
+      var next = null;
+      try { next = cur.parentNode || null; } catch (e) { next = null; }
+      if (!next) {
+        var root = null;
+        try {
+          if (NAT.getRootNode && cur.nodeType) root = nativeCall(NAT.getRootNode, cur);
+          else if (cur.nodeType && typeof cur.getRootNode === "function") root = cur.getRootNode();
+        } catch (e) { root = null; }
+        try { next = root && root.host ? root.host : null; } catch (e2) { next = null; }
+      }
+      if (!next || next === cur) break;
+      cur = next;
+    }
+    return false;
   }
   function nativeMatches(el, selector) {
     if (!el) return false;
@@ -301,87 +383,143 @@
   // id → element map, rebuilt on every index(). Elements inside shadow roots
   // are reachable through this map even though document.querySelector can't see
   // them (a querySelector-only lookup would fail for shadow-DOM targets).
-  var idMap = new Map();
+  // Constructed and accessed exclusively through init-time snapshots (R-008).
+  var idMap = new NAT.Map();
   // Same-origin iframe bookkeeping: element → frame path ("" = top document,
   // "0" = first iframe, "0/2" = nested). Recorded during index() so getState()
   // and sigOf() can tell frames apart; actions reach frame elements through the
   // idMap just like shadow-DOM targets.
-  var frameOf = new WeakMap();
+  var frameOf = new NAT.WeakMap();
   // Stable id bookkeeping: ids are REUSED across getState() calls when an
   // element's signature (tag+role+name+text+href+DOM path) and page position
   // match the previous round, so scrolling / re-rendering / lazy loads don't
   // reshuffle every id (which would make the model click the wrong element).
   var lastSeen = newDict(); // signature -> [{ id, px, py, used }]
   var idCounter = 0;
-  // URL before the most recent ACTION (click/fill/select/scroll/…) — the
-  // generic effect probe compares against it to report navigation.
+  // URL before the most recent non-target action (fill/select/scroll/type/…).
   var lastActionUrl = "";
-  // Pre-action baseline for the effect probe. Focus is NOT usable as an
-  // effect signal — the synthetic sequence focuses the element itself, so
-  // `focused` is tautologically true for every focusable target (and that
-  // silenced the OS real-input fallback on exactly the buttons/links it was
-  // built for). Real effects are instead detected as: URL change, target
-  // gone, DOM mutation (domVersion), or a native-state change (checkbox
-  // checked / value / selectedIndex / details.open / aria-expanded).
-  var lastActionDom = -1;
-  var lastActionState = {};
 
-  // Action-scoped DOM tracking: independent of global automation mode so
-  // MCP / script / command clicks on a non-automation page can still tell a
-  // real DOM effect apart from an isTrusted-only click that did nothing (H10).
-  // A 5s timer disconnects the observer; actionProbeTracked stays true for
-  // the baseline's lifetime because the observed window covered all probes.
-  var actionProbeObs = null;
-  var actionProbeTimer = null;
-  var actionProbeGen = 0;
-  var actionDomMutations = 0;
-  var actionProbeTracked = false;
-  var actionTargetEl = null;
+  // Action-scoped DOM tracking is kept PER TARGET ELEMENT id (R-043): a second
+  // click/drag on another element gets its own baseline state, DOM counters and
+  // MutationObserver, and never disconnects or resets the first target's probe.
+  // A 5s timer disconnects each observer after the probe window has elapsed.
+  var actionBaselines = new NAT.Map(); // "id:<strId>" -> entry
+  var actionBaselineOrder = [];
+  var ACTION_BASELINE_CAP = 64;
+  // keyProbe() takes no element id, so keyboard actions have one dedicated slot
+  // that element-targeted baselines never touch.
+  var keyProbeBaseline = null;
 
-  function startActionProbeTracking() {
-    actionProbeGen++;
-    var gen = actionProbeGen;
-    actionDomMutations = 0;
-    actionProbeTracked = false;
-    if (actionProbeTimer !== null) {
-      try { clearTimeout(actionProbeTimer); } catch (e) {}
-      actionProbeTimer = null;
+  function actionProbeKey(el, id) {
+    var key = id != null && id !== "" ? strOf(id) : "";
+    if (!key && el) {
+      try { key = attrValue(el, DATA_ATTR) || ""; } catch (e) { key = ""; }
     }
-    if (actionProbeObs) {
-      try { actionProbeObs.disconnect(); } catch (e) {}
-      actionProbeObs = null;
+    return key ? "id:" + key : "anon";
+  }
+
+  function stopEntryObserver(entry) {
+    if (!entry) return;
+    if (entry.timer !== null) {
+      try { clearLater(entry.timer); } catch (e) {}
+      entry.timer = null;
     }
+    if (entry.obs) {
+      try { entry.obs.disconnect(); } catch (e) {}
+      entry.obs = null;
+    }
+  }
+
+  function composedParentOf(node) {
+    if (!node) return null;
+    var next = null;
+    try { next = node.parentNode || null; } catch (e) { next = null; }
+    if (!next) {
+      var root = null;
+      try {
+        if (NAT.getRootNode && node.nodeType) root = nativeCall(NAT.getRootNode, node);
+        else if (node.nodeType && typeof node.getRootNode === "function") root = node.getRootNode();
+      } catch (e2) { root = null; }
+      try { next = root && root.host ? root.host : null; } catch (e3) { next = null; }
+    }
+    return next && next !== node ? next : null;
+  }
+
+  var OTHER_CONTROL_SEL = "button, a[href], input, select, textarea, summary, [role=button], [role=link]";
+
+  function nodeIsOtherControlBranch(target, node) {
+    var cur = node && node.nodeType === 3 ? composedParentOf(node) : node;
+    for (var i = 0; cur && cur !== target && i < 64; i++) {
+      // Reached a common ancestor of node and target (also contains target):
+      // anything higher belongs equally to both, so stop attributing branch.
+      if (composedContains(cur, target)) return false;
+      if (nativeMatches(cur, OTHER_CONTROL_SEL)) return true;
+      cur = composedParentOf(cur);
+    }
+    return false;
+  }
+
+  // Target-attributable DOM mutations for targetDomChanged:
+  //  - target itself / target subtree: always yes;
+  //  - strict ANCESTORS of target (body, html, wrapper #root): NO — appending a
+  //    background toast to body or toggling body.class must not fake success;
+  //  - disjoint shallow sibling branches (a sibling counter <span>, a sibling
+  //    dropdown <ul> toggling class): yes, when the common ancestor is above the
+  //    page body and at most 3 hops above target, and the mutated branch is not
+  //    another interactive control's subtree (cross-target isolation, R-043).
+  function nodeTouchesTarget(target, node) {
+    if (!target || !node) return false;
+    if (composedContains(target, node)) return true;
+    if (composedContains(node, target)) return false;
+    if (nodeIsOtherControlBranch(target, node)) return false;
+    var anc = composedParentOf(target);
+    for (var depth = 0; depth < 3 && anc; depth++) {
+      if (anc === document.body || anc === document.documentElement) return false;
+      if (composedContains(anc, node)) return true;
+      anc = composedParentOf(anc);
+    }
+    return false;
+  }
+
+  function startEntryObserver(entry) {
     if (typeof NAT.MutationObserver !== "function" || !document.documentElement) {
-      actionProbeTracked = !!changeObs;
+      entry.fallbackDom = true;
+      entry.tracked = !!changeObs;
       return;
     }
+    var obs = null;
     try {
-      var obs = new NAT.MutationObserver(function (mutations) {
-        if (gen !== actionProbeGen) return;
+      obs = new NAT.MutationObserver(function (mutations) {
         var changed = false;
+        var relatedBatch = false;
         for (var i = 0; i < mutations.length; i++) {
           var m = mutations[i];
           if (isEngineNode(m.target)) continue;
+          var mChanged = false;
+          var mRelated = false;
           if (m.type === "attributes") {
             if (m.attributeName === DATA_ATTR) continue;
             // Lazy-loaded image URLs changing on scroll aren't click effects.
             if (m.attributeName === "src" || m.attributeName === "srcset") continue;
             if (m.attributeName === "style") {
-              if (hlElements.has(m.target)) continue;
-              var clearedStyle = hlClearedStyles.get(m.target);
+              if (setHas(hlElements, m.target)) continue;
+              var clearedStyle = weakGet(hlClearedStyles, m.target);
               if (clearedStyle !== undefined) {
-                if ((m.target.getAttribute("style") || "") === clearedStyle) continue;
-                hlClearedStyles.delete(m.target);
+                if ((attrValue(m.target, "style") || "") === clearedStyle) continue;
+                weakDelete(hlClearedStyles, m.target);
               }
             }
-            if (m.oldValue !== null && m.oldValue === m.target.getAttribute(m.attributeName)) continue;
-            changed = true;
+            if (m.oldValue !== null && m.oldValue === attrValue(m.target, m.attributeName)) continue;
+            mChanged = true;
+            mRelated = nodeTouchesTarget(entry.el, m.target);
           } else if (m.type === "characterData") {
-            // Ignore background clocks/toast tickers elsewhere on the page:
-            // only text edits inside the clicked target count here.
+            // Text edits inside target (or its shallow sibling status counter)
+            // count; unrelated clocks / another control's label stay ignored
+            // even for window-level domChanged (keeps cross-target isolation).
             var tnode = m.target.parentElement || m.target;
-            if (actionTargetEl && tnode && (actionTargetEl === tnode || actionTargetEl.contains(tnode))) {
-              changed = true;
+            if (entry.el && tnode) {
+              mRelated = nodeTouchesTarget(entry.el, tnode);
+              mChanged = mRelated;
             }
           } else if (m.type === "childList") {
             var real = false;
@@ -398,46 +536,96 @@
                 if (!isEngineNode(m.removedNodes[k2])) { real = true; break; }
               }
             }
-            if (real) changed = true;
+            if (real) {
+              mChanged = true;
+              mRelated = nodeTouchesTarget(entry.el, m.target);
+            }
+          }
+          if (mChanged) {
+            changed = true;
+            if (mRelated) relatedBatch = true;
           }
         }
-        if (changed) actionDomMutations++;
+        if (changed) {
+          entry.mutations++;
+          if (relatedBatch) entry.targetMutations++;
+        }
       });
       obs.observe(document.documentElement, CHANGE_OBS_OPTS);
       observeShadowRoots(document.documentElement, obs);
-      actionProbeObs = obs;
-      actionProbeTracked = true;
-      actionProbeTimer = setTimeout(function () {
-        if (gen !== actionProbeGen) return;
+      entry.obs = obs;
+      entry.tracked = true;
+      var tid = later(function () {
+        if (entry.timer !== tid) return;
+        entry.timer = null;
         try { obs.disconnect(); } catch (e) {}
-        if (actionProbeObs === obs) actionProbeObs = null;
-        actionProbeTimer = null;
+        if (entry.obs === obs) entry.obs = null;
       }, 5000);
+      entry.timer = tid;
     } catch (e) {
       if (obs) {
         try { obs.disconnect(); } catch (e2) {}
       }
-      actionProbeObs = null;
-      actionProbeTracked = !!changeObs;
+      entry.obs = null;
+      entry.timer = null;
+      entry.fallbackDom = true;
+      entry.tracked = !!changeObs;
+    }
+  }
+
+  function newProbeBaseline(el) {
+    var entry = {
+      el: el || null,
+      url: location.href,
+      dom: domVersion,
+      state: null,
+      mutations: 0,
+      targetMutations: 0,
+      tracked: false,
+      fallbackDom: false,
+      obs: null,
+      timer: null,
+      dragRect: null,
+    };
+    startEntryObserver(entry);
+    return entry;
+  }
+
+  function storeActionBaseline(key, entry) {
+    var previous = mapGet(actionBaselines, key);
+    if (previous) stopEntryObserver(previous);
+    for (var i = 0; i < actionBaselineOrder.length; i++) {
+      if (actionBaselineOrder[i] === key) {
+        nativeCall(NAT.arrSplice, actionBaselineOrder, i, 1);
+        break;
+      }
+    }
+    pushOf(actionBaselineOrder, key);
+    mapSet(actionBaselines, key, entry);
+    while (actionBaselineOrder.length > ACTION_BASELINE_CAP) {
+      var removed = nativeCall(NAT.arrSplice, actionBaselineOrder, 0, 1)[0];
+      var old = mapGet(actionBaselines, removed);
+      if (old) {
+        stopEntryObserver(old);
+        mapDelete(actionBaselines, removed);
+      }
     }
   }
 
   // Snapshot the state right before an action so clickProbe can compare.
-  function captureActionBaseline(el) {
-    actionTargetEl = el || null;
-    startActionProbeTracking();
-    lastActionUrl = location.href;
-    lastActionDom = domVersion;
-    lastActionState = {
+  function captureActionBaseline(el, id) {
+    var key = actionProbeKey(el, id);
+    var entry = newProbeBaseline(el);
+    entry.state = {
       checked: el && el.checked !== undefined ? el.checked : undefined,
       selectedIndex: el && el.selectedIndex !== undefined ? el.selectedIndex : undefined,
       value: el && "value" in el ? el.value : undefined,
       open: el && el.open !== undefined ? el.open : undefined,
-      expanded:
-        el && el.hasAttribute && el.hasAttribute("aria-expanded")
-          ? el.getAttribute("aria-expanded")
-          : null,
+      expanded: el ? attrValue(el, "aria-expanded") : null,
     };
+    storeActionBaseline(key, entry);
+    lastActionUrl = entry.url;
+    return entry;
   }
   // Upper bound on the element list sent to the model per turn (keeps prompts
   // bounded on huge pages; the cap prefers viewport-visible elements).
@@ -887,7 +1075,7 @@
 
   function CSSescape(s) {
     if (window.CSS && CSS.escape) return CSS.escape(s);
-    return String(s).replace(/["\\\]]/g, "\\$&");
+    return nativeCall(NAT.strReplace, strOf(s), /["\\\]]/g, "\\$&");
   }
 
   // Recursively collect actionable elements, piercing shadow roots and walking
@@ -914,9 +1102,9 @@
       var isFileInput = el.tagName === "INPUT" && el.type === "file";
       // Hidden file inputs stay actionable (the upload tool targets them).
       if (!visible(el) && !isFileInput) continue;
-      out.push(el);
+      pushOf(out, el);
       budget.used++;
-      frameOf.set(el, framePath);
+      weakSet(frameOf, el, framePath);
     }
     // Pierce EVERY open shadow root under this tree, not just those of
     // actionable hosts: component sites put their buttons inside
@@ -947,8 +1135,8 @@
         fdoc = null; // cross-origin — not reachable
       }
       if (fdoc && fdoc.documentElement) {
-        frameOf.set(frames[i], framePath);
-        var sub = framePath ? framePath + "/" + i : String(i);
+        weakSet(frameOf, frames[i], framePath);
+        var sub = framePath ? framePath + "/" + i : strOf(i);
         var subBudget = { used: 0, max: Math.min(60, budget.max - budget.used) };
         collectActionable(fdoc.documentElement, out, sub, subBudget);
         budget.used += subBudget.used;
@@ -970,19 +1158,19 @@
     while (p && p !== el.ownerDocument.documentElement && path.length < 3) {
       var idx = 0;
       for (var s = p.previousElementSibling; s; s = s.previousElementSibling) idx++;
-      path.push(p.tagName + "#" + idx);
+      pushOf(path, p.tagName + "#" + idx);
       p = p.parentElement;
     }
-    path.reverse();
-    return [
-      frameOf.get(el) || "",
+    nativeCall(NAT.arrReverse, path);
+    return nativeCall(NAT.arrJoin, [
+      weakGet(frameOf, el) || "",
       el.tagName,
       roleOf(el),
       nameOf(el),
       textOf(el),
-      el.tagName.toLowerCase() === "a" ? el.getAttribute("href") || "" : "",
-      path.join("/"),
-    ].join("\u0001");
+      el.tagName.toLowerCase() === "a" ? getAttr(el, "href") || "" : "",
+      nativeCall(NAT.arrJoin, path, "/"),
+    ], "\u0001");
   }
 
   // Interactive-ness rank for dedupe collisions: a real control beats a
@@ -1044,7 +1232,7 @@
       // stacked elements collapse into one. Buckets use PAGE coordinates so
       // scrolling doesn't change dedupe results between rounds.
       var pr = pageRectOf(el);
-      var sig = [
+      var sig = nativeCall(NAT.arrJoin, [
         el.tagName,
         roleOf(el),
         nameOf(el),
@@ -1052,7 +1240,7 @@
         el.tagName.toLowerCase() === "a" ? getAttr(el, "href") || "" : "",
         nativeCall(NAT.round, Math, pr.left / 4),
         nativeCall(NAT.round, Math, pr.top / 4),
-      ].join("\u0001");
+      ], "\u0001");
       var score = interactivityScore(el);
       if (seen[sig] !== undefined) {
         // Collision: keep the more actionable element (button > link > wrapper).
@@ -1066,7 +1254,7 @@
     var seenKeys = ownKeys(seen);
     for (var k = 0; k < seenKeys.length; k++) {
       var entry = seen[seenKeys[k]];
-      if (entry && entry.el) out.push(entry.el);
+      if (entry && entry.el) pushOf(out, entry.el);
     }
     if (out.length <= MAX_ELEMENTS) return out;
     var vw = window.innerWidth;
@@ -1078,12 +1266,12 @@
       // viewportRectOf returns {left, top, width, height} — visibility is
       // "box intersects the viewport", so test top+height / left+width.
       if (rr.top < vh && rr.top + rr.height > 0 && rr.left < vw && rr.left + rr.width > 0) {
-        inView.push(out[i]);
+        pushOf(inView, out[i]);
       } else {
-        outView.push(out[i]);
+        pushOf(outView, out[i]);
       }
     }
-    return inView.concat(outView).slice(0, MAX_ELEMENTS);
+    return nativeCall(NAT.arrSlice, nativeCall(NAT.arrConcat, inView, outView), 0, MAX_ELEMENTS);
   }
 
   // Assign (mostly stable) numeric ids to all actionable elements; returns
@@ -1094,10 +1282,10 @@
     // Clear stale attributes through the map (reaches shadow DOM, which a
     // document.querySelectorAll can't), so a leftover data-xb-id can never
     // misroute a byId() lookup.
-    idMap.forEach(function (el) {
-      try { el.removeAttribute(DATA_ATTR); } catch (e) {}
+    mapForEach(idMap, function (el) {
+      try { removeAttrNative(el, DATA_ATTR); } catch (e) {}
     });
-    idMap.clear();
+    mapClear(idMap);
     var els = dedupeAndCap(
       collectActionable(document.documentElement, [], "", { used: 0, max: 240 })
     );
@@ -1110,9 +1298,9 @@
     for (i = 0; i < els.length; i++) {
       el = els[i];
       sig = sigOf(el);
-      sigs.push(sig);
-      prs.push(pageRectOf(el));
-      ids.push(null);
+      pushOf(sigs, sig);
+      pushOf(prs, pageRectOf(el));
+      pushOf(ids, null);
       counts[sig] = nativeCall(NAT.hasOwn, counts, sig) ? counts[sig] + 1 : 1;
     }
     // Pass 1: exact node identity — an element keeps its id across DOM reorder
@@ -1139,7 +1327,8 @@
       if (prev2.length !== 1) continue;
       var rec2 = prev2[0];
       if (rec2.used) continue;
-      if (Math.abs(rec2.px - prs[i].left) <= 32 && Math.abs(rec2.py - prs[i].top) <= 32) {
+      if (nativeCall(NAT.abs, Math, rec2.px - prs[i].left) <= 32 &&
+          nativeCall(NAT.abs, Math, rec2.py - prs[i].top) <= 32) {
         ids[i] = rec2.id;
         rec2.used = true;
       }
@@ -1153,9 +1342,11 @@
         idCounter++;
         id = strOf(idCounter);
       }
-      el.setAttribute(DATA_ATTR, id);
-      idMap.set(id, el);
-      (nextSeen[sig] = nextSeen[sig] || []).push({ id: id, el: el, px: pr.left, py: pr.top, used: false });
+      setAttrNative(el, DATA_ATTR, id);
+      mapSet(idMap, id, el);
+      var bucket = nextSeen[sig];
+      if (!bucket) { bucket = []; nextSeen[sig] = bucket; }
+      pushOf(bucket, { id: id, el: el, px: pr.left, py: pr.top, used: false });
     }
     lastSeen = nextSeen;
     return { indexed: els.length };
@@ -1168,7 +1359,7 @@
     try {
       return getStateInner();
     } catch (e) {
-      return { error: "getState: " + String((e && e.message) || e) };
+      return { error: "getState: " + strOf((e && e.message) || e) };
     }
   }
 
@@ -1203,13 +1394,13 @@
         (hasOwnKey(REGION_TAG_ROLES, regionTag) ? REGION_TAG_ROLES[regionTag] : "") ||
         "region";
       var label = (el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
-      lastRegions.push({
+      pushOf(lastRegions, {
         regionId: "r" + (lastRegions.length + 1),
         role: role,
         label: label.slice(0, 60),
         rect: {
-          x: Math.round(r.left), y: Math.round(r.top),
-          w: Math.round(r.width), h: Math.round(r.height),
+          x: nativeCall(NAT.round, Math, r.left), y: nativeCall(NAT.round, Math, r.top),
+          w: nativeCall(NAT.round, Math, r.width), h: nativeCall(NAT.round, Math, r.height),
         },
         el: el,
       });
@@ -1235,12 +1426,12 @@
   // Assign a fresh id to an element that index() didn't reach (beyond the
   // global cap) — used by zoomRegion so off-cap elements stay actionable.
   function ensureId(el) {
-    var id = el.getAttribute(DATA_ATTR);
-    if (id && idMap.get(id) === el) return id;
+    var id = attrValue(el, DATA_ATTR);
+    if (id && mapGet(idMap, id) === el) return strOf(id);
     idCounter++;
-    id = String(idCounter);
-    el.setAttribute(DATA_ATTR, id);
-    idMap.set(id, el);
+    id = strOf(idCounter);
+    setAttrNative(el, DATA_ATTR, id);
+    mapSet(idMap, id, el);
     return id;
   }
 
@@ -1255,7 +1446,7 @@
     computeRegions();
     var region = null;
     for (var i = 0; i < lastRegions.length; i++) {
-      if (lastRegions[i].regionId === String(regionId)) { region = lastRegions[i]; break; }
+      if (lastRegions[i].regionId === strOf(regionId)) { region = lastRegions[i]; break; }
     }
     if (!region) {
       return {
@@ -1267,7 +1458,7 @@
       };
     }
     var els = [];
-    collectActionable(region.el, els, frameOf.get(region.el) || "", { used: 0, max: 300 });
+    collectActionable(region.el, els, weakGet(frameOf, region.el) || "", { used: 0, max: 300 });
     var items = [];
     for (var j = 0; j < els.length; j++) {
       var el = els[j];
@@ -1289,7 +1480,7 @@
           ? (el.value ? PASSWORD_MASK : "")
           : short(el.value);
       }
-      items.push(item);
+      pushOf(items, item);
     }
     return {
       ok: true,
@@ -1304,7 +1495,7 @@
     index();
     computeRegions();
     var items = [];
-    idMap.forEach(function (el, id) {
+    mapForEach(idMap, function (el, id) {
       // Page coordinates (window scroll + iframe chain; getBoundingClientRect
       // already includes container scrolls) for human-mode real-mouse
       // targeting; vx/vy viewport coordinates map 1:1 onto screenshots
@@ -1332,7 +1523,7 @@
         width: Math.round(vr.width),
         height: Math.round(vr.height),
       };
-      var fr = frameOf.get(el);
+      var fr = weakGet(frameOf, el);
       if (fr) item.frame = fr;
       // Containing layout region (v9): r1..r12 from the regions skeleton.
       var rid = regionIdOf(Math.round(vr.left + vr.width / 2), Math.round(vr.top + vr.height / 2));
@@ -1363,7 +1554,7 @@
       if (tag === "option") {
         item.selected = !!el.selected;
       }
-      items.push(item);
+      pushOf(items, item);
     });
     var out = {
       url: location.href,
@@ -1423,12 +1614,12 @@
   }
 
   function byId(id) {
-    id = String(id);
+    id = strOf(id);
     // The map reaches shadow-root elements querySelector can't see. No
     // querySelector fallback here: a stale data-xb-id attribute could point at
     // an element that is no longer in the state list — better to fail loudly
     // and let the engine refresh the state than to click the wrong element.
-    var el = idMap.get(id);
+    var el = mapGet(idMap, id);
     if (el && el.isConnected) return el;
     return null;
   }
@@ -1449,8 +1640,8 @@
       // own element, and reporting that as a "fresh id" would point the model
       // at a different control than byId("7") resolves to.
       var eid = els[i].getAttribute(DATA_ATTR);
-      if (!eid || idMap.get(eid) !== els[i]) continue;
-      fresh.push({ id: eid, tag: els[i].tagName.toLowerCase(), text: textOf(els[i]) });
+      if (!eid || mapGet(idMap, eid) !== els[i]) continue;
+      pushOf(fresh, { id: eid, tag: els[i].tagName.toLowerCase(), text: textOf(els[i]) });
     }
     return {
       ok: false,
@@ -1494,13 +1685,20 @@
   function targetInfo(id) {
     var el = byId(id);
     if (!el) return ["", "", false];
-    var link = nativeClosest(el, "a[href]");
-    var label = [
+    // Cross open shadow boundaries so a light-DOM <a href="/account/delete">
+    // wrapping a custom element still marks its shadow button as dangerous (R-009).
+    var link = composedClosest(el, "a[href]");
+    var parts = [];
+    var labelParts = [
       gateInnerText(el),
       getAttr(el, "aria-label"),
       getAttr(el, "title"),
       inputButtonLabel(el),
-    ].filter(function (s) { return !!s; }).join(" ").toLowerCase();
+    ];
+    for (var li = 0; li < labelParts.length; li++) {
+      if (labelParts[li]) pushOf(parts, labelParts[li]);
+    }
+    var label = nativeCall(NAT.arrJoin, parts, " ").toLowerCase();
     var href = (
       (link && getAttr(link, "href")) ||
       getAttr(el, "href") ||
@@ -1688,8 +1886,8 @@
   function locateElement(query, opts) {
     index();
     opts = opts || {};
-    var q = String(query || "").trim();
-    var by = String(opts.by || "text").toLowerCase();
+    var q = strOf(query || "").trim();
+    var by = strOf(opts.by || "text").toLowerCase();
     var limit = Math.max(1, Math.min(opts.limit || 20, 20));
     var out = [];
     var total = 0;
@@ -1712,7 +1910,7 @@
       for (var i = 0; i < matched.length && out.length < limit; i++) {
         var m = matched[i];
         var cid = null;
-        idMap.forEach(function (el, eid) {
+        mapForEach(idMap, function (el, eid) {
           if (cid === null && el === m) cid = eid;
         });
         // A selector hit can sit outside the global index cap (never indexed)
@@ -1725,12 +1923,12 @@
         if (tp) c.type = tp;
         c.disabled = isDisabled(m);
         c.actionable = !c.disabled;
-        out.push(c);
+        pushOf(out, c);
       }
       return { count: total, truncated: total > limit, candidates: out, query: q, by: by };
     }
     var ql = q.toLowerCase();
-    idMap.forEach(function (el, id) {
+    mapForEach(idMap, function (el, id) {
       var tag = el.tagName.toLowerCase();
       var role = roleOf(el);
       var type = el.getAttribute("type") || "";
@@ -1751,7 +1949,7 @@
         if (type) c.type = type;
         c.disabled = isDisabled(el);
         c.actionable = !c.disabled;
-        out.push(c);
+        pushOf(out, c);
       }
     });
     return { count: total, truncated: total > limit, candidates: out, query: q, by: by };
@@ -1767,22 +1965,38 @@
   // into view and re-indexed so the returned id is immediately actionable.
   function findElement(query, opts) {
     opts = opts || {};
-    var by = String(opts.by || "text").toLowerCase();
-    var timeout = Math.min(opts.timeout == null ? 10000 : Math.max(0, Number(opts.timeout) || 0), 120000);
-    return new NAT.Promise(function (resolve) {
+    var by = strOf(opts.by || "text").toLowerCase();
+    var timeout = nativeCall(NAT.min, Math, opts.timeout == null ? 10000 : nativeCall(NAT.max, Math, 0, numOf(opts.timeout) || 0), 120000);
+    return cancellablePromise(function (resolve) {
       var start = Date.now();
       var wrappedToTop = false;
       var startY = window.scrollY || window.pageYOffset || 0;
       var lastY = -1;
+      var timer = null;
+      var done = false;
       var doc = document.scrollingElement || document.documentElement;
+      function cleanup() {
+        if (timer !== null) { try { clearLater(timer); } catch (e) {} timer = null; }
+      }
+      function finish(result, restoreScroll) {
+        if (done) return;
+        done = true;
+        cleanup();
+        if (restoreScroll) {
+          try { window.scrollTo(0, startY); } catch (e) { /* detached document */ }
+        }
+        resolve(result);
+      }
+      function schedule(ms) {
+        timer = later(step, ms);
+      }
       function step() {
+        if (done) return;
+        timer = null;
         var res = locateElement(query, { by: by, limit: 5 });
         if (res.candidates && res.candidates.length) {
           var c = res.candidates[0];
-          var el = c.id != null ? idMap.get(String(c.id)) : null;
-          // Selector matches can sit outside the global index cap (id null,
-          // element never indexed). Mint an id so the returned candidate is
-          // immediately actionable instead of a dead end.
+          var el = c.id != null ? mapGet(idMap, strOf(c.id)) : null;
           if (!el && by === "selector") {
             try {
               var m = document.querySelector(query);
@@ -1792,38 +2006,33 @@
               }
             } catch (e) { /* invalid selector already handled by locateElement */ }
           }
-          // A hit stays scrolled into view on purpose: the returned id must be
-          // immediately actionable.
           if (el) scrollIntoViewDeep(el);
-          resolve({ found: true, query: query, by: by, candidate: c, candidates: res.candidates });
+          finish({ found: true, query: query, by: by, candidate: c, candidates: res.candidates }, false);
           return;
         }
-        var maxScroll = Math.max(0, doc.scrollHeight - window.innerHeight);
+        var maxScroll = nativeCall(NAT.max, Math, 0, doc.scrollHeight - window.innerHeight);
         var y = window.scrollY || window.pageYOffset || 0;
         var timedOut = Date.now() - start >= timeout;
-        // Scroll down while the page actually MOVES. An app shell that scrolls
-        // an inner container (`html,body{height:100%;overflow:hidden}`) reports
-        // a tall scrollHeight but ignores window.scrollBy, so `y` stays 0 and the
-        // old `y < maxScroll - 4` test looped forever — every 350ms a full DOM
-        // walk, for the lifetime of the document, and the timeout branch below
-        // was unreachable. No progress counts as "not scrollable".
+        // Scroll down while the page actually MOVES; stop immediately once
+        // cancelled via slot clear / p.cancel() (R-041).
         if (!wrappedToTop && !timedOut && y < maxScroll - 4 && y !== lastY) {
           lastY = y;
-          window.scrollBy(0, Math.round(window.innerHeight * 0.9));
-          setTimeout(step, 350); // let lazy content render
+          window.scrollBy(0, nativeCall(NAT.round, Math, window.innerHeight * 0.9));
+          schedule(350); // let lazy content render
         } else if (!wrappedToTop) {
           wrappedToTop = true;
           window.scrollTo(0, 0);
-          setTimeout(step, 350);
+          schedule(350);
         } else if (!timedOut) {
-          setTimeout(step, 500);
+          schedule(500);
         } else {
-          // Nothing found: put the page back where the user had it.
-          try { window.scrollTo(0, startY); } catch (e) { /* detached document */ }
-          resolve({ found: false, query: query, by: by });
+          finish({ found: false, query: query, by: by }, true);
         }
       }
       step();
+      return function cancelFind() {
+        finish({ found: false, query: query, by: by, cancelled: true }, true);
+      };
     });
   }
 
@@ -1851,7 +2060,7 @@
       if (el === document.body || el === document.documentElement) continue;
       if (isEngineNode(el) || (el.id === "xbr-linkage-host")) continue;
       var st;
-      try { st = NAT.getComputedStyle(el); } catch (e) { continue; }
+      try { st = nativeCall(NAT.getComputedStyle, el.ownerDocument.defaultView || window, el); } catch (e) { continue; }
       if (st.position !== "fixed" && st.position !== "absolute") continue;
       var r = el.getBoundingClientRect();
       if (r.width < vw * 0.3 || r.height < 60) continue;
@@ -1873,7 +2082,7 @@
       var z = parseInt(st.zIndex, 10) || 0;
       var modal = el.getAttribute("aria-modal") === "true" || el.tagName === "DIALOG";
       if (!modal && z < 40) continue;
-      out.push({ el: el, zIndex: z, area: r.width * r.height });
+      pushOf(out, { el: el, zIndex: z, area: r.width * r.height });
     }
     // Deepest/highest first.
     out.sort(function (a, b) { return b.zIndex - a.zIndex || b.area - a.area; });
@@ -1899,7 +2108,7 @@
         OVERLAY_ACCEPT_RE.test(hay) ||
         (hay.length <= 40 && OVERLAY_ACCEPT_CONTAINS.test(hay))
       ) {
-        btns.push(el);
+        pushOf(btns, el);
       }
     }
     return btns;
@@ -1909,7 +2118,7 @@
     return new NAT.Promise(function (resolve) {
       var clicked = [];
       var okCount = 0;
-      var triedBtns = new Set();
+      var triedBtns = new NAT.Set();
       var started = Date.now();
       var initialOverlays = overlayCandidates();
       var initialCount = initialOverlays.length;
@@ -1950,7 +2159,7 @@
         for (var i = 0; i < overlays.length && !b; i++) {
           var btns = overlayCloseButtons(overlays[i].el);
           for (var j = 0; j < btns.length; j++) {
-            if (!triedBtns.has(btns[j])) { b = btns[j]; break; }
+            if (!setHas(triedBtns, btns[j])) { b = btns[j]; break; }
           }
         }
         if (!b) {
@@ -1959,12 +2168,12 @@
           });
           return;
         }
-        triedBtns.add(b);
+        setAdd(triedBtns, b);
         var desc = (b.getAttribute("aria-label") || b.innerText || b.value || "").trim().slice(0, 40);
         var r = clickEl(b, b.getAttribute(DATA_ATTR) || "");
         var ok = !!(r && r.ok === true);
         if (ok) okCount++;
-        clicked.push({ label: desc, ok: ok });
+        pushOf(clicked, { label: desc, ok: ok });
         // Give the overlay time to animate out, then re-check.
         setTimeout(attempt, 600);
       }
@@ -2009,7 +2218,7 @@
         for (var j = 0; j < OBSTACLE_SIGS.length; j++) {
           if (!seen[OBSTACLE_SIGS[j].type] && OBSTACLE_SIGS[j].re.test(src)) {
             seen[OBSTACLE_SIGS[j].type] = true;
-            obstacles.push({ type: OBSTACLE_SIGS[j].type, source: "iframe", detail: src.slice(0, 120) });
+            pushOf(obstacles, { type: OBSTACLE_SIGS[j].type, source: "iframe", detail: src.slice(0, 120) });
           }
         }
       }
@@ -2021,14 +2230,14 @@
       for (var j = 0; j < OBSTACLE_SIGS.length; j++) {
         if (!seen[OBSTACLE_SIGS[j].type] && OBSTACLE_SIGS[j].re.test(s)) {
           seen[OBSTACLE_SIGS[j].type] = true;
-          obstacles.push({ type: OBSTACLE_SIGS[j].type, source: "script", detail: s.slice(0, 120) });
+          pushOf(obstacles, { type: OBSTACLE_SIGS[j].type, source: "script", detail: s.slice(0, 120) });
         }
       }
     }
     // Full-page challenge interstitials (Cloudflare "checking your browser").
     var bodyText = (document.body && document.body.innerText ? document.body.innerText : "").slice(0, 3000);
     if (CHALLENGE_TEXT_RE.test(bodyText)) {
-      obstacles.push({ type: "challenge-text", source: "text" });
+      pushOf(obstacles, { type: "challenge-text", source: "text" });
     }
     return { blocked: obstacles.length > 0, needsHuman: obstacles.length > 0, obstacles: obstacles };
   }
@@ -2040,33 +2249,88 @@
   // (locate the search box → click/focus → type → Enter → wait for results)
   // with the same self-heal logic the individual actions use. Saves 4-8
   // turns per intent and removes a whole class of element-guessing mistakes.
+  // Private helpers immediately around `intentSearch` — keep selector order,
+  // visibility and disabled rules in sync with Rust `SUBMIT_CONTEXT_SCRIPT`
+  // (probe.rs, R-058) so pre-submit context and actual submission pick the box.
+  function intentSearchInDisabledFieldset(el) {
+    var p = el && el.parentElement;
+    while (p) {
+      if (p.tagName === "FIELDSET" && (p.disabled || attrValue(p, "disabled") !== null)) {
+        // HTML spec: descendants of the disabled fieldset's FIRST <legend>
+        // child remain enabled; `:disabled` also exempts them.
+        var firstLegend = null;
+        for (var c = p.firstElementChild; c; c = c.nextElementSibling) {
+          if (c.tagName === "LEGEND") { firstLegend = c; break; }
+        }
+        var inLegend = false;
+        for (var a = el.parentElement; a && a !== p; a = a.parentElement) {
+          if (a === firstLegend) { inLegend = true; break; }
+        }
+        if (!inLegend) return true;
+      }
+      p = p.parentElement;
+    }
+    return false;
+  }
+
+  function intentSearchFindBox() {
+    // Search box heuristics, strongest signal first.
+    var sels = [
+      'input[type="search"]',
+      '[role="searchbox"]',
+      'form[role="search"] input:not([type="hidden"])',
+      'input[name*="search" i]',
+      'input[id*="search" i]',
+      'input[placeholder*="search" i]',
+      'input[aria-label*="search" i]',
+      'input[placeholder*="搜索" i]',
+      'input[aria-label*="搜索" i]',
+    ];
+    var box = null;
+    for (var i = 0; i < sels.length && !box; i++) {
+      var nodes;
+      try { nodes = document.querySelectorAll(sels[i]); } catch (e) { continue; }
+      for (var j = 0; j < nodes.length; j++) {
+        if (visible(nodes[j]) && !isDisabled(nodes[j]) && !intentSearchInDisabledFieldset(nodes[j])) {
+          box = nodes[j];
+          break;
+        }
+      }
+    }
+    return box;
+  }
+
+  function intentSearchSubmitInfo(box, query) {
+    var form = box && box.form ? box.form : null;
+    var action = "";
+    var method = "get";
+    if (form) {
+      // `form.action` IDL already resolves `action` against `document.baseURI`
+      // (so <base href> works) and handles missing/empty action attributes.
+      try { action = String(form.action || ""); } catch (e) {}
+      try { method = String(form.method || "get").toLowerCase(); } catch (e2) { method = "get"; }
+    } else {
+      try { action = String(location.href); } catch (e3) {}
+    }
+    var name = "";
+    try { name = String(box.getAttribute("name") || ""); } catch (e4) {}
+    return {
+      boxId: box && box.id ? String(box.id) : "",
+      formAction: action,
+      method: method,
+      queryName: name,
+      queryValue: box && box.value != null ? strOf(box.value) : strOf(query),
+    };
+  }
+
   function intentSearch(query) {
     return new NAT.Promise(function (resolve) {
-      var q = String(query == null ? "" : query);
+      var q = strOf(query == null ? "" : query);
       if (!q.trim()) {
         resolve({ ok: false, error: "empty query" });
         return;
       }
-      // Search box heuristics, strongest signal first.
-      var sels = [
-        'input[type="search"]',
-        '[role="searchbox"]',
-        'form[role="search"] input:not([type="hidden"])',
-        'input[name*="search" i]',
-        'input[id*="search" i]',
-        'input[placeholder*="search" i]',
-        'input[aria-label*="search" i]',
-        'input[placeholder*="搜索" i]',
-        'input[aria-label*="搜索" i]',
-      ];
-      var box = null;
-      for (var i = 0; i < sels.length && !box; i++) {
-        var nodes;
-        try { nodes = document.querySelectorAll(sels[i]); } catch (e) { continue; }
-        for (var j = 0; j < nodes.length; j++) {
-          if (visible(nodes[j]) && !isDisabled(nodes[j])) { box = nodes[j]; break; }
-        }
-      }
+      var box = intentSearchFindBox();
       if (!box) {
         resolve({ ok: false, error: "no search box found — use get_state/locate_element and fill manually" });
         return;
@@ -2078,6 +2342,10 @@
         resolve({ ok: false, error: "fill failed: " + (r && r.error), box: label });
         return;
       }
+      var submitInfo = intentSearchSubmitInfo(box, q);
+      // Host-readable snapshot of the REAL chosen box + browser IDL action/method
+      // (also returned on settled results); never stored on frozen `__xbr`.
+      try { window.__xbrLastIntentSearchSubmit = submitInfo; } catch (e0) {}
       var urlBefore = location.href;
       setTimeout(function () {
         lastActionUrl = location.href;
@@ -2089,6 +2357,9 @@
             ok: true,
             box: label,
             url: location.href,
+            formAction: submitInfo.formAction,
+            method: submitInfo.method,
+            boxId: submitInfo.boxId,
             networkIdle: !!(w && w.idle),
           });
         }, function () {
@@ -2096,6 +2367,9 @@
             ok: true,
             box: label,
             url: location.href,
+            formAction: submitInfo.formAction,
+            method: submitInfo.method,
+            boxId: submitInfo.boxId,
             networkIdle: false,
           });
         });
@@ -2182,14 +2456,14 @@
   // tracked on scroll/resize. Elements inside same-origin iframes draw into
   // their own frame document — fixed positioning + the frame-local rect stay
   // consistent there, and the badge rides along when the top page scrolls.
-  var hlElements = new Set(); // currently highlighted elements
+  var hlElements = new NAT.Set(); // currently highlighted elements
   // Previous inline outline styles, restored on clear — resetting to ""
   // destroyed a site's own inline outline declarations.
-  var hlPrevStyles = new Map();
+  var hlPrevStyles = new NAT.Map();
   // Style attribute values written by clearHighlights(); the MutationObserver
   // runs later (microtask) after hlElements was already cleared, so it checks
   // this map to keep treating the engine's own outline restore as a page change.
-  var hlClearedStyles = new WeakMap();
+  var hlClearedStyles = new NAT.WeakMap();
   var hlBadge = null; // current badge element
   var hlBadgeDoc = null; // document that owns the badge
   var hlBadgeEl = null; // highlighted element the badge anchors to
@@ -2204,9 +2478,9 @@
           "element " + id + " not found (page updated; call getState() for fresh ids)",
       };
     }
-    hlElements.add(el);
-    if (!hlPrevStyles.has(el)) {
-      hlPrevStyles.set(el, {
+    setAdd(hlElements, el);
+    if (!mapHas(hlPrevStyles, el)) {
+      mapSet(hlPrevStyles, el, {
         outline: el.style.outline,
         outlineOffset: el.style.outlineOffset,
       });
@@ -2219,7 +2493,7 @@
       var doc = el.ownerDocument;
       var badge = doc.createElement("div");
       badge.setAttribute("data-xb-hl", "1");
-      badge.textContent = String(id);
+      badge.textContent = strOf(id);
       badge.style.cssText =
         "position:fixed;z-index:2147483647;background:#212134;color:#fff;" +
         "font:bold 12px/1 system-ui,sans-serif;padding:2px 6px;border-radius:3px;" +
@@ -2235,7 +2509,7 @@
       win.addEventListener("scroll", hlOnScroll, true);
       win.addEventListener("resize", hlOnScroll);
     }
-    return { ok: true, id: String(id) };
+    return { ok: true, id: strOf(id) };
   }
 
   function positionBadge() {
@@ -2249,18 +2523,18 @@
   }
 
   function clearHighlights() {
-    hlElements.forEach(function (el) {
+    setForEach(hlElements, function (el) {
       // Restore the element's OWN inline styles instead of blanking them —
       // "" destroyed sites that styled targets via inline outline rules.
       if (el.isConnected) {
-        var prev = hlPrevStyles.get(el);
+        var prev = mapGet(hlPrevStyles, el);
         el.style.outline = prev ? prev.outline : "";
         el.style.outlineOffset = prev ? prev.outlineOffset : "";
-        hlClearedStyles.set(el, el.getAttribute("style") || "");
+        weakSet(hlClearedStyles, el, el.getAttribute("style") || "");
       }
     });
-    hlElements.clear();
-    hlPrevStyles.clear();
+    setClear(hlElements);
+    mapClear(hlPrevStyles);
     if (hlOnScroll && hlBadgeDoc) {
       var win = hlBadgeDoc.defaultView;
       win.removeEventListener("scroll", hlOnScroll, true);
@@ -2335,11 +2609,11 @@
           // that too (both while highlighted and the cleanup write, which the
           // observer only sees after hlElements was cleared).
           if (m.attributeName === "style") {
-            if (hlElements.has(m.target)) continue;
-            var clearedStyle = hlClearedStyles.get(m.target);
+            if (setHas(hlElements, m.target)) continue;
+            var clearedStyle = weakGet(hlClearedStyles, m.target);
             if (clearedStyle !== undefined) {
               if ((m.target.getAttribute("style") || "") === clearedStyle) continue;
-              hlClearedStyles.delete(m.target);
+              weakDelete(hlClearedStyles, m.target);
             }
           }
           // A framework re-writing the SAME value (class churn from CSS
@@ -2355,7 +2629,7 @@
             var cb = elBrief(m.target);
             var nv = m.target.getAttribute(m.attributeName);
             if (nv && nv.length > 40) nv = nv.slice(0, 37) + "...";
-            changeDetail.changed.push({
+            pushOf(changeDetail.changed, {
               id: cb.id || null, tag: cb.tag, attr: m.attributeName, value: nv,
             });
           }
@@ -2363,9 +2637,9 @@
           domVersion++;
           if (changeDetail.changed.length < DETAIL_CAP && m.target && m.target.parentElement) {
             var pb = elBrief(m.target.parentElement);
-            changeDetail.changed.push({
+            pushOf(changeDetail.changed, {
               id: pb.id || null, tag: pb.tag, attr: "text",
-              value: short(String(m.target.nodeValue || "")),
+              value: short(strOf(m.target.nodeValue || "")),
             });
           }
         } else if (m.type === "childList") {
@@ -2379,7 +2653,7 @@
               var an = m.addedNodes[k];
               if (an.nodeType === 1) observeShadowRoots(an);
               if (changeDetail.added.length < DETAIL_CAP && isActionableEl(an) && visible(an)) {
-                changeDetail.added.push(elBrief(an));
+                pushOf(changeDetail.added, elBrief(an));
               }
             }
           }
@@ -2390,7 +2664,7 @@
               changeCounts.removed++;
               var rn = m.removedNodes[k2];
               if (changeDetail.removed.length < DETAIL_CAP && isActionableEl(rn)) {
-                changeDetail.removed.push(elBrief(rn));
+                pushOf(changeDetail.removed, elBrief(rn));
               }
             }
           }
@@ -2504,15 +2778,10 @@
   // button look "covered" and unclickable. Closed roots stay opaque to this
   // script (and nothing inside them is ever indexed).
   function deepElementFromPoint(doc, x, y) {
-    var hit = doc.elementFromPoint(x, y);
+    var hit = pointInDoc(doc, x, y);
     // Bounded walk: each step enters the root of the element it just hit.
     for (var i = 0; hit && hit.shadowRoot && i < 32; i++) {
-      var inner;
-      try {
-        inner = hit.shadowRoot.elementFromPoint(x, y);
-      } catch (e) {
-        break;
-      }
+      var inner = shadowPointIn(hit.shadowRoot, x, y);
       if (!inner || inner === hit) break;
       hit = inner;
     }
@@ -2521,27 +2790,56 @@
 
   // The topmost element at the target's center — used to detect occlusion by
   // cookie banners / modal overlays that would swallow a real click.
-  // elementFromPoint is per-document, so iframe targets are hit-tested inside
-  // their own frame document (same-origin only, which is all we can reach).
+  // elementFromPoint is per-document: for a same-origin iframe target we also
+  // map the point up through every ancestor frame (adding frame box + border)
+  // and hit-test each ancestor document (R-040). Continuing past a level only
+  // happens when that ancestor's hit IS the iframe container (or inside it).
   function topAtCenter(el) {
     var r = el.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) return null;
-    try {
-      return deepElementFromPoint(
-        el.ownerDocument,
-        r.left + r.width / 2,
-        r.top + r.height / 2
-      );
-    } catch (e) {
-      return null;
+    var doc = el.ownerDocument;
+    var lx = r.left + r.width / 2;
+    var ly = r.top + r.height / 2;
+    var localHit = null;
+    try { localHit = deepElementFromPoint(doc, lx, ly); } catch (e) { localHit = null; }
+    var px = lx;
+    var py = ly;
+    var win = null;
+    try { win = (doc && doc.defaultView) || null; } catch (e) { win = null; }
+    var guard = 0;
+    while (win && guard++ < 16) {
+      var fr = null;
+      try { fr = win.frameElement || null; } catch (e) { fr = null; }
+      if (!fr) break;
+      var frRect = fr.getBoundingClientRect();
+      px += frRect.left + (fr.clientLeft || 0);
+      py += frRect.top + (fr.clientTop || 0);
+      var parentDoc = fr.ownerDocument;
+      var parentWin = null;
+      try { parentWin = (parentDoc && parentDoc.defaultView) || null; } catch (e) { parentWin = null; }
+      var outerHit = null;
+      if (parentDoc) {
+        try { outerHit = deepElementFromPoint(parentDoc, px, py); } catch (e) { outerHit = null; }
+      }
+      // A modal/overlay in an outer document intercepted the point above the
+      // iframe: report THAT node as covering the inner target. `outerHit === fr`
+      // (or a node inside the iframe container) means the outer path is clear.
+      if (outerHit && outerHit !== fr && !composedContains(fr, outerHit)) {
+        return outerHit;
+      }
+      win = parentWin;
     }
+    return localHit;
   }
 
   // Whether `el` lives inside a shadow tree that `host` hosts — directly, or
   // through further nested hosts.
   function insideShadowOf(el, host) {
     for (var node = el; node; ) {
-      var root = node.getRootNode();
+      var root = null;
+      try {
+        root = NAT.getRootNode ? nativeCall(NAT.getRootNode, node) : node.getRootNode();
+      } catch (e) { root = null; }
       // A plain Document has no host: the walk ended without a match.
       if (!root || !root.host) return false;
       if (root.host === host) return true;
@@ -2557,10 +2855,10 @@
       return { ok: false, error: "element " + id + " is disabled" };
     }
     var top = topAtCenter(el);
-    // `insideShadowOf` covers the hit test stopping at the target's own host
-    // (see deepElementFromPoint): nothing else is in front of the target then.
-    if (top && top !== el && !el.contains(top) && !insideShadowOf(el, top)) {
-      var t = (top.innerText || top.getAttribute("aria-label") || top.tagName || "").trim();
+    // Shadow hits may stop at `el`'s own host (`insideShadowOf`); `top` inside
+    // `el` (light or shadow tree) is also unoccluded.
+    if (top && top !== el && !composedContains(el, top) && !insideShadowOf(el, top)) {
+      var t = (top.innerText || attrValue(top, "aria-label") || top.tagName || "").trim();
       if (t.length > 40) t = t.slice(0, 37) + "...";
       return { ok: false, error: "element " + id + " is covered by " + t };
     }
@@ -2618,7 +2916,7 @@
     if (!check.ok) return check;
     // Snapshot URL/DOM/native state so the probe can detect navigation,
     // DOM changes and state toggles (see captureActionBaseline).
-    captureActionBaseline(el);
+    captureActionBaseline(el, id);
     // Full event sequence (real browsers focus on mousedown). The final
     // native el.click() keeps default actions (link navigation, form submit)
     // which bare dispatchEvent does not trigger.
@@ -2652,31 +2950,43 @@
   // the target itself. Effects are urlChanged / targetGone / domChanged /
   // stateChanged, which the engine's escalation uses to decide on a REAL
   // OS-level click retry.
+  // DOM mutations observed during a baseline window are of two kinds:
+  // `targetDomChanged` (target subtree + shallow sibling counter/menu branch,
+  // excluding body/html/ancestor-container churn and other controls) and
+  // window-level `domChanged` (broader page signal). Rust escalates to real
+  // input only when targetDomChanged/state/url/targetGone are all false.
+  function entryDomChanged(entry) {
+    if (!entry) return false;
+    return entry.mutations > 0 ||
+      (entry.fallbackDom && !!changeObs && domVersion !== entry.dom);
+  }
+
+  function stateDiffers(el, st) {
+    if (!el || !st) return false;
+    var curExpanded = attrValue(el, "aria-expanded");
+    return (
+      (st.checked !== undefined && el.checked !== st.checked) ||
+      (st.selectedIndex !== undefined && el.selectedIndex !== st.selectedIndex) ||
+      (st.value !== undefined && el.value !== st.value) ||
+      (st.open !== undefined && el.open !== st.open) ||
+      (curExpanded !== st.expanded)
+    );
+  }
+
   function clickProbe(id) {
-    var el = idMap.get(String(id));
+    var entry = mapGet(actionBaselines, actionProbeKey(null, id));
+    var el = entry ? entry.el : mapGet(idMap, strOf(id));
     // Focus lives in the element's own frame document (activeElement is
     // frame-local), so compare there for iframe targets.
-    var changed = false;
-    if (el) {
-      var curExpanded =
-        el.hasAttribute && el.hasAttribute("aria-expanded")
-          ? el.getAttribute("aria-expanded")
-          : null;
-      changed =
-        (lastActionState.checked !== undefined && el.checked !== lastActionState.checked) ||
-        (lastActionState.selectedIndex !== undefined &&
-          el.selectedIndex !== lastActionState.selectedIndex) ||
-        (lastActionState.value !== undefined && el.value !== lastActionState.value) ||
-        (lastActionState.open !== undefined && el.open !== lastActionState.open) ||
-        (lastActionState.expanded !== null && curExpanded !== lastActionState.expanded);
-    }
     return {
-      urlChanged: location.href !== lastActionUrl,
+      urlChanged: entry ? location.href !== entry.url : false,
       targetGone: !el || !el.isConnected,
-      domChanged: actionDomMutations > 0 || (!!changeObs && domVersion !== lastActionDom),
-      // Action-scoped tracking runs even when global automation is off.
-      tracked: actionProbeTracked || !!changeObs,
-      stateChanged: changed,
+      domChanged: entryDomChanged(entry),
+      // Target/sibling-attributable DOM signal; `domChanged` is window-scoped
+      // for unattributable popups/toasts and is a weaker signal for Rust.
+      targetDomChanged: !!(entry && entry.targetMutations > 0),
+      tracked: entry ? (entry.tracked || !!changeObs) : !!changeObs,
+      stateChanged: !!(el && entry && stateDiffers(el, entry.state)),
       focused: isElementFocused(el),
     };
   }
@@ -2686,7 +2996,7 @@
   // tool result, so the model sees whether the action observably took effect
   // (and, for fill, whether a framework rolled the value back).
   function actionProbe(kind, id, value) {
-    var el = id != null && id !== "" ? idMap.get(strOf(id)) : null;
+    var el = id != null && id !== "" ? mapGet(idMap, strOf(id)) : null;
     var urlChanged = location.href !== lastActionUrl;
     var targetGone = id != null && id !== "" && (!el || !el.isConnected);
     var out = {
@@ -2733,25 +3043,22 @@
       }
     }
     if (kind === "drag") {
-      var domChanged = actionDomMutations > 0 || (!!changeObs && domVersion !== lastActionDom);
-      var stateChanged = false;
-      if (el) {
-        stateChanged =
-          (lastActionState.checked !== undefined && el.checked !== lastActionState.checked) ||
-          (lastActionState.value !== undefined && el.value !== lastActionState.value) ||
-          (lastActionState.expanded !== null && el.hasAttribute("aria-expanded") &&
-            attrValue(el, "aria-expanded") !== lastActionState.expanded);
-      }
+      var dragEntry = id != null && id !== "" ? mapGet(actionBaselines, actionProbeKey(null, id)) : null;
+      var domChanged = entryDomChanged(dragEntry);
+      var st = dragEntry && dragEntry.state;
+      var stateChanged = !!(el && st && stateDiffers(el, st));
       var posChanged = false;
-      if (el && lastDragRect) {
+      var baseRect = (dragEntry && dragEntry.dragRect) || lastDragRect;
+      if (el && baseRect) {
         var vrNow = viewportRectOf(el);
-        posChanged = Math.abs(vrNow.left - lastDragRect.left) > 1 ||
-          Math.abs(vrNow.top - lastDragRect.top) > 1;
+        posChanged = nativeCall(NAT.abs, Math, vrNow.left - baseRect.left) > 1 ||
+          nativeCall(NAT.abs, Math, vrNow.top - baseRect.top) > 1;
       }
       out.positionChanged = posChanged;
       out.domChanged = domChanged;
+      out.targetDomChanged = !!(dragEntry && dragEntry.targetMutations > 0);
       out.stateChanged = stateChanged;
-      out.tracked = actionProbeTracked || !!changeObs;
+      out.tracked = dragEntry ? (dragEntry.tracked || !!changeObs) : !!changeObs;
       out.verified = urlChanged || targetGone || domChanged || stateChanged || posChanged;
     }
     if (kind === "scroll") {
@@ -3008,7 +3315,7 @@
   }
 
   function short(s) {
-    var v = s == null ? "" : String(s);
+    var v = s == null ? "" : strOf(s);
     if (v.length > 60) v = v.slice(0, 57) + "...";
     return v;
   }
@@ -3021,7 +3328,14 @@
   var PASSWORD_MASK = "••••••";
 
   function isPassword(el) {
-    return !!el && el.tagName === "INPUT" && el.type === "password";
+    if (!el || el.tagName !== "INPUT") return false;
+    var t = null;
+    try {
+      t = NAT.inputTypeGet ? nativeCall(NAT.inputTypeGet, el) : el.type;
+    } catch (e) {
+      t = attrValue(el, "type");
+    }
+    return strOf(t || "").toLowerCase() === "password";
   }
 
   function scroll(direction) {
@@ -3087,12 +3401,32 @@
     findIndex = -1;
   }
 
-  // Highlight all occurrences of `query` (case-insensitive) and jump to the
-  // next one. Returns {count, index} (1-based). Empty query clears marks.
+  function escapeRegExp(s) {
+    return nativeCall(NAT.strReplace, strOf(s), /[.*+?^${}()|[\]\\]/g, "\\$&");
+  }
+
+  // Advance past one code point (never split a surrogate pair) for zero-width
+  // regex protection (R-044).
+  function advanceStringPos(text, pos) {
+    if (pos >= text.length) return text.length + 1;
+    var cp = pos;
+    try {
+      if (NAT.strCodePointAt) cp = nativeCall(NAT.strCodePointAt, text, pos);
+    } catch (e) { cp = pos; }
+    return pos + (cp > 0xFFFF ? 2 : 1);
+  }
+
+  // Highlight all occurrences of `query` (case-insensitive, Unicode) and jump to
+  // the next one. Returns {count, index} (1-based). Empty query clears marks.
+  // Matches come from an escaped `giu` RegExp over ORIGINAL text and slice by
+  // match[0] index/length — lowercasing first corrupts offsets for characters
+  // like `İ` whose lowercase mapping expands to two code units (R-044).
   function findInPage(query, forward) {
     if (findMarks.length) clearFind();
-    var q = (query || "").toLowerCase();
-    if (!q) return { count: 0, index: 0 };
+    var qRaw = query == null ? "" : strOf(query);
+    if (!qRaw || !document.body) return { count: 0, index: 0 };
+    var pattern = escapeRegExp(qRaw);
+    var re = new NAT.RegExp(pattern, "giu");
 
     var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
       acceptNode: function (node) {
@@ -3101,35 +3435,59 @@
         var tag = p.tagName.toLowerCase();
         if (tag === "script" || tag === "style" || tag === "xb-find-mark")
           return NodeFilter.FILTER_REJECT;
-        return node.nodeValue && node.nodeValue.toLowerCase().indexOf(q) !== -1
-          ? NodeFilter.FILTER_ACCEPT
-          : NodeFilter.FILTER_REJECT;
+        var value = node.nodeValue || "";
+        re.lastIndex = 0;
+        var hit = nativeCall(NAT.regExpExec, re, value) !== null;
+        re.lastIndex = 0;
+        return hit ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
       },
     });
 
     var nodes = [];
     var n;
-    while ((n = walker.nextNode())) nodes.push(n);
+    while ((n = walker.nextNode())) pushOf(nodes, n);
 
     for (var i = 0; i < nodes.length; i++) {
       var node = nodes[i];
-      var text = node.nodeValue;
-      var lower = text.toLowerCase();
+      var text = strOf(node.nodeValue || "");
       var idx = 0;
+      var matchedInNode = false;
       var frag = document.createDocumentFragment();
-      var pos;
-      while ((pos = lower.indexOf(q, idx)) !== -1) {
-        if (pos > idx) frag.appendChild(document.createTextNode(text.slice(idx, pos)));
+      re.lastIndex = 0;
+      for (;;) {
+        var m = nativeCall(NAT.regExpExec, re, text);
+        if (!m) break;
+        var pos = numOf(m.index) || 0;
+        var len = strOf(m[0]).length;
+        if (len === 0) {
+          // Zero-width guard: always make forward progress and never emit an
+          // empty highlight node.
+          var nextPos = advanceStringPos(text, nativeCall(NAT.max, Math, pos, re.lastIndex));
+          re.lastIndex = nextPos;
+          if (nextPos > text.length) break;
+          continue;
+        }
+        if (pos < idx) {
+          // Overlapping/backward match guard (should not occur for literal giu
+          // matches, kept defensive against unexpected regex semantics).
+          re.lastIndex = advanceStringPos(text, pos);
+          continue;
+        }
+        matchedInNode = true;
+        if (pos > idx) frag.appendChild(document.createTextNode(nativeCall(NAT.strSlice, text, idx, pos)));
         var mark = document.createElement("xb-find-mark");
         mark.className = FIND_MARK;
         mark.style.cssText =
           "background:#ffe66b;color:#000;border-radius:2px;padding:0 1px;";
-        mark.textContent = text.slice(pos, pos + q.length);
+        mark.textContent = nativeCall(NAT.strSlice, text, pos, pos + len);
         frag.appendChild(mark);
-        findMarks.push(mark);
-        idx = pos + q.length;
+        pushOf(findMarks, mark);
+        idx = pos + len;
+        if (re.lastIndex < idx) re.lastIndex = idx;
       }
-      if (idx < text.length) frag.appendChild(document.createTextNode(text.slice(idx)));
+      re.lastIndex = 0;
+      if (!matchedInNode) continue;
+      if (idx < text.length) frag.appendChild(document.createTextNode(nativeCall(NAT.strSlice, text, idx)));
       if (frag.childNodes.length) node.parentNode.replaceChild(frag, node);
     }
 
@@ -3145,7 +3503,9 @@
       findMarks[i].style.background = i === findIndex ? "#ff9a3c" : "#ffe66b";
     }
     var cur = findMarks[findIndex];
-    if (cur) cur.scrollIntoView({ block: "center", behavior: "smooth" });
+    if (cur) {
+      try { cur.scrollIntoView({ block: "center", behavior: "smooth" }); } catch (e) {}
+    }
   }
 
   // Move to the next/previous match. Returns the new 1-based index.
@@ -3344,7 +3704,7 @@
   //   hidden    — attached but hidden
   //   detached  — absent from the DOM
   function waitForSelector(selector, timeout, state) {
-    timeout = timeout == null ? 8000 : Math.max(0, Number(timeout) || 0);
+    timeout = timeout == null ? 8000 : nativeCall(NAT.max, Math, 0, numOf(timeout) || 0);
     state = state || "visible";
     // Validate selector syntax up front (L05): an invalid selector must REJECT
     // (armSlot stores {error: ...} and Rust wait_checked rejects) instead of
@@ -3357,16 +3717,19 @@
         catch (err) { reject(new NAT.Error("invalid selector: " + selector)); }
       });
     }
-    return new NAT.Promise(function (resolve) {
+    return cancellablePromise(function (resolve) {
       var invalidSelector = false;
       var done = false;
       var obs = null;
       var timer = null;
+      function cleanup() {
+        if (timer !== null) { try { clearLater(timer); } catch (e) {} timer = null; }
+        if (obs) { try { obs.disconnect(); } catch (e) {} obs = null; }
+      }
       function finish(result) {
         if (done) return;
         done = true;
-        if (timer !== null) { try { clearTimeout(timer); } catch (e) {} timer = null; }
-        if (obs) { try { obs.disconnect(); } catch (e) {} obs = null; }
+        cleanup();
         resolve(result);
       }
       function satisfied() {
@@ -3378,7 +3741,7 @@
         if (state === "hidden") return !!el && !visible(el);
         return !!el && visible(el);
       }
-      if (satisfied()) { finish({ found: true, state: state }); return; }
+      if (satisfied()) { finish({ found: true, state: state }); return null; }
       var start = Date.now();
       if (typeof NAT.MutationObserver === "function" && document.documentElement) {
         obs = new NAT.MutationObserver(function () {
@@ -3402,10 +3765,13 @@
         }
       }
       // Hard timeout fallback in case MutationObserver stalls or is absent.
-      timer = setTimeout(function () {
+      timer = later(function () {
         timer = null;
         finish({ found: satisfied(), state: state });
       }, timeout);
+      return function cancelSelectorWait() {
+        finish({ found: false, state: state, cancelled: true });
+      };
     });
   }
 
@@ -3413,54 +3779,72 @@
   // semantics). Resolving on "interactive" made wait_for_load report success
   // while resources were still streaming and JS was still mutating the page.
   function waitForLoad(timeout) {
-    timeout = timeout == null ? 15000 : Math.max(0, Number(timeout) || 0);
-    return new NAT.Promise(function (resolve) {
+    timeout = timeout == null ? 15000 : nativeCall(NAT.max, Math, 0, numOf(timeout) || 0);
+    return cancellablePromise(function (resolve) {
       var timeoutId = null;
       var settleId = null;
       var done = false;
-      function finish(ready) {
+      function cleanup() {
+        if (timeoutId !== null) { try { clearLater(timeoutId); } catch (e) {} timeoutId = null; }
+        if (settleId !== null) { try { clearLater(settleId); } catch (e) {} settleId = null; }
+        window.removeEventListener("load", onLoad);
+      }
+      function finish(ready, cancelled) {
         if (done) return;
         done = true;
-        if (timeoutId !== null) clearTimeout(timeoutId);
-        if (settleId !== null) clearTimeout(settleId);
-        window.removeEventListener("load", onLoad);
-        resolve({ ready: ready });
+        cleanup();
+        var out = { ready: ready };
+        if (cancelled) out.cancelled = true;
+        resolve(out);
       }
       function onLoad() {
         if (done) return;
         // Cancel the hard timeout first: a load landing just before it used
         // to lose the race and report ready:false.
         if (timeoutId !== null) {
-          clearTimeout(timeoutId);
+          try { clearLater(timeoutId); } catch (e) {}
           timeoutId = null;
         }
-        settleId = setTimeout(function () { finish(true); }, 300);
+        settleId = later(function () { finish(true, false); }, 300);
       }
       if (document.readyState === "complete") {
         // Small settle delay for late JS rendering.
-        settleId = setTimeout(function () { finish(true); }, 300);
-        return;
+        settleId = later(function () { finish(true, false); }, 300);
+      } else {
+        window.addEventListener("load", onLoad, { once: true });
+        timeoutId = later(function () { finish(false, false); }, timeout);
       }
-      window.addEventListener("load", onLoad, { once: true });
-      timeoutId = setTimeout(function () { finish(false); }, timeout);
+      return function cancelLoadWait() { finish(false, true); };
     });
   }
 
   // Wait until location.href contains `substring` (polling — handles SPA
   // navigations that never fire a full load event).
   function waitForUrl(substring, timeout) {
-    timeout = timeout == null ? 10000 : Math.max(0, Number(timeout) || 0);
+    timeout = timeout == null ? 10000 : nativeCall(NAT.max, Math, 0, numOf(timeout) || 0);
     var start = Date.now();
-    return new NAT.Promise(function (resolve) {
-      (function poll() {
+    return cancellablePromise(function (resolve) {
+      var timer = null;
+      var done = false;
+      function finish(out) {
+        if (done) return;
+        done = true;
+        if (timer !== null) { try { clearLater(timer); } catch (e) {} timer = null; }
+        resolve(out);
+      }
+      function poll() {
+        if (done) return;
+        timer = null;
         if (!substring || location.href.indexOf(substring) !== -1) {
-          resolve({ matched: true, url: location.href });
+          finish({ matched: true, url: location.href });
         } else if (Date.now() - start > timeout) {
-          resolve({ matched: false, url: location.href });
+          finish({ matched: false, url: location.href });
         } else {
-          setTimeout(poll, 200);
+          timer = later(poll, 200);
         }
-      })();
+      }
+      poll();
+      return function cancelUrlWait() { finish({ matched: false, url: location.href, cancelled: true }); };
     });
   }
 
@@ -3469,64 +3853,89 @@
   // message, a success toast, an updated price — which wait_for_selector's DOM
   // states cannot express.
   function waitForText(text, timeout) {
-    timeout = timeout == null ? 10000 : Math.max(0, Number(timeout) || 0);
-    var needle = String(text || "").toLowerCase();
+    timeout = timeout == null ? 10000 : nativeCall(NAT.max, Math, 0, numOf(timeout) || 0);
+    var needle = strOf(text || "").toLowerCase();
     var start = Date.now();
-    return new NAT.Promise(function (resolve) {
-      (function poll() {
+    return cancellablePromise(function (resolve) {
+      var timer = null;
+      var done = false;
+      function finish(out) {
+        if (done) return;
+        done = true;
+        if (timer !== null) { try { clearLater(timer); } catch (e) {} timer = null; }
+        resolve(out);
+      }
+      function poll() {
+        if (done) return;
+        timer = null;
         var bodyText = (document.body && document.body.innerText ? document.body.innerText : "");
         if (!needle || bodyText.toLowerCase().indexOf(needle) !== -1) {
-          resolve({ found: true, text: short(bodyText) });
+          finish({ found: true, text: short(bodyText) });
         } else if (Date.now() - start > timeout) {
-          resolve({ found: false, text: short(bodyText) });
+          finish({ found: false, text: short(bodyText) });
         } else {
-          setTimeout(poll, 200);
+          timer = later(poll, 200);
         }
-      })();
+      }
+      poll();
+      return function cancelTextWait() { finish({ found: false, text: "", cancelled: true }); };
     });
   }
 
-  // Wait until network activity settles: no requests in flight AND no
-  // completion within the last `quietMs` (default 800ms). When global
-  // automation is off, leases a temporary NETWORK-ONLY capture (no console or
-  // dialog interception) for the wait and restores it when the last waiter
-  // finishes — direct MCP/script wait_for_network_idle works without callers
-  // having to switch automation on first.
+  // Scope of network-idle tracking (R-042): fetch/XHR in-flight counts and body
+  // reads are tracked exactly; other subresources (img/script/css/…) are only
+  // observed through Resource Timing COMPLETIONS (quiet clock), never counted
+  // as in-flight. Callers must not read `idle:true` as "all browser subresources
+  // finished". Old fields (`idle`, `pending`, `sinceLast`, `tracked`) are kept.
+  var NETWORK_IDLE_SCOPE = "fetch/XHR in-flight + bodies + resource timing completions";
+  function withNetworkIdleScope(out) {
+    out.scope = NETWORK_IDLE_SCOPE;
+    out.trackedSubresources = false;
+    return out;
+  }
+
+  // Wait until tracked network activity settles: no tracked requests in flight
+  // AND no tracked fetch/XHR or resource-timing completion within `quietMs`.
+  // When global automation is off, leases a temporary NETWORK-ONLY capture (no
+  // console or dialog interception) for the wait and restores it when the last
+  // waiter finishes.
   function waitForNetworkIdle(timeout, quietMs, leaseId) {
-    timeout = timeout == null ? 15000 : Math.max(0, Number(timeout) || 0);
-    quietMs = quietMs == null ? 800 : Math.max(0, Number(quietMs) || 0);
+    timeout = timeout == null ? 15000 : nativeCall(NAT.max, Math, 0, numOf(timeout) || 0);
+    quietMs = quietMs == null ? 800 : nativeCall(NAT.max, Math, 0, numOf(quietMs) || 0);
     var start = Date.now();
-    var leaseKey = leaseId == null ? "" : String(leaseId);
+    var leaseKey = leaseId == null ? "" : strOf(leaseId);
     if (leaseKey !== "") {
       // Re-armed setup eval with the same lease id: retire the earlier JS
       // waiter first so lease count and map entry never double-register.
-      var previous = networkIdleByKey.get(leaseKey);
+      var previous = mapGet(networkIdleByKey, leaseKey);
       if (previous) previous();
     }
     networkIdleLeases++;
     try {
       if (!networkInstalled) installNetworkCapture();
     } catch (e) {
-      networkIdleLeases = Math.max(0, networkIdleLeases - 1);
-      return nativeCall(NAT.resolve, NAT.Promise, {
+      networkIdleLeases = nativeCall(NAT.max, Math, 0, networkIdleLeases - 1);
+      return nativeCall(NAT.resolve, NAT.Promise, withNetworkIdleScope({
         idle: false,
         pending: 0,
         sinceLast: 0,
         tracked: false,
         error: "could not install network tracking: " + ((e && e.message) || e),
-      });
+      }));
     }
-    return new NAT.Promise(function (resolve) {
+    return cancellablePromise(function (resolve) {
       var finished = false;
+      var pollTimer = null;
       function done(out) {
         if (finished) return;
         finished = true;
-        if (leaseKey !== "" && networkIdleByKey.get(leaseKey) === cancelThis) {
-          networkIdleByKey.delete(leaseKey);
+        if (pollTimer !== null) { try { clearLater(pollTimer); } catch (e) {} pollTimer = null; }
+        if (leaseKey !== "" && mapGet(networkIdleByKey, leaseKey) === cancelThis) {
+          mapDelete(networkIdleByKey, leaseKey);
         }
-        networkIdleLeases = Math.max(0, networkIdleLeases - 1);
+        networkIdleLeases = nativeCall(NAT.max, Math, 0, networkIdleLeases - 1);
         if (networkIdleLeases === 0 && !automationOn) restoreNetworkCapture();
-        resolve(out);
+        resolve(withNetworkIdleScope(out));
       }
       function cancelThis() {
         done({
@@ -3537,9 +3946,10 @@
           cancelled: true,
         });
       }
-      if (leaseKey !== "") networkIdleByKey.set(leaseKey, cancelThis);
+      if (leaseKey !== "") mapSet(networkIdleByKey, leaseKey, cancelThis);
       (function poll() {
         if (finished) return;
+        pollTimer = null;
         var sinceLast = Date.now() - lastNetworkTime;
         var pending = pendingRequests + pendingBodies;
         if (pending === 0 && sinceLast >= quietMs) {
@@ -3547,28 +3957,40 @@
         } else if (Date.now() - start > timeout) {
           done({ idle: false, pending: pending, sinceLast: sinceLast, tracked: true });
         } else {
-          setTimeout(poll, 200);
+          pollTimer = later(poll, 200);
         }
       })();
+      return cancelThis;
     });
   }
 
   // Rust Drop guard calls this when its wait future finishes/cancels/drops, so
   // temporary network-only wrappers never linger after the caller stopped.
   function cancelNetworkIdleWait(leaseId) {
-    var fn = networkIdleByKey.get(String(leaseId));
+    var fn = mapGet(networkIdleByKey, strOf(leaseId));
     if (fn) fn();
     return { cancelled: !!fn };
   }
 
   // --- extra interactions ----------------------------------------------------
 
-  // Read attributes of an indexed element.
+  // Read attributes of an indexed element. Password controls never expose their
+  // credential through the generic attribute reader (R-011).
   function getAttrs(id, attrs) {
     var el = byId(id);
     if (!el) return notFound(id);
     var out = {};
-    (attrs || []).forEach(function (a) { out[a] = el.getAttribute(a); });
+    var list = attrs || [];
+    for (var i = 0; i < list.length; i++) {
+      var a = strOf(list[i]);
+      var v = attrValue(el, a);
+      if (a.toLowerCase() === "value" && isPassword(el)) {
+        v = v !== null || (el.value ? strOf(el.value) : "") ? PASSWORD_MASK : "";
+      }
+      nativeCall(NAT.defineProperty, undefined, out, a, {
+        value: v, enumerable: true, configurable: true, writable: true,
+      });
+    }
     return { ok: true, attrs: out };
   }
 
@@ -3713,20 +4135,20 @@
     // "+"): splitting on '+' and dropping the empties turned those into
     // "only modifiers given". '-' stays a normal character ("ctrl+-" zooms
     // out). Mirrors the real-key path in agent/input.rs.
-    var raw = String(key || "");
+    var raw = strOf(key || "");
     var parts = [];
     var cur = "";
     for (var i = 0; i < raw.length; i++) {
       if (raw[i] === "+" && cur.trim() !== "") {
-        parts.push(cur.trim().toLowerCase());
+        pushOf(parts, cur.trim().toLowerCase());
         cur = "";
       } else {
         cur += raw[i];
       }
     }
     var tail = cur.trim().toLowerCase();
-    if (tail !== "") parts.push(tail);
-    else if (parts.length && raw.charAt(raw.length - 1) === "+") parts.push("+");
+    if (tail !== "") pushOf(parts, tail);
+    else if (parts.length && raw.charAt(raw.length - 1) === "+") pushOf(parts, "+");
     if (!parts.length) return { ok: false, error: "empty key" };
     var ctrl = false, shift = false, alt = false, meta = false, main = null;
     for (var j = 0; j < parts.length; j++) {
@@ -3739,10 +4161,9 @@
       else return { ok: false, error: "unexpected key: " + p };
     }
     if (!main) return { ok: false, error: "missing key (only modifiers given)" };
+    if (keyProbeBaseline) stopEntryObserver(keyProbeBaseline);
+    keyProbeBaseline = newProbeBaseline(null);
     lastActionUrl = location.href;
-    lastActionDom = domVersion;
-    actionTargetEl = null;
-    startActionProbeTracking();
     var keyCode = KEYCODES[main];
     var keyValue = main;
     var codeValue = main;
@@ -3834,11 +4255,12 @@
   // caret / selection changes) report false — the engine says so instead of
   // claiming the key worked.
   function keyProbe() {
+    var entry = keyProbeBaseline;
     return {
-      urlChanged: location.href !== lastActionUrl,
-      domChanged: actionDomMutations > 0 || (!!changeObs && domVersion !== lastActionDom),
+      urlChanged: entry ? location.href !== entry.url : location.href !== lastActionUrl,
+      domChanged: entryDomChanged(entry),
       // Action-scoped tracking covers keys even with global automation off.
-      tracked: actionProbeTracked || !!changeObs,
+      tracked: entry ? (entry.tracked || !!changeObs) : !!changeObs,
     };
   }
 
@@ -3856,7 +4278,7 @@
     // aria-expanded. A hover that opens a menu adds actionable elements or
     // flips aria-expanded — the engine polls hoverProbe() for exactly that.
     hoverBaseline = {
-      count: idMap.size,
+      count: mapSize(idMap),
       expanded: el.getAttribute("aria-expanded"),
       url: location.href,
     };
@@ -3878,11 +4300,11 @@
   // hover(). `reindex` triggers a fresh index() so lazy menu items get ids.
   function hoverProbe(id, reindex) {
     if (reindex) index();
-    var el = idMap.get(String(id));
+    var el = mapGet(idMap, strOf(id));
     var b = hoverBaseline || {};
     var expanded = el ? el.getAttribute("aria-expanded") : undefined;
     return {
-      revealed: idMap.size > (b.count || 0),
+      revealed: mapSize(idMap) > (b.count || 0),
       expandedChanged: expanded !== undefined && expanded !== b.expanded,
       urlChanged: location.href !== (b.url || ""),
     };
@@ -4022,7 +4444,8 @@
   // Top-viewport coordinates are converted into each target document's local
   // coordinate system before elementFromPoint / clientX dispatch.
   function drag(fromId, toId) {
-    var from = byId(fromId);
+    var fromIdStr = strOf(fromId);
+    var from = byId(fromIdStr);
     var to = byId(toId);
     if (!from) return notFound(fromId);
     if (!to) return notFound(toId);
@@ -4034,7 +4457,9 @@
     if (!vr1.width || !vr1.height || !vr2.width || !vr2.height) {
       return { ok: false, verified: false, error: "drag source or destination has zero size" };
     }
-    captureActionBaseline(from);
+    var dragBaseline = captureActionBaseline(from, fromIdStr);
+    lastDragRect = { left: vr1.left, top: vr1.top, width: vr1.width, height: vr1.height };
+    dragBaseline.dragRect = lastDragRect;
     lastDragRect = { left: vr1.left, top: vr1.top, width: vr1.width, height: vr1.height };
 
     var immediateVerified = function () {
@@ -4294,7 +4719,7 @@
   // and refcount of in-flight waitForNetworkIdle leases keeping network capture.
   var networkCaptureGen = 0;
   var networkIdleLeases = 0;
-  var networkIdleByKey = new Map();
+  var networkIdleByKey = new NAT.Map();
   // In-flight request count + timestamp of the last completion. waitForNetworkIdle
   // polls these to decide when the page's network activity has settled.
   var pendingRequests = 0;
@@ -4325,7 +4750,7 @@
       if (b instanceof URLSearchParams) return b.toString().slice(0, 8192);
       if (typeof FormData !== "undefined" && b instanceof FormData) {
         var parts = [];
-        b.forEach(function (v, k) { parts.push(k + "=" + (typeof v === "string" ? v : "(file)")); });
+        b.forEach(function (v, k) { pushOf(parts, k + "=" + (typeof v === "string" ? v : "(file)")); });
         return parts.join("&").slice(0, 8192);
       }
       return "(" + (b.constructor && b.constructor.name || "body") + ")";
@@ -4413,12 +4838,12 @@
     if (a === null) return "null";
     if (a === undefined) return "undefined";
     if (typeof a === "string") return a;
-    if (a instanceof Error) return a.message || String(a);
-    try { return NAT.stringify(a); } catch (e) { return String(a); }
+    if (a instanceof Error) return a.message || strOf(a);
+    try { return NAT.stringify(a); } catch (e) { return strOf(a); }
   }
 
   function pushBuffer(buf, cap, entry) {
-    buf.push(entry);
+    pushOf(buf, entry);
     if (buf.length > cap) buf.splice(0, buf.length - cap);
   }
 
@@ -4487,7 +4912,7 @@
     window.fetch = function (input, init) {
       if (gen !== networkCaptureGen) return fetchImpl.apply(this, arguments);
       var start = performance.now();
-      var url = typeof input === "string" ? input : (input && input.url) || String(input);
+      var url = typeof input === "string" ? input : (input && input.url) || strOf(input);
       var method = ((init && init.method) || (input && input.method) || "GET").toUpperCase();
       pendingRequests++;
       var p;
@@ -4546,7 +4971,7 @@
     xhrSendOrig = sendImpl;
     XMLHttpRequest.prototype.open = function (method, url) {
       if (gen === networkCaptureGen) {
-        this._xbr = { method: String(method || "GET").toUpperCase(), url: String(url), start: performance.now(), body: "" };
+        this._xbr = { method: strOf(method || "GET").toUpperCase(), url: strOf(url), start: performance.now(), body: "" };
       }
       return openImpl.apply(this, arguments);
     };
@@ -4554,7 +4979,7 @@
       if (gen !== networkCaptureGen) return sendImpl.apply(this, arguments);
       var self = this;
       if (self._xbr && body != null) {
-        var rb = typeof body === "string" ? body : String(body);
+        var rb = typeof body === "string" ? body : strOf(body);
         self._xbr.body = rb.slice(0, 8192);
       }
       pendingRequests++;
@@ -4677,18 +5102,18 @@
     dialogsInstalled = true;
     dialogOrig = { alert: window.alert, confirm: window.confirm, prompt: window.prompt };
     window.alert = function (msg) {
-      pushBuffer(dialogBuffer, DIALOG_CAP, { type: "alert", message: String(msg), time: Date.now() });
+      pushBuffer(dialogBuffer, DIALOG_CAP, { type: "alert", message: strOf(msg), time: Date.now() });
     };
     window.confirm = function (msg) {
       pushBuffer(dialogBuffer, DIALOG_CAP, {
-        type: "confirm", message: String(msg), time: Date.now(),
+        type: "confirm", message: strOf(msg), time: Date.now(),
         response: dialogResponses.confirm,
       });
       return dialogResponses.confirm;
     };
     window.prompt = function (msg, def) {
       pushBuffer(dialogBuffer, DIALOG_CAP, {
-        type: "prompt", message: String(msg), time: Date.now(),
+        type: "prompt", message: strOf(msg), time: Date.now(),
         response: dialogResponses.prompt,
       });
       return dialogResponses.prompt;
@@ -4706,26 +5131,29 @@
 
   function setAutomation(on) {
     on = !!on;
+    var changed = false;
     if (on && !automationOn) {
       automationOn = true;
+      changed = true;
       installConsoleCapture();
       installNetworkCapture();
       installDialogCapture();
       installChangeTracker();
     } else if (!on && automationOn) {
       automationOn = false;
+      changed = true;
       restoreConsoleCapture();
       restoreNetworkCapture();
       restoreDialogCapture();
       uninstallChangeTracker();
       clearHighlights();
-      // The engine caches whether capture is applied; report the new state so
-      // a page that called this public method cannot silently disable capture
-      // for the rest of the document's lifetime. NOT `allowEarly`: the engine
-      // sends this to EVERY tab when a run ends — several still loading — and
-      // a pseudo-navigation before `load` drops that load event (see `send`).
-      // Pre-load the report is dropped; the load-time report carries the same
-      // `automationOn` flag.
+    }
+    // Report BOTH directions so Rust can reconcile its cached `automationOn`
+    // flag when page script calls this public method behind the engine's back
+    // (R-038). NOT `allowEarly`: pre-load pseudo-navigation drops window.load;
+    // the load-time report carries the same `automationOn` field (wire name
+    // matches Rust navigation.rs `flag("automationOn")`).
+    if (changed) {
       try { reportMeta(); } catch (e) {}
     }
     return { automation: automationOn, buffered: consoleBuffer.length + networkBuffer.length + dialogBuffer.length };
@@ -4734,7 +5162,7 @@
   // Most recent `limit` console messages, optionally filtered by level.
   function getConsoleMessages(opts) {
     opts = opts || {};
-    var level = opts.level ? String(opts.level).toLowerCase() : "";
+    var level = opts.level ? strOf(opts.level).toLowerCase() : "";
     var limit = Math.max(1, opts.limit || 50);
     var out = [];
     for (var i = consoleBuffer.length - 1; i >= 0 && out.length < limit; i--) {
@@ -4756,7 +5184,7 @@
   // the fetch/XHR wrappers set on a request that actually errored.
   function getNetworkRequests(opts) {
     opts = opts || {};
-    var url = opts.url ? String(opts.url).toLowerCase() : "";
+    var url = opts.url ? strOf(opts.url).toLowerCase() : "";
     var status = opts.status ? Number(opts.status) : 0;
     var failed = opts.failed === true;
     var limit = Math.max(1, opts.limit || 50);
@@ -4775,7 +5203,7 @@
   // type was text-ish) for one buffered request id ("n17" from
   // getNetworkRequests / get_state).
   function getRequestDetail(rid) {
-    rid = String(rid || "");
+    rid = strOf(rid || "");
     for (var i = networkBuffer.length - 1; i >= 0; i--) {
       if (networkBuffer[i].rid === rid) {
         return { found: true, request: networkBuffer[i] };
@@ -4930,7 +5358,7 @@
         // own nodes, and the tree would then tell the model "this control is id
         // 7" while byId("7") resolves to a different element.
         var id = el.getAttribute(DATA_ATTR);
-        if (id && idMap.get(id) === el) node.xbId = id;
+        if (id && mapGet(idMap, id) === el) node.xbId = id;
         if (role === "iframe") {
           // Walk the frame's document instead of the bare <iframe> node.
           var fd = null;
@@ -4948,7 +5376,7 @@
           }
         }
         if (children.length) node.children = children;
-        out.push(node);
+        pushOf(out, node);
       } else {
         var all = lightAndShadowChildren(el);
         for (var i = 0; i < all.length && count < maxNodes; i++) {
@@ -4989,7 +5417,7 @@
         var txt = (el.getAttribute("aria-label") || (el.innerText || "").trim() || "").slice(0, 30);
         if (txt) target += ' "' + txt + '"';
       }
-      issues.push({ rule: rule, severity: severity, target: target, detail: detail });
+      pushOf(issues, { rule: rule, severity: severity, target: target, detail: detail });
     };
 
     forEachSameOriginFrame(document, function (doc) {
@@ -5071,7 +5499,7 @@
     var cy = r.top + r.height / 2;
     var doc = el.ownerDocument;
     // Snapshot URL/DOM/native state before the sequence (see clickProbe).
-    captureActionBaseline(el);
+    captureActionBaseline(el, id);
     function fire(type, detail, buttons) {
       var opts = {
         bubbles: true,
@@ -5152,30 +5580,157 @@
   // drops it, which is the very signal the engine reads off `docId`: the
   // wait it armed belongs to a document that is gone.
   var slots = Object.create(null);
+  // Per-slot waiter cancelers (R-041): Rust's clearSlot (Stop / timeout / normal
+  // settle cleanup) and explicit cancelSlot both invoke every registered
+  // canceler before deleting the slot. `setSlot(name, null)` also records a
+  // one-microtask pending arm token so the legacy
+  // `(setSlot(s, null), promiseExpr.then(...))` form binds its cancellable
+  // promise to `s` synchronously without needing a new outer API.
+  var slotCancelers = newDict(); // key -> Array<() => void>
+  var slotGenerations = newDict(); // key -> integer generation
+  var pendingSlotToken = null;
+  var currentArmSlotKey = null;
+
   // Identifies this document's bridge instance (fresh on every injection).
   var docId =
     Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
 
+  function bumpSlotGeneration(key) {
+    var next = (hasOwnKey(slotGenerations, key) ? slotGenerations[key] : 0) + 1;
+    slotGenerations[key] = next;
+    return next;
+  }
+
+  function detachSlotCanceler(key, fn) {
+    if (!hasOwnKey(slotCancelers, key)) return;
+    var list = slotCancelers[key];
+    for (var i = list.length - 1; i >= 0; i--) {
+      if (list[i] === fn) nativeCall(NAT.arrSplice, list, i, 1);
+    }
+    if (!list.length) delete slotCancelers[key];
+  }
+
+  function runSlotCancelers(key) {
+    if (!hasOwnKey(slotCancelers, key)) return 0;
+    var list = slotCancelers[key];
+    delete slotCancelers[key];
+    var count = 0;
+    for (var i = 0; i < list.length; i++) {
+      count++;
+      try { list[i](); } catch (e) {}
+    }
+    return count;
+  }
+
+  function activeRegistrationSlotKey() {
+    if (currentArmSlotKey !== null) return currentArmSlotKey;
+    if (pendingSlotToken) {
+      var key = pendingSlotToken.key;
+      pendingSlotToken = null; // one promise per null sentinel
+      return key;
+    }
+    return null;
+  }
+
+  // Generic cancellable Promise wrapper shared by all long-running wait
+  // primitives. `body(resolve, reject)` returns a zero-arg cancel function that
+  // cleans up its own resources (timers, observers, listeners, scroll loop) and
+  // settles the promise. Returned promises also expose non-enumerable
+  // `.cancel()` for direct JS callers, and auto-register with the surrounding
+  // armSlot / setSlot(name, null) context.
+  function cancellablePromise(body) {
+    var canceler = null;
+    var settled = false;
+    var canceling = false;
+    var slotKey = activeRegistrationSlotKey();
+    function detach() {
+      if (slotKey !== null && canceler) detachSlotCanceler(slotKey, cancel);
+    }
+    function cancel() {
+      if (settled || canceling) return;
+      canceling = true;
+      try {
+        if (canceler) canceler();
+      } catch (e) {} finally {
+        canceling = false;
+      }
+    }
+    var p = new NAT.Promise(function (resolve, reject) {
+      function resolveOnce(v) {
+        if (settled) return;
+        settled = true;
+        detach();
+        resolve(v);
+      }
+      function rejectOnce(e) {
+        if (settled) return;
+        settled = true;
+        detach();
+        reject(e);
+      }
+      var c = body(resolveOnce, rejectOnce);
+      if (typeof c === "function") canceler = c;
+    });
+    if (settled) canceler = null;
+    if (slotKey !== null && canceler) {
+      if (!hasOwnKey(slotCancelers, slotKey)) slotCancelers[slotKey] = [];
+      pushOf(slotCancelers[slotKey], cancel);
+    }
+    try {
+      nativeCall(NAT.defineProperty, undefined, p, "cancel", {
+        value: cancel, enumerable: false, configurable: true, writable: true,
+      });
+    } catch (e) {
+      try { p.cancel = cancel; } catch (e2) {}
+    }
+    return p;
+  }
+
   function setSlot(name, value) {
     var key = strOf(name);
+    if (value === null) {
+      // Re-arming / resetting an occupied slot retires the previous waiter.
+      runSlotCancelers(key);
+      bumpSlotGeneration(key);
+    }
     // Slots are created with the initial null sentinel by armSlot;
     // a later write must find the key still present. Otherwise a promise that
-    // resolves AFTER the engine cleared the slot on timeout/cancel would
+    // resolves AFTER the engine cleared the slot on timeout/cancel cannot
     // resurrect it and leak an unread entry for the document's lifetime.
     if (!nativeCall(NAT.hasOwn, slots, key)) {
       if (value !== null) return;
       slots[key] = null;
-      return;
+    } else {
+      slots[key] = value;
     }
-    slots[key] = value;
+    if (value === null) {
+      var token = { key: key };
+      pendingSlotToken = token;
+      try {
+        var resolved = nativeCall(NAT.resolve, NAT.Promise);
+        nativeCall(NAT.then, resolved, function () {
+          if (pendingSlotToken === token) pendingSlotToken = null;
+        });
+      } catch (e) {}
+    }
   }
 
   function getSlot(name) {
     return slots[strOf(name)];
   }
 
+  // Explicit general cancellation entry point: invokes waiter cancelers and
+  // drops the slot. Returns whether any live waiter was cancelled.
+  function cancelSlot(name) {
+    var key = strOf(name);
+    bumpSlotGeneration(key);
+    var count = runSlotCancelers(key);
+    delete slots[key];
+    return { cancelled: count > 0 };
+  }
+
   function clearSlot(name) {
-    delete slots[strOf(name)];
+    cancelSlot(name);
   }
 
   // Marker ring for eval_webview / eval_user_code. Lives ONLY in this closure:
@@ -5210,18 +5765,35 @@
   function armSlot(name, promiseOrFactory) {
     var key = strOf(name);
     setSlot(key, null);
+    var gen = slotGenerations[key];
+    var ownToken = pendingSlotToken;
+    function isLive() {
+      return nativeCall(NAT.hasOwn, slots, key) && slotGenerations[key] === gen;
+    }
     function settle(value) {
+      if (!isLive()) return;
       setSlot(key, { _xbrDone: true, value: value });
     }
     function reject(error) {
+      if (!isLive()) return;
       setSlot(key, { _xbrDone: true, value: { error: errText(error) } });
     }
     var p;
+    var prevArmKey = currentArmSlotKey;
+    currentArmSlotKey = key;
     try {
       p = typeof promiseOrFactory === "function" ? promiseOrFactory() : promiseOrFactory;
     } catch (e) {
+      currentArmSlotKey = prevArmKey;
+      if (pendingSlotToken === ownToken) pendingSlotToken = null;
       reject(e);
       return docId;
+    }
+    currentArmSlotKey = prevArmKey;
+    if (pendingSlotToken === ownToken) pendingSlotToken = null;
+    // External promise with its own cancel hook (not created via cancellablePromise).
+    if (!hasOwnKey(slotCancelers, key) && p && typeof p.cancel === "function") {
+      slotCancelers[key] = [function () { try { p.cancel(); } catch (e) {} }];
     }
     try {
       nativeCall(NAT.then, p, settle, reject);
@@ -5255,6 +5827,7 @@
     setSlot: setSlot,
     getSlot: getSlot,
     clearSlot: clearSlot,
+    cancelSlot: cancelSlot,
     reportMeta: reportMeta,
     // Tickets for the browser-shortcut reports (see `shortcutTickets`).
     armShortcuts: armShortcuts,
@@ -5414,14 +5987,14 @@
   }
 
   function queueHistoryOp(op) {
-    if (pendingMetaOps.length < 200) pendingMetaOps.push(op);
+    if (pendingMetaOps.length < 200) pushOf(pendingMetaOps, op);
     pendingMetaEventAt = Date.now();
     scheduleMetaTimer();
   }
 
   function spaPush(url) {
     spaStack = spaStack.slice(0, spaIdx + 1);
-    spaStack.push(url);
+    pushOf(spaStack, url);
     spaIdx = spaStack.length - 1;
   }
 
@@ -5447,7 +6020,7 @@
     }
     // Numeric token (including "0") is traversal, NOT push: Rust moves pos
     // without truncating len. Non-empty ops let Rust retire pending marker.
-    queueHistoryOp(String(delta));
+    queueHistoryOp(strOf(delta));
   });
 
   window.addEventListener("hashchange", function () {
@@ -5529,7 +6102,10 @@
     return null;
   }
 
-  document.addEventListener(
+  // Listen on WINDOW in capture phase (R-039): window capture precedes every
+  // document/target listener, so a page handler on `document` cannot swallow
+  // Ctrl+T/W/L/F11 before the browser shortcut bridge sees it.
+  window.addEventListener(
     "keydown",
     function (e) {
       // A keydown the page dispatched itself is not the user's keystroke,

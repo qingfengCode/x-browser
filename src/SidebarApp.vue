@@ -74,6 +74,14 @@ function addListener(u: UnlistenFn): boolean {
   return true;
 }
 
+/** Fire-and-forget compare-seq ack for live delivery (never blocks UI). */
+function ackPageAskNonBlocking(seq: number) {
+  if (seq <= 0) return;
+  void api.ackPendingPageAsk(seq).catch((e) => {
+    console.error("[sidebar] ackPendingPageAsk failed:", e);
+  });
+}
+
 onMounted(async () => {
   // One failed listener registration must not reject the whole onMounted
   // chain and leave every LATER listener unregistered (same policy as the
@@ -81,24 +89,42 @@ onMounted(async () => {
 
   // Page↔AI linkage: register FIRST so any selection emitted while the
   // remaining listeners or cold-start IPC are in flight is caught live.
-  // Live payload already carries everything; never re-take the slot here.
+  // Live delivery also acks its seq in the backend slot (compare-seq only).
   try {
-    const u = await api.onPageAskAi((p) => applyPageAsk(p));
+    const u = await api.onPageAskAi((p) => {
+      if (disposed) return;
+      applyPageAsk(p);
+      if (p && typeof p.seq === "number") ackPageAskNonBlocking(p.seq);
+    });
     if (!addListener(u)) return;
   } catch (e) {
     console.error("[sidebar] onPageAskAi failed:", e);
   }
   if (disposed) return;
 
-  // Cold-start selection: only bridges selections emitted before the live
-  // listener was ready. take(afterSeq) leaves a newer slot untouched, and
-  // applyPageAsk drops a late stale response after a newer live event.
+  // Cold-start peek/ack: peek never consumes, so if this instance unmounts
+  // before ack the slot stays available for the next mount (or after a JS
+  // realm reload). Apply first, then ack by seq. If unmounted before peek
+  // resolves, do NOT apply and do NOT ack — the next instance will peek it.
   try {
-    const pending = await api.takePendingPageAsk(lastSeq);
+    const pending = await api.peekPendingPageAsk(lastSeq);
     if (disposed) return;
-    if (pending) applyPageAsk(pending);
+    if (pending) {
+      const seq = typeof pending.seq === "number" ? pending.seq : 0;
+      if (seq > lastSeq || (seq === 0 && lastSeq === 0)) {
+        applyPageAsk(pending);
+      }
+      if (seq > 0) {
+        // Also ack a stale peek result (`seq <= lastSeq`, already superseded by
+        // a live event): compare-seq in the backend guarantees this can only
+        // remove a leftover slot for that exact old seq, never a newer one.
+        await api.ackPendingPageAsk(seq).catch((e) => {
+          console.error("[sidebar] ackPendingPageAsk failed:", e);
+        });
+      }
+    }
   } catch (e) {
-    console.error("[sidebar] takePendingPageAsk failed:", e);
+    console.error("[sidebar] peekPendingPageAsk failed:", e);
   }
   if (disposed) return;
 
@@ -163,8 +189,8 @@ onBeforeUnmount(() => {
   disposed = true;
   unlisten.forEach((fn) => fn());
   unlisten = [];
-  // Clear only local state — never take/consume the backend slot here; an
-  // unconsumed newer selection must survive for the next mount.
+  // Clear only local state — never ack/consume or put back the backend slot
+  // here; an unacked selection stays in the slot for the next mount.
   pendingPageAsk.value = null;
 });
 

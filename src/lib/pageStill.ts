@@ -19,7 +19,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { useTabsStore } from "../stores/tabs";
 import * as api from "./tauri";
 import type { PageFrame } from "./tauri";
-import { hideContent, showContent } from "./contentHidden";
+import { contentApplied, hideContent, isContentHidden, showContent } from "./contentHidden";
 
 /** The still stays this long after the page was asked back: the real webview
  *  is re-placed through IPC and presents a frame later, and a still taken away
@@ -85,8 +85,21 @@ export function usePageStill() {
   async function freeze(): Promise<boolean> {
     // Clean up any previous attempt on this composable first, then take a
     // fresh token (`release` bumps live once; ++live bumps once more).
+    const appliedBeforeRelease = contentApplied();
     release();
     const mine = ++live;
+
+    // release() may just have fired showContent(): wait for that show IPC to
+    // reach the backend BEFORE capturing. While `content_hidden` is still true
+    // there, capture_page_frame refuses to shoot and returns null.
+    const appliedAfterRelease = contentApplied();
+    const restored = await appliedAfterRelease;
+    if (mine !== live) return false;
+    if (appliedAfterRelease !== appliedBeforeRelease && !restored) {
+      console.error("[page-still] unpark before capture failed");
+      return false;
+    }
+
     const tab = useTabsStore().active;
     if (!tab || tab.isNewtab) return true;
     let frame: PageFrame | null;
@@ -140,8 +153,28 @@ export function usePageStill() {
       disposeEntry(entry, false);
       return false;
     }
+    // Mark ownership of `reason` BEFORE awaiting the backend hide: rollback
+    // paths must call showContent(reason), and contentHidden's reconcile pump
+    // re-asserts hide for any OTHER reasons still held after our release.
     entry.parked = true;
     hideContent(reason);
+    // The content area is only safe to draw over once the backend really
+    // parked the tab webviews off-screen — not when the IPC was merely fired.
+    const hiddenOk = await contentApplied();
+    if (mine !== live || current?.token !== mine) {
+      // Released (or replaced) while the hide IPC was in flight. release()
+      // already disposed this entry and asked the page back if it had parked;
+      // never tear down anything newer.
+      if (!entry.cleaned) disposeEntry(entry, true);
+      return false;
+    }
+    if (!hiddenOk || !isContentHidden()) {
+      // Hide IPC failed: the live page is still on screen. Roll back this
+      // attempt's reason and remove its <img> immediately, report failure.
+      if (current?.token === mine) current = null;
+      disposeEntry(entry, false);
+      return false;
+    }
     return true;
   }
 

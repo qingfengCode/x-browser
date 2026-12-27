@@ -433,69 +433,277 @@ pub(super) fn scrub_userinfo(url: &str) -> String {
     url.to_string()
 }
 
-/// Replace the value of secret-named query parameters in a URL with ***.
-pub(super) fn scrub_url_secrets(url: &str) -> String {
-    let mut out = scrub_userinfo(url);
-    if !out.contains('?') && !out.contains('#') {
-        return out;
+/// Exact query parameter names (ASCII case-insensitive, percent-decoded)
+/// whose values must never be persisted in URLs. Extends the historical list
+/// with OAuth `code` and common secret spellings (`client_secret` etc.).
+/// Structured args still use `key_is_secret` for substring matching.
+const URL_SECRET_QUERY_NAMES: &[&str] = &[
+    "token",
+    "password",
+    "passwd",
+    "secret",
+    "apikey",
+    "api_key",
+    "api-key",
+    "api_secret",
+    "api-secret",
+    "client_secret",
+    "client-secret",
+    "access_token",
+    "access-token",
+    "refresh_token",
+    "refresh-token",
+    "id_token",
+    "id-token",
+    "code",
+    "auth",
+    "authorization",
+    "key",
+    "signature",
+    "sig",
+    "session",
+    "sessionid",
+    "x-amz-signature",
+    "x-amz-credential",
+    "x-amz-security-token",
+];
+
+fn query_name_is_secret(decoded_name: &str) -> bool {
+    let lower = decoded_name.to_ascii_lowercase();
+    URL_SECRET_QUERY_NAMES.contains(&lower.as_str())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
-    for name in [
-        "token",
-        "password",
-        "passwd",
-        "secret",
-        "apikey",
-        "api_key",
-        "api-key",
-        "access_token",
-        "refresh_token",
-        "id_token",
-        "auth",
-        "authorization",
-        "key",
-        "signature",
-        "sig",
-        "session",
-        "sessionid",
-        "x-amz-signature",
-        "x-amz-credential",
-        "x-amz-security-token",
-    ] {
-        // Cheap, layout-preserving scrub: find `name=` in the query part and
-        // blank everything up to the next & / # / end. `lower` is recomputed
-        // from the CURRENT `out` every iteration: `out` is rewritten by each
-        // replacement, so a snapshot taken up front desynced the indices —
-        // slicing panicked on short secrets at the URL end and spliced `***`
-        // at wrong offsets (leaking the head of later secrets).
-        let needle = format!("{}=", name);
-        let mut search_from = 0usize;
-        loop {
-            let lower = out.to_ascii_lowercase();
-            let Some(rel) = lower[search_from..].find(&needle) else {
-                break;
-            };
-            let start = search_from + rel + needle.len();
-            // Only match a standalone param name (preceded by ? & # or ;).
-            let prev = lower[..search_from + rel]
-                .chars()
-                .next_back()
-                .unwrap_or('?');
-            if matches!(prev, '?' | '&' | '#' | ';') {
-                let rest = &out[start..];
-                let end = rest
-                    .find(['&', '#'])
-                    .map(|i| start + i)
-                    .unwrap_or(out.len());
-                // Keep params after this one intact.
-                let tail = out[end..].to_string();
-                out = format!("{}***{}", &out[..start], tail);
-                // Skip past the inserted "***" (the new out keeps everything
-                // before `start` unchanged, so start+3 is always in bounds).
-                search_from = start + 3;
-            } else {
-                search_from = search_from + rel + 1;
+}
+
+/// If `bytes[idx]` starts a `%HH` triplet, return `(decoded_byte, 3)`.
+fn pct_triplet_at(bytes: &[u8], idx: usize) -> Option<(u8, usize)> {
+    if bytes.get(idx).copied() != Some(b'%') || idx + 2 >= bytes.len() {
+        return None;
+    }
+    let hi = hex_nibble(bytes[idx + 1])?;
+    let lo = hex_nibble(bytes[idx + 2])?;
+    Some((hi * 16 + lo, 3))
+}
+
+/// Same decoding rule as `Url::query_pairs()` / form-urlencoded keys:
+/// `%HH` percent-decoded and `+` decoded to space. Non-UTF8 bytes are replaced
+/// lossily (they cannot match an ASCII secret name afterwards).
+fn decode_query_param_name(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            decoded.push(b' ');
+            i += 1;
+        } else if let Some((b, n)) = pct_triplet_at(bytes, i) {
+            decoded.push(b);
+            i += n;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn is_param_start_delim(decoded_byte: u8) -> bool {
+    matches!(decoded_byte, b'?' | b'&' | b';')
+}
+
+fn is_literal_boundary_byte(b: u8) -> bool {
+    matches!(b, b'?' | b'&' | b'#' | b';')
+}
+
+/// Find the next parameter-start boundary at or after `from`: literal `? & # ;`
+/// or percent-encoded `%3F` (`?`), `%26` (`&`), `%3B` (`;`) so encoded `&`/`?`
+/// separators cannot hide a following secret key. Byte scanning never matches
+/// inside UTF-8 continuation bytes (all matched bytes are ASCII).
+fn find_next_param_boundary(out: &str, from: usize) -> Option<usize> {
+    let bytes = out.as_bytes();
+    let mut i = from.min(bytes.len());
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_literal_boundary_byte(b) {
+            return Some(i);
+        }
+        if b == b'%' {
+            if let Some((dec, 3)) = pct_triplet_at(bytes, i) {
+                if is_param_start_delim(dec) {
+                    return Some(i);
+                }
             }
         }
+        i += 1;
+    }
+    None
+}
+
+/// Scrub ONE candidate parameter starting at `name_start` (byte just after a
+/// parameter-start delimiter, or 0 for a bare `token=...` string at offset 0).
+/// Returns the next search cursor (always a valid UTF-8 char boundary).
+/// Value spans stop at LITERAL `&` / `#` only — `%26` inside a secret value
+/// belongs to that value and is masked along with it, never left as `%26<tail>`.
+fn scrub_param_candidate_at(out: &mut String, name_start: usize) -> usize {
+    let bytes = out.as_bytes();
+    let len = bytes.len();
+    let mut j = name_start.min(len);
+    let mut sep: Option<(usize, usize)> = None;
+
+    while j < len {
+        let b = bytes[j];
+        if b == b'=' {
+            sep = Some((j, 1));
+            break;
+        }
+        if b == b'%' {
+            if let Some((dec, n)) = pct_triplet_at(bytes, j) {
+                // Encoded `=` also separates key and value (`token%3DSECRET`);
+                // encoded `&` / `;` / `?` before any `=` is the next boundary.
+                if dec == b'=' {
+                    sep = Some((j, n));
+                    break;
+                }
+                if is_param_start_delim(dec) {
+                    break;
+                }
+            }
+        }
+        // Literal next boundary reached without `=` → candidate has no value.
+        if is_literal_boundary_byte(b) {
+            break;
+        }
+        // Prose / markup terminators before `=` (never start matching across a
+        // whole sentence looking for an unrelated `=`).
+        if b.is_ascii_whitespace()
+            || b.is_ascii_control()
+            || matches!(b, b'"' | b'\'' | b'`' | b'<' | b'>')
+        {
+            break;
+        }
+        j += 1;
+    }
+
+    let Some((sep_pos, sep_len)) = sep else {
+        // `j` sits at an ASCII terminator byte or `len` → char boundary.
+        return j.max(name_start);
+    };
+
+    let raw_name = &out[name_start.min(sep_pos)..sep_pos];
+    let decoded_name = decode_query_param_name(raw_name);
+    let value_start = sep_pos + sep_len;
+    if query_name_is_secret(&decoded_name) {
+        // Literal whitespace/quotes/brackets are NOT part of a URL query value
+        // (spaces in URLs are percent-encoded), and may start trailing prose
+        // such as `token=abc 后缀保留` or a whole note sentence. Stop there so
+        // masking never eats the explanatory text after a secret value.
+        let value_end = out[value_start..]
+            .find(|c: char| {
+                matches!(c, '&' | '#' | ';' | '"' | '\'' | '`' | '<' | '>' | ')' | ']' | '}')
+                    || c.is_whitespace()
+                    || c.is_control()
+            })
+            .map(|rel| value_start + rel)
+            .unwrap_or(out.len());
+        out.replace_range(value_start..value_end, "***");
+        value_start + 3
+    } else {
+        // Ordinary parameter: skip to the end of its value without touching a
+        // single byte of it — `%26` inside a value belongs to that value under
+        // `query_pairs()` semantics too. Literal `;` / `?` still stop the skip:
+        // older consumers wrote `;`-separated params and redirect URLs nest a
+        // `?token=...` inside an ordinary `next=` value; those must remain
+        // visible to the boundary scan so the nested secret is still masked.
+        out[value_start..]
+            .find(['&', '#', '?', ';'])
+            .map(|rel| value_start + rel)
+            .unwrap_or(out.len())
+    }
+}
+
+/// Whether byte 0 of a non-delimiter-prefixed string is a bare credential
+/// parameter whose name is specific enough not to be ordinary prose (`code=`).
+fn bare_offset_zero_name_is_unambiguous(out: &str) -> bool {
+    let bytes = out.as_bytes();
+    let mut j = 0usize;
+    while j < bytes.len() {
+        if bytes[j] == b'=' {
+            let name = decode_query_param_name(&out[..j]).to_ascii_lowercase();
+            return matches!(
+                name.as_str(),
+                "token"
+                    | "password"
+                    | "passwd"
+                    | "secret"
+                    | "apikey"
+                    | "api_key"
+                    | "api-key"
+                    | "authorization"
+                    | "client_secret"
+                    | "access_token"
+                    | "refresh_token"
+                    | "id_token"
+            );
+        }
+        if is_literal_boundary_byte(bytes[j])
+            || bytes[j].is_ascii_whitespace()
+            || bytes[j].is_ascii_control()
+            || pct_triplet_at(bytes, j).is_some_and(|(dec, _)| is_param_start_delim(dec))
+        {
+            return false;
+        }
+        j += 1;
+    }
+    false
+}
+
+/// Replace the value of secret-named query parameters in a URL (or bare URL
+/// string inside page/result text) with ***. Runs `scrub_userinfo` first and
+/// preserves original layout AND non-sensitive pairs byte-for-byte (unlike
+/// `query_pairs_mut()` which re-serializes `%20`→`+` etc.). Handles
+/// percent-encoded parameter names (`%74oken`), encoded `=` / `&` separators,
+/// mixed case, fragments (`#token=...`), and works on non-parseable strings
+/// (prose, partial URLs, trailing text) without requiring `Url::parse` to
+/// succeed. Used directly by site_knowledge as well.
+pub(super) fn scrub_url_secrets(url: &str) -> String {
+    let mut out = scrub_userinfo(url);
+    if out.is_empty() {
+        return out;
+    }
+
+    // Bare `token=...` at byte 0 (historical fallback treated offset 0 as
+    // preceded by `?`). Only high-specificity credential names qualify for the
+    // no-delimiter offset-0 form: short common words like `code`, `key` or `auth`
+    // also start ordinary notes ("code=四位数字验证码", "key=提交按钮"). URLs in
+    // prose always carry `?code=...` / `#code=...` and are still caught below.
+    let mut cursor = 0usize;
+    let starts_with_delim = {
+        let bytes = out.as_bytes();
+        bytes.first().is_some_and(|b| is_literal_boundary_byte(*b))
+            || pct_triplet_at(bytes, 0).is_some_and(|(dec, _)| is_param_start_delim(dec))
+    };
+    if !starts_with_delim && bare_offset_zero_name_is_unambiguous(&out) {
+        cursor = scrub_param_candidate_at(&mut out, 0);
+    }
+
+    while let Some(boundary) = find_next_param_boundary(&out, cursor) {
+        let delim_len = if out.as_bytes()[boundary] == b'%' {
+            3
+        } else {
+            1
+        };
+        let name_start = boundary + delim_len;
+        let next_cursor = scrub_param_candidate_at(&mut out, name_start);
+        // Strict progress: next_cursor >= name_start > boundary, and max also
+        // covers the empty-name case (`?&token=x`).
+        cursor = next_cursor.max(name_start);
     }
     out
 }
@@ -972,6 +1180,114 @@ mod tests {
         assert_eq!(args["url"], json!("https://x.test/?token=***&token=***"));
     }
 
+    #[test]
+    fn url_percent_encoded_names_case_fragment_and_encoded_separators_are_scrubbed() {
+        // Percent-encoded parameter name (`%74oken` = `token`).
+        assert_eq!(
+            scrub_url_secrets("https://x.test/cb?%74oken=SECRET"),
+            "https://x.test/cb?%74oken=***"
+        );
+        // Mixed case in both literal and percent-encoded hex/name chars.
+        assert_eq!(
+            scrub_url_secrets("https://x.test/cb?ToKeN=ONE&%41Pi_K%45y=TWO"),
+            "https://x.test/cb?ToKeN=***&%41Pi_K%45y=***"
+        );
+        // Fragment secrets (SPA access_token / OAuth hash token).
+        assert_eq!(
+            scrub_url_secrets("https://x.test/#token=SECRET&state=keep"),
+            "https://x.test/#token=***&state=keep"
+        );
+        // OAuth `code` added to sensitive set.
+        assert_eq!(
+            scrub_url_secrets("https://x.test/cb?code=AUTHCODE&state=xyz"),
+            "https://x.test/cb?code=***&state=xyz"
+        );
+        // Value containing percent-encoded `&`: entire value masked, no tail leak.
+        assert_eq!(
+            scrub_url_secrets("https://x.test/?token=abc%26def&page=2&token=two"),
+            "https://x.test/?token=***&page=2&token=***"
+        );
+        // Percent-encoded `=` separator and encoded `&` param separator
+        // (`%26token=...` before any literal `=` acts as a param boundary).
+        assert_eq!(
+            scrub_url_secrets("https://x.test/?token%3DSECRET&next=1"),
+            "https://x.test/?token%3D***&next=1"
+        );
+        assert_eq!(
+            scrub_url_secrets("https://x.test/?flag%26token=HIDDEN"),
+            "https://x.test/?flag%26token=***"
+        );
+        assert_eq!(
+            scrub_url_secrets("https://x.test/?%26token=HIDDEN2"),
+            "https://x.test/?%26token=***"
+        );
+        // Userinfo scrubbed FIRST and not lost when query is percent-encoded.
+        assert_eq!(
+            scrub_url_secrets("https://alice:hunter2@x.test/?%74oken=SECRET#code=XYZ"),
+            "https://***@x.test/?%74oken=***#code=***"
+        );
+        // Semicolon-separated params and a nested redirect URL query must not
+        // let the preceding ordinary value hide a following secret.
+        assert_eq!(
+            scrub_url_secrets("https://x.test/p?a=1;token=SECRET"),
+            "https://x.test/p?a=1;token=***"
+        );
+        assert_eq!(
+            scrub_url_secrets("https://sso.test/login?next=https://app/cb?token=SECRET"),
+            "https://sso.test/login?next=https://app/cb?token=***"
+        );
+    }
+
+    #[test]
+    fn url_encoded_secrets_scrubbed_in_non_url_prose_and_ordinary_params_untouched() {
+        // url::Url::parse fails on surrounding prose / non-URL bare text — the
+        // layout-preserving fallback must still scrub encoded names.
+        let prose = "跳转链接 https://x.test/login?%74oken=SECRET&next=/home 后缀保留 #token=FRAG";
+        let scrubbed = scrub_url_secrets(prose);
+        assert!(
+            scrubbed.contains("?%74oken=***&next=/home 后缀保留"),
+            "{scrubbed}"
+        );
+        assert!(scrubbed.ends_with("#token=***"), "{scrubbed}");
+        assert!(!scrubbed.contains("SECRET"), "{scrubbed}");
+        assert!(!scrubbed.contains("FRAG"), "{scrubbed}");
+
+        // Ordinary parameters (including their exact original encoding and
+        // values that merely contain `%26` or empty values) stay byte-identical.
+        let clean = "https://x.test/list?page=2&sort=top&q=a%20b%26c&empty=&next=%74oken%3DKEEP&redirect=https%3A%2F%2Fy.test%2F%3Fx%3D1";
+        assert_eq!(scrub_url_secrets(clean), clean);
+        assert_eq!(scrub_url_secrets("token=SECRET&ok=1"), "token=***&ok=1");
+        assert_eq!(
+            scrub_url_secrets("token=abc 后续说明保留"),
+            "token=*** 后续说明保留"
+        );
+        assert_eq!(
+            scrub_url_secrets("跳转 https://x.test/cb?token=abc 后缀保留"),
+            "跳转 https://x.test/cb?token=*** 后缀保留"
+        );
+        // Ordinary notes / tool summaries must not be mangled as bare query params.
+        assert_eq!(
+            scrub_url_secrets("code=四位数字验证码"),
+            "code=四位数字验证码"
+        );
+        assert_eq!(scrub_url_secrets("key=提交按钮"), "key=提交按钮");
+        assert_eq!(scrub_url_secrets("code=200 rows=50"), "code=200 rows=50");
+        // Explicit query/fragment delimiters still scrub `code` / `key`.
+        assert_eq!(
+            scrub_url_secrets("https://x.test/cb?code=AUTH&key=SECRET"),
+            "https://x.test/cb?code=***&key=***"
+        );
+
+        // Verify via url::Url::parse + query_pairs() too: parsed decoded token
+        // value really IS "***", not a half-masked secret.
+        let parsed = url::Url::parse(&scrub_url_secrets("https://x.test/?%74oken=SECRET")).unwrap();
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(pairs, vec![("token".to_string(), "***".to_string())]);
+    }
+
     // --- the result line mirrors what the args masking hid ------------------
 
     #[test]
@@ -1144,12 +1460,18 @@ mod tests {
             mask_value_echo_segment("ok（DOM 变化，值=summer2024，真实点击）", None),
             "ok（DOM 变化，值=***，真实点击）"
         );
-        assert_eq!(mask_value_echo_segment("ok（值=abc）", None), "ok（值=***）");
+        assert_eq!(
+            mask_value_echo_segment("ok（值=abc）", None),
+            "ok（值=***）"
+        );
         assert_eq!(mask_value_echo_segment("ok(值=abc)", None), "ok(值=***)");
         assert_eq!(mask_value_echo_segment("ok（值=abc", None), "ok（值=***");
         assert_eq!(mask_value_echo_segment("ok（值=", None), "ok（值=");
         assert_eq!(mask_value_echo_segment("ok（值=）", None), "ok（值=）");
-        assert_eq!(mask_value_echo_segment("no echo here", None), "no echo here");
+        assert_eq!(
+            mask_value_echo_segment("no echo here", None),
+            "no echo here"
+        );
     }
 
     #[test]

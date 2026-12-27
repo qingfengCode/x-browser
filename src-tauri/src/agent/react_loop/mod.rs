@@ -81,6 +81,20 @@ impl StepBudget {
     }
 }
 
+/// Pure context-overflow retry budget gate for the INNER model-attempt loop.
+/// Overflow compaction retries stay inside the current outer step, so they
+/// never consume an additional `StepBudget` turn (R-063).
+fn context_overflow_retry_available(is_overflow: bool, used: u32, max_retries: u32) -> bool {
+    is_overflow && used < max_retries
+}
+
+/// Pure cancellation decision for post-tool-loop and pre-step-limit exits.
+/// `Some` means the run must terminate via `AgentRunResult::cancelled` (and
+/// emit its cancellation step) rather than goal/step-limit handling (R-065).
+fn cancelled_step_result(is_cancelled: bool, step_index: u32) -> Option<AgentRunResult> {
+    is_cancelled.then(|| AgentRunResult::cancelled(step_index))
+}
+
 /// Fold one model response's usage into the run/turn total. `total` is `Some`
 /// only after at least one response actually reported `usage` (`Some`); a
 /// provider that never reports usage leaves `total` at `None` (never confused
@@ -482,12 +496,11 @@ pub(crate) async fn run_agent_loop(
     }
 
     // A stop can arrive before this loop starts (queued run, slow provider
-    // resolution). Capture it BEFORE resetting the flag: a blind clear used to
-    // swallow that cancel and let the run proceed. Same guard the chat loop
-    // already had.
-    let was_cancelled = controller.is_cancelled(&task_id);
-    controller.clear_cancel(&task_id);
-    if was_cancelled {
+    // resolution). Consume it atomically under one lock: an unconditional
+    // `clear_cancel` after `is_cancelled` used to wipe a Stop landing in the
+    // gap. Any Stop arriving AFTER `take_cancelled` stays set and is caught by
+    // the loop's normal cancellation checks.
+    if controller.take_cancelled(&task_id) {
         emit_step(app, Some(&task_id), 1, &json!({}), "已取消", "", true);
         return Ok(AgentRunResult::cancelled(1));
     }
@@ -589,7 +602,7 @@ pub(crate) async fn run_agent_loop(
         //    operates where its own navigation landed. Tell the model when it
         //    happened: the observation that follows is a different page than
         //    the one its last action ran on, and the rebind used to be silent.
-        if let Some(title) = follow_active_tab(state, &mut current_tab, &agent_tabs) {
+        if let Some(title) = follow_active_tab_from(state, &mut current_tab, &mut agent_tabs) {
             messages.push(Message::user(tab_follow_note(&title)));
         }
 
@@ -706,72 +719,73 @@ pub(crate) async fn run_agent_loop(
         let tools_tokens = crate::llm::est_tools_tokens(&tools);
         compact_messages(&mut messages, context_window, tools_tokens);
 
-        // 2. Ask the model what to do.
-        let req = ChatRequest {
-            messages: messages.clone(),
-            tools: tools.clone(),
-            temperature: cfg.temperature,
-        };
-        // select! on the task cancel flag: a stopped run must not keep waiting
-        // through a long provider request / retry backoff (it used to keep
-        // billing until the whole HTTP round-trip finished, and only then
-        // noticed the cancel).
-        let waited = tokio::select! {
-            r = crate::llm::chat_with_provider(&provider, &req) => Some(r),
-            _ = controller.wait_cancelled(&task_id) => None,
-        };
-        let resp = match waited {
-            None => {
-                emit_step(
-                    app,
-                    Some(&task_id),
-                    step_index,
-                    &page_state,
-                    "已取消",
-                    "",
-                    true,
-                );
-                return Ok(AgentRunResult::cancelled(step_index));
-            }
-            Some(Ok(r)) => r,
-            Some(Err(e)) => {
-                // Context-window overflow (deepseek-harness 'context-overflow'
-                // trigger): the provider refused the request because the
-                // conversation exceeds the window. Force-compact the history
-                // and retry instead of aborting the run — the retry only makes
-                // sense if something was actually dropped/pruned. The check
-                // matches the LlmError VARIANT (Api + overflow body), not the
-                // formatted string — the Display wording is no longer load-
-                // bearing for recovery. Note `openai::send` already retried
-                // output-cap reductions (`min(current/2, window - input - margin)`)
-                // internally first: reaching here means lowering output alone
-                // did not fit, so compacting input is the remaining remedy.
-                // Checked on `e` BEFORE consuming it for the condensed message.
-                if crate::llm::llm_error_is_context_overflow(&e)
-                    && overflow_retries < MAX_OVERFLOW_RETRIES
-                    && force_compact(&mut messages, context_window, tools_tokens)
-                {
-                    overflow_retries += 1;
+        // 2. Ask the model what to do. Context-overflow compaction retries run
+        // in THIS inner loop for the SAME `step_index` (rebuilding `req` from
+        // compacted `messages` each attempt), so a retry never consumes the
+        // outer StepBudget turn (`max_rounds=1` can overflow, compact, retry).
+        let resp = 'model_attempt: loop {
+            let req = ChatRequest {
+                messages: messages.clone(),
+                tools: tools.clone(),
+                temperature: cfg.temperature,
+            };
+            // select! on the task cancel flag (biased cancel first): a stopped
+            // run must not keep waiting through a long provider request / retry
+            // backoff, nor proceed after overflow when Stop is already set.
+            let waited = tokio::select! {
+                biased;
+                _ = controller.wait_cancelled(&task_id) => None,
+                r = crate::llm::chat_with_provider(&provider, &req) => Some(r),
+            };
+            match waited {
+                None => {
                     emit_step(
                         app,
                         Some(&task_id),
                         step_index,
                         &page_state,
-                        &format!(
-                            "context overflow — history compacted, retrying ({}/{})",
-                            overflow_retries, MAX_OVERFLOW_RETRIES
-                        ),
+                        "已取消",
                         "",
-                        false,
+                        true,
                     );
-                    continue;
+                    return Ok(AgentRunResult::cancelled(step_index));
                 }
-                // Condensed + redacted via AppError (≤500 chars of JSON error
-                // message, URL credentials/query stripped) — never raw
-                // `LlmError` body into steps, UI events, or SQLite `Job.summary`.
-                let msg = format!("LLM error: {}", crate::error::AppError::from(e).message);
-                emit_step(app, Some(&task_id), step_index, &page_state, &msg, "", true);
-                return Err(msg);
+                Some(Ok(r)) => break 'model_attempt r,
+                Some(Err(e)) => {
+                    // Context-window overflow: force-compact and retry THIS
+                    // model call only while the per-run overflow budget allows
+                    // AND history actually changed. `openai::send` already
+                    // retried output-cap reductions internally; input
+                    // compaction is the remaining remedy. Checked on the
+                    // LlmError VARIANT before consuming `e` for AppError.
+                    if context_overflow_retry_available(
+                        crate::llm::llm_error_is_context_overflow(&e),
+                        overflow_retries,
+                        MAX_OVERFLOW_RETRIES,
+                    ) && force_compact(&mut messages, context_window, tools_tokens)
+                    {
+                        overflow_retries += 1;
+                        emit_step(
+                            app,
+                            Some(&task_id),
+                            step_index,
+                            &page_state,
+                            &format!(
+                                "context overflow — history compacted, retrying current step ({}/{})",
+                                overflow_retries, MAX_OVERFLOW_RETRIES
+                            ),
+                            "",
+                            false,
+                        );
+                        continue 'model_attempt;
+                    }
+                    // Condensed + redacted via AppError (≤500 chars of JSON
+                    // error message, URL credentials/query stripped) — never
+                    // raw LlmError body into steps/UI/job summary.
+                    let msg = format!("LLM error: {}", crate::error::AppError::from(e).message);
+                    emit_step(app, Some(&task_id), step_index, &page_state, &msg, "", true);
+                    return Err(msg);
+                }
             }
         };
 
@@ -1160,9 +1174,29 @@ pub(crate) async fn run_agent_loop(
                     round_images.extend(pending_images);
                 }
             }
-        } // end sequential path
-          // Attach this turn's tool screenshots (superseded in place — repeated
-          // screenshots must not pile up in the context).
+        } // end sequential / parallel tool dispatch
+
+        // R-065: tool loop break/completion MUST check cancellation IMMEDIATELY
+        // — before goal `done` handling and before any next-iteration or step-
+        // limit exit. A Stop during the LAST step's tool therefore returns
+        // `cancelled` (persisted as JobStatus::Cancelled), never step-limit error.
+        if let Some(cancelled) =
+            cancelled_step_result(controller.is_cancelled(&task_id), step_index)
+        {
+            emit_step(
+                app,
+                Some(&task_id),
+                step_index,
+                &page_state,
+                "已取消",
+                "",
+                true,
+            );
+            return Ok(cancelled);
+        }
+
+        // Attach this turn's tool screenshots (superseded in place — repeated
+        // screenshots must not pile up in the context).
         if !round_images.is_empty() {
             upsert_image_attachment(&mut messages, &mut image_slot, round_images);
         }
@@ -1173,11 +1207,7 @@ pub(crate) async fn run_agent_loop(
         // are in place. On block transition `round_driver` itself returns
         // `Continue { prompt: wrapup_blocked }`, so the `<goal_blocked>` wrap-up
         // turn always gets to run once and its next `done` sees `Finish`.
-        let turn_done = if controller.is_cancelled(&task_id) {
-            None
-        } else {
-            goal_done.take()
-        };
+        let turn_done = goal_done.take();
         if let Some(crate::agent::goal::DoneOutcome {
             success,
             mut summary,
@@ -1241,6 +1271,22 @@ pub(crate) async fn run_agent_loop(
                 }
             }
         }
+    }
+
+    // Step budget exhausted — check Stop BEFORE abandoning active goals or
+    // emitting "step limit reached" (R-065). A cancel racing the last tool or
+    // loop condition must persist as cancelled, not error/step-limit.
+    if let Some(cancelled) = cancelled_step_result(controller.is_cancelled(&task_id), max_steps) {
+        emit_step(
+            app,
+            Some(&task_id),
+            max_steps,
+            &json!({}),
+            "已取消",
+            "",
+            true,
+        );
+        return Ok(cancelled);
     }
 
     // A still-active goal at the hard step cap can't be honored — block it and
@@ -1763,7 +1809,10 @@ mod tests {
 
 #[cfg(test)]
 mod l11_l14_tests {
-    use super::{accumulate_usage, StepBudget};
+    use super::{
+        accumulate_usage, cancelled_step_result, context_overflow_retry_available, StepBudget,
+        MAX_OVERFLOW_RETRIES,
+    };
     use crate::agent::goal::{self, GoalDecision};
     use crate::llm::Usage;
 
@@ -1906,5 +1955,61 @@ mod l11_l14_tests {
         goal::clear(&task_id2);
         assert!(goal::get(&task_id).starts_with("No goal for this run"));
         assert!(goal::get(&task_id2).starts_with("No goal for this run"));
+    }
+
+    #[test]
+    fn overflow_retry_inside_model_attempt_does_not_spend_outer_step_budget() {
+        // Pure overflow-in-inner-loop budget model (R-063): max_steps=1, first
+        // model attempt overflows and compacts, inner retry succeeds on the
+        // SAME step — outer budget was consumed ONCE and model ran TWICE.
+        let mut one = StepBudget::new(1);
+        let mut model_attempts = 0u32;
+        let mut overflow_used = 0u32;
+        let mut seen_outer_steps = Vec::new();
+        while let Some(step_index) = one.next_step() {
+            seen_outer_steps.push(step_index);
+            let outcome = 'attempt: loop {
+                model_attempts += 1;
+                if model_attempts == 1
+                    && context_overflow_retry_available(true, overflow_used, MAX_OVERFLOW_RETRIES)
+                {
+                    overflow_used += 1;
+                    continue 'attempt;
+                }
+                break model_attempts;
+            };
+            assert_eq!(outcome, 2, "inner loop retried the refused model call");
+            assert_eq!(step_index, 1);
+        }
+        assert_eq!(seen_outer_steps, vec![1], "no extra outer step consumed");
+        assert_eq!(model_attempts, 2);
+        assert_eq!(one.next_step(), None);
+
+        // Without overflow budget (or non-overflow error), one outer step makes
+        // exactly one model attempt and terminates — never an inner infinite loop.
+        let mut no_retry = StepBudget::new(1);
+        let mut attempts = 0u32;
+        while no_retry.next_step().is_some() {
+            attempts += 1;
+            assert!(!context_overflow_retry_available(true, 0, 0));
+            assert!(!context_overflow_retry_available(
+                false,
+                0,
+                MAX_OVERFLOW_RETRIES
+            ));
+        }
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn last_step_cancel_decision_returns_cancelled_not_step_limit_error() {
+        assert!(cancelled_step_result(false, 1).is_none());
+        let c =
+            cancelled_step_result(true, 1).expect("last-step cancel must terminate as cancelled");
+        assert_eq!(c.outcome, "cancelled");
+        assert_eq!(c.summary, "用户已停止任务。");
+        assert_eq!(c.steps, 1);
+        // persist_job maps outcome "cancelled" to JobStatus::Cancelled, never
+        // "error" / "completed".
     }
 }

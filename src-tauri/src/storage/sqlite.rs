@@ -411,20 +411,39 @@ fn status_str(status: &JobStatus) -> String {
 }
 
 fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
-    let data: String = r.get("data")?;
-    let shots: String = r.get("screenshots")?;
+    // Never silently rewrite a corrupt stored column into Generic / Failed /
+    // Null / [] (R-031): surface a conversion error so `list_jobs` / `get_job`
+    // propagate it and the original row stays intact for recovery.
+    // Column indices match SELECT `id, seq, scene, task, status, summary,
+    // data, screenshots, started_at, finished_at` used by both callers.
+    let conv_err = |col: &str, col_idx: usize, e: serde_json::Error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            col_idx,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("jobs.{col} 字段解析失败: {e}"),
+            )),
+        )
+    };
     let scene: String = r.get("scene")?;
     let status: String = r.get("status")?;
+    let data: String = r.get("data")?;
+    let shots: String = r.get("screenshots")?;
+    let scene = serde_json::from_value(serde_json::Value::String(scene))
+        .map_err(|e| conv_err("scene", 2, e))?;
+    let status = serde_json::from_value(serde_json::Value::String(status))
+        .map_err(|e| conv_err("status", 4, e))?;
+    let data = serde_json::from_str(&data).map_err(|e| conv_err("data", 6, e))?;
+    let screenshots = serde_json::from_str(&shots).map_err(|e| conv_err("screenshots", 7, e))?;
     Ok(Job {
         id: r.get("id")?,
-        scene: serde_json::from_value(serde_json::Value::String(scene))
-            .unwrap_or(JobScene::Generic),
+        scene,
         task: r.get("task")?,
-        status: serde_json::from_value(serde_json::Value::String(status))
-            .unwrap_or(JobStatus::Failed),
+        status,
         summary: r.get("summary")?,
-        data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null),
-        screenshots: serde_json::from_str(&shots).unwrap_or_default(),
+        data,
+        screenshots,
         started_at: r.get("started_at")?,
         finished_at: r.get("finished_at")?,
     })
@@ -996,5 +1015,65 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r031_corrupt_job_columns_error_instead_of_silent_default_or_overwrite() {
+        for (col, bad_raw, bad_sql_val) in [
+            ("scene", "not-a-scene", "'not-a-scene'"),
+            ("status", "not-a-status", "'not-a-status'"),
+            ("data", "{unterminated-json", "'{unterminated-json'"),
+            (
+                "screenshots",
+                "{\"not\":\"a-list\"}",
+                "'{\"not\":\"a-list\"}'",
+            ),
+        ] {
+            let mut c = mem();
+            save_job(&mut c, &job("good", JobScene::Test, 1), 200).unwrap();
+            save_job(&mut c, &job("bad", JobScene::Crawler, 2), 200).unwrap();
+            c.execute(
+                &format!("UPDATE jobs SET {col} = {bad_sql_val} WHERE id = 'bad'"),
+                [],
+            )
+            .unwrap();
+
+            // Full listing hits the corrupt row and propagates Err (no panic).
+            let list_err = list_jobs(&c, None).expect_err("corrupt row must fail list_jobs");
+            assert!(
+                list_err.contains(&format!("jobs.{col}")),
+                "{col}: {list_err}"
+            );
+
+            // get_job on the bad row also errors; get_job on a healthy row works.
+            let get_err = get_job(&c, "bad").expect_err("corrupt row must fail get_job");
+            assert!(get_err.contains(&format!("jobs.{col}")), "{col}: {get_err}");
+            assert_eq!(
+                get_job(&c, "good").unwrap().map(|j| j.id).as_deref(),
+                Some("good")
+            );
+
+            // Bad row was NOT overwritten with defaults: raw column unchanged.
+            let raw_col: String = c
+                .query_row(
+                    &format!("SELECT {col} FROM jobs WHERE id = 'bad'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(raw_col, bad_raw, "{col} raw bytes must not be rewritten");
+        }
+
+        // Unknown scene status filter in SQL still propagates conversion error
+        // through query_map's row mapper rather than panicking inside closure.
+        let c = mem();
+        c.execute(
+            "INSERT INTO jobs (id, seq, scene, task, status, summary, data, screenshots, started_at, finished_at)
+             VALUES ('x', 1, 'generic', 't', 'done', 's', '{}', 'not-json', 1, 2)",
+            [],
+        )
+        .unwrap();
+        assert!(list_jobs(&c, Some(JobScene::Generic)).is_err());
+        assert!(get_job(&c, "x").is_err());
     }
 }

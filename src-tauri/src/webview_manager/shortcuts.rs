@@ -155,18 +155,19 @@ pub(crate) fn arm_shortcuts(state: &WebviewManager, tab_id: &str) {
     }
 }
 
-/// Arm a NEW document activation (`ContentLoading`, or BFCache `pageshow`
-/// restore) with a fresh monotonic `doc_seq`, delivering seq + tickets through
-/// the dedicated `armDocument` channel.
+/// Arm a NEW document activation with a fresh monotonic `doc_seq`, delivering
+/// seq + tickets through the dedicated `armDocument` channel. Called ONLY from
+/// NATIVE lifecycle events (`ContentLoading`, or native `NavigationCompleted`
+/// BFCache fallback in lifecycle.rs) — never from page `arm`/meta reports.
 pub(crate) fn arm_new_document(state: &WebviewManager, tab_id: &str) {
     arm_document_inner(state, tab_id, true);
 }
 
 /// Re-state the CURRENT `t.doc_seq` plus tickets through `armDocument`. Used
-/// ONLY where the target document is known/expected to become (or remain) the
-/// current document: missed initial arm recovery (needArm && seq mismatch),
-/// or re-syncing the page still on screen after a navigation turned out to be
-/// a download. Never use this for ordinary ticket refills.
+/// ONLY for native download recovery (`restore_after_download` after native
+/// `DownloadStarting` proved a navigation never committed and the page on
+/// screen is still the current one). NEVER call from page meta/arm reports:
+/// eval into a departing document would hand it the current sequence (R-097).
 pub(crate) fn arm_current_document(state: &WebviewManager, tab_id: &str) {
     arm_document_inner(state, tab_id, false);
 }
@@ -354,8 +355,8 @@ mod tests {
             "unarmed initial document accepted"
         );
 
-        // BFCache restores allocate a new sequence rather than reviving the
-        // frozen document's pre-cache one.
+        // Native BFCache restore activation allocates a new sequence rather
+        // than reviving the frozen document's pre-cache one.
         let restored = next_doc_seq(seq, true);
         assert!(restored > seq);
         assert!(is_stale_doc_report(seq, restored));

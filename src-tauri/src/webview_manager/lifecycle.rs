@@ -2,6 +2,210 @@
 
 use super::*;
 
+// --- window.open quota (R-023) -----------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+struct PopupLimits {
+    window: std::time::Duration,
+    max_per_window: usize,
+    min_interval: std::time::Duration,
+    max_in_flight: usize,
+    max_tabs: usize,
+}
+
+const POPUP_LIMITS: PopupLimits = PopupLimits {
+    window: std::time::Duration::from_secs(10),
+    max_per_window: 8,
+    min_interval: std::time::Duration::from_millis(200),
+    max_in_flight: 32,
+    max_tabs: 200,
+};
+
+/// Per-opener sliding-window popup budget plus process-wide creation/tab caps.
+/// Pure clock/state in `allow` so policy is unit-tested without WebView2.
+/// Reservations (`in_flight`) count toward BOTH global caps until the spawned
+/// creation task finishes, so concurrent popups cannot overshoot the tab cap.
+struct PopupQuota {
+    limits: PopupLimits,
+    per_opener: std::collections::HashMap<String, std::collections::VecDeque<std::time::Instant>>,
+    in_flight: usize,
+    last_deny_log: Option<std::time::Instant>,
+}
+
+impl PopupQuota {
+    fn new(limits: PopupLimits) -> Self {
+        Self {
+            limits,
+            per_opener: std::collections::HashMap::new(),
+            in_flight: 0,
+            last_deny_log: None,
+        }
+    }
+
+    fn allow(&mut self, opener: &str, now: std::time::Instant, open_tabs: usize) -> bool {
+        let window = self.limits.window;
+        self.per_opener.retain(|_, q| {
+            q.retain(|at| now.saturating_duration_since(*at) < window);
+            !q.is_empty()
+        });
+        if open_tabs.saturating_add(self.in_flight) >= self.limits.max_tabs
+            || self.in_flight >= self.limits.max_in_flight
+        {
+            return false;
+        }
+        let q = self.per_opener.entry(opener.to_string()).or_default();
+        if q.len() >= self.limits.max_per_window {
+            return false;
+        }
+        if q.back()
+            .is_some_and(|last| now.saturating_duration_since(*last) < self.limits.min_interval)
+        {
+            return false;
+        }
+        q.push_back(now);
+        self.in_flight += 1;
+        true
+    }
+
+    fn release(&mut self) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+    }
+
+    /// Rate-limit denial logs themselves so a `window.open` loop cannot turn
+    /// into a log/disk flood (at most one warning per 5s process-wide).
+    fn should_log_deny(&mut self, now: std::time::Instant) -> bool {
+        if self
+            .last_deny_log
+            .is_none_or(|t| now.saturating_duration_since(t) >= std::time::Duration::from_secs(5))
+        {
+            self.last_deny_log = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+static POPUP_QUOTA: std::sync::LazyLock<parking_lot::Mutex<PopupQuota>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(PopupQuota::new(POPUP_LIMITS)));
+
+/// Releases the global in-flight reservation when the spawn task ends (or is
+/// dropped on cancellation), on every success/error path.
+struct PopupInFlightPermit;
+
+impl Drop for PopupInFlightPermit {
+    fn drop(&mut self) {
+        POPUP_QUOTA.lock().release();
+    }
+}
+
+/// A start page / blank popup target. `about:newtab` is rewritten to WebView2's
+/// native `about:blank` document while the ledger records `is_newtab=true` and
+/// `loading=false` (R-102). Explicit `navigate("about:blank")` does NOT use this
+/// helper and keeps its own navigation semantics.
+fn is_start_page_target(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        None | Some("") => true,
+        Some(u) => u.eq_ignore_ascii_case("about:blank") || u.eq_ignore_ascii_case("about:newtab"),
+    }
+}
+
+/// Initial `loading` flag for a freshly created tab: start pages (`is_newtab`)
+/// load `about:blank` with no bridge meta report, so `loading` starts false and
+/// can never spin forever; real URLs start `loading = true` with the 20s safety net.
+fn initial_tab_loading(is_newtab: bool) -> bool {
+    !is_newtab
+}
+
+/// What an EXACT native WebView2 `NavigationCompleted` event may do to the tab.
+/// Deliberately NOT driven by wry's `PageLoadEvent::Finished`: wry passes
+/// `webview.Source()` (live URL of whatever document is showing at callback
+/// time) and drops both `IsSuccess` and `NavigationId`, which made overlapping
+/// navigations A→B→C (B cancelled while Source() is still A) indistinguishable
+/// from a cancelled current navigation.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeFinishedAction {
+    /// Do nothing: newer navigation owns the ledger now, or nothing to repair.
+    None,
+    /// The LATEST navigation itself completed with `IsSuccess == false` while
+    /// the engine still displays a different page URL: safe to restore ledger.
+    RestoreCancelled,
+    /// The LATEST navigation completed with `IsSuccess == true`, engine URL
+    /// matches ledger destination, and `ContentLoading` did not arm this
+    /// document's `doc_seq` — genuine BFCache restore evidence (R-097).
+    ArmRestored,
+}
+
+/// Pure decision for native `NavigationCompleted`:
+/// - `completed_nav_id` must equal `latest_start_nav_id` (recorded from native
+///   `NavigationStarting`). If Starting B → Starting C → Finished B arrives
+///   (`completed_nav_id` = B, `latest_start_nav_id` = C), returns `None` — never
+///   touches ledger/history/trusted_origin/markers/nav_gen and never arms.
+/// - Recovery additionally requires `is_success == false`, non-newtab, engine
+///   page scheme http/https/file, and `!same_page(ledger_url, engine_url)`.
+/// - BFCache arm additionally requires `is_success == true` (so a cancelled
+///   same-URL reload with `IsSuccess == false` NEVER arms the old document!),
+///   non-newtab, `content_loading_seq != Some(current_seq)` (ContentLoading has
+///   not already armed current `doc_seq`), and `same_page(ledger_url, engine_url)`.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn native_finished_action(
+    is_success: bool,
+    completed_nav_id: u64,
+    latest_start_nav_id: Option<u64>,
+    content_loading_seq: Option<u64>,
+    current_seq: u64,
+    ledger_url: &str,
+    engine_url: &url::Url,
+    is_newtab: bool,
+) -> NativeFinishedAction {
+    if latest_start_nav_id != Some(completed_nav_id) {
+        return NativeFinishedAction::None;
+    }
+    let engine_is_page = matches!(engine_url.scheme(), "http" | "https" | "file");
+    if !is_success {
+        if !is_newtab && engine_is_page && !same_page(ledger_url, engine_url) {
+            return NativeFinishedAction::RestoreCancelled;
+        }
+        return NativeFinishedAction::None;
+    }
+    if !is_newtab
+        && engine_is_page
+        && content_loading_seq != Some(current_seq)
+        && same_page(ledger_url, engine_url)
+    {
+        return NativeFinishedAction::ArmRestored;
+    }
+    NativeFinishedAction::None
+}
+
+/// One `NewWindowRequested` observation captured synchronously on the main
+/// thread BEFORE wry's deferred `on_new_window` closure runs (wry posts the
+/// closure to the message loop and calls `dispatch_handler` later — see wry
+/// 0.58 `webview2/mod.rs`). Used to recover the real `IsUserInitiated` flag
+/// that wry's `NewWindowFeatures` does not carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PopupGesture {
+    uri: String,
+    user_initiated: Option<bool>,
+    at_ms: u64,
+}
+
+/// Pop the oldest pending `NewWindowRequested` gesture entry matching `url`
+/// (pure queue logic; FIFO matches wry's `PostMessageW` FIFO dispatch order).
+/// Returns `Some(is_user_initiated)` from the native event, or `None` when no
+/// matching native observation is available (non-Windows / hook failed).
+fn take_matching_popup_gesture(
+    queue: &mut std::collections::VecDeque<PopupGesture>,
+    url: &str,
+    now_ms: u64,
+) -> Option<bool> {
+    queue.retain(|g| now_ms.saturating_sub(g.at_ms) <= 10_000);
+    let pos = queue.iter().position(|g| g.uri.as_str() == url)?;
+    queue.remove(pos).and_then(|entry| entry.user_initiated)
+}
+
 /// Create a new tab webview loading `url`. Returns its id. The tab is created
 /// off-screen then positioned; it becomes active immediately.
 ///
@@ -31,11 +235,13 @@ pub fn create_tab_inner(
 ) -> Result<TabCreateResult, String> {
     state.cache_app_handle(app);
     let id = uuid::Uuid::new_v4().to_string();
-    let is_newtab = url.as_deref().map(|u| u.trim().is_empty()).unwrap_or(true);
-    let target = resolve_input(
-        &url.unwrap_or_default(),
-        &crate::storage::search_template(app),
-    );
+    let raw_input = url.unwrap_or_default();
+    let is_newtab = is_start_page_target(Some(&raw_input));
+    let target = if is_newtab {
+        "about:blank".to_string()
+    } else {
+        resolve_input(&raw_input, &crate::storage::search_template(app))
+    };
     // H01: never create a tab loading the browser's own chrome origins
     // (`tauri.localhost`, `tauri:`, `asset.localhost`, configured `devUrl`).
     // Checked BEFORE `add_child` so no untracked native webview is ever made.
@@ -70,6 +276,17 @@ pub fn create_tab_inner(
     let app_for_load = app.clone();
     let nav_label = label.clone();
     let load_label = label.clone();
+    let popup_opener_id = id.clone();
+    // Set to true ONLY after native WebView2 NavigationStarting (with exact
+    // `IsRedirected`) is attached (R-099). While false, the Tauri URL-only
+    // callback performs fallback bookkeeping so non-Windows and a failed native
+    // subscription still track navigations.
+    let native_nav_hook = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let native_nav_hook_for_builder = native_nav_hook.clone();
+    let popup_gestures: std::sync::Arc<
+        parking_lot::Mutex<std::collections::VecDeque<PopupGesture>>,
+    > = std::sync::Arc::new(parking_lot::Mutex::new(std::collections::VecDeque::new()));
+    let popup_gestures_for_new = popup_gestures.clone();
     let mut builder = WebviewBuilder::new(&label, webview_url)
         .initialization_script(crate::injection::AGENT_BRIDGE_JS)
         // The page zooms itself the way every browser page does — Ctrl+wheel,
@@ -105,10 +322,13 @@ pub fn create_tab_inner(
                 log::debug!("blocked app-local tab navigation on {}: {}", nav_label, url);
                 return false;
             }
-            // Real navigation — record it as the trusted baseline for bridge
-            // meta validation and the back/forward flags (see helpers above).
-            if let Some(state) = app_for_nav.try_state::<WebviewManager>() {
-                record_real_navigation(&app_for_nav, &state, &nav_label, url);
+            // Real navigation — recorded by the native NavigationStarting hook
+            // with exact IsRedirected when installed (either callback order is
+            // safe because this branch then skips); otherwise URL-only fallback.
+            if !native_nav_hook_for_builder.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Some(state) = app_for_nav.try_state::<WebviewManager>() {
+                    record_real_navigation(&app_for_nav, &state, &nav_label, url);
+                }
             }
             true
         })
@@ -134,25 +354,58 @@ pub fn create_tab_inner(
                     let app_ = app_for_new.clone();
                     // This callback runs on the main thread, where add_child would
                     // deadlock — so spawn the tab creation onto a worker thread.
-                    if app_.try_state::<WebviewManager>().is_some() {
-                        // WebView2 rewrites about:newtab to an error page; open
-                        // about:blank (the start document `resolve_input` uses).
-                        let target_url = if url.as_str().eq_ignore_ascii_case("about:newtab") {
-                            "about:blank".to_string()
-                        } else {
-                            url.to_string()
+                    // Reserve a popup budget slot BEFORE spawning (R-023): no
+                    // isUserGesture gate (would break async target=_blank), but
+                    // per-opener rate/window caps and global in-flight/tab caps
+                    // stop runaway script loops exhausting memory.
+                    if let Some(st) = app_.try_state::<WebviewManager>() {
+                        let open_tabs = st.tabs.lock().len();
+                        let now = std::time::Instant::now();
+                        let (allowed, log_due) = {
+                            let mut quota = POPUP_QUOTA.lock();
+                            let ok = quota.allow(&popup_opener_id, now, open_tabs);
+                            let log_due = !ok && quota.should_log_deny(now);
+                            (ok, log_due)
                         };
-                        tauri::async_runtime::spawn(async move {
-                            let st = app_.state::<WebviewManager>();
-                            // Remember the tab as PAGE-opened (not user-opened):
-                            // the agent loop may follow it, while tabs the user
-                            // opened manually stay off-limits to the run.
-                            if let Ok(res) =
-                                create_tab_inner(&app_, &st, Some(target_url), Some(true))
-                            {
-                                st.mark_page_opened(&res.id);
-                            }
-                        });
+                        if allowed {
+                            let permit = PopupInFlightPermit;
+                            // WebView2 rewrites about:newtab to an error page;
+                            // pass blank so create_tab_inner makes a start page.
+                            let target_url = if url.as_str().eq_ignore_ascii_case("about:newtab") {
+                                "about:blank".to_string()
+                            } else {
+                                url.to_string()
+                            };
+                            // This tab's own webview fired `NewWindowRequested`,
+                            // so `popup_opener_id` is the EXACT opener tab id.
+                            // Pair it with the native IsUserInitiated captured
+                            // synchronously before this deferred wry callback.
+                            let opener_for_mark = popup_opener_id.clone();
+                            let user_initiated = take_matching_popup_gesture(
+                                &mut popup_gestures_for_new.lock(),
+                                url.as_str(),
+                                epoch_ms(),
+                            );
+                            tauri::async_runtime::spawn(async move {
+                                let _permit = permit;
+                                let st = app_.state::<WebviewManager>();
+                                // Remember the tab as PAGE-opened (not user-opened),
+                                // scoped to its opener and native gesture flag.
+                                if let Ok(res) =
+                                    create_tab_inner(&app_, &st, Some(target_url), Some(true))
+                                {
+                                    st.mark_page_opened_with(
+                                        &res.id,
+                                        Some(opener_for_mark),
+                                        user_initiated,
+                                    );
+                                }
+                            });
+                        } else if log_due {
+                            log::warn!(
+                                "window.open quota exceeded for opener {popup_opener_id} (open_tabs={open_tabs}); denying popup"
+                            );
+                        }
                     }
                 } else {
                     log::debug!("blocked app-local window.open target");
@@ -176,18 +429,31 @@ pub fn create_tab_inner(
             NewWindowResponse::Deny
         })
         // Every new document re-runs the bridge, which starts without its
-        // shortcut tickets and document activation sequence. Issue both as
-        // soon as the document begins loading (before its `load` reports).
+        // shortcut tickets and document activation sequence. Arm from NATIVE
+        // lifecycle events only (R-097). Generic `PageLoadEvent::Finished` is
+        // intentionally a NO-OP: wry synthesizes its URL via `webview.Source()`
+        // at callback time and discards `IsSuccess`/`NavigationId`, so acting on
+        // `Finished` could roll back a NEWER in-flight navigation C or arm the
+        // old page A with C's sequence. On Windows exact failure recovery and
+        // BFCache arm run from native `NavigationCompleted` (with real
+        // `IsSuccess` + `NavigationId`) in `attach_native_lifecycle_observers`.
+        // Download navigation rollback belongs exclusively to native
+        // `DownloadStarting` (`downloads.rs` → `restore_after_download`).
         .on_page_load(move |_, payload| {
             if !matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
                 return;
             }
-            if let Some(state) = app_for_load.try_state::<WebviewManager>() {
-                let tab_id = load_label
-                    .strip_prefix("tab-")
-                    .unwrap_or(&load_label)
-                    .to_string();
-                shortcuts::arm_new_document(&state, &tab_id);
+            let Some(state) = app_for_load.try_state::<WebviewManager>() else {
+                return;
+            };
+            let tab_id = load_label
+                .strip_prefix("tab-")
+                .unwrap_or(&load_label)
+                .to_string();
+            shortcuts::arm_new_document(&state, &tab_id);
+            let mut tabs = state.tabs.lock();
+            if let Some(t) = tabs.iter_mut().find(|t| t.id == tab_id) {
+                t.content_loading_doc_seq = Some(t.doc_seq);
             }
         });
     // Proxy is fixed at webview creation time (WebView2 limitation), so read
@@ -211,13 +477,14 @@ pub fn create_tab_inner(
     // The webview exists from here on: give it the hooks Tauri does not
     // expose (zoom mirror, downloads). Before the ledger entry, because a
     // download may start any moment after and needs the entry to fix up.
-    native::attach(app, &webview, &id);
+    native::attach(app, &webview, &id, native_nav_hook);
+    attach_native_lifecycle_observers(app, &webview, &id, popup_gestures);
 
     let make_active = active.unwrap_or(true);
     // A new-tab page loads about:blank (no real page, no bridge meta report),
     // so mark it as NOT loading — otherwise its spinner spins forever. A real
     // navigation sets loading=true and the bridge/meta safety-net clears it.
-    let loading = !is_newtab;
+    let loading = initial_tab_loading(is_newtab);
 
     let info = TabInfo {
         id: id.clone(),
@@ -268,6 +535,7 @@ pub fn create_tab_inner(
         automation_applied: false,
         linkage_applied: false,
         doc_seq: 0,
+        content_loading_doc_seq: None,
         last_history_url: None,
         page_origin: None,
         ua_mobile: false,
@@ -339,7 +607,18 @@ pub fn create_tab_inner(
             // and history bookkeeping to the wrong page forever. Only replay a
             // real web/file URL.
             if matches!(u.scheme(), "http" | "https" | "file") {
-                super::record_real_navigation(app, state, &format!("tab-{}", id), &u);
+                // The replay is the tab's FIRST navigation: the initial history
+                // entry was already booked at creation, and an initial redirect
+                // (http→https / bare domain → www) is still part of that same
+                // chain — record it as a redirect hop so it does not add a
+                // second history entry (CanGoBack must stay false).
+                super::record_real_navigation_with_redirect(
+                    app,
+                    state,
+                    &format!("tab-{}", id),
+                    &u,
+                    true,
+                );
             }
         }
     }
@@ -552,4 +831,598 @@ pub fn set_content_rect(
         geometry::apply_all_bounds_now(st);
         ((), Vec::new())
     })
+}
+
+/// Attach native WebView2 observers used to make completion/popup decisions
+/// with exact COM event arguments (all run on the main thread on their owning
+/// webview, without altering wry's handlers or `Handled`/deferral state):
+/// - `NavigationStarting` (read-only mirror of `native.rs`'s filter): records
+///   the newest navigation's `NavigationId`;
+/// - `NavigationCompleted`: consults `native_finished_action` with real
+///   `IsSuccess` + `NavigationId` + live `Source()` and acts only for the latest
+///   navigation — failed current navigation → guarded ledger restore, proven
+///   BFCache restore without ContentLoading → arm;
+/// - `NewWindowRequested`: records `Uri` + real `IsUserInitiated` into
+///   `popup_gestures` so the deferred wry `on_new_window` closure can attach it.
+#[cfg(windows)]
+fn attach_native_lifecycle_observers(
+    app: &AppHandle,
+    wv: &Webview,
+    tab_id: &str,
+    popup_gestures: std::sync::Arc<parking_lot::Mutex<std::collections::VecDeque<PopupGesture>>>,
+) {
+    use webview2_com::{
+        take_pwstr, NavigationCompletedEventHandler, NavigationStartingEventHandler,
+        NewWindowRequestedEventHandler,
+    };
+
+    let app_for_with = app.clone();
+    let tab_for_with = tab_id.to_string();
+    if let Err(e) = wv.with_webview(move |platform| {
+        let core = match unsafe { platform.controller().CoreWebView2() } {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!("lifecycle observer CoreWebView2 for tab {tab_for_with}: {e}");
+                return;
+            }
+        };
+        let latest_nav_id: std::sync::Arc<parking_lot::Mutex<Option<u64>>> =
+            std::sync::Arc::new(parking_lot::Mutex::new(None));
+
+        // 1. Latest native NavigationStarting (skipping cancelled, bridge and
+        //    app-local navigations just like `native.rs`'s redirect hook).
+        let app_n = app_for_with.clone();
+        let latest_n = latest_nav_id.clone();
+        let start_res = unsafe {
+            core.add_NavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let mut cancelled = windows_core::BOOL::default();
+                    if args.Cancel(&mut cancelled).is_ok() && cancelled.as_bool() {
+                        return Ok(());
+                    }
+                    let uri = {
+                        let mut p = windows_core::PWSTR::null();
+                        args.Uri(&mut p)?;
+                        take_pwstr(p)
+                    };
+                    if uri.starts_with("xbr-internal:") {
+                        return Ok(());
+                    }
+                    let Ok(parsed) = url::Url::parse(&uri) else {
+                        return Ok(());
+                    };
+                    if is_app_local_url_for_app(&app_n, &parsed) {
+                        return Ok(());
+                    }
+                    let mut nav_id = 0u64;
+                    args.NavigationId(&mut nav_id)?;
+                    *latest_n.lock() = Some(nav_id);
+                    Ok(())
+                })),
+                &mut 0,
+            )
+        };
+        if let Err(e) = start_res {
+            log::warn!("lifecycle NavigationStarting observer failed: {e}");
+        }
+
+        // 2. Exact NavigationCompleted (IsSuccess + NavigationId).
+        let app_c = app_for_with.clone();
+        let tab_c = tab_for_with.clone();
+        let latest_c = latest_nav_id;
+        let done_res = unsafe {
+            core.add_NavigationCompleted(
+                &NavigationCompletedEventHandler::create(Box::new(move |sender, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let mut nav_id = 0u64;
+                    if args.NavigationId(&mut nav_id).is_err() {
+                        return Ok(());
+                    }
+                    let mut success = windows_core::BOOL::default();
+                    if args.IsSuccess(&mut success).is_err() {
+                        return Ok(());
+                    }
+                    let is_success = success.as_bool();
+                    // WebView2 `Source()` — same value wry's Finished URL would
+                    // report, but now paired with this event's real IsSuccess
+                    // and NavigationId and gated on latest NavigationStarting.
+                    let engine_url = sender.and_then(|core| {
+                        let mut p = windows_core::PWSTR::null();
+                        if core.Source(&mut p).is_err() {
+                            return None;
+                        }
+                        let s = take_pwstr(p);
+                        url::Url::parse(&s).ok()
+                    });
+                    let Some(engine_url) = engine_url else {
+                        return Ok(());
+                    };
+                    let Some(state) = app_c.try_state::<WebviewManager>() else {
+                        return Ok(());
+                    };
+                    let snap = {
+                        let tabs = state.tabs.lock();
+                        tabs.iter().find(|t| t.id == tab_c).map(|t| {
+                            (
+                                t.content_loading_doc_seq,
+                                t.doc_seq,
+                                t.nav_gen,
+                                t.url.clone(),
+                                t.is_newtab,
+                            )
+                        })
+                    };
+                    let Some((cl_seq, cur_seq, nav_gen, ledger_url, is_newtab)) = snap else {
+                        return Ok(());
+                    };
+                    let latest_start = *latest_c.lock();
+                    let action = native_finished_action(
+                        is_success,
+                        nav_id,
+                        latest_start,
+                        cl_seq,
+                        cur_seq,
+                        &ledger_url,
+                        &engine_url,
+                        is_newtab,
+                    );
+                    match action {
+                        NativeFinishedAction::None => {}
+                        NativeFinishedAction::RestoreCancelled => {
+                            super::restore_after_cancelled_navigation_guarded(
+                                &app_c,
+                                &state,
+                                &tab_c,
+                                Some(&engine_url),
+                                Some(nav_gen),
+                            );
+                        }
+                        NativeFinishedAction::ArmRestored => {
+                            // Re-verify sequence/generation under one lock right
+                            // before arming so a concurrent worker `navigate()`
+                            // cannot have moved the ledger on meanwhile.
+                            let still_current = {
+                                let tabs = state.tabs.lock();
+                                tabs.iter().find(|t| t.id == tab_c).is_some_and(|t| {
+                                    t.nav_gen == nav_gen
+                                        && t.doc_seq == cur_seq
+                                        && t.content_loading_doc_seq != Some(cur_seq)
+                                        && !t.is_newtab
+                                })
+                            };
+                            if still_current {
+                                shortcuts::arm_new_document(&state, &tab_c);
+                                let mut tabs = state.tabs.lock();
+                                if let Some(t) = tabs.iter_mut().find(|t| t.id == tab_c) {
+                                    t.content_loading_doc_seq = Some(t.doc_seq);
+                                }
+                            }
+                        }
+                    }
+                    Ok(())
+                })),
+                &mut 0,
+            )
+        };
+        if let Err(e) = done_res {
+            log::warn!("lifecycle NavigationCompleted observer failed: {e}");
+        }
+
+        // 3. NewWindowRequested IsUserInitiated (read-only; wry's own handler
+        //    keeps its deferral and Deny handling untouched).
+        let gestures = popup_gestures;
+        let nw_res = unsafe {
+            core.add_NewWindowRequested(
+                &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let uri = {
+                        let mut p = windows_core::PWSTR::null();
+                        args.Uri(&mut p)?;
+                        take_pwstr(p)
+                    };
+                    let mut flag = windows_core::BOOL::default();
+                    let user_initiated = args
+                        .IsUserInitiated(&mut flag)
+                        .map(|_| Some(flag.as_bool()))
+                        .unwrap_or(None);
+                    let mut q = gestures.lock();
+                    q.retain(|g| epoch_ms().saturating_sub(g.at_ms) <= 10_000);
+                    if q.len() >= 32 {
+                        q.pop_front();
+                    }
+                    q.push_back(PopupGesture {
+                        uri,
+                        user_initiated,
+                        at_ms: epoch_ms(),
+                    });
+                    Ok(())
+                })),
+                &mut 0,
+            )
+        };
+        if let Err(e) = nw_res {
+            log::warn!("lifecycle NewWindowRequested observer failed: {e}");
+        }
+    }) {
+        log::warn!("lifecycle observers for tab {tab_id} could not be installed: {e}");
+    }
+}
+
+/// Off Windows wry's URL-only `on_navigation` fallback and `on_page_load`
+/// `Started` arm remain active; no native COM observer is needed and none of
+/// the Finished heuristics run (generic `Finished` is a no-op everywhere).
+#[cfg(not(windows))]
+fn attach_native_lifecycle_observers(
+    _app: &AppHandle,
+    _wv: &Webview,
+    _tab_id: &str,
+    _popup_gestures: std::sync::Arc<parking_lot::Mutex<std::collections::VecDeque<PopupGesture>>>,
+) {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn popup_quota_enforces_interval_window_inflight_and_global_caps() {
+        let limits = PopupLimits {
+            window: std::time::Duration::from_secs(10),
+            max_per_window: 3,
+            min_interval: std::time::Duration::from_millis(200),
+            max_in_flight: 4,
+            max_tabs: 20,
+        };
+        let mut q = PopupQuota::new(limits);
+        let t0 = std::time::Instant::now();
+        // First popup for opener A passes; <200ms follow-up rejected.
+        assert!(q.allow("a", t0, 1));
+        assert!(!q.allow("a", t0 + std::time::Duration::from_millis(50), 1));
+        assert!(q.allow("a", t0 + std::time::Duration::from_millis(200), 1));
+        assert!(q.allow("a", t0 + std::time::Duration::from_millis(400), 1));
+        // 4th for A inside 10s window rejected, while opener B is independent.
+        assert!(!q.allow("a", t0 + std::time::Duration::from_secs(1), 1));
+        assert!(q.allow("b", t0 + std::time::Duration::from_secs(1), 1));
+        // In-flight cap is 4: we now hold a(3) + b(1) = 4 reservations.
+        assert!(!q.allow("c", t0 + std::time::Duration::from_secs(2), 1));
+        q.release();
+        // After a reservation completes, opener c may proceed.
+        assert!(q.allow("c", t0 + std::time::Duration::from_secs(2), 1));
+        // Release all reservations, then sliding window expires old timestamps.
+        for _ in 0..4 {
+            q.release();
+        }
+        assert!(q.allow("a", t0 + std::time::Duration::from_secs(11), 1));
+    }
+
+    #[test]
+    fn popup_quota_global_cap_and_log_throttle_are_exact() {
+        let limits = PopupLimits {
+            window: std::time::Duration::from_secs(10),
+            max_per_window: 100,
+            min_interval: std::time::Duration::from_millis(0),
+            max_in_flight: 50,
+            max_tabs: 20,
+        };
+        let mut q = PopupQuota::new(limits);
+        let t0 = std::time::Instant::now();
+        // 19 open tabs leaves room for exactly 1 in-flight reservation.
+        assert!(q.allow("x", t0, 19));
+        assert!(
+            !q.allow("x", t0, 19),
+            "19 open + 1 reserved reaches global tab cap"
+        );
+        q.release();
+        assert!(!q.allow("x", t0, 20));
+        assert!(q.should_log_deny(t0));
+        assert!(!q.should_log_deny(t0 + std::time::Duration::from_secs(1)));
+        assert!(q.should_log_deny(t0 + std::time::Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn blank_popup_targets_become_start_pages_with_canonical_url() {
+        for raw in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("about:blank"),
+            Some("ABOUT:BLANK"),
+            Some("about:newtab"),
+        ] {
+            assert!(is_start_page_target(raw), "{raw:?} is a start page");
+        }
+        for raw in [
+            "https://example.com/",
+            "about:blank?x=1",
+            "file:///C:/a.html",
+        ] {
+            assert!(
+                !is_start_page_target(Some(raw)),
+                "{raw} is not a start page"
+            );
+        }
+    }
+
+    /// Minimal ledger mirror for testing that an ignored `Finished` mutates
+    /// NOTHING and never calls armDocument (catches partial side effects that
+    /// a bool predicate alone could hide).
+    struct LedgerProbe {
+        url: String,
+        history_pos: i64,
+        trusted_origin: Option<String>,
+        markers: Vec<i8>,
+        nav_gen: u64,
+        doc_seq: u64,
+        content_loading_doc_seq: Option<u64>,
+        loading: bool,
+        is_newtab: bool,
+        arm_calls: u32,
+    }
+
+    impl LedgerProbe {
+        fn apply(
+            &mut self,
+            is_success: bool,
+            completed_nav_id: u64,
+            latest_start_nav_id: Option<u64>,
+            engine_url: &url::Url,
+        ) {
+            let action = native_finished_action(
+                is_success,
+                completed_nav_id,
+                latest_start_nav_id,
+                self.content_loading_doc_seq,
+                self.doc_seq,
+                &self.url,
+                engine_url,
+                self.is_newtab,
+            );
+            match action {
+                NativeFinishedAction::None => {}
+                // In production these two run under `nav_gen` / `doc_seq`
+                // guards (`restore_after_cancelled_navigation_guarded` and the
+                // re-check before `arm_new_document`). Model the restore and
+                // arm side effects so tests assert exact allowed deltas.
+                NativeFinishedAction::RestoreCancelled => {
+                    self.url = engine_url.to_string();
+                    self.loading = false;
+                    self.nav_gen += 1;
+                    self.arm_calls += 1;
+                }
+                NativeFinishedAction::ArmRestored => {
+                    self.doc_seq += 1;
+                    self.content_loading_doc_seq = Some(self.doc_seq);
+                    self.arm_calls += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_finished_never_rolls_back_newer_navigation_or_arms_old_page() {
+        // Sequence: A on screen → Starting B (ledger=B, doc_seq 8, nav_gen 2)
+        // → Starting C (ledger=C, doc_seq 9, nav_gen 3) → Finished B with
+        // Source()=A and IsSuccess=false (B cancelled while C still in flight).
+        let source_a: url::Url = "https://a.example/page".parse().unwrap();
+        let mut probe = LedgerProbe {
+            url: "https://c.example/next".to_string(),
+            history_pos: 3,
+            trusted_origin: Some("https://c.example:443".to_string()),
+            markers: vec![-1, 1],
+            nav_gen: 3,
+            doc_seq: 9,
+            content_loading_doc_seq: Some(7),
+            loading: true,
+            is_newtab: false,
+            arm_calls: 0,
+        };
+        let before = (
+            probe.url.clone(),
+            probe.history_pos,
+            probe.trusted_origin.clone(),
+            probe.markers.clone(),
+            probe.nav_gen,
+            probe.doc_seq,
+            probe.loading,
+            probe.arm_calls,
+        );
+        // B's id (22) != latest Starting's id C (33): ignored completely.
+        probe.apply(false, 22, Some(33), &source_a);
+        assert_eq!(
+            (
+                probe.url.clone(),
+                probe.history_pos,
+                probe.trusted_origin.clone(),
+                probe.markers.clone(),
+                probe.nav_gen,
+                probe.doc_seq,
+                probe.loading,
+                probe.arm_calls,
+            ),
+            before,
+            "stale Finished B must not restore C ledger, clear loading, bump nav_gen or arm"
+        );
+
+        // Even a Finished B with IsSuccess=true (out-of-order) is ignored.
+        probe.apply(true, 22, Some(33), &source_a);
+        assert_eq!(probe.url, "https://c.example/next");
+        assert_eq!(probe.arm_calls, 0);
+    }
+
+    #[test]
+    fn current_unique_failure_recovers_but_same_url_cancel_and_old_page_never_arm() {
+        let a: url::Url = "https://a.example/page".parse().unwrap();
+        // The ONLY/latest navigation (id 33, ledger destination /other) failed:
+        // engine still shows /page, IsSuccess=false, latest_start matches → restore.
+        assert_eq!(
+            native_finished_action(
+                false,
+                33,
+                Some(33),
+                Some(7),
+                8,
+                "https://a.example/other",
+                &a,
+                false
+            ),
+            NativeFinishedAction::RestoreCancelled
+        );
+
+        // Same-URL reload cancelled: ledger URL == Source URL, IsSuccess=false.
+        // Must NOT restore (same page) and MUST NOT arm old document (not success).
+        assert_eq!(
+            native_finished_action(
+                false,
+                33,
+                Some(33),
+                Some(7),
+                8,
+                "https://a.example/page",
+                &a,
+                false
+            ),
+            NativeFinishedAction::None
+        );
+
+        // Non-page Source URL (about:blank) or start-page tab never restore/arm.
+        let blank: url::Url = "about:blank".parse().unwrap();
+        assert_eq!(
+            native_finished_action(
+                false,
+                33,
+                Some(33),
+                Some(7),
+                8,
+                "https://a.example/other",
+                &blank,
+                false
+            ),
+            NativeFinishedAction::None
+        );
+        assert_eq!(
+            native_finished_action(
+                false,
+                33,
+                Some(33),
+                Some(7),
+                8,
+                "https://a.example/other",
+                &a,
+                true
+            ),
+            NativeFinishedAction::None
+        );
+    }
+
+    #[test]
+    fn finished_bfcache_arm_requires_proven_success_latest_nav_and_unarmed_seq() {
+        let u: url::Url = "https://a.example/page".parse().unwrap();
+        // Genuine BFCache restore evidence: IsSuccess=true, latest nav id,
+        // engine URL == ledger destination, ContentLoading did NOT arm seq 8.
+        assert_eq!(
+            native_finished_action(
+                true,
+                33,
+                Some(33),
+                Some(7),
+                8,
+                "https://a.example/page",
+                &u,
+                false
+            ),
+            NativeFinishedAction::ArmRestored
+        );
+        // ContentLoading already armed current seq -> no double activation.
+        assert_eq!(
+            native_finished_action(
+                true,
+                33,
+                Some(33),
+                Some(8),
+                8,
+                "https://a.example/page",
+                &u,
+                false
+            ),
+            NativeFinishedAction::None
+        );
+        // Stale completion from older nav id -> never arms.
+        assert_eq!(
+            native_finished_action(
+                true,
+                22,
+                Some(33),
+                Some(7),
+                8,
+                "https://a.example/page",
+                &u,
+                false
+            ),
+            NativeFinishedAction::None
+        );
+        // New-tab start page never arms.
+        assert_eq!(
+            native_finished_action(true, 33, Some(33), None, 8, "about:blank", &u, true),
+            NativeFinishedAction::None
+        );
+    }
+
+    #[test]
+    fn popup_gesture_fifo_match_by_uri_and_expiry() {
+        use std::collections::VecDeque;
+        let mut q: VecDeque<PopupGesture> = VecDeque::new();
+        q.push_back(PopupGesture {
+            uri: "https://a.example/pop".into(),
+            user_initiated: Some(false),
+            at_ms: 1_000,
+        });
+        q.push_back(PopupGesture {
+            uri: "https://a.example/pop".into(),
+            user_initiated: Some(true),
+            at_ms: 1_050,
+        });
+        // First FIFO match is the programmatic (non-user-initiated) entry.
+        assert_eq!(
+            take_matching_popup_gesture(&mut q, "https://a.example/pop", 1_100),
+            Some(false)
+        );
+        assert_eq!(q.len(), 1);
+        // Non-matching URI never pops or alters other entries.
+        assert_eq!(
+            take_matching_popup_gesture(&mut q, "https://b.example/", 1_200),
+            None
+        );
+        assert_eq!(q.len(), 1);
+        // Second match returns user_initiated=true (caller must not auto-follow it).
+        assert_eq!(
+            take_matching_popup_gesture(&mut q, "https://a.example/pop", 1_300),
+            Some(true)
+        );
+        assert!(q.is_empty());
+        // Entries older than 10s are pruned without being returned.
+        q.push_back(PopupGesture {
+            uri: "https://a.example/old".into(),
+            user_initiated: Some(false),
+            at_ms: 1_000,
+        });
+        assert_eq!(
+            take_matching_popup_gesture(&mut q, "https://a.example/old", 20_000),
+            None
+        );
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn start_page_initial_flags_and_leave_start_page_recovery_contract() {
+        // R-102: None / "" / about:blank start pages start with is_newtab=true
+        // and loading=false; real URLs start is_newtab=false, loading=true.
+        for raw in [None, Some(""), Some("about:blank"), Some("about:newtab")] {
+            let is_newtab = is_start_page_target(raw);
+            assert!(is_newtab);
+            assert!(!initial_tab_loading(is_newtab));
+        }
+        let is_newtab = is_start_page_target(Some("https://example.com/"));
+        assert!(!is_newtab && initial_tab_loading(is_newtab));
+    }
 }

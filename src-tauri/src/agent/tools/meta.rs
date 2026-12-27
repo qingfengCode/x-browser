@@ -45,14 +45,10 @@ pub(super) async fn run(
             // Pauses the run until the user answers (or the timeout); the
             // answers come back to the model as the tool result, one per
             // question in order. Frontend shows a dialog on xbr://agent-ask-user.
-            let questions = args.get("questions").cloned().unwrap_or(json!([]));
-            let count = questions.as_array().map(|a| a.len()).unwrap_or(0);
-            if count == 0 {
-                return Err("ask_user_question requires a non-empty `questions` array".into());
-            }
-            if count > 5 {
-                return Err("ask_user_question supports at most 5 questions per call".into());
-            }
+            // Validate + normalize BEFORE `ask_user_via_channel` registers the
+            // pending oneshot or emits any event: malformed payloads must fail
+            // fast, never arm a 120s channel the frontend cannot render.
+            let questions = normalize_ask_questions(args)?;
             let req_id = format!("{}-{}-ask-{}", task_id, step, tc_index);
             match ask_user_via_channel(app, controller, task_id, &req_id, questions).await {
                 Some(answers) => Ok(format!(
@@ -158,6 +154,139 @@ pub(super) async fn run(
     }
 }
 
+/// Validate and normalize `ask_user_question` payloads to the frontend's
+/// `AskQuestion` contract (`{question, header?, options: [{label, description}], multi_select}`).
+/// Mirrors `normalizeAsk` in `useAgentDialogs.ts` (string options allowed;
+/// object options use `label`, falling back to a non-empty `description` when
+/// `label` is omitted), except malformed entries are REJECTED rather than
+/// silently dropped: dropping a question or option changes what the user was
+/// asked. `options: null` is present-but-not-an-array and is refused.
+fn normalize_ask_questions(args: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let questions = args
+        .get("questions")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "ask_user_question requires a non-empty `questions` array".to_string())?;
+    if questions.is_empty() {
+        return Err("ask_user_question requires a non-empty `questions` array".into());
+    }
+    if questions.len() > 5 {
+        return Err("ask_user_question supports at most 5 questions per call".into());
+    }
+
+    let mut normalized = Vec::with_capacity(questions.len());
+    for (qi, q) in questions.iter().enumerate() {
+        let obj = q
+            .as_object()
+            .ok_or_else(|| format!("ask_user_question: questions[{}] 必须是对象", qi))?;
+        let question = obj
+            .get("question")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "ask_user_question: questions[{}].question 必须是非空字符串",
+                    qi
+                )
+            })?;
+
+        let header = match obj.get("header") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(_) => {
+                return Err(format!(
+                    "ask_user_question: questions[{}].header 必须是字符串",
+                    qi
+                ))
+            }
+        };
+
+        let mut options_out = Vec::new();
+        match obj.get("options") {
+            None => {}
+            Some(serde_json::Value::Array(items)) => {
+                for (oi, item) in items.iter().enumerate() {
+                    let option = match item {
+                        serde_json::Value::String(s) if !s.trim().is_empty() => {
+                            json!({ "label": s.trim(), "description": "" })
+                        }
+                        serde_json::Value::String(_) => {
+                            return Err(format!(
+                                "ask_user_question: questions[{}].options[{}] label 不能为空",
+                                qi, oi
+                            ))
+                        }
+                        serde_json::Value::Object(o) => {
+                            if o.get("label").is_some_and(|v| !v.is_null() && !v.is_string()) {
+                                return Err(format!(
+                                    "ask_user_question: questions[{}].options[{}].label 必须是字符串",
+                                    qi, oi
+                                ));
+                            }
+                            if o.get("description")
+                                .is_some_and(|v| !v.is_null() && !v.is_string())
+                            {
+                                return Err(format!(
+                                    "ask_user_question: questions[{}].options[{}].description 必须是字符串",
+                                    qi, oi
+                                ));
+                            }
+                            let label = o.get("label").and_then(|v| v.as_str()).unwrap_or("");
+                            let description =
+                                o.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                            let chosen = if !label.trim().is_empty() {
+                                label
+                            } else if !description.trim().is_empty() {
+                                description
+                            } else {
+                                return Err(format!(
+                                    "ask_user_question: questions[{}].options[{}] 缺少非空 label",
+                                    qi, oi
+                                ));
+                            };
+                            json!({ "label": chosen, "description": description })
+                        }
+                        _ => {
+                            return Err(format!(
+                                "ask_user_question: questions[{}].options[{}] 必须是 label 字符串或选项对象",
+                                qi, oi
+                            ))
+                        }
+                    };
+                    options_out.push(option);
+                }
+            }
+            Some(_) => {
+                return Err(format!(
+                    "ask_user_question: questions[{}].options 若提供必须是数组",
+                    qi
+                ))
+            }
+        }
+
+        let multi_select = match obj.get("multi_select") {
+            None => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(_) => {
+                return Err(format!(
+                    "ask_user_question: questions[{}].multi_select 必须是布尔值",
+                    qi
+                ))
+            }
+        };
+
+        let mut out = serde_json::Map::new();
+        out.insert("question".into(), json!(question));
+        out.insert("options".into(), serde_json::Value::Array(options_out));
+        out.insert("multi_select".into(), json!(multi_select));
+        if let Some(header) = header {
+            out.insert("header".into(), json!(header));
+        }
+        normalized.push(serde_json::Value::Object(out));
+    }
+    Ok(serde_json::Value::Array(normalized))
+}
+
 /// What an unanswered plan approval means for the run: ALWAYS keep plan mode
 /// active and never treat a timeout as permission to execute (`script-`,
 /// `mcp-` and `task-` runs now have a visible global dialog host, and letting
@@ -213,7 +342,41 @@ fn is_plan_approval(verdict: &str) -> bool {
         "先不",
         "暂不",
         "别批准",
+        "别同意",
+        "别通过",
+        "别执行",
         "勿批准",
+        "勿同意",
+        "勿通过",
+        "请勿批准",
+        "请勿同意",
+        "请勿通过",
+        "未获批准",
+        "未获同意",
+        "未获通过",
+        "不予批准",
+        "不予同意",
+        "不予通过",
+        "不要批准",
+        "不要同意",
+        "不要通过",
+        "不要执行",
+        "不必批准",
+        "不必同意",
+        "不必通过",
+        "无需批准",
+        "无需同意",
+        "无需通过",
+        "毋须批准",
+        "毋须同意",
+        "毋须通过",
+        "不需要批准",
+        "不要执行",
+        "不要开始",
+        "不要继续",
+        "不必执行",
+        "无需执行",
+        "毋须执行",
         "拒绝",
         "反对",
         "驳回",
@@ -243,7 +406,78 @@ fn is_plan_approval(verdict: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{approval_timeout, is_plan_approval};
+    use super::{approval_timeout, is_plan_approval, normalize_ask_questions};
+    use serde_json::json;
+
+    #[test]
+    fn ask_questions_reject_malformed_items_without_arming_channel() {
+        let bad = [
+            json!({}),
+            json!({"questions": null}),
+            json!({"questions": []}),
+            json!({"questions": "pick one"}),
+            json!({"questions": [null]}),
+            json!({"questions": [7]}),
+            json!({"questions": [[]]}),
+            json!({"questions": [{"question": null}]}),
+            json!({"questions": [{"question": 42}]}),
+            json!({"questions": [{"question": "   "}]}),
+            json!({"questions": [{"question": "ok", "options": null}]}),
+            json!({"questions": [{"question": "ok", "options": {"label": "a"}}]}),
+            json!({"questions": [{"question": "ok", "options": [null]}]}),
+            json!({"questions": [{"question": "ok", "options": [12]}]}),
+            json!({"questions": [{"question": "ok", "options": [""]}]}),
+            json!({"questions": [{"question": "ok", "options": [{}]}]}),
+            json!({"questions": [{"question": "ok", "options": [{"label": 3}]}]}),
+            json!({"questions": [{"question": "ok", "multi_select": "true"}]}),
+            json!({"questions": [{"question": "ok", "multi_select": null}]}),
+            json!({"questions": [{"question": "ok", "header": 1}]}),
+        ];
+        for input in bad {
+            // `normalize_ask_questions` is called with `?` BEFORE
+            // `ask_user_via_channel` (register_ask + event emit), so every Err
+            // here returns from `run` without registering or emitting a dialog.
+            assert!(
+                normalize_ask_questions(&input).is_err(),
+                "{input} must fail"
+            );
+        }
+    }
+
+    #[test]
+    fn ask_questions_normalize_to_frontend_contract() {
+        let input = json!({
+            "questions": [
+                {
+                    "question": "  选哪个方案？  ",
+                    "header": "方案",
+                    "options": ["甲", {"label": "乙", "description": "说明"}, {"description": "丙"}],
+                    "multi_select": true
+                },
+                { "question": "确认继续吗？" }
+            ]
+        });
+        let out = normalize_ask_questions(&input).unwrap();
+        let qs = out.as_array().unwrap();
+        assert_eq!(qs.len(), 2);
+        assert_eq!(qs[0]["question"], "选哪个方案？");
+        assert_eq!(qs[0]["header"], "方案");
+        assert_eq!(qs[0]["multi_select"], true);
+        assert_eq!(
+            qs[0]["options"][0],
+            json!({"label": "甲", "description": ""})
+        );
+        assert_eq!(
+            qs[0]["options"][1],
+            json!({"label": "乙", "description": "说明"})
+        );
+        assert_eq!(
+            qs[0]["options"][2],
+            json!({"label": "丙", "description": "丙"})
+        );
+        assert_eq!(qs[1]["options"], json!([]));
+        assert_eq!(qs[1]["multi_select"], false);
+    }
 
     #[test]
     fn option_labels_are_classified() {
@@ -261,6 +495,29 @@ mod tests {
             "不能同意",
             "不能通过",
             "不通过",
+            "不要批准",
+            "不要同意",
+            "不要通过",
+            "不必批准",
+            "不必同意",
+            "不必通过",
+            "无需批准",
+            "无需同意",
+            "无需通过",
+            "毋须批准",
+            "毋须同意",
+            "毋须通过",
+            "不需要批准",
+            "用户说：不要同意这个方案",
+            "别同意",
+            "勿同意",
+            "请勿同意",
+            "别通过",
+            "勿通过",
+            "别批准",
+            "未获批准",
+            "未获同意",
+            "不予批准",
             "未批准",
             "没有通过",
             "不太同意",
@@ -286,6 +543,9 @@ mod tests {
             "我同意",
             "通过",
             "没问题，批准吧",
+            "没问题，批准",
+            "不要改计划，批准吧",
+            "不用改代码了，同意执行",
             "approve",
         ] {
             assert!(is_plan_approval(verdict), "{verdict:?} must approve");

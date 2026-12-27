@@ -3,11 +3,12 @@
 // nested add-edit modal. Owns a local editable copy of the store's providers;
 // the dialog shell collects it via collect() on 保存.
 
-import { onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { errorMessage } from "../../lib/errors";
 import { defaultProvider } from "../../stores/settings";
 import * as api from "../../lib/tauri";
 import type { ProviderConfig } from "../../lib/tauri";
+import { isLoopbackHostname } from "../../lib/loopback";
 
 const props = defineProps<{
   initialProviders: Record<string, ProviderConfig>;
@@ -39,10 +40,76 @@ const providerModalEl = ref<HTMLElement | null>(null);
 const showAdvanced = ref(false);
 const editingId = ref<string | null>(null);
 const form = reactive<ProviderConfig>(defaultProvider("新配置"));
+const formError = ref("");
+
+const KEY_SENTINEL = "••••••";
+/** Snapshot taken when the modal opens (R-003: detect baseUrl edits while the
+ *  API key is still the scrubbed sentinel for the old endpoint). */
+const initialEditSnapshot = ref<{ baseUrl: string; keyIsSentinel: boolean } | null>(null);
+
+/** Endpoint identity shared with backend canonical_base_url semantics:
+ *  WHATWG-normalized scheme/host/default port, path-only trailing slash and
+ *  `/chat/completions` suffix removal (never trim inside a query string),
+ *  fragment ignored (HTTP never sends it), query preserved. */
+function normalizeEndpoint(raw: string): string {
+  const trimmed = (raw || "").trim();
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return trimmed.replace(/\/+$/, "");
+    let path = u.pathname.replace(/\/+$/, "");
+    const suffix = "/chat/completions";
+    if (path.toLowerCase().endsWith(suffix)) {
+      path = path.slice(0, path.length - suffix.length).replace(/\/+$/, "");
+    }
+    u.pathname = path || "/";
+    u.hash = "";
+    return u.toString();
+  } catch {
+    return trimmed.replace(/\/+$/, "");
+  }
+}
+
+function isNonLoopbackHttpUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL((rawUrl || "").trim());
+    return u.protocol === "http:" && !isLoopbackHostname(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+const baseUrlChangedWithSentinelKey = computed(() => {
+  const snap = initialEditSnapshot.value;
+  if (!snap) return false;
+  return normalizeEndpoint(form.baseUrl) !== snap.baseUrl && form.apiKey === KEY_SENTINEL;
+});
+const nonLoopbackHttpWarning = computed(() => isNonLoopbackHttpUrl(form.baseUrl));
+/** In-modal consent for non-loopback cleartext HTTP (UI only, never persisted). */
+const allowInsecureHttp = ref(false);
+
+watch(
+  () => [form.baseUrl, form.apiKey, form.model] as const,
+  () => {
+    if (formError.value) formError.value = "";
+  },
+);
+
+watch(
+  () => form.baseUrl,
+  (url) => {
+    if (!isNonLoopbackHttpUrl(url)) allowInsecureHttp.value = false;
+  },
+);
 
 function openAddModal() {
   editingId.value = null;
   Object.assign(form, defaultProvider("新配置"));
+  initialEditSnapshot.value = {
+    baseUrl: normalizeEndpoint(form.baseUrl),
+    keyIsSentinel: false,
+  };
+  formError.value = "";
+  allowInsecureHttp.value = false;
   showAdvanced.value = false;
   providerModal.value = true;
 }
@@ -50,6 +117,12 @@ function openAddModal() {
 function openEditModal(id: string) {
   editingId.value = id;
   Object.assign(form, providers[id]);
+  initialEditSnapshot.value = {
+    baseUrl: normalizeEndpoint(providers[id].baseUrl),
+    keyIsSentinel: providers[id].apiKey === KEY_SENTINEL,
+  };
+  formError.value = "";
+  allowInsecureHttp.value = false;
   // Old saved configs lack the flag — treat as multimodal to keep existing
   // vision setups working until the user opts out.
   form.multimodal = providers[id].multimodal !== false;
@@ -63,6 +136,7 @@ function openEditModal(id: string) {
 }
 
 function closeProviderModal() {
+  allowInsecureHttp.value = false;
   providerModal.value = false;
 }
 
@@ -74,11 +148,13 @@ function isTopmostProviderModal(): boolean {
   if (!el) return false;
   // Computed display/visibility instead of offsetParent: `.modal-overlay` is
   // position:fixed, which has offsetParent === null even while visible.
-  const overlays = Array.from(document.querySelectorAll<HTMLElement>(".modal-overlay")).filter((o) => {
-    if (o.style.display === "none" || o.style.visibility === "hidden" || o.hidden) return false;
-    const cs = window.getComputedStyle(o);
-    return cs.display !== "none" && cs.visibility !== "hidden";
-  });
+  const overlays = Array.from(document.querySelectorAll<HTMLElement>(".modal-overlay")).filter(
+    (o) => {
+      if (o.style.display === "none" || o.style.visibility === "hidden" || o.hidden) return false;
+      const cs = window.getComputedStyle(o);
+      return cs.display !== "none" && cs.visibility !== "hidden";
+    },
+  );
   const last = overlays[overlays.length - 1];
   return !!last && (last === el || el.contains(last));
 }
@@ -99,6 +175,30 @@ onMounted(() => document.addEventListener("keydown", onModalKey, true));
 onBeforeUnmount(() => document.removeEventListener("keydown", onModalKey, true));
 
 function confirmProvider() {
+  // R-003: never send the old endpoint's scrubbed key to a new Base URL, and
+  // never silently turn it into an explicit clear ("") either — require the
+  // user to re-enter the API Key.
+  if (baseUrlChangedWithSentinelKey.value) {
+    formError.value = "Base URL 已变更，请重新输入 API Key";
+    return;
+  }
+  // R-061: reject blank required fields right in the editor (collect() checks too).
+  const label = form.name?.trim() || editingId.value || "新配置";
+  if (!form.model || !form.model.trim()) {
+    formError.value = `模型配置「${label}」的模型名称不能为空`;
+    return;
+  }
+  if (!form.baseUrl || !form.baseUrl.trim()) {
+    formError.value = `模型配置「${label}」的 Base URL 不能为空`;
+    return;
+  }
+  // R-004: non-loopback HTTP sends API Key + chat content in cleartext. Still
+  // allowed for compatibility (local LAN model servers), with explicit consent
+  // via the in-modal checkbox (never window.confirm, which WebViews suppress).
+  if (isNonLoopbackHttpUrl(form.baseUrl) && !allowInsecureHttp.value) {
+    formError.value = "请先勾选确认非本机 HTTP 明文传输风险";
+    return;
+  }
   // New providers get an auto-generated id; editing keeps the existing one.
   const id = editingId.value || "provider-" + Date.now();
   providers[id] = {
@@ -117,6 +217,7 @@ function confirmProvider() {
     thinking: form.thinking ?? "auto",
   };
   if (!editingId.value && !active.value) active.value = id;
+  formError.value = "";
   providerModal.value = false;
 }
 
@@ -161,6 +262,24 @@ function clampU32(v: unknown): number {
 function collect(): { providers: Record<string, ProviderConfig>; active: string | null } {
   const out: Record<string, ProviderConfig> = {};
   for (const [k, p] of Object.entries(providers)) {
+    // R-061: model and baseUrl are required — surface a clear Chinese error
+    // naming the offending config instead of failing all settings on backend.
+    const label = p.name?.trim() || k;
+    if (!p.model || !p.model.trim()) {
+      throw new Error(`模型配置「${label}」的模型名称（model）不能为空`);
+    }
+    if (!p.baseUrl || !p.baseUrl.trim()) {
+      throw new Error(`模型配置「${label}」的 Base URL 不能为空`);
+    }
+    // R-003 defense-in-depth (modal already blocks this path).
+    const orig = props.initialProviders[k];
+    if (
+      orig &&
+      normalizeEndpoint(p.baseUrl) !== normalizeEndpoint(orig.baseUrl) &&
+      p.apiKey === KEY_SENTINEL
+    ) {
+      throw new Error(`模型配置「${label}」的 Base URL 已变更，请重新输入 API Key`);
+    }
     out[k] = {
       ...p,
       maxRounds: clampU32(p.maxRounds),
@@ -214,7 +333,12 @@ defineExpose({ collect });
     </div>
 
     <!-- Add / edit model modal -->
-    <div v-if="providerModal" ref="providerModalEl" class="modal-overlay" @click.self="closeProviderModal">
+    <div
+      v-if="providerModal"
+      ref="providerModalEl"
+      class="modal-overlay"
+      @click.self="closeProviderModal"
+    >
       <div class="modal-card">
         <h3>{{ editingId ? "编辑模型" : "添加模型" }}</h3>
         <div class="grid">
@@ -223,9 +347,24 @@ defineExpose({ collect });
             协议：OpenAI 兼容 (openai)
           </label>
           <label class="span2">Base URL<input v-model="form.baseUrl" /></label>
+          <p v-if="nonLoopbackHttpWarning" class="http-key-warning span2" role="alert">
+            安全提示：非本机 HTTP 会明文发送 API Key 与对话内容，同网络抓包即可窃取 API
+            Key。建议使用 HTTPS 地址，或仅连接本机（127.0.0.1 / localhost）服务。
+          </p>
+          <label
+            v-if="nonLoopbackHttpWarning"
+            class="span2 toggle-row http-key-confirm"
+            data-test="allow-insecure-http-label"
+          >
+            <input v-model="allowInsecureHttp" type="checkbox" data-test="allow-insecure-http" />
+            <span>我已知晓：非本机 HTTP 会明文发送 API Key 与对话内容，仍要继续使用</span>
+          </label>
           <label class="span2"
             >API Key<input v-model="form.apiKey" type="password" placeholder="sk-…"
           /></label>
+          <p v-if="baseUrlChangedWithSentinelKey" class="key-mismatch-hint span2">
+            Base URL 已变更，请重新输入 API Key
+          </p>
           <label class="span2">模型<input v-model="form.model" /></label>
           <div class="span2 adv-toggle">
             <button type="button" class="adv-btn" @click="showAdvanced = !showAdvanced">
@@ -275,7 +414,7 @@ defineExpose({ collect });
               />
             </label>
             <label
-              title="模型请求超时（秒）：普通请求为总超时上限；流式请求为两次数据之间的间隔超时（长时间生成不受固定上限影响）。0 = 内置默认 300s"
+              title="模型请求超时（秒）：普通请求为总超时上限；流式请求为两次数据之间的间隔超时（0 = 默认间隔 300s），另有防慢滴总安全上限 max(本值, 3600s)，正常持续输出的一小时内长推理不受影响"
             >
               模型超时时间 (秒)
               <input
@@ -305,6 +444,7 @@ defineExpose({ collect });
             </select>
           </label>
         </div>
+        <div v-if="formError" class="form-error" role="alert">{{ formError }}</div>
         <div class="modal-actions">
           <button class="ghost" @click="closeProviderModal">取消</button>
           <button class="primary" @click="confirmProvider">
@@ -358,5 +498,30 @@ defineExpose({ collect });
 }
 .modal-actions .ghost:hover {
   background: var(--hover);
+}
+.key-mismatch-hint,
+.form-error {
+  margin: 0;
+  color: var(--danger);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.form-error {
+  word-break: break-word;
+}
+.http-key-warning {
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--warn);
+  border-radius: var(--radius);
+  background: rgba(217, 119, 6, 0.12);
+  color: var(--warn);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.http-key-confirm {
+  color: var(--text) !important;
+  cursor: pointer;
 }
 </style>

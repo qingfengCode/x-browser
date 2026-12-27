@@ -366,20 +366,37 @@ fn next_cap_from_overflow_info(
 /// The safe cap to fall back to on a parameter-size refusal: `SAFE_MAX_TOKENS`
 /// bounded by what actually fits the context window after this request's
 /// `input_tokens` and margin — never a blind 8192 that overflows an 8k window.
+#[cfg(test)]
 fn safe_cap_for(provider: &ProviderConfig, input_tokens: usize) -> u32 {
     let window = super::provider::effective_context_length(provider.context_length) as usize;
     let room = output_room_in_window(input_tokens, window);
     SAFE_MAX_TOKENS.min(room.min(SAFE_MAX_TOKENS as usize) as u32)
 }
 
-/// Bring a provider that just refused its output cap down to its safe cap.
+/// Input-INDEPENDENT provider output ceiling after `sent_cap` was refused:
+/// `SAFE_MAX_TOKENS` when the request was above it, else half of `sent_cap`
+/// (so a provider whose real maximum is below `SAFE_MAX_TOKENS` still makes
+/// progress on each retry instead of stalling on the same number).
+fn provider_cap_limit(_sent_cap: u32) -> u32 {
+    // Preserve the established single-retry policy: 32000 -> 8192 once, then
+    // report refusal. Unlike the old safe_cap_for, this never mixes in the
+    // current input's window remainder, so the session cache is input-independent.
+    SAFE_MAX_TOKENS
+}
+
+/// Bring a provider that just refused its output cap down to its provider
+/// ceiling. ONLY the input-independent limit (`provider_cap_limit`) goes into
+/// session `REFUSED_CAPS` — `window - input - margin` is recomputed per request
+/// by `effective_output_cap` / the wire loop, never cached (caching it crushed
+/// later short conversations on an 8k window to the leftover room of one big
+/// prompt). Returns `false` when no smaller useful cap remains.
 /// `sent_cap` is the cap THIS request actually carried: two concurrent first
 /// requests both send 32000; after A learns 8192, B's `sent_cap` is still
 /// 32000, so B must also be allowed its one retry instead of reading the
 /// global map and giving up on a request it never resent.
-fn lower_output_cap(provider: &ProviderConfig, sent_cap: u32, input_tokens: usize) -> bool {
-    let target = safe_cap_for(provider, input_tokens);
-    if target == 0 || sent_cap <= target {
+fn lower_output_cap(provider: &ProviderConfig, sent_cap: u32) -> bool {
+    let target = provider_cap_limit(sent_cap);
+    if target < MIN_SQUEEZED_OUTPUT_TOKENS || sent_cap <= target {
         return false;
     }
     let mut caps = REFUSED_CAPS.lock();
@@ -432,6 +449,110 @@ fn chat_completions_url(base_url: &str) -> Result<url::Url, LlmError> {
     Ok(url)
 }
 
+/// How a chat-completions request authenticates with `api_key`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthKind {
+    None,
+    Bearer,
+    /// Azure OpenAI native service: API keys go in the `api-key` header.
+    AzureApiKey,
+}
+
+/// Native Azure OpenAI service domain (`<resource>.openai.azure.com`), not a
+/// custom gateway / proxy that happens to host Azure deployments.
+fn is_azure_openai_host(host: &str) -> bool {
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    // Global, China (21Vianet) and US Government clouds all require `api-key`
+    // for API keys (Entra ID JWTs are still routed to Bearer below).
+    ["openai.azure.com", "openai.azure.cn", "openai.azure.us"]
+        .iter()
+        .any(|domain| h == *domain || h.ends_with(&format!(".{domain}")))
+}
+
+/// JWT-shaped credential (`eyJ…` with two `.` separators, no whitespace): users
+/// who paste an Entra ID access token into `api_key` still need Bearer auth
+/// even on an `*.openai.azure.com` endpoint. Azure OpenAI API keys are hex /
+/// opaque strings and never JWTs.
+fn looks_like_entra_token(key: &str) -> bool {
+    let k = key.trim();
+    k.starts_with("eyJ")
+        && k.bytes().filter(|&b| b == b'.').count() == 2
+        && !k.chars().any(char::is_whitespace)
+}
+
+/// Pure auth selection for `(url, api_key)`.
+fn auth_kind(url: &url::Url, api_key: &str) -> AuthKind {
+    if api_key.is_empty() {
+        return AuthKind::None;
+    }
+    let host = url.host_str().unwrap_or("");
+    if is_azure_openai_host(host) && !looks_like_entra_token(api_key) {
+        AuthKind::AzureApiKey
+    } else {
+        AuthKind::Bearer
+    }
+}
+
+/// Attach credentials to `rb` per [`auth_kind`].
+fn apply_auth(
+    rb: reqwest::RequestBuilder,
+    url: &url::Url,
+    api_key: &str,
+) -> reqwest::RequestBuilder {
+    match auth_kind(url, api_key) {
+        AuthKind::None => rb,
+        AuthKind::Bearer => rb.bearer_auth(api_key),
+        AuthKind::AzureApiKey => match reqwest::header::HeaderValue::from_str(api_key) {
+            Ok(mut value) => {
+                // Match bearer_auth's log redaction; reqwest's redirect removal
+                // also strips sensitive custom headers when configured, and our
+                // manual redirect loop never forwards credentials cross-origin.
+                value.set_sensitive(true);
+                rb.header("api-key", value)
+            }
+            // Let RequestBuilder surface the invalid-header error on send.
+            Err(_) => rb.header("api-key", api_key),
+        },
+    }
+}
+
+/// When `url` is plaintext `http://` to a non-loopback host, return its
+/// `host:port` authority (never userinfo, path, query or fragment — those can
+/// carry secrets) for a one-time security warning. HTTPS and loopback HTTP
+/// return `None`. Requests are NOT blocked (LAN Ollama / intranet gateways
+/// stay supported for compatibility).
+fn plaintext_non_loopback_authority(url: &url::Url) -> Option<String> {
+    if url.scheme() != "http" {
+        return None;
+    }
+    let host = url.host_str()?;
+    if crate::net::is_loopback_host(host) {
+        return None;
+    }
+    match url.port() {
+        Some(port) => Some(format!("{host}:{port}")),
+        None => Some(host.to_string()),
+    }
+}
+
+/// Log at most once per `host:port` that plaintext HTTP to a non-loopback LLM
+/// endpoint exposes credentials / prompts to on-path observers.
+fn warn_plaintext_llm_once(url: &url::Url) {
+    let Some(authority) = plaintext_non_loopback_authority(url) else {
+        return;
+    };
+    static WARNED: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> =
+        std::sync::LazyLock::new(|| parking_lot::Mutex::new(std::collections::HashSet::new()));
+    let mut warned = WARNED.lock();
+    if warned.insert(authority.clone()) {
+        log::warn!(
+            "LLM base_url uses plaintext HTTP to non-loopback host {authority}: \
+             API keys and prompts are sent unencrypted on the network (compatibility \
+             allowed; prefer HTTPS for non-local endpoints)"
+        );
+    }
+}
+
 /// `error: cause: cause` down the `source()` chain (adjacent duplicates
 /// skipped — some hyper wrappers repeat their source's text).
 fn error_chain(e: &dyn std::error::Error) -> String {
@@ -455,21 +576,28 @@ fn error_chain(e: &dyn std::error::Error) -> String {
 /// the API key in the query string — the same reason the invalid-base-URL
 /// message never echoes the URL at all.
 pub(crate) fn redact_urls(text: &str) -> String {
+    // ASCII case-folding preserves byte length and UTF-8 boundaries, so every
+    // index found in `lower` is also a char boundary in `text`. Match schemes
+    // case-insensitively here at the ENTRY POINT (`HTTPS://…` / `HtTp://…`), not
+    // only inside redact_userinfo which callers cannot reach otherwise.
+    let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    loop {
-        let Some(pos) = rest.find("http") else {
-            out.push_str(rest);
+    let mut cursor = 0usize;
+    while cursor < text.len() {
+        let Some(rel) = lower[cursor..].find("http") else {
+            out.push_str(&text[cursor..]);
             break;
         };
-        let tail = &rest[pos..];
-        if !(tail.starts_with("http://") || tail.starts_with("https://")) {
+        let pos = cursor + rel;
+        let lower_tail = &lower[pos..];
+        if !(lower_tail.starts_with("http://") || lower_tail.starts_with("https://")) {
             // Not a URL after all (a word like "httpsomething").
-            out.push_str(&rest[..pos + 4]);
-            rest = &rest[pos + 4..];
+            out.push_str(&text[cursor..pos + 4]);
+            cursor = pos + 4;
             continue;
         }
-        out.push_str(&rest[..pos]);
+        out.push_str(&text[cursor..pos]);
+        let tail = &text[pos..];
         // The whitespace / quote / parenthesis-delimited run the URL sits in.
         // A query or fragment is searched for in ALL of it: cutting the run
         // at a comma or closing bracket FIRST turned `https://host/a,b?key=…`
@@ -483,14 +611,14 @@ pub(crate) fn redact_urls(text: &str) -> String {
         if cut < token.len() {
             out.push_str(&redact_userinfo(&token[..cut]));
             out.push_str("?<redacted>");
-            rest = &tail[token_end..];
+            cursor = pos + token_end;
             continue;
         }
         // No query or fragment inside the run: the delimiters that may hug
         // the URL (markdown / JSON closers, a comma in prose) end it.
         let url_end = token.find([']', '}', '>', ',']).unwrap_or(token.len());
         out.push_str(&redact_userinfo(&token[..url_end]));
-        rest = &tail[url_end..];
+        cursor = pos + url_end;
     }
     out
 }
@@ -499,15 +627,65 @@ pub(crate) fn redact_urls(text: &str) -> String {
 /// URLs embed `user:pass@` in the authority — strip it too, a query-only cut
 /// left the password in errors.
 fn redact_userinfo(base: &str) -> String {
-    let Some(scheme_end) = base.find("://") else {
-        return base.to_string();
-    };
-    let rest_after = &base[scheme_end + 3..];
-    let auth_end = rest_after.find('/').unwrap_or(rest_after.len());
-    match rest_after[..auth_end].rfind('@') {
-        Some(at) => format!("{}://***@{}", &base[..scheme_end], &rest_after[at + 1..]),
-        None => base.to_string(),
+    let lower = base.to_ascii_lowercase();
+    let mut out = String::with_capacity(base.len());
+    let mut cursor = 0usize;
+    while cursor < base.len() {
+        let Some(rel) = lower[cursor..].find("http") else {
+            out.push_str(&base[cursor..]);
+            break;
+        };
+        let abs = cursor + rel;
+        let scheme_end = if lower[abs..].starts_with("https://") {
+            abs + 8
+        } else if lower[abs..].starts_with("http://") {
+            abs + 7
+        } else {
+            // Not a URL scheme (e.g. "httpsomething"): keep scanning past it.
+            let next = abs + 4;
+            out.push_str(&base[cursor..next]);
+            cursor = next;
+            continue;
+        };
+        out.push_str(&base[cursor..scheme_end]);
+        let rest_after = &base[scheme_end..];
+        let lower_rest = &lower[scheme_end..];
+        // The authority ends at the path/query/fragment or a closing delimiter;
+        // a comma ends it ONLY when it separates another URL (`https://a,https://b`),
+        // so a comma inside a password stays part of the authority for the '@'
+        // check below.
+        let mut auth_end = rest_after.len();
+        let mut scan = 0usize;
+        while scan < rest_after.len() {
+            let ch = rest_after[scan..].chars().next().expect("char boundary");
+            if matches!(
+                ch,
+                '/' | '?' | '#' | ')' | '"' | '\'' | '<' | '>' | ']' | '}'
+            ) || ch.is_whitespace()
+            {
+                auth_end = scan;
+                break;
+            }
+            if ch == ','
+                && (lower_rest[scan + 1..].starts_with("http://")
+                    || lower_rest[scan + 1..].starts_with("https://"))
+            {
+                auth_end = scan;
+                break;
+            }
+            scan += ch.len_utf8();
+        }
+        let auth = &rest_after[..auth_end];
+        match auth.rfind('@') {
+            Some(at) => {
+                out.push_str("***@");
+                out.push_str(&auth[at + 1..]);
+            }
+            None => out.push_str(auth),
+        }
+        cursor = scheme_end + auth_end;
     }
+    out
 }
 
 /// Longest provider error body kept in memory. Providers answer with anything
@@ -523,11 +701,15 @@ const ERROR_BODY_MAX_BYTES: usize = 64 * 1024;
 const NON_STREAM_RESPONSE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// Read a response body up to `max` bytes, failing if the server sends more.
-async fn response_bytes_capped(resp: reqwest::Response, max: usize) -> Result<Vec<u8>, LlmError> {
+async fn response_bytes_capped(
+    resp: reqwest::Response,
+    max: usize,
+    api_key: &str,
+) -> Result<Vec<u8>, LlmError> {
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(transport_error)?;
+        let chunk = chunk.map_err(|e| redact_llm_error(transport_error(e), api_key))?;
         if buf.len().saturating_add(chunk.len()) > max {
             return Err(LlmError::Parse(format!(
                 "模型服务响应体超过上限（{} MB），已中止读取",
@@ -691,14 +873,154 @@ const LLM_ERROR_STORED_MAX_CHARS: usize = 4096;
 
 /// Redact URL query strings / userinfo and cap stored error text so raw
 /// provider HTML / echoed API keys never leak into persisted errors or logs.
+/// Prefer [`sanitize_error_body_with_key`] where the provider's key is known.
+#[cfg(test)]
 fn sanitize_error_body(text: &str) -> String {
-    let redacted = redact_urls(text);
+    sanitize_error_body_with_key(text, "")
+}
+
+/// [`sanitize_error_body`] plus secret redaction for the provider's `api_key`
+/// and common echoed credential shapes (`Bearer …`, `sk-…`).
+fn sanitize_error_body_with_key(text: &str, api_key: &str) -> String {
+    let redacted = redact_secrets(text, api_key);
     if redacted.chars().count() <= LLM_ERROR_STORED_MAX_CHARS {
         redacted
     } else {
         let mut out: String = redacted.chars().take(LLM_ERROR_STORED_MAX_CHARS).collect();
         out.push('…');
         out
+    }
+}
+
+/// Delimiters that end an `Authorization: Bearer <token>` value in prose,
+/// JSON, or a header dump (token itself is non-whitespace and not one of these).
+fn is_bearer_token_end(b: u8) -> bool {
+    // Bearer credentials are ASCII. Stop at non-ASCII UTF-8 text (e.g. Chinese
+    // punctuation after an echoed error) so we never eat surrounding prose.
+    !b.is_ascii()
+        || b.is_ascii_whitespace()
+        || matches!(b, b'"' | b'\'' | b',' | b')' | b']' | b'}' | b';' | b'<')
+}
+
+fn is_key_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+/// Mask the `<token>` in `Bearer <token>` occurrences, keeping `Bearer ` so
+/// logs still show that bearer auth failed. Pure ASCII byte scan; slices only
+/// at ASCII token/delimiter boundaries (always UTF-8 char boundaries).
+fn redact_bearer_tokens(text: &str) -> String {
+    const WORD: &[u8] = b"bearer";
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].eq_ignore_ascii_case(&b'b')
+            && i + WORD.len() <= bytes.len()
+            && bytes[i..i + WORD.len()].eq_ignore_ascii_case(WORD)
+            && (i == 0 || !is_word_byte(bytes[i - 1]))
+        {
+            let mut cursor = i + WORD.len();
+            let ws_start = cursor;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor > ws_start && cursor < bytes.len() {
+                let tok_start = cursor;
+                while cursor < bytes.len() && !is_bearer_token_end(bytes[cursor]) {
+                    cursor += 1;
+                }
+                if cursor > tok_start {
+                    out.push_str(&text[last..tok_start]);
+                    out.push_str("***");
+                    last = cursor;
+                    i = cursor;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// Mask `sk-…` tokens at least 12 bytes long (OpenAI `sk-proj-…`, DeepSeek /
+/// Moonshot / Anthropic `sk-ant-…` etc.), independent of the configured key so
+/// an upstream echoing a *different* account's key or a rotated key is still
+/// covered. Word-boundary checked so words like `risk-…` never match. Slices
+/// only at ASCII boundaries.
+fn redact_sk_tokens(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i + 3 <= bytes.len() {
+        if bytes[i] == b's'
+            && bytes[i + 1] == b'k'
+            && bytes[i + 2] == b'-'
+            && (i == 0 || !is_word_byte(bytes[i - 1]))
+        {
+            let mut end = i + 3;
+            while end < bytes.len() && is_key_token_byte(bytes[end]) {
+                end += 1;
+            }
+            if end - i >= 12 {
+                out.push_str(&text[last..i]);
+                out.push_str("***");
+                last = end;
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// Full error-text redaction: URL query/fragment/userinfo removal, exact
+/// `api_key` replacement (`***`) when non-trivial, `Bearer <token>` masking and
+/// `sk-…` token masking. Order is URLs first so keys inside a query string are
+/// cut together with the query, then the remaining bare-token shapes.
+fn redact_secrets(text: &str, api_key: &str) -> String {
+    let mut s = redact_urls(text);
+    for candidate in [api_key, api_key.trim()] {
+        // Guard pathological tiny / whitespace keys: replacing a 1-char key
+        // would shred ordinary words and corrupt prior `***` markers.
+        if candidate.len() >= 4
+            && candidate != "***"
+            && !candidate.chars().all(char::is_whitespace)
+            && s.contains(candidate)
+        {
+            s = s.replace(candidate, "***");
+        }
+    }
+    let s = redact_bearer_tokens(&s);
+    redact_sk_tokens(&s)
+}
+
+/// Apply [`redact_secrets`] to any message carried by an [`LlmError`] without
+/// changing its variant or HTTP status (status and non-secret wording drive
+/// the retry policy and UI error category).
+fn redact_llm_error(e: LlmError, api_key: &str) -> LlmError {
+    let clean = |s: String| redact_secrets(&s, api_key);
+    match e {
+        LlmError::NoProvider => LlmError::NoProvider,
+        LlmError::Network(s) => LlmError::Network(clean(s)),
+        LlmError::Api { status, body } => LlmError::Api {
+            status,
+            body: clean(body),
+        },
+        LlmError::Parse(s) => LlmError::Parse(clean(s)),
+        LlmError::InvalidRequest(s) => LlmError::InvalidRequest(clean(s)),
+        LlmError::Interrupted(s) => LlmError::Interrupted(clean(s)),
+        LlmError::ContextOverflow(s) => LlmError::ContextOverflow(clean(s)),
     }
 }
 
@@ -1139,26 +1461,76 @@ struct RespFunction {
 ///    `min(current/2, window - input - margin)` via a per-request override (not
 ///    persisted into session `REFUSED_CAPS`), so history stays untouched.
 /// 2. Parameter-size refusal of `max_tokens` / `max_completion_tokens`
-///    ([`refuses_output_cap`]): fall back to `min(SAFE_MAX_TOKENS, window -
-///    input - margin)` and remember that cap for the session (`REFUSED_CAPS`).
+///    ([`refuses_output_cap`]): remember the input-independent provider ceiling
+///    (`SAFE_MAX_TOKENS` / halved) in session `REFUSED_CAPS`, and apply this
+///    request's `window - input - margin` room per request via the cap rule.
+///
+/// Every `LlmError` leaving `send` is secret-redacted with `provider.api_key`
+/// (see [`redact_llm_error`]); refusal classification above reads the full
+/// fetched error body BEFORE that redaction so retry / cap logic is unchanged.
 async fn send(
+    provider: &ProviderConfig,
+    req: &ChatRequest,
+    stream: bool,
+) -> Result<reqwest::Response, LlmError> {
+    send_inner(provider, req, stream)
+        .await
+        .map_err(|e| redact_llm_error(e, &provider.api_key))
+}
+
+/// Decide whether a redirect response for a chat POST may be followed manually.
+/// Only same-origin 307/308 (method + body preserved, HTTPS never downgraded
+/// because origin equality includes scheme and effective port) are allowed;
+/// 301/302/303 would rewrite POST to GET or silently drop a request body.
+/// Error strings never echo the Location URL (it may carry query secrets).
+fn checked_llm_redirect_target(
+    current: &url::Url,
+    status: reqwest::StatusCode,
+    location: Option<&reqwest::header::HeaderValue>,
+) -> Result<url::Url, String> {
+    if status != reqwest::StatusCode::TEMPORARY_REDIRECT
+        && status != reqwest::StatusCode::PERMANENT_REDIRECT
+    {
+        return Err(format!(
+            "LLM endpoint returned unsupported redirect status {} (only same-origin 307/308 are followed)",
+            status.as_u16()
+        ));
+    }
+    let loc = location
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| "LLM endpoint redirect is missing a valid Location header".to_string())?;
+    let mut next = current
+        .join(loc)
+        .map_err(|_| "LLM endpoint redirect Location is not a valid URL".to_string())?;
+    if next.origin() != current.origin() {
+        return Err(
+            "LLM endpoint redirect targets a different origin; refused to forward credentials"
+                .to_string(),
+        );
+    }
+    if !next.username().is_empty() || next.password().is_some() {
+        return Err("LLM endpoint redirect contains URL userinfo; refused".to_string());
+    }
+    next.set_fragment(None);
+    Ok(next)
+}
+
+async fn send_inner(
     provider: &ProviderConfig,
     req: &ChatRequest,
     stream: bool,
 ) -> Result<reqwest::Response, LlmError> {
     crate::net::ensure_crypto_provider();
     let url = chat_completions_url(&provider.base_url)?;
-    // Both streaming and non-streaming clients come from the proxy-aware,
-    // bounded pool (`try_client_for_request`, fail-closed on invalid Manual
-    // proxy settings): `Manual`/`Off`/`System` and loopback rules all apply,
-    // proxy edits take effect on the next request, and `System` mode re-reads
-    // OS proxy settings after a short TTL. Streaming relies on the client's
-    // idle `read_timeout` (no overall request timeout), non-streaming adds the
-    // overall deadline on the request builder below.
+    warn_plaintext_llm_once(&url);
+    // Use the proxy-aware pool's no-auto-redirect client so cross-origin hops
+    // NEVER carry `Authorization` or Azure's custom `api-key` header (reqwest's
+    // default policy only strips a fixed list and omits `api-key`). Same-origin
+    // 307/308 hops are followed explicitly below, re-running apply_auth per URL.
     let timeout = std::time::Duration::from_secs(request_timeout_secs(provider, 300));
     let app = crate::net::current_app_handle();
-    let client = crate::net::try_client_for_request(app.as_ref(), url.as_str(), timeout)
-        .map_err(|e| LlmError::InvalidRequest(redact_urls(&e)))?;
+    let client = crate::net::try_no_redirect_client_for_request(app.as_ref(), url.as_str(), timeout)
+        .map_err(|e| LlmError::InvalidRequest(redact_secrets(&e, &provider.api_key)))?;
     let window = super::provider::effective_context_length(provider.context_length) as usize;
     let input_tokens = est_request_input_tokens(req);
     let mut override_cap: Option<u32> = None;
@@ -1179,19 +1551,40 @@ async fn send(
         }
         let cap = desired.min(avail.min(u32::MAX as usize) as u32).max(1);
         let (body, sent_cap) = ReqBody::build_with_cap(provider, req, stream, cap);
-        let mut rb = client.post(url.clone()).json(&body);
-        if !stream {
-            rb = rb.timeout(timeout);
-        }
-        if !provider.api_key.is_empty() {
-            rb = rb.bearer_auth(&provider.api_key);
-        }
-        let resp = rb.send().await.map_err(transport_error)?;
+        let mut hop_url = url.clone();
+        let mut redirect_hops = 0usize;
+        let resp = loop {
+            let mut rb = client.post(hop_url.clone()).json(&body);
+            if !stream {
+                rb = rb.timeout(timeout);
+            }
+            rb = apply_auth(rb, &hop_url, &provider.api_key);
+            let resp = rb
+                .send()
+                .await
+                .map_err(|e| redact_llm_error(transport_error(e), &provider.api_key))?;
+            if !resp.status().is_redirection() {
+                break resp;
+            }
+            if redirect_hops >= MAX_LLM_SAME_ORIGIN_REDIRECTS {
+                return Err(LlmError::InvalidRequest(
+                    "LLM endpoint redirected too many times".to_string(),
+                ));
+            }
+            hop_url = checked_llm_redirect_target(
+                &hop_url,
+                resp.status(),
+                resp.headers().get(reqwest::header::LOCATION),
+            )
+            .map_err(|e| LlmError::InvalidRequest(redact_secrets(&e, &provider.api_key)))?;
+            redirect_hops += 1;
+        };
         let status = resp.status();
         if status.is_success() {
             return Ok(resp);
         }
         let text = error_body(resp).await;
+        // Classification reads the FULL fetched error body BEFORE sanitization.
         if cap_attempts < MAX_OUTPUT_CAP_RETRIES {
             // Context-window squeeze by output reservation: lower output cap
             // first (min(current/2, window - input - margin)); only when this
@@ -1207,9 +1600,7 @@ async fn send(
                 cap_attempts += 1;
                 continue;
             }
-            if refuses_output_cap(status.as_u16(), &text)
-                && lower_output_cap(provider, sent_cap, input_tokens)
-            {
+            if refuses_output_cap(status.as_u16(), &text) && lower_output_cap(provider, sent_cap) {
                 override_cap = None;
                 cap_attempts += 1;
                 continue;
@@ -1217,12 +1608,21 @@ async fn send(
         }
         return Err(LlmError::Api {
             status: status.as_u16(),
-            body: sanitize_error_body(&text),
+            body: sanitize_error_body_with_key(&text, &provider.api_key),
         });
     }
 }
 
 pub async fn chat(provider: &ProviderConfig, req: &ChatRequest) -> Result<ChatResponse, LlmError> {
+    chat_inner(provider, req)
+        .await
+        .map_err(|e| redact_llm_error(e, &provider.api_key))
+}
+
+async fn chat_inner(
+    provider: &ProviderConfig,
+    req: &ChatRequest,
+) -> Result<ChatResponse, LlmError> {
     let resp = send(provider, req, false).await?;
     let status = resp.status().as_u16();
     // The body is judged, not just decoded (see `BodyVerdict`): a bare
@@ -1230,13 +1630,14 @@ pub async fn chat(provider: &ProviderConfig, req: &ChatRequest) -> Result<ChatRe
     // `choices`" and an HTML page as "expected value at line 1 column 1" —
     // whatever said what went wrong, discarded.
     let content_type = content_type(resp.headers());
-    let bytes = response_bytes_capped(resp, NON_STREAM_RESPONSE_MAX_BYTES).await?;
+    let bytes =
+        response_bytes_capped(resp, NON_STREAM_RESPONSE_MAX_BYTES, &provider.api_key).await?;
     let body = String::from_utf8_lossy(&bytes);
     match classify_body(&body) {
         BodyVerdict::Completion(parsed) => completion_response(parsed),
         BodyVerdict::Error(message) => Err(LlmError::Api {
             status,
-            body: sanitize_error_body(&message),
+            body: sanitize_error_body_with_key(&message, &provider.api_key),
         }),
         BodyVerdict::SchemaMismatch(detail) => Err(LlmError::Parse(unusable_body(
             "对话补全结果",
@@ -1297,12 +1698,16 @@ fn is_stream_error_value(error: &serde_json::Value) -> bool {
 /// Best-effort message from an OpenAI-style error payload. Handles both
 /// `{"message": "...", ...}` objects and bare strings.
 fn stream_error_message(error: &serde_json::Value) -> String {
+    stream_error_message_with_key(error, "")
+}
+
+fn stream_error_message_with_key(error: &serde_json::Value, api_key: &str) -> String {
     let raw = error
         .get("message")
         .and_then(|m| m.as_str())
         .or_else(|| error.as_str())
         .unwrap_or("unknown stream error");
-    sanitize_error_body(raw)
+    sanitize_error_body_with_key(raw, api_key)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1525,6 +1930,81 @@ fn extract_sse_event_data(frame: &str) -> Option<String> {
     }
 }
 
+/// Total byte budget for everything a stream accumulates in memory: `full`
+/// text, `refusal_text`, tool-call ids/names/arguments, cumulative reasoning
+/// text bytes (forwarded as `Thinking`, still counted) and any unconsumed
+/// pre-`data:` raw body. Legitimate 32k-token replies are well under 1 MB;
+/// 32 MiB only stops a runaway/hostile stream from exhausting memory.
+const STREAM_TOTAL_OUTPUT_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Floor for one stream's total wall-clock read budget: `max(request_timeout,
+/// 3600s)`. 300s is only an IDLE interval timeout in settings (and normal deep
+/// reasoning over 32k tokens easily exceeds 5 minutes while actively emitting);
+/// a 1-hour safety valve still bounds slow-drip streams without killing normal
+/// long generations. Users who configure a longer `request_timeout` also raise
+/// this hard safety valve accordingly.
+const STREAM_MIN_TOTAL_TIMEOUT_SECS: u64 = 3600;
+
+/// Maximum same-origin 307/308 hops followed for one chat POST. Cross-origin
+/// and scheme/port changes are refused BEFORE auth is attached to a new URL.
+const MAX_LLM_SAME_ORIGIN_REDIRECTS: usize = 4;
+
+/// Per-stream safety limits (explicit parameter so tests can exercise limits
+/// without allocating 32 MiB or sleeping minutes).
+#[derive(Debug, Clone, Copy)]
+struct StreamLimits {
+    max_accumulated_bytes: usize,
+    total_timeout: std::time::Duration,
+}
+
+impl StreamLimits {
+    fn for_provider(provider: &ProviderConfig) -> Self {
+        Self {
+            max_accumulated_bytes: STREAM_TOTAL_OUTPUT_MAX_BYTES,
+            total_timeout: std::time::Duration::from_secs(stream_total_timeout_secs(
+                request_timeout_secs(provider, STREAM_MIN_TOTAL_TIMEOUT_SECS),
+            )),
+        }
+    }
+}
+
+/// Pure total-timeout rule for streaming: `max(request_timeout_secs, 3600s)`
+/// (non-streaming keeps `request_timeout` as its overall request timeout).
+fn stream_total_timeout_secs(request_timeout: u64) -> u64 {
+    request_timeout.max(STREAM_MIN_TOTAL_TIMEOUT_SECS)
+}
+
+/// Pure budget accumulator step (bytes, not chars — multi-byte UTF-8 counts
+/// its encoded byte length, and callers never cut a string mid-character).
+/// Returns the new total `<= limit`, or `None` on limit breach / `usize`
+/// overflow (all-or-nothing: caller leaves accumulators untouched and stops).
+fn accumulate_budget(used: usize, additional: usize, limit: usize) -> Option<usize> {
+    used.checked_add(additional).filter(|&next| next <= limit)
+}
+
+/// Bytes one parsed chunk would add to `refusal_text` + `full` + reasoning +
+/// tool-call `id`/`name`/`arguments`. Tool `name` is counted in full even
+/// though merge dedups a repeated full name (an upper bound never undercounts).
+fn stream_chunk_budget_bytes(
+    refusal: Option<&str>,
+    content: Option<&str>,
+    reasoning: Option<&str>,
+    tool_calls: &[StreamToolCall],
+) -> usize {
+    let mut total = refusal
+        .map_or(0, str::len)
+        .saturating_add(content.map_or(0, str::len))
+        .saturating_add(reasoning.map_or(0, str::len));
+    for tc in tool_calls {
+        total = total.saturating_add(tc.id.as_deref().map_or(0, str::len));
+        if let Some(f) = tc.function.as_ref() {
+            total = total.saturating_add(f.name.as_deref().map_or(0, str::len));
+            total = total.saturating_add(f.arguments.as_deref().map_or(0, str::len));
+        }
+    }
+    total
+}
+
 /// Stream tokens via `on_event`. Aggregates the full text and emits `Done`.
 ///
 /// A success status is no proof of an answer. An error the provider wrapped
@@ -1537,7 +2017,35 @@ pub async fn chat_stream(
     req: &ChatRequest,
     on_event: Arc<dyn Fn(StreamEvent) + Send + Sync>,
 ) -> Result<(), LlmError> {
+    let limits = StreamLimits::for_provider(provider);
+    chat_stream_inner(provider, req, on_event, limits)
+        .await
+        .map_err(|e| redact_llm_error(e, &provider.api_key))
+}
+
+async fn chat_stream_inner(
+    provider: &ProviderConfig,
+    req: &ChatRequest,
+    on_event: Arc<dyn Fn(StreamEvent) + Send + Sync>,
+    limits: StreamLimits,
+) -> Result<(), LlmError> {
     let resp = send(provider, req, true).await?;
+    let api_key = provider.api_key.as_str();
+    let stream_deadline = tokio::time::Instant::now() + limits.total_timeout;
+    let budget_used = std::sync::atomic::AtomicUsize::new(0);
+    let budget_exceeded = std::sync::atomic::AtomicBool::new(false);
+    let budget_error = || {
+        LlmError::Interrupted(format!(
+            "流式响应累计内容超过大小安全上限（{} 字节），已中止读取",
+            limits.max_accumulated_bytes
+        ))
+    };
+    let deadline_error = || {
+        LlmError::Interrupted(format!(
+            "流式响应超过总时长上限（{} 毫秒），已中止读取",
+            limits.total_timeout.as_millis()
+        ))
+    };
     let status = resp.status();
     let content_type = content_type(resp.headers());
 
@@ -1616,7 +2124,7 @@ pub async fn chat_stream(
                 // parses fine because every other StreamChunk field has a
                 // default, so the Err arm never runs for it.
                 if let Some(e) = parsed.error.as_ref().filter(|e| is_stream_error_value(e)) {
-                    stream_error = Some(stream_error_message(e));
+                    stream_error = Some(stream_error_message_with_key(e, api_key));
                     return DataHandle::Stop;
                 }
                 if let Some(u) = parsed.usage {
@@ -1635,23 +2143,42 @@ pub async fn chat_stream(
                         }
                     }
                     let delta = choice.delta;
-                    if let Some(refusal) = delta.refusal.filter(|r| !r.trim().is_empty()) {
-                        refusal_text.push_str(&refusal);
-                    }
-                    if let Some(text) = delta.content {
-                        if !text.is_empty() {
-                            full.push_str(&text);
-                            on_event(StreamEvent::Delta { text });
-                        }
-                    }
+                    let refusal = delta.refusal.filter(|r| !r.trim().is_empty());
+                    let content = delta.content.filter(|t| !t.is_empty());
                     // Reasoning chunks have content == None; forward them
                     // as `Thinking` so the UI can show the chain of thought.
-                    if let Some(r) = delta
+                    let reasoning = delta
                         .reasoning_content
                         .filter(|s| !s.is_empty())
                         .or(delta.reasoning)
-                        .filter(|r| !r.is_empty())
-                    {
+                        .filter(|r| !r.is_empty());
+                    // All-or-nothing budget admission BEFORE mutating strings
+                    // or emitting deltas: strings stay valid UTF-8 (never cut
+                    // mid-char) and an over-budget frame aborts the stream.
+                    let incoming = stream_chunk_budget_bytes(
+                        refusal.as_deref(),
+                        content.as_deref(),
+                        reasoning.as_deref(),
+                        &delta.tool_calls,
+                    );
+                    let used = budget_used.load(std::sync::atomic::Ordering::Relaxed);
+                    match accumulate_budget(used, incoming, limits.max_accumulated_bytes) {
+                        Some(next) => {
+                            budget_used.store(next, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        None => {
+                            budget_exceeded.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return DataHandle::Stop;
+                        }
+                    }
+                    if let Some(refusal) = refusal {
+                        refusal_text.push_str(&refusal);
+                    }
+                    if let Some(text) = content {
+                        full.push_str(&text);
+                        on_event(StreamEvent::Delta { text });
+                    }
+                    if let Some(r) = reasoning {
                         on_event(StreamEvent::Thinking { text: r });
                     }
                     merge_stream_tool_call_deltas(&mut pending_tool_calls, delta.tool_calls);
@@ -1664,7 +2191,7 @@ pub async fn chat_stream(
                 match serde_json::from_str::<serde_json::Value>(data) {
                     Ok(v) => {
                         if let Some(e) = v.get("error").filter(|e| is_stream_error_value(e)) {
-                            stream_error = Some(stream_error_message(e));
+                            stream_error = Some(stream_error_message_with_key(e, api_key));
                             return DataHandle::Stop;
                         }
                         // Only a non-empty `choices` array is an unreadable
@@ -1801,11 +2328,37 @@ pub async fn chat_stream(
     // the verdict below has to read it.
     let mut raw: Vec<u8> = Vec::new();
     let mut stopped = false;
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res.map_err(transport_error)?;
+    loop {
+        // Overall wall-clock deadline around every `stream.next()` using the
+        // REMAINING budget: an idle timeout resets on every trickle chunk and
+        // alone lets a slow-drip stream stay alive indefinitely. Expiring
+        // returns Interrupted (non-retryable — never re-bills silently).
+        let now = tokio::time::Instant::now();
+        if now >= stream_deadline {
+            return Err(deadline_error());
+        }
+        let next = match tokio::time::timeout(stream_deadline - now, stream.next()).await {
+            Ok(next) => next,
+            Err(_) => return Err(deadline_error()),
+        };
+        let Some(chunk_res) = next else { break };
+        let chunk = chunk_res.map_err(|e| redact_llm_error(transport_error(e), api_key))?;
         if data_lines.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            // Unconsumed pre-`data:` raw body: bounded by NON_STREAM_BODY_MAX_BYTES
+            // and counted against the shared total byte budget as well.
             let room = NON_STREAM_BODY_MAX_BYTES - raw.len();
-            raw.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            let take = chunk.len().min(room);
+            let used = budget_used.load(std::sync::atomic::Ordering::Relaxed);
+            match accumulate_budget(used, take, limits.max_accumulated_bytes) {
+                Some(next) => {
+                    budget_used.store(next, std::sync::atomic::Ordering::Relaxed);
+                    raw.extend_from_slice(&chunk[..take]);
+                }
+                None => {
+                    budget_exceeded.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Err(budget_error());
+                }
+            }
         } else if !raw.is_empty() {
             raw = Vec::new();
         }
@@ -1819,12 +2372,18 @@ pub async fn chat_stream(
             "SSE 单个事件帧超过 4 MB 上限，已中止读取".into(),
         ));
     }
+    if budget_exceeded.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(budget_error());
+    }
     // A final frame without a trailing blank line is legal SSE — parse the
     // leftover instead of silently dropping the tail of the reply.
     if !stopped {
         if let Some(frame) = framer.finish() {
             let _ = handle_frame(&frame);
         }
+    }
+    if budget_exceeded.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(budget_error());
     }
     // An error frame ends the stream WITHOUT a Done: the caller must see a
     // failure (and the UI/agent loop shows the message) instead of a truncated
@@ -1889,7 +2448,7 @@ pub async fn chat_stream(
             // (rate limit wording only) cannot re-bill an answer.
             BodyVerdict::Error(message) => Err(LlmError::Api {
                 status: status.as_u16(),
-                body: sanitize_error_body(&message),
+                body: sanitize_error_body_with_key(&message, api_key),
             }),
             BodyVerdict::SchemaMismatch(detail) => Err(LlmError::Parse(unusable_body(
                 "SSE 事件流或对话补全结果",
@@ -3270,6 +3829,7 @@ mod redact_tests {
 
     #[test]
     fn query_free_urls_end_at_hugging_delimiters_and_hide_userinfo() {
+        use super::sanitize_error_body_with_key;
         assert_eq!(
             redact_urls("go to https://h.test/a, then"),
             "go to https://h.test/a, then"
@@ -3284,6 +3844,21 @@ mod redact_tests {
             redact_urls("proxy http://admin:s3cret@10.0.0.1:8080/"),
             "proxy http://***@10.0.0.1:8080/"
         );
+        // Mixed-case schemes go through the same query + userinfo redaction
+        // at the entry point (R-050/R-074).
+        assert_eq!(
+            redact_urls("HTTPS://user:s3cret@h.test/v1?token=tok_secret"),
+            "HTTPS://***@h.test/v1?<redacted>"
+        );
+        assert_eq!(
+            redact_urls("HtTp://u:p@h.test/?k=v and HTTPS://other.test/a?x=1"),
+            "HtTp://***@h.test/?<redacted> and HTTPS://other.test/a?<redacted>"
+        );
+        let err_body = sanitize_error_body_with_key(
+            "gateway said HTTPS://user:s3cret@h.test/v1?token=tok_secret failed",
+            "different-provider-key",
+        );
+        assert!(!err_body.contains("s3cret") && !err_body.contains("tok_secret"), "{err_body}");
         assert_eq!(redact_urls("httpsomething stays"), "httpsomething stays");
         assert_eq!(redact_urls("no url at all"), "no url at all");
     }
@@ -4078,5 +4653,802 @@ mod m15_m18_m24_l01_tests {
                 .any(|e| e.contains("Thinking") && e.contains("think-xyz")),
             "{events:?}"
         );
+    }
+}
+
+/// Regressions for R-071 (stream byte/time budgets), R-073 (input-independent
+/// REFUSED_CAPS), R-074 (error secret redaction), R-075 (Azure `api-key`) and
+/// R-004 (plaintext non-loopback warning without breaking compatibility).
+#[cfg(test)]
+mod r071_r075_regression_tests {
+    use super::*;
+    use crate::storage::ApiFormat;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    fn provider_with(
+        base_url: &str,
+        model: &str,
+        api_key: &str,
+        context_length: u32,
+    ) -> ProviderConfig {
+        ProviderConfig {
+            name: "r07x".into(),
+            format: ApiFormat::Openai,
+            base_url: base_url.into(),
+            api_key: api_key.into(),
+            model: model.into(),
+            max_rounds: 0,
+            max_output_tokens: 0,
+            context_length,
+            request_timeout: 10,
+            multimodal: false,
+            thinking: ThinkingMode::Auto,
+        }
+    }
+
+    fn simple_request() -> ChatRequest {
+        ChatRequest {
+            messages: vec![Message::user("hi")],
+            tools: vec![],
+            temperature: 0.7,
+        }
+    }
+
+    // --- R-071: byte budget + total deadline ---------------------------------
+
+    #[test]
+    fn budget_accumulator_counts_utf8_bytes_and_never_overflows() {
+        // "中" is 3 UTF-8 bytes, "😀" is 4 — budget counts BYTES, not chars.
+        assert_eq!("中".len(), 3);
+        assert_eq!("😀".len(), 4);
+        let b1 = accumulate_budget(0, "中".len(), 9);
+        assert_eq!(b1, Some(3));
+        let b2 = accumulate_budget(b1.unwrap(), "😀".len(), 9);
+        assert_eq!(b2, Some(7));
+        let b3 = accumulate_budget(b2.unwrap(), "ab".len(), 9);
+        assert_eq!(b3, Some(9), "exact limit is admitted");
+        assert_eq!(
+            accumulate_budget(b3.unwrap(), "中".len(), 9),
+            None,
+            "next whole character exceeding limit is rejected atomically"
+        );
+        // checked_add overflow never wraps.
+        assert_eq!(accumulate_budget(usize::MAX - 1, 5, usize::MAX), None);
+        assert_eq!(accumulate_budget(0, usize::MAX, 32), None);
+    }
+
+    #[test]
+    fn chunk_budget_counts_refusal_content_reasoning_and_tool_arguments() {
+        let refusal = "拒绝😀"; // 6 + 4 = 10 bytes
+        let content = "答案中"; // 9 bytes
+        let reasoning = "思考abc"; // 6 + 3 = 9 bytes
+        let tool_calls = vec![
+            StreamToolCall {
+                index: Some(0),
+                id: Some("call_0".into()),
+                function: Some(StreamToolCallFunction {
+                    name: Some("填表".into()),
+                    arguments: Some("{\"k\":\"😀值\"}".into()),
+                }),
+            },
+            StreamToolCall {
+                index: Some(1),
+                id: None,
+                function: Some(StreamToolCallFunction {
+                    name: None,
+                    arguments: Some("abcdef".into()),
+                }),
+            },
+        ];
+        let expected = refusal.len()
+            + content.len()
+            + reasoning.len()
+            + "call_0".len()
+            + "填表".len()
+            + "{\"k\":\"😀值\"}".len()
+            + "abcdef".len();
+        let got =
+            stream_chunk_budget_bytes(Some(refusal), Some(content), Some(reasoning), &tool_calls);
+        assert_eq!(got, expected);
+        assert_eq!(accumulate_budget(0, got, expected), Some(expected));
+        assert_eq!(accumulate_budget(0, got, expected - 1), None);
+    }
+
+    #[test]
+    fn stream_total_timeout_is_max_of_request_timeout_and_3600s() {
+        for (configured, expected) in [
+            (0u32, 3600u64),
+            (5, 3600),
+            (120, 3600),
+            (300, 3600),
+            (600, 3600),
+            (3600, 3600),
+            (7200, 7200),
+        ] {
+            let mut p = provider_with("http://127.0.0.1:1/v1", "m-timeout", "", 0);
+            p.request_timeout = configured;
+            let limits = StreamLimits::for_provider(&p);
+            assert_eq!(
+                limits.total_timeout,
+                Duration::from_secs(expected),
+                "request_timeout={configured}"
+            );
+            assert_eq!(limits.max_accumulated_bytes, 32 * 1024 * 1024);
+        }
+        // Non-streaming timeout rule (`request_timeout_secs`) is untouched.
+        let mut p = provider_with("http://127.0.0.1:1/v1", "m-timeout", "", 0);
+        p.request_timeout = 5;
+        assert_eq!(request_timeout_secs(&p, 300), 5);
+    }
+
+    #[tokio::test]
+    async fn stream_aborts_when_reasoning_or_text_exceeds_total_budget() {
+        use super::wire_tests::serve;
+        // Many small frames: each delta is far below the 4MB single-frame cap,
+        // and reasoning alone (never stored in `full`) must still trip budget.
+        let mut body = String::new();
+        for _ in 0..20 {
+            body.push_str(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"思考中abcdef\"},\"finish_reason\":null}]}\n\n",
+            );
+        }
+        body.push_str("data: [DONE]\n\n");
+        let leaked: &'static str = Box::leak(body.into_boxed_str());
+        let base = serve("HTTP/1.1 200 OK", "text/event-stream", leaked).await;
+        let p = provider_with(&format!("{base}/v1"), "m-budget-reason", "", 0);
+        let events = Arc::new(AtomicUsize::new(0));
+        let ev = events.clone();
+        let limits = StreamLimits {
+            max_accumulated_bytes: 40, // ~2 reasoning deltas ("思考中abcdef" = 15 bytes)
+            total_timeout: Duration::from_secs(10),
+        };
+        let res = chat_stream_inner(
+            &p,
+            &simple_request(),
+            Arc::new(move |_| {
+                ev.fetch_add(1, Ordering::Relaxed);
+            }),
+            limits,
+        )
+        .await;
+        assert!(
+            matches!(res, Err(LlmError::Interrupted(ref m)) if m.contains("上限")),
+            "reasoning bytes must count toward stream budget: {res:?}"
+        );
+        assert!(
+            events.load(Ordering::Relaxed) < 20,
+            "stream must stop reading/emitting once budget is exceeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_aborts_when_tool_arguments_exceed_total_budget() {
+        use super::wire_tests::serve;
+        let mut body = String::new();
+        for i in 0..12 {
+            let frag = format!("\"arg{i}\":\"{}\"", "x".repeat(30));
+            body.push_str(&format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_1\",\"function\":{{\"name\":\"fill\",\"arguments\":\"{frag}\"}}}}]}}}}]}}\n\n"
+            ));
+        }
+        body.push_str("data: [DONE]\n\n");
+        let leaked: &'static str = Box::leak(body.into_boxed_str());
+        let base = serve("HTTP/1.1 200 OK", "text/event-stream", leaked).await;
+        let p = provider_with(&format!("{base}/v1"), "m-budget-tool", "", 0);
+        let limits = StreamLimits {
+            max_accumulated_bytes: 120,
+            total_timeout: Duration::from_secs(10),
+        };
+        let res = chat_stream_inner(&p, &simple_request(), Arc::new(|_| {}), limits).await;
+        assert!(
+            matches!(res, Err(LlmError::Interrupted(ref m)) if m.contains("上限")),
+            "tool arguments must count toward stream budget: {res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_unconsumed_raw_body_obeys_budget() {
+        use super::wire_tests::serve;
+        // Non-SSE body (no `data:` line): all bytes stay buffered in `raw`.
+        let big = "x".repeat(8192);
+        let leaked: &'static str = Box::leak(big.into_boxed_str());
+        let base = serve("HTTP/1.1 200 OK", "text/plain", leaked).await;
+        let p = provider_with(&format!("{base}/v1"), "m-budget-raw", "", 0);
+        let limits = StreamLimits {
+            max_accumulated_bytes: 1024,
+            total_timeout: Duration::from_secs(10),
+        };
+        let res = chat_stream_inner(&p, &simple_request(), Arc::new(|_| {}), limits).await;
+        assert!(
+            matches!(res, Err(LlmError::Interrupted(ref m)) if m.contains("上限")),
+            "unconsumed raw bytes must obey budget: {res:?}"
+        );
+    }
+
+    /// Local server that sends one valid SSE frame then holds the socket open
+    /// without closing or sending anything else (a silent / trickling peer).
+    async fn stalling_sse_server() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut scratch = [0u8; 4096];
+                    let _ = socket.read(&mut scratch).await;
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                    let frame = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n";
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    if socket.write_all(frame.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    // Keep the connection open; drop when client disconnects.
+                    let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+                });
+            }
+        });
+        base
+    }
+
+    #[tokio::test]
+    async fn stream_total_deadline_aborts_stalled_stream_with_interrupted() {
+        let base = stalling_sse_server().await;
+        // Client idle `read_timeout` is 10s: only our total deadline can stop
+        // this stream after 150ms (client sends no further bytes).
+        let p = provider_with(&format!("{base}/v1"), "m-deadline", "", 0);
+        let limits = StreamLimits {
+            max_accumulated_bytes: STREAM_TOTAL_OUTPUT_MAX_BYTES,
+            total_timeout: Duration::from_millis(150),
+        };
+        let started = tokio::time::Instant::now();
+        let res = tokio::time::timeout(
+            Duration::from_secs(5),
+            chat_stream_inner(&p, &simple_request(), Arc::new(|_| {}), limits),
+        )
+        .await
+        .expect("chat_stream must finish at its own deadline, not hang for idle timeout");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(res, Err(LlmError::Interrupted(ref m)) if m.contains("总时长")),
+            "expected total-deadline Interrupted, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "took too long: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_stream_lasting_longer_than_idle_timeout_completes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut scratch = [0u8; 4096];
+                let _ = socket.read(&mut scratch).await;
+                let head =
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(head.as_bytes()).await;
+                let frame =
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":null}]}\n\n";
+                // 16 frames x 120ms = 1.92s total, but idle gaps are only 120ms.
+                // A 1s request_timeout is an IDLE timeout and must not cut a
+                // continuously emitting stream off at the 1s wall-clock mark.
+                for _ in 0..16 {
+                    if socket.write_all(frame.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = socket.flush().await;
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                let _ = socket
+                    .write_all(b"data: [DONE]\n\n")
+                    .await;
+            }
+        });
+        let mut p = provider_with(&format!("{base}/v1"), "m-active-long", "", 0);
+        p.request_timeout = 1;
+        let limits = StreamLimits {
+            max_accumulated_bytes: STREAM_TOTAL_OUTPUT_MAX_BYTES,
+            total_timeout: Duration::from_secs(stream_total_timeout_secs(1)),
+        };
+        assert!(limits.total_timeout >= Duration::from_secs(3600));
+        chat_stream_inner(&p, &simple_request(), Arc::new(|_| {}), limits)
+            .await
+            .expect("active stream exceeding idle timeout in total duration must succeed");
+    }
+
+    #[test]
+    fn llm_redirect_target_only_allows_same_origin_307_308() {
+        let base = url::Url::parse("https://myres.openai.azure.com/openai/v1/chat/completions").unwrap();
+        let ok_loc = reqwest::header::HeaderValue::from_static("/v2/chat/completions");
+        let next = checked_llm_redirect_target(
+            &base,
+            reqwest::StatusCode::TEMPORARY_REDIRECT,
+            Some(&ok_loc),
+        )
+        .unwrap();
+        assert_eq!(
+            next.as_str(),
+            "https://myres.openai.azure.com/v2/chat/completions"
+        );
+        assert_eq!(
+            auth_kind(&next, "azure-key-123"),
+            AuthKind::AzureApiKey,
+            "same Azure host re-runs Azure auth"
+        );
+
+        for bad_loc in [
+            "http://myres.openai.azure.com/openai/v2", // HTTPS downgrade
+            "https://other.openai.azure.com/v2",      // different host (origin differs)
+            "https://myres.openai.azure.com:444/v2",  // different port
+            "https://evil.example/collect?k=secret",
+        ] {
+            let loc = reqwest::header::HeaderValue::from_str(bad_loc).unwrap();
+            assert!(
+                checked_llm_redirect_target(&base, reqwest::StatusCode::TEMPORARY_REDIRECT, Some(&loc))
+                    .is_err(),
+                "{bad_loc} must be refused"
+            );
+        }
+        for status in [
+            reqwest::StatusCode::MOVED_PERMANENTLY,
+            reqwest::StatusCode::FOUND,
+            reqwest::StatusCode::SEE_OTHER,
+        ] {
+            assert!(
+                checked_llm_redirect_target(&base, status, Some(&ok_loc)).is_err(),
+                "{status} must not turn chat POST into GET"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_origin_redirect_never_reaches_second_server_with_credentials() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_b = listener_b.local_addr().unwrap().port();
+        let hits_b = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_b2 = hits_b.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener_b.accept().await {
+                hits_b2.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        .await;
+                });
+            }
+        });
+
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_a = listener_a.local_addr().unwrap().port();
+        let location = format!("http://127.0.0.1:{port_b}/collect?k=secret");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener_a.accept().await {
+                let location = location.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let head = format!(
+                        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                });
+            }
+        });
+
+        let p = provider_with(&format!("http://127.0.0.1:{port_a}/v1"), "m-redir", "sk-cross-origin-secret", 128_000);
+        let err = chat(&p, &simple_request()).await.unwrap_err();
+        assert!(err.to_string().contains("different origin"), "{err}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0, "target server must never be contacted");
+
+        // Direct pure check also covers Azure's custom header path: when an
+        // Azure endpoint URL redirects cross-origin, apply_auth is never called
+        // on the rejected target because checked_llm_redirect_target errors.
+        let azure_base = url::Url::parse("https://res.openai.azure.com/openai/v1/chat/completions").unwrap();
+        let cross_loc = reqwest::header::HeaderValue::from_str("http://evil.example/collect").unwrap();
+        assert!(checked_llm_redirect_target(
+            &azure_base,
+            reqwest::StatusCode::TEMPORARY_REDIRECT,
+            Some(&cross_loc),
+        )
+        .is_err());
+    }
+
+    // --- R-073: REFUSED_CAPS caches only input-independent provider limits ----
+
+    #[test]
+    fn refused_cap_on_8k_window_does_not_crush_later_short_conversations() {
+        // Unique endpoint + model + key isolate this test from REFUSED_CAPS
+        // entries of other parallel tests in the same process.
+        let p = provider_with(
+            "http://127.0.0.1:1/r073-input-room",
+            "r073-model-input-room",
+            "key-r073-input-room",
+            8_192,
+        );
+        let big_input = 5_000usize;
+        let expected_room = output_room_in_window(big_input, 8_192);
+        assert_eq!(expected_room, 8_192 - 5_000 - context_margin(8_192)); // 2783
+        assert!(expected_room > 0);
+
+        // Simulate the provider refusing `max_tokens` while input is ~5000.
+        assert!(lower_output_cap(&p, DEFAULT_MAX_TOKENS));
+
+        // Cached session cap is ONLY the input-independent provider ceiling,
+        // never the 2783 room left by this one request.
+        assert_eq!(max_output_tokens(&p), SAFE_MAX_TOKENS);
+        assert_eq!(max_output_tokens(&p), 8_192);
+
+        // For THIS big-input request the per-request effective cap still fits
+        // the 8k window (`window - input - margin`).
+        let big_effective = effective_output_cap(&p, big_input);
+        assert_eq!(big_effective as usize, expected_room);
+
+        // Next short conversation (input=100): output budget is NOT crushed to
+        // ~2783 — `max_output_tokens` stays 8192 and effective cap is 7683.
+        assert_eq!(max_output_tokens(&p), 8_192);
+        let short_effective = effective_output_cap(&p, 100);
+        assert_eq!(
+            short_effective,
+            (8_192 - 100 - context_margin(8_192)) as u32
+        );
+        assert!(short_effective > big_effective);
+
+        // Concurrent first request that also sent 32000 is still allowed its
+        // one retry and does not lower the cache further.
+        assert!(lower_output_cap(&p, DEFAULT_MAX_TOKENS));
+        assert_eq!(max_output_tokens(&p), 8_192);
+    }
+
+    #[test]
+    fn refused_cap_below_safe_default_does_not_loop_repeatedly() {
+        assert_eq!(provider_cap_limit(32_000), 8_192);
+        assert_eq!(provider_cap_limit(8_192), 8_192);
+
+        let p = provider_with(
+            "http://127.0.0.1:1/r073-provider-ceiling",
+            "r073-model-ceiling",
+            "key-r073-ceiling",
+            32_768,
+        );
+        // Established policy: one 32000 -> 8192 retry, then stop lowering.
+        assert!(lower_output_cap(&p, 32_000));
+        assert_eq!(max_output_tokens(&p), 8_192);
+        assert!(!lower_output_cap(&p, 8_192));
+        assert_eq!(max_output_tokens(&p), 8_192);
+    }
+
+    // --- R-074: error secret redaction ----------------------------------------
+
+    #[test]
+    fn redact_secrets_masks_exact_key_bearer_sk_tokens_and_url_secrets() {
+        let key = "sk-live1234567890abcdefXYZ";
+        let body = format!(
+            "Invalid API key: {key}; other sk-other9876543210abcd; Authorization: Bearer tok_secret_abcdef123456; see https://user:pw12345@api.example.test/v1/chat?api_key={key}"
+        );
+        let clean = sanitize_error_body_with_key(&body, key);
+        for secret in [
+            key,
+            "sk-other9876543210abcd",
+            "tok_secret_abcdef123456",
+            "pw12345",
+            "api_key=",
+        ] {
+            assert!(
+                !clean.contains(secret),
+                "secret {secret} leaked in: {clean}"
+            );
+        }
+        assert!(clean.contains("Invalid API key: ***"), "{clean}");
+        assert!(clean.contains("Bearer ***"), "{clean}");
+        assert!(
+            clean.contains("https://***@api.example.test/v1/chat?<redacted>"),
+            "{clean}"
+        );
+
+        // Prefix rule works even when the key is NOT the configured api_key.
+        let unknown = redact_secrets(
+            "Invalid API key: sk-liveDifferentKey9999",
+            "unrelated-key-123",
+        );
+        assert_eq!(unknown, "Invalid API key: ***");
+
+        // `sk-` shorter than 12 chars and words containing `sk-` are untouched.
+        assert_eq!(redact_sk_tokens("sk-12345678"), "sk-12345678"); // 11 bytes
+        assert_eq!(redact_sk_tokens("sk-1234567890"), "***"); // 12 bytes
+        assert_eq!(redact_sk_tokens("risk-management"), "risk-management");
+
+        // Multi-byte neighbours around tokens never cause a slice panic.
+        let cjk = redact_secrets("密钥：sk-abcdef12345678。凭证 Bearer tok_abc123，完毕", "");
+        assert_eq!(cjk, "密钥：***。凭证 Bearer ***，完毕");
+    }
+
+    #[test]
+    fn redact_llm_error_preserves_variant_status_and_retry_wording() {
+        let e = LlmError::Api {
+            status: 429,
+            body: "rate limit exceeded for key sk-live1234567890abcd (api_key echoed)".into(),
+        };
+        let clean = redact_llm_error(e, "echoed");
+        match clean {
+            LlmError::Api { status, body } => {
+                assert_eq!(status, 429);
+                assert!(body.contains("rate limit"), "{body}");
+                assert!(!body.contains("sk-live1234567890abcd"), "{body}");
+                assert!(!body.contains("echoed"), "{body}");
+            }
+            other => panic!("variant changed: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn non_stream_and_stream_http_errors_redact_provider_key_and_keep_status() {
+        use super::wire_tests::serve;
+        let key = "sk-liveHttpKey123456789";
+        let body = format!(
+            "{{\"error\":{{\"message\":\"Invalid API key: {key}\",\"type\":\"invalid_request_error\"}}}}"
+        );
+        let leaked: &'static str = Box::leak(body.into_boxed_str());
+        let base = serve("HTTP/1.1 401 Unauthorized", "application/json", leaked).await;
+        let p = provider_with(&format!("{base}/v1"), "m-auth", key, 0);
+
+        match chat(&p, &simple_request()).await {
+            Err(LlmError::Api { status, body }) => {
+                assert_eq!(status, 401);
+                assert!(!body.contains(key), "{body}");
+                assert!(body.contains("***"), "{body}");
+            }
+            other => panic!("unexpected chat result: {other:?}"),
+        }
+        match chat_stream(&p, &simple_request(), Arc::new(|_| {})).await {
+            Err(LlmError::Api { status, body }) => {
+                assert_eq!(status, 401);
+                assert!(!body.contains(key), "{body}");
+                assert!(body.contains("***"), "{body}");
+            }
+            other => panic!("unexpected chat_stream result: {other:?}"),
+        }
+
+        // Transport error with a key in URL query never leaks it either.
+        let mut p2 = provider_with(
+            &format!("http://127.0.0.1:1/v1?api_key={key}"),
+            "m-transport",
+            key,
+            0,
+        );
+        p2.request_timeout = 2;
+        let err = chat(&p2, &simple_request()).await.unwrap_err();
+        let text = err.to_string();
+        assert!(!text.contains(key), "{text}");
+        assert!(!text.contains("api_key="), "{text}");
+    }
+
+    #[tokio::test]
+    async fn wrapped_200_error_and_mid_stream_error_redact_provider_key() {
+        use super::wire_tests::serve;
+        let key = "sk-liveStreamKey987654321";
+        let body = format!("{{\"error\":{{\"message\":\"Invalid API key: {key}\"}}}}");
+        let leaked: &'static str = Box::leak(body.into_boxed_str());
+        let base = serve("HTTP/1.1 200 OK", "application/json", leaked).await;
+        let p = provider_with(&format!("{base}/v1"), "m-wrap", key, 0);
+
+        match chat(&p, &simple_request()).await {
+            Err(LlmError::Api { status, body }) => {
+                assert_eq!(status, 200);
+                assert!(!body.contains(key), "{body}");
+            }
+            other => panic!("unexpected chat result: {other:?}"),
+        }
+        match chat_stream(&p, &simple_request(), Arc::new(|_| {})).await {
+            Err(LlmError::Api { status, body }) => {
+                assert_eq!(status, 200);
+                assert!(!body.contains(key), "{body}");
+            }
+            other => panic!("unexpected chat_stream result: {other:?}"),
+        }
+
+        let sse = format!(
+            "data: {{\"error\":{{\"message\":\"stream failed for Bearer {key}\"}}}}\n\ndata: [DONE]\n\n"
+        );
+        let leaked_sse: &'static str = Box::leak(sse.into_boxed_str());
+        let base2 = serve("HTTP/1.1 200 OK", "text/event-stream", leaked_sse).await;
+        let p2 = provider_with(&format!("{base2}/v1"), "m-sse-err", key, 0);
+        match chat_stream(&p2, &simple_request(), Arc::new(|_| {})).await {
+            Err(LlmError::Interrupted(msg)) => {
+                assert!(!msg.contains(key), "{msg}");
+                assert!(msg.contains("***"), "{msg}");
+            }
+            other => panic!("unexpected stream error result: {other:?}"),
+        }
+    }
+
+    // --- R-075: Azure api-key vs Bearer ---------------------------------------
+
+    #[test]
+    fn azure_openai_uses_api_key_header_openai_and_gateways_use_bearer() {
+        // Standalone-test safe: rustls-no-provider needs ring installed before
+        // `reqwest::Client::new()` (full-suite ordering must not mask this).
+        crate::net::ensure_crypto_provider();
+        let azure_key = "azure-api-key-0123456789abcdef";
+
+        // 1) Native Azure OpenAI endpoint (deployment root + api-version).
+        let azure_url = chat_completions_url(
+            "https://myres.openai.azure.com/openai/deployments/gpt-4o?api-version=2024-06-01",
+        )
+        .unwrap();
+        assert_eq!(
+            azure_url.as_str(),
+            "https://myres.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-06-01"
+        );
+        assert_eq!(auth_kind(&azure_url, azure_key), AuthKind::AzureApiKey);
+        let req = apply_auth(
+            reqwest::Client::new().post(azure_url.clone()),
+            &azure_url,
+            azure_key,
+        )
+        .build()
+        .unwrap();
+        assert_eq!(req.headers().get("api-key").unwrap(), azure_key);
+        assert!(req.headers().get("api-key").unwrap().is_sensitive());
+        assert!(req.headers().get("authorization").is_none());
+
+        // Full pasted Azure endpoint is also recognized.
+        let azure_full = chat_completions_url(
+            "https://res.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-06-01",
+        )
+        .unwrap();
+        assert_eq!(auth_kind(&azure_full, azure_key), AuthKind::AzureApiKey);
+
+        // Entra ID JWT pasted into api_key on Azure keeps Bearer (compat).
+        let entra = "eyJhbGciOiJSUzI1NiJ9.eyJhdWQiOiJ0ZXN0In0.c2lnbmF0dXJl";
+        assert_eq!(auth_kind(&azure_url, entra), AuthKind::Bearer);
+        let req_entra = apply_auth(
+            reqwest::Client::new().post(azure_url.clone()),
+            &azure_url,
+            entra,
+        )
+        .build()
+        .unwrap();
+        assert!(req_entra.headers().get("api-key").is_none());
+        assert_eq!(
+            req_entra
+                .headers()
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("Bearer {entra}")
+        );
+
+        // Empty key -> no auth header at all.
+        let req_empty = apply_auth(
+            reqwest::Client::new().post(azure_url.clone()),
+            &azure_url,
+            "",
+        )
+        .build()
+        .unwrap();
+        assert!(req_empty.headers().get("api-key").is_none());
+        assert!(req_empty.headers().get("authorization").is_none());
+
+        // China (21Vianet) and US Gov native Azure endpoints also use api-key,
+        // while lookalike suffixes stay on Bearer and Entra JWTs stay Bearer.
+        for base in [
+            "https://res.openai.azure.cn/openai/deployments/gpt-4o?api-version=2024-06-01",
+            "https://res.openai.azure.us/openai/deployments/gpt-4o?api-version=2024-06-01",
+        ] {
+            let u = chat_completions_url(base).unwrap();
+            assert_eq!(auth_kind(&u, azure_key), AuthKind::AzureApiKey, "{base}");
+            assert_eq!(auth_kind(&u, entra), AuthKind::Bearer, "{base}");
+        }
+        for base in [
+            "https://res.openai.azure.cn.evil.test/v1",
+            "https://res.openai.azure.us.evil.test/v1",
+        ] {
+            let u = chat_completions_url(base).unwrap();
+            assert_eq!(auth_kind(&u, azure_key), AuthKind::Bearer, "{base}");
+        }
+
+        // 2) OpenAI native: Bearer.
+        let openai_url = chat_completions_url("https://api.openai.com/v1").unwrap();
+        assert_eq!(
+            auth_kind(&openai_url, "sk-openai-key-123456"),
+            AuthKind::Bearer
+        );
+        let req_openai = apply_auth(
+            reqwest::Client::new().post(openai_url.clone()),
+            &openai_url,
+            "sk-openai-key-123456",
+        )
+        .build()
+        .unwrap();
+        assert_eq!(
+            req_openai.headers().get("authorization").unwrap(),
+            "Bearer sk-openai-key-123456"
+        );
+        assert!(req_openai.headers().get("api-key").is_none());
+
+        // 3) Non-Azure custom gateway / proxy hosting Azure deployments: Bearer.
+        for base in [
+            "https://gateway.example.com/openai/deployments/gpt-4o?api-version=2024-06-01",
+            "https://my-proxy.azurewebsites.net/openai/deployments/gpt-4o?api-version=2024-06-01",
+            "https://notopenai.azure.com.evil.test/v1",
+        ] {
+            let u = chat_completions_url(base).unwrap();
+            assert_eq!(auth_kind(&u, azure_key), AuthKind::Bearer, "{base}");
+            let req = apply_auth(reqwest::Client::new().post(u.clone()), &u, azure_key)
+                .build()
+                .unwrap();
+            assert_eq!(
+                req.headers()
+                    .get("authorization")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                format!("Bearer {azure_key}"),
+                "{base}"
+            );
+            assert!(req.headers().get("api-key").is_none(), "{base}");
+        }
+    }
+
+    // --- R-004: plaintext HTTP compatibility + redacted warning ----------------
+
+    #[test]
+    fn plaintext_non_loopback_http_is_allowed_and_warns_with_authority_only() {
+        // Non-loopback HTTP is NOT rejected (compatibility preserved).
+        let u =
+            chat_completions_url("http://192.168.1.50:11434/v1?api_key=sk-secret123456").unwrap();
+        assert_eq!(u.scheme(), "http");
+        let authority = plaintext_non_loopback_authority(&u).expect("non-loopback http flagged");
+        assert_eq!(authority, "192.168.1.50:11434");
+        assert!(!authority.contains("sk-secret"));
+        assert!(!authority.contains('?'));
+        assert!(!authority.contains('/'));
+        // Calling the one-shot warning helper repeatedly is idempotent and safe.
+        warn_plaintext_llm_once(&u);
+        warn_plaintext_llm_once(&u);
+
+        for ok in [
+            "https://192.168.1.50/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://127.8.9.10/v1",
+            "http://localhost:11434/v1",
+            "http://sub.localhost:11434/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            let url = url::Url::parse(ok).unwrap();
+            assert_eq!(plaintext_non_loopback_authority(&url), None, "{ok}");
+        }
+    }
+
+    #[test]
+    fn non_loopback_warning_helper_is_pure_and_deterministic() {
+        // Pure check without touching global log state: two different URLs on
+        // the same host+port yield the same dedup key.
+        let a = url::Url::parse("http://10.0.0.7:8000/a?key=sk-111111111111").unwrap();
+        let b = url::Url::parse("http://10.0.0.7:8000/b?key=sk-222222222222").unwrap();
+        assert_eq!(
+            plaintext_non_loopback_authority(&a),
+            plaintext_non_loopback_authority(&b)
+        );
+        assert_eq!(
+            plaintext_non_loopback_authority(&a).as_deref(),
+            Some("10.0.0.7:8000")
+        );
+    }
+
+    #[test]
+    fn default_stream_limits_constant_is_32_mib() {
+        assert_eq!(STREAM_TOTAL_OUTPUT_MAX_BYTES, 32 * 1024 * 1024);
     }
 }

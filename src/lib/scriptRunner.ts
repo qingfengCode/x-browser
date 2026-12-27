@@ -60,7 +60,8 @@ export interface ScriptWorkerSession {
   readonly runId: string;
   readonly done: Promise<void>;
   readonly closed: boolean;
-  /** Immediate hard stop: terminates Worker, cancels & finishes backend run. */
+  /** Immediate hard stop: terminates Worker, cancels & finishes backend run;
+   * `done` rejects only after in-flight FS writes settle (bounded timeout). */
   stop(): void;
   /** Host-side RPC calls + cancellable sleeps still tracked (diagnostic). */
   pendingCount(): number;
@@ -87,6 +88,13 @@ export const DEFAULT_RPC_TIMEOUT_MS = 150_000;
 export const MAX_LOG_TEXT_CHARS = 8_192;
 export const MAX_LOG_LINES = 5_000;
 export const MAX_RPC_RESULT_CHARS = 32 * 1024 * 1024;
+/** Matches Rust workspace.rs MAX_WORKSPACE_READ_BYTES / MAX_WORKSPACE_WRITE_BYTES. */
+export const MAX_WORKSPACE_IO_BYTES = 10 * 1024 * 1024;
+/** Worst-case JSON string length for a <=10 MiB UTF-8 readFile result: each byte
+ *  can become a 6-char `\u00XX` escape (plus surrounding quotes). Scoped ONLY
+ *  to validated readFile strings; every other RPC keeps MAX_RPC_RESULT_CHARS. */
+const MAX_READ_FILE_RPC_JSON_CHARS = MAX_WORKSPACE_IO_BYTES * 6 + 2;
+const utf8Encoder = new TextEncoder();
 
 const MAX_RPC_ARGS = 64;
 const MAX_METHOD_CHARS = 64;
@@ -97,6 +105,8 @@ const MAX_WAIT_MS = 2_147_000_000;
 // while the backend silently clamped to 120s (L04).
 const BACKEND_MAX_WAIT_TIMEOUT_MS = 120_000;
 const LIFECYCLE_IPC_GRACE_MS = 1_500;
+/** Maximum time closeSession waits for already-dispatched workspace writes. */
+export const SCRIPT_FS_DRAIN_TIMEOUT_MS = 5_000;
 const MAX_FILE_CONTENT_CHARS = 32 * 1024 * 1024;
 
 interface WorkerMethodDef {
@@ -116,7 +126,7 @@ const WORKER_METHODS: readonly WorkerMethodDef[] = [
   { name: "fill", params: ["elementId", "value", "tabId"] },
   { name: "scroll", params: ["direction", "tabId"] },
   { name: "typeText", params: ["text", "tabId"] },
-  { name: "pressKey", params: ["key", "tabId"] },
+  { name: "pressKey", params: ["key", "tabIdOrOptions", "options"] },
   { name: "evaluate", params: ["expression", "tabId"] },
   { name: "extract", params: ["tabId"] },
   { name: "extractAll", params: ["opts", "tabId"] },
@@ -166,7 +176,7 @@ function nonNegativeMs(value: number | undefined, fallback: number): number {
 export function buildWorkerModuleSource(
   code: string,
   runId: string,
-  config: { rpcTimeoutMs?: number; runTimeoutMs?: number } = {}
+  config: { rpcTimeoutMs?: number; runTimeoutMs?: number } = {},
 ): string {
   const rpcTimeoutMs = positiveMs(config.rpcTimeoutMs, DEFAULT_RPC_TIMEOUT_MS);
   const runTimeoutMs = nonNegativeMs(config.runTimeoutMs, DEFAULT_SCRIPT_TIMEOUT_MS);
@@ -387,7 +397,7 @@ function strArg(
   v: unknown,
   name: string,
   maxChars: number,
-  opts: { nonEmpty?: boolean } = {}
+  opts: { nonEmpty?: boolean } = {},
 ): string {
   if (typeof v !== "string") throw new Error(`${name} 必须是字符串`);
   const nonEmpty = opts.nonEmpty ?? true;
@@ -408,7 +418,7 @@ function tabArg(v: unknown, name = "tabId"): string | undefined {
 function numArg(
   v: unknown,
   name: string,
-  opts: { min?: number; max?: number; integer?: boolean; optional?: boolean } = {}
+  opts: { min?: number; max?: number; integer?: boolean; optional?: boolean } = {},
 ): number | undefined {
   if (v === undefined || v === null) {
     if (opts.optional) return undefined;
@@ -438,6 +448,51 @@ function optsArg(v: unknown): Record<string, unknown> {
   if (v === undefined || v === null) return {};
   if (!isRecord(v)) throw new Error("opts 必须是对象");
   return v;
+}
+
+/**
+ * `pressKey` positional compatibility:
+ *   pressKey(key, tabId?)
+ *   pressKey(key, optionsOrBoolean)             // 2nd arg options / boolean
+ *   pressKey(key, tabId, optionsOrBoolean)      // 3rd arg options / boolean
+ * Default never sends `allowSystemShortcuts` (backend defaults false); only an
+ * explicit boolean (or options.allowSystemShortcuts boolean) is forwarded.
+ */
+function pressKeyParamsFromArgs(a: unknown[]): Record<string, unknown> {
+  const key = strArg(a[0], "key", 128);
+  let tabId: string | undefined;
+  let allowSystemShortcuts: boolean | undefined;
+
+  const applyOptions = (v: unknown): void => {
+    if (v === undefined || v === null) return;
+    if (typeof v === "boolean") {
+      allowSystemShortcuts = v;
+      return;
+    }
+    if (isRecord(v)) {
+      if (v.allowSystemShortcuts !== undefined && v.allowSystemShortcuts !== null) {
+        allowSystemShortcuts = boolArg(v.allowSystemShortcuts, "allowSystemShortcuts");
+      }
+      if (v.tabId !== undefined && v.tabId !== null) {
+        tabId = tabArg(v.tabId);
+      }
+      return;
+    }
+    throw new Error("pressKey options 必须是布尔值或对象");
+  };
+
+  if (typeof a[1] === "string" || a[1] === undefined || a[1] === null) {
+    tabId = tabArg(a[1]);
+    applyOptions(a[2]);
+  } else {
+    applyOptions(a[1]);
+    // Also tolerate pressKey(key, optionsOrBoolean, tabId).
+    if (a[2] !== undefined && a[2] !== null) {
+      tabId = tabArg(a[2]);
+    }
+  }
+
+  return compact({ key, tabId, allowSystemShortcuts });
 }
 
 /** Bound JSON-like values (e.g. extractAll fields) before passing to Tauri IPC. */
@@ -483,6 +538,8 @@ interface RpcContext {
   isClosed: () => boolean;
   sleep: (ms: number) => Promise<void>;
   emitLog: (level: ScriptLogLevel, text: string) => void;
+  /** Already-dispatched workspace write promises still awaiting backend settlement. */
+  inFlightFs: Set<Promise<unknown>>;
 }
 
 interface RpcSpec {
@@ -492,7 +549,7 @@ interface RpcSpec {
 async function act(
   ctx: RpcContext,
   action: string,
-  params: Record<string, unknown>
+  params: Record<string, unknown>,
 ): Promise<unknown> {
   if (ctx.isClosed()) throw new ScriptStoppedError();
   const result = await ctx.io.scriptAction(action, { ...params, runId: ctx.runId });
@@ -502,246 +559,327 @@ async function act(
 
 function actionSpec(
   action: string,
-  buildParams: (args: unknown[]) => Record<string, unknown>
+  buildParams: (args: unknown[]) => Record<string, unknown>,
 ): RpcSpec {
   // `action` is captured from the literal table below — never user input.
   return { run: (args, ctx) => act(ctx, action, buildParams(args)) };
 }
 
 const RPC_SPEC_ENTRIES: Array<[string, RpcSpec]> = [
-    ["navigate", actionSpec("navigate", (a) => compact({ url: strArg(a[0], "url", 16_384), tabId: tabArg(a[1]) }))],
-    ["getState", actionSpec("getState", (a) => compact({ tabId: tabArg(a[0]) }))],
-    ["goBack", actionSpec("goBack", (a) => compact({ tabId: tabArg(a[0]) }))],
-    ["goForward", actionSpec("goForward", (a) => compact({ tabId: tabArg(a[0]) }))],
-    ["reload", actionSpec("reload", (a) => compact({ tabId: tabArg(a[0]) }))],
-    ["click", actionSpec("click", (a) => compact({ elementId: elementIdArg(a[0]), tabId: tabArg(a[1]) }))],
-    [
-      "fill",
-      actionSpec("fill", (a) =>
-        compact({
-          elementId: elementIdArg(a[0]),
-          value: strArg(a[1], "value", 2_000_000, { nonEmpty: false }),
-          tabId: tabArg(a[2]),
-        })
-      ),
-    ],
-    ["scroll", actionSpec("scroll", (a) => compact({ direction: optStr(a[0], "direction", 64), tabId: tabArg(a[1]) }))],
-    [
-      "typeText",
-      actionSpec("typeText", (a) =>
-        compact({ text: strArg(a[0], "text", 200_000, { nonEmpty: false }), tabId: tabArg(a[1]) })
-      ),
-    ],
-    ["pressKey", actionSpec("pressKey", (a) => compact({ key: strArg(a[0], "key", 128), tabId: tabArg(a[1]) }))],
-    [
-      "evaluate",
-      actionSpec("evaluate", (a) =>
-        compact({ expression: strArg(a[0], "expression", 512_000), tabId: tabArg(a[1]) })
-      ),
-    ],
-    ["extract", actionSpec("extract", (a) => compact({ tabId: tabArg(a[0]) }))],
-    [
-      "extractAll",
-      actionSpec("extractAll", (a) => {
-        const o = optsArg(a[0]);
-        return compact({
-          selector: optStr(o.selector, "selector", 8_192),
-          fields: o.fields === undefined || o.fields === null ? undefined : jsonValueArg(o.fields, "fields"),
-          tabId: tabArg(a[1]),
-        });
+  [
+    "navigate",
+    actionSpec("navigate", (a) =>
+      compact({ url: strArg(a[0], "url", 16_384), tabId: tabArg(a[1]) }),
+    ),
+  ],
+  ["getState", actionSpec("getState", (a) => compact({ tabId: tabArg(a[0]) }))],
+  ["goBack", actionSpec("goBack", (a) => compact({ tabId: tabArg(a[0]) }))],
+  ["goForward", actionSpec("goForward", (a) => compact({ tabId: tabArg(a[0]) }))],
+  ["reload", actionSpec("reload", (a) => compact({ tabId: tabArg(a[0]) }))],
+  [
+    "click",
+    actionSpec("click", (a) => compact({ elementId: elementIdArg(a[0]), tabId: tabArg(a[1]) })),
+  ],
+  [
+    "fill",
+    actionSpec("fill", (a) =>
+      compact({
+        elementId: elementIdArg(a[0]),
+        value: strArg(a[1], "value", 2_000_000, { nonEmpty: false }),
+        tabId: tabArg(a[2]),
       }),
-    ],
-    ["extractTable", actionSpec("extractTable", (a) => compact({ selector: optStr(a[0], "selector", 8_192, true), tabId: tabArg(a[1]) }))],
-    ["extractLinks", actionSpec("extractLinks", (a) => compact({ selector: optStr(a[0], "selector", 8_192, true), tabId: tabArg(a[1]) }))],
-    [
-      "getAriaSnapshot",
-      actionSpec("getAriaSnapshot", (a) =>
-        compact({
-          maxNodes: numArg(a[0], "maxNodes", { min: 0, max: 1_000_000, integer: true, optional: true }),
-          tabId: tabArg(a[1]),
-        })
-      ),
-    ],
-    [
-      "getConsoleMessages",
-      actionSpec("getConsoleMessages", (a) => {
-        const o = optsArg(a[0]);
-        return compact({
-          level: optStr(o.level, "level", 32, true),
-          limit: numArg(o.limit, "limit", { min: 0, max: 1_000_000, integer: true, optional: true }),
-          tabId: tabArg(a[1]),
-        });
+    ),
+  ],
+  [
+    "scroll",
+    actionSpec("scroll", (a) =>
+      compact({ direction: optStr(a[0], "direction", 64), tabId: tabArg(a[1]) }),
+    ),
+  ],
+  [
+    "typeText",
+    actionSpec("typeText", (a) =>
+      compact({ text: strArg(a[0], "text", 200_000, { nonEmpty: false }), tabId: tabArg(a[1]) }),
+    ),
+  ],
+  ["pressKey", actionSpec("pressKey", (a) => pressKeyParamsFromArgs(a))],
+  [
+    "evaluate",
+    actionSpec("evaluate", (a) =>
+      compact({ expression: strArg(a[0], "expression", 512_000), tabId: tabArg(a[1]) }),
+    ),
+  ],
+  ["extract", actionSpec("extract", (a) => compact({ tabId: tabArg(a[0]) }))],
+  [
+    "extractAll",
+    actionSpec("extractAll", (a) => {
+      const o = optsArg(a[0]);
+      return compact({
+        selector: optStr(o.selector, "selector", 8_192),
+        fields:
+          o.fields === undefined || o.fields === null
+            ? undefined
+            : jsonValueArg(o.fields, "fields"),
+        tabId: tabArg(a[1]),
+      });
+    }),
+  ],
+  [
+    "extractTable",
+    actionSpec("extractTable", (a) =>
+      compact({ selector: optStr(a[0], "selector", 8_192, true), tabId: tabArg(a[1]) }),
+    ),
+  ],
+  [
+    "extractLinks",
+    actionSpec("extractLinks", (a) =>
+      compact({ selector: optStr(a[0], "selector", 8_192, true), tabId: tabArg(a[1]) }),
+    ),
+  ],
+  [
+    "getAriaSnapshot",
+    actionSpec("getAriaSnapshot", (a) =>
+      compact({
+        maxNodes: numArg(a[0], "maxNodes", {
+          min: 0,
+          max: 1_000_000,
+          integer: true,
+          optional: true,
+        }),
+        tabId: tabArg(a[1]),
       }),
-    ],
-    [
-      "getNetworkRequests",
-      actionSpec("getNetworkRequests", (a) => {
-        const o = optsArg(a[0]);
-        return compact({
-          url: optStr(o.url, "url", 16_384),
-          status: numArg(o.status, "status", { min: 0, max: 10_000, integer: true, optional: true }),
-          limit: numArg(o.limit, "limit", { min: 0, max: 1_000_000, integer: true, optional: true }),
-          tabId: tabArg(a[1]),
-        });
-      }),
-    ],
-    [
-      "wait",
-      {
-        run: async (args, ctx) => {
-          const ms = numArg(args[0], "ms", { min: 0, max: MAX_WAIT_MS });
-          if (ms === undefined || ms === 0) return undefined;
-          await ctx.sleep(ms);
-          return undefined;
-        },
+    ),
+  ],
+  [
+    "getConsoleMessages",
+    actionSpec("getConsoleMessages", (a) => {
+      const o = optsArg(a[0]);
+      return compact({
+        level: optStr(o.level, "level", 32, true),
+        limit: numArg(o.limit, "limit", { min: 0, max: 1_000_000, integer: true, optional: true }),
+        tabId: tabArg(a[1]),
+      });
+    }),
+  ],
+  [
+    "getNetworkRequests",
+    actionSpec("getNetworkRequests", (a) => {
+      const o = optsArg(a[0]);
+      return compact({
+        url: optStr(o.url, "url", 16_384),
+        status: numArg(o.status, "status", { min: 0, max: 10_000, integer: true, optional: true }),
+        limit: numArg(o.limit, "limit", { min: 0, max: 1_000_000, integer: true, optional: true }),
+        tabId: tabArg(a[1]),
+      });
+    }),
+  ],
+  [
+    "wait",
+    {
+      run: async (args, ctx) => {
+        const ms = numArg(args[0], "ms", { min: 0, max: MAX_WAIT_MS });
+        if (ms === undefined || ms === 0) return undefined;
+        await ctx.sleep(ms);
+        return undefined;
       },
-    ],
-    [
-      "waitForSelector",
-      actionSpec("waitForSelector", (a) => {
-        const o = optsArg(a[1]);
-        return compact({
-          selector: strArg(a[0], "selector", 8_192),
-          timeout: numArg(o.timeout, "timeout", { min: 0, max: BACKEND_MAX_WAIT_TIMEOUT_MS, integer: true, optional: true }),
-          state: optStr(o.state, "state", 32, true),
-          tabId: tabArg(a[2]),
-        });
+    },
+  ],
+  [
+    "waitForSelector",
+    actionSpec("waitForSelector", (a) => {
+      const o = optsArg(a[1]);
+      return compact({
+        selector: strArg(a[0], "selector", 8_192),
+        timeout: numArg(o.timeout, "timeout", {
+          min: 0,
+          max: BACKEND_MAX_WAIT_TIMEOUT_MS,
+          integer: true,
+          optional: true,
+        }),
+        state: optStr(o.state, "state", 32, true),
+        tabId: tabArg(a[2]),
+      });
+    }),
+  ],
+  [
+    "waitForLoad",
+    actionSpec("waitForLoad", (a) =>
+      compact({
+        timeout: numArg(a[0], "timeout", {
+          min: 0,
+          max: BACKEND_MAX_WAIT_TIMEOUT_MS,
+          integer: true,
+          optional: true,
+        }),
+        tabId: tabArg(a[1]),
       }),
-    ],
-    [
-      "waitForLoad",
-      actionSpec("waitForLoad", (a) =>
-        compact({
-          timeout: numArg(a[0], "timeout", { min: 0, max: BACKEND_MAX_WAIT_TIMEOUT_MS, integer: true, optional: true }),
-          tabId: tabArg(a[1]),
-        })
-      ),
-    ],
-    [
-      "waitForText",
-      actionSpec("waitForText", (a) =>
-        compact({
-          text: strArg(a[0], "text", 16_384, { nonEmpty: false }),
-          timeout: numArg(a[1], "timeout", { min: 0, max: BACKEND_MAX_WAIT_TIMEOUT_MS, integer: true, optional: true }),
-          tabId: tabArg(a[2]),
-        })
-      ),
-    ],
-    [
-      "waitForNetworkIdle",
-      actionSpec("waitForNetworkIdle", (a) => {
-        const o = optsArg(a[0]);
-        return compact({
-          timeout: numArg(o.timeout, "timeout", { min: 0, max: BACKEND_MAX_WAIT_TIMEOUT_MS, integer: true, optional: true }),
-          quietMs: numArg(o.quietMs, "quietMs", { min: 0, max: 3_600_000, integer: true, optional: true }),
-          tabId: tabArg(a[1]),
-        });
+    ),
+  ],
+  [
+    "waitForText",
+    actionSpec("waitForText", (a) =>
+      compact({
+        text: strArg(a[0], "text", 16_384, { nonEmpty: false }),
+        timeout: numArg(a[1], "timeout", {
+          min: 0,
+          max: BACKEND_MAX_WAIT_TIMEOUT_MS,
+          integer: true,
+          optional: true,
+        }),
+        tabId: tabArg(a[2]),
       }),
-    ],
-    [
-      "locateElement",
-      actionSpec("locateElement", (a) => {
-        const o = optsArg(a[1]);
-        return compact({
-          query: strArg(a[0], "query", 8_192),
-          by: optStr(o.by, "by", 16, true),
-          limit: numArg(o.limit, "limit", { min: 0, max: 1_000_000, integer: true, optional: true }),
-          tabId: tabArg(a[2]),
-        });
+    ),
+  ],
+  [
+    "waitForNetworkIdle",
+    actionSpec("waitForNetworkIdle", (a) => {
+      const o = optsArg(a[0]);
+      return compact({
+        timeout: numArg(o.timeout, "timeout", {
+          min: 0,
+          max: BACKEND_MAX_WAIT_TIMEOUT_MS,
+          integer: true,
+          optional: true,
+        }),
+        quietMs: numArg(o.quietMs, "quietMs", {
+          min: 0,
+          max: 3_600_000,
+          integer: true,
+          optional: true,
+        }),
+        tabId: tabArg(a[1]),
+      });
+    }),
+  ],
+  [
+    "locateElement",
+    actionSpec("locateElement", (a) => {
+      const o = optsArg(a[1]);
+      return compact({
+        query: strArg(a[0], "query", 8_192),
+        by: optStr(o.by, "by", 16, true),
+        limit: numArg(o.limit, "limit", { min: 0, max: 1_000_000, integer: true, optional: true }),
+        tabId: tabArg(a[2]),
+      });
+    }),
+  ],
+  ["listTabs", actionSpec("listTabs", () => ({}))],
+  ["newTab", actionSpec("newTab", (a) => compact({ url: optStr(a[0], "url", 16_384) }))],
+  ["switchTab", actionSpec("switchTab", (a) => ({ tabId: strArg(a[0], "tabId", 256) }))],
+  ["closeTab", actionSpec("closeTab", (a) => compact({ tabId: tabArg(a[0]) }))],
+  ["screenshot", actionSpec("screenshot", (a) => compact({ tabId: tabArg(a[0]) }))],
+  [
+    "setZoom",
+    actionSpec("setZoom", (a) => compact({ factor: numArg(a[0], "factor"), tabId: tabArg(a[1]) })),
+  ],
+  [
+    "setViewport",
+    actionSpec("setViewport", (a) =>
+      compact({
+        width: numArg(a[0], "width", { min: 0, max: 1_000_000 }),
+        height: numArg(a[1], "height", { min: 0, max: 1_000_000 }),
+        tabId: tabArg(a[2]),
       }),
-    ],
-    ["listTabs", actionSpec("listTabs", () => ({}))],
-    ["newTab", actionSpec("newTab", (a) => compact({ url: optStr(a[0], "url", 16_384) }))],
-    ["switchTab", actionSpec("switchTab", (a) => ({ tabId: strArg(a[0], "tabId", 256) }))],
-    ["closeTab", actionSpec("closeTab", (a) => compact({ tabId: tabArg(a[0]) }))],
-    ["screenshot", actionSpec("screenshot", (a) => compact({ tabId: tabArg(a[0]) }))],
-    [
-      "setZoom",
-      actionSpec("setZoom", (a) =>
-        compact({ factor: numArg(a[0], "factor"), tabId: tabArg(a[1]) })
-      ),
-    ],
-    [
-      "setViewport",
-      actionSpec("setViewport", (a) =>
-        compact({
-          width: numArg(a[0], "width", { min: 0, max: 1_000_000 }),
-          height: numArg(a[1], "height", { min: 0, max: 1_000_000 }),
-          tabId: tabArg(a[2]),
-        })
-      ),
-    ],
-    ["setAutomation", actionSpec("setAutomation", (a) => ({ on: boolArg(a[0], "on") }))],
-    [
-      "agentTask",
-      actionSpec("agentTask", (a) => {
-        const o = optsArg(a[1]);
-        return compact({
-          task: strArg(a[0], "task", 200_000),
-          scene: optStr(o.scene, "scene", 32, true),
-          tabId: tabArg(o.tabId),
-        });
-      }),
-    ],
-    [
-      "readFile",
-      {
-        run: async (args, ctx) => {
-          const relPath = strArg(args[0], "relPath", 4_096);
-          const r = await ctx.io.workspaceRead(relPath);
-          if (ctx.isClosed()) throw new ScriptStoppedError();
-          return r;
-        },
+    ),
+  ],
+  ["setAutomation", actionSpec("setAutomation", (a) => ({ on: boolArg(a[0], "on") }))],
+  [
+    "agentTask",
+    actionSpec("agentTask", (a) => {
+      const o = optsArg(a[1]);
+      return compact({
+        task: strArg(a[0], "task", 200_000),
+        scene: optStr(o.scene, "scene", 32, true),
+        tabId: tabArg(o.tabId),
+      });
+    }),
+  ],
+  [
+    "readFile",
+    {
+      run: async (args, ctx) => {
+        const relPath = strArg(args[0], "relPath", 4_096);
+        const r = await ctx.io.workspaceRead(relPath);
+        if (ctx.isClosed()) throw new ScriptStoppedError();
+        if (typeof r !== "string") {
+          throw new Error("readFile 读取结果不是字符串");
+        }
+        const byteLength = utf8Encoder.encode(r).byteLength;
+        if (byteLength > MAX_WORKSPACE_IO_BYTES) {
+          throw new Error(
+            `读取内容过大（${byteLength} 字节，单次读取上限 ${MAX_WORKSPACE_IO_BYTES / 1024 / 1024} MiB）`,
+          );
+        }
+        return r;
       },
-    ],
-    [
-      "writeFile",
-      {
-        run: async (args, ctx) => {
-          const relPath = strArg(args[0], "relPath", 4_096);
-          const content = strArg(args[1], "content", MAX_FILE_CONTENT_CHARS, { nonEmpty: false });
-          await ctx.io.workspaceWrite(relPath, content);
-          if (ctx.isClosed()) throw new ScriptStoppedError();
-          return undefined;
-        },
+    },
+  ],
+  [
+    "writeFile",
+    {
+      run: async (args, ctx) => {
+        const relPath = strArg(args[0], "relPath", 4_096);
+        const content = strArg(args[1], "content", MAX_FILE_CONTENT_CHARS, { nonEmpty: false });
+        // Rust caps UTF-8 BYTES (10 MiB), not UTF-16 code units: reject over-byte
+        // content here before any workspaceWrite IPC reaches the host.
+        const byteLength = utf8Encoder.encode(content).byteLength;
+        if (byteLength > MAX_WORKSPACE_IO_BYTES) {
+          throw new Error(
+            `写入内容过大（${byteLength} 字节，单次写入上限 ${MAX_WORKSPACE_IO_BYTES / 1024 / 1024} MiB）`,
+          );
+        }
+        if (ctx.isClosed()) throw new ScriptStoppedError();
+        // Invoke synchronously (after the closed check) and register BEFORE
+        // the first await so closeSession's snapshot sees every dispatched
+        // OS write. `finally` removes it on resolve, reject or throw.
+        const tracked = Promise.resolve(ctx.io.workspaceWrite(relPath, content));
+        ctx.inFlightFs.add(tracked);
+        try {
+          await tracked;
+        } finally {
+          ctx.inFlightFs.delete(tracked);
+        }
+        if (ctx.isClosed()) throw new ScriptStoppedError();
+        return undefined;
       },
-    ],
-    [
-      "listFiles",
-      {
-        run: async (args, ctx) => {
-          const relDir = optStr(args[0], "relDir", 4_096, true);
-          const r = await ctx.io.workspaceList(relDir);
-          if (ctx.isClosed()) throw new ScriptStoppedError();
-          return r;
-        },
+    },
+  ],
+  [
+    "listFiles",
+    {
+      run: async (args, ctx) => {
+        const relDir = optStr(args[0], "relDir", 4_096, true);
+        const r = await ctx.io.workspaceList(relDir);
+        if (ctx.isClosed()) throw new ScriptStoppedError();
+        return r;
       },
-    ],
-    [
-      "log",
-      {
-        run: async (args, ctx) => {
-          const parts: string[] = [];
-          const n = Math.min(args.length, 32);
-          for (let i = 0; i < n; i++) {
-            const v = args[i];
-            let s: string;
-            if (typeof v === "string") s = v;
-            else {
-              try {
-                s = JSON.stringify(v) ?? String(v);
-              } catch {
-                s = String(v);
-              }
+    },
+  ],
+  [
+    "log",
+    {
+      run: async (args, ctx) => {
+        const parts: string[] = [];
+        const n = Math.min(args.length, 32);
+        for (let i = 0; i < n; i++) {
+          const v = args[i];
+          let s: string;
+          if (typeof v === "string") s = v;
+          else {
+            try {
+              s = JSON.stringify(v) ?? String(v);
+            } catch {
+              s = String(v);
             }
-            parts.push(s.length > MAX_LOG_TEXT_CHARS ? s.slice(0, MAX_LOG_TEXT_CHARS) : s);
           }
-          ctx.emitLog("log", parts.join(" ").slice(0, MAX_LOG_TEXT_CHARS));
-          return undefined;
-        },
+          parts.push(s.length > MAX_LOG_TEXT_CHARS ? s.slice(0, MAX_LOG_TEXT_CHARS) : s);
+        }
+        ctx.emitLog("log", parts.join(" ").slice(0, MAX_LOG_TEXT_CHARS));
+        return undefined;
       },
-    ],
-  ];
+    },
+  ],
+];
 
 const RPC_SPECS: ReadonlyMap<string, RpcSpec> = new Map<string, RpcSpec>(RPC_SPEC_ENTRIES);
 
@@ -767,12 +905,13 @@ function hostRpcTimeout(
   method: string,
   args: unknown[],
   rpcTimeoutMs: number,
-  runTimeoutMs: number
+  runTimeoutMs: number,
 ): number {
   if (method === "agentTask") return runTimeoutMs > 0 ? runTimeoutMs : DEFAULT_SCRIPT_TIMEOUT_MS;
   if (method === "wait") {
     const raw = args[0];
-    const ms = typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.min(raw, MAX_WAIT_MS) : 0;
+    const ms =
+      typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.min(raw, MAX_WAIT_MS) : 0;
     return ms + 15_000;
   }
   // Wait timeouts are validated at <= 120_000ms (BACKEND_MAX_WAIT_TIMEOUT_MS)
@@ -782,13 +921,18 @@ function hostRpcTimeout(
 }
 
 function settleWithin(promise: Promise<unknown>, ms: number): Promise<void> {
+  return settleWithinStatus(promise, ms).then(() => undefined);
+}
+
+/** Like settleWithin, but resolves `true` iff `promise` settled before timeout. */
+function settleWithinStatus(promise: Promise<unknown>, ms: number): Promise<boolean> {
   return new Promise((resolve) => {
-    const timer = setTimeout(done, ms);
-    function done() {
+    const timer = setTimeout(() => resolve(false), ms);
+    const settled = () => {
       clearTimeout(timer);
-      resolve();
-    }
-    promise.then(done, done);
+      resolve(true);
+    };
+    promise.then(settled, settled);
   });
 }
 
@@ -809,7 +953,7 @@ interface ActiveSleep {
  */
 export function startScriptWorkerSession(
   code: string,
-  options: ScriptWorkerSessionOptions
+  options: ScriptWorkerSessionOptions,
 ): ScriptWorkerSession {
   const runId =
     options.runId && options.runId.trim()
@@ -821,10 +965,8 @@ export function startScriptWorkerSession(
   const io = options.io;
   const timeoutMs = nonNegativeMs(options.timeoutMs, DEFAULT_SCRIPT_TIMEOUT_MS);
   const rpcTimeoutMs = positiveMs(options.rpcTimeoutMs, DEFAULT_RPC_TIMEOUT_MS);
-  const createUrl =
-    options.createObjectURL ?? ((blob: Blob) => URL.createObjectURL(blob));
-  const revokeUrl =
-    options.revokeObjectURL ?? ((url: string) => URL.revokeObjectURL(url));
+  const createUrl = options.createObjectURL ?? ((blob: Blob) => URL.createObjectURL(blob));
+  const revokeUrl = options.revokeObjectURL ?? ((url: string) => URL.revokeObjectURL(url));
   const makeWorker =
     options.workerFactory ??
     ((url: string, opts: WorkerOptions) => new Worker(url, opts) as unknown as ScriptWorkerLike);
@@ -838,6 +980,7 @@ export function startScriptWorkerSession(
   let logCapNotified = false;
   const hostPending = new Map<number, PendingHostRpc>();
   const activeSleeps = new Set<ActiveSleep>();
+  const inFlightFs = new Set<Promise<unknown>>();
 
   let resolveDone!: () => void;
   let rejectDone!: (e: unknown) => void;
@@ -890,6 +1033,7 @@ export function startScriptWorkerSession(
         activeSleeps.add(entry);
       }),
     emitLog,
+    inFlightFs,
   };
 
   const postToWorker = (msg: Record<string, unknown>): boolean => {
@@ -912,22 +1056,42 @@ export function startScriptWorkerSession(
     });
   };
 
-  const finishLifecycle = async (kind: "done" | "error" | "stopped" | "timeout", cause?: unknown) => {
-    if (kind === "stopped" || kind === "timeout") {
-      try {
-        await settleWithin(Promise.resolve(io.cancelScriptRun(runId)), LIFECYCLE_IPC_GRACE_MS);
-      } catch {
-        // Best-effort cancellation; finish still runs below.
+  const finishLifecycle = async (
+    kind: "done" | "error" | "stopped" | "timeout",
+    cause: unknown,
+    drainFs: Promise<boolean>,
+  ) => {
+    const lifecycle = (async () => {
+      if (kind === "stopped" || kind === "timeout") {
+        try {
+          await settleWithin(Promise.resolve(io.cancelScriptRun(runId)), LIFECYCLE_IPC_GRACE_MS);
+        } catch {
+          // Best-effort cancellation; finish still runs below.
+        }
       }
-    }
-    try {
-      await settleWithin(Promise.resolve(io.finishScriptRun(runId)), LIFECYCLE_IPC_GRACE_MS);
-    } catch {
-      // Tombstone is best-effort once worker is already terminated.
-    }
+      try {
+        await settleWithin(Promise.resolve(io.finishScriptRun(runId)), LIFECYCLE_IPC_GRACE_MS);
+      } catch {
+        // Tombstone is best-effort once worker is already terminated.
+      }
+    })();
+    // Do NOT settle `done` while an already-dispatched workspaceWrite is still
+    // able to land silently. Backend cancel/finish cannot abort workspace_write
+    // (it carries no runId), so we bound the wait and report stop honestly.
+    const [fsSettled] = await Promise.all([drainFs, lifecycle]);
     if (kind === "done") resolveDone();
     else if (kind === "stopped") {
-      rejectDone(cause instanceof Error ? cause : new ScriptStoppedError());
+      if (!fsSettled) {
+        // Already-dispatched OS writes cannot be cancelled from here; be honest
+        // if the 5s tracking window expired without confirmation.
+        rejectDone(
+          new ScriptStoppedError(
+            "脚本已停止，但部分已发出的文件写入在超时前仍未确认完成（已进入后端的写入无法取消，可能稍后落盘）",
+          ),
+        );
+      } else {
+        rejectDone(cause instanceof Error ? cause : new ScriptStoppedError());
+      }
     } else if (kind === "timeout") {
       rejectDone(cause instanceof Error ? cause : new ScriptTimeoutError());
     } else {
@@ -935,10 +1099,7 @@ export function startScriptWorkerSession(
     }
   };
 
-  const closeSession = (
-    kind: "done" | "error" | "stopped" | "timeout",
-    cause?: unknown
-  ): void => {
+  const closeSession = (kind: "done" | "error" | "stopped" | "timeout", cause?: unknown): void => {
     if (closed) return;
     closed = true;
     if (runTimer !== undefined) clearTimeout(runTimer);
@@ -974,7 +1135,15 @@ export function startScriptWorkerSession(
         // Ignore revoke failures.
       }
     }
-    void finishLifecycle(kind, cause);
+    // `closed = true` and Worker teardown above have ALREADY stopped all new
+    // action/write dispatch (including queued microtasks in dispatchRpc).
+    // Snapshot ONLY writes already dispatched before close and wait for them
+    // with allSettled inside a hard 5s bound before settling session.done.
+    const drainFs = settleWithinStatus(
+      Promise.allSettled(Array.from(inFlightFs)).then(() => undefined),
+      SCRIPT_FS_DRAIN_TIMEOUT_MS,
+    );
+    void finishLifecycle(kind, cause, drainFs);
   };
 
   const dispatchRpc = (id: number, method: string, args: unknown[]) => {
@@ -990,15 +1159,18 @@ export function startScriptWorkerSession(
       // runId) must NOT keep running after a mere RPC error reply that user
       // code could catch and ignore: fail the session closed, terminate the
       // Worker, and cancel + finish the backend runId.
-      timer: setTimeout(() => {
-        if (entry.settled || closed) return;
-        closeSession(
-          "timeout",
-          new ScriptTimeoutError(
-            `xbr.${method.slice(0, MAX_METHOD_CHARS)} 调用超时，已终止整个脚本运行`
-          )
-        );
-      }, hostRpcTimeout(method, args, rpcTimeoutMs, timeoutMs)),
+      timer: setTimeout(
+        () => {
+          if (entry.settled || closed) return;
+          closeSession(
+            "timeout",
+            new ScriptTimeoutError(
+              `xbr.${method.slice(0, MAX_METHOD_CHARS)} 调用超时，已终止整个脚本运行`,
+            ),
+          );
+        },
+        hostRpcTimeout(method, args, rpcTimeoutMs, timeoutMs),
+      ),
     };
     hostPending.set(id, entry);
 
@@ -1022,8 +1194,12 @@ export function startScriptWorkerSession(
               postRpcError(id, "xbr 返回结果无法序列化");
               return;
             }
-            if (typeof encoded !== "string" || encoded.length > MAX_RPC_RESULT_CHARS) {
-              postRpcError(id, `xbr 返回结果过大（上限 ${MAX_RPC_RESULT_CHARS} 字符）`);
+            const maxResultChars =
+              method === "readFile" && typeof value === "string"
+                ? MAX_READ_FILE_RPC_JSON_CHARS
+                : MAX_RPC_RESULT_CHARS;
+            if (typeof encoded !== "string" || encoded.length > maxResultChars) {
+              postRpcError(id, `xbr 返回结果过大（上限 ${maxResultChars} 字符）`);
               return;
             }
           }
@@ -1041,7 +1217,7 @@ export function startScriptWorkerSession(
           hostPending.delete(id);
           if (closed) return;
           postRpcError(id, toErrorMessage(err));
-        }
+        },
       );
   };
 
@@ -1094,7 +1270,9 @@ export function startScriptWorkerSession(
       if (closed) return;
       closeSession(
         "timeout",
-        new ScriptTimeoutError(`脚本运行超时（${Math.round(timeoutMs / 1000)}s），已强制终止 Worker`)
+        new ScriptTimeoutError(
+          `脚本运行超时（${Math.round(timeoutMs / 1000)}s），已强制终止 Worker`,
+        ),
       );
     }, timeoutMs);
   }

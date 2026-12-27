@@ -7,7 +7,7 @@
 //! server uses, so the two entry points stay behaviorally identical.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -61,6 +61,11 @@ fn resolve_tab(state: &WebviewManager, tab_id: &Option<String>) -> Result<String
     }
 }
 
+/// Global count of `script_action` calls currently in flight, including
+/// run-less calls that never register a `SCRIPT_RUNS` entry. Lock-free, paired
+/// by the `ScriptAction` RAII guard on every exit path.
+static INFLIGHT_SCRIPT_ACTIONS: AtomicUsize = AtomicUsize::new(0);
+
 /// A `script_action` call in flight. The script counts as active for the
 /// whole call, however it exits — keeping in-flight call accounting accurate.
 /// Automation lease ownership is per-run (`script_automation_set_for_run`),
@@ -70,6 +75,7 @@ struct ScriptAction<'a>(&'a WebviewManager);
 
 impl<'a> ScriptAction<'a> {
     fn start(state: &'a WebviewManager) -> Self {
+        INFLIGHT_SCRIPT_ACTIONS.fetch_add(1, Ordering::SeqCst);
         state.script_action_started();
         Self(state)
     }
@@ -78,6 +84,7 @@ impl<'a> ScriptAction<'a> {
 impl Drop for ScriptAction<'_> {
     fn drop(&mut self) {
         self.0.script_action_finished();
+        INFLIGHT_SCRIPT_ACTIONS.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -294,6 +301,21 @@ impl ScriptRunRegistry {
             rec.agent_jobs.remove(job_id);
         }
     }
+
+    /// True iff at least one run is still live: `Active` phase, valid non-empty
+    /// run id, cancel flag not set, and (if a terminal timestamp were ever set)
+    /// not past the tombstone TTL. Cancelled/Finished tombstones never count.
+    fn has_active_runs(&self) -> bool {
+        let now = Instant::now();
+        self.runs.iter().any(|(id, rec)| {
+            rec.phase == RunPhase::Active
+                && !id.trim().is_empty()
+                && !rec.cancel.load(Ordering::SeqCst)
+                && rec
+                    .terminal_since
+                    .is_none_or(|t| now.saturating_duration_since(t) < self.tombstone_ttl)
+        })
+    }
 }
 
 static SCRIPT_RUNS: LazyLock<Mutex<ScriptRunRegistry>> = LazyLock::new(|| {
@@ -315,6 +337,34 @@ pub(crate) fn is_active_script_run(run_id: &str) -> bool {
         .runs
         .get(run_id)
         .is_some_and(|rec| rec.phase == RunPhase::Active)
+}
+
+/// True when any script run is active (`Active` in `SCRIPT_RUNS`, not cancelled
+/// or finished, valid runId) or a `script_action` (including run-less ones) is
+/// in flight right now. Covers pure-JS waits between RPCs via `SCRIPT_RUNS`
+/// Active records, and run-less host calls via `INFLIGHT_SCRIPT_ACTIONS`.
+///
+/// LOCK ORDER: briefly locks ONLY `SCRIPT_RUNS` and releases it before
+/// returning; never touches `SettingsState`, store locks, or `script_lease`.
+/// Callers checking workspace-switch preconditions must call this BEFORE
+/// acquiring `SettingsState` / store locks.
+pub(crate) fn has_active_script_runs() -> bool {
+    if INFLIGHT_SCRIPT_ACTIONS.load(Ordering::SeqCst) > 0 {
+        return true;
+    }
+    SCRIPT_RUNS.lock().has_active_runs()
+}
+
+#[cfg(test)]
+pub(crate) fn test_register_active_run(run_id: &str) {
+    let _ = SCRIPT_RUNS.lock().action_handle(run_id);
+}
+
+#[cfg(test)]
+pub(crate) fn test_remove_run(run_id: &str) {
+    let mut reg = SCRIPT_RUNS.lock();
+    reg.finish(run_id);
+    reg.runs.remove(run_id);
 }
 
 /// RAII cleanup for one inner `agentTask` job id in a run's job set. Removes
@@ -494,6 +544,21 @@ fn real_input_target(
         return Err(why);
     }
     state.tab_webview(&id).map_err(|e| e.to_string())
+}
+
+/// Script `pressKey` OS-shortcut gate. Uses the SAME `key_press_is_blocked`
+/// policy as the agent real-keyboard tool; ONLY an explicit JSON boolean
+/// `allowSystemShortcuts: true` opts advanced scripts out (strings like
+/// `"true"`, numbers and missing/null/false all remain blocked). Pure.
+fn check_script_press_key_params(key: &str, params: &Value) -> Result<(), String> {
+    let allow_system = get_bool(params, "allowSystemShortcuts").unwrap_or(false);
+    if !allow_system && crate::agent::input::key_press_is_blocked(key) {
+        return Err(format!(
+            "pressKey refused: '{}' 是窗口/系统级快捷键，默认拒绝脚本发送（高级脚本须显式设置 allowSystemShortcuts: true）",
+            key
+        ));
+    }
+    Ok(())
 }
 
 /// Execute a script action. Errors are returned as Err (→ invoke rejection)
@@ -815,11 +880,12 @@ pub async fn script_action(app: AppHandle, action: String, params: Value) -> Res
             let seq = crate::agent::input::InputSeq::new();
             let typing = crate::agent::input::type_text_with_foreground(seq.clone(), wv, text);
             let outcome: Result<(), String> = tokio::select! {
+                biased;
+                _ = wait_run_cancelled(&run) => Err(RUN_CANCELLED_ERR.to_string()),
                 r = tokio::time::timeout(Duration::from_secs(30), typing) => match r {
                     Ok(inner) => inner,
                     Err(_) => Err("typeText 超时（30s），已中止输入（超时前的按键可能已注入）".to_string()),
                 },
-                _ = wait_run_cancelled(&run) => Err(RUN_CANCELLED_ERR.to_string()),
             };
             if let Err(e) = outcome {
                 seq.abort();
@@ -832,13 +898,37 @@ pub async fn script_action(app: AppHandle, action: String, params: Value) -> Res
             if run_stopped(&run) {
                 return Err(RUN_CANCELLED_ERR.into());
             }
+            // Default-refuse OS/window shortcuts (alt+f4 / alt+tab / win+…);
+            // only explicit `allowSystemShortcuts: true` opts out. Checked
+            // BEFORE touching foreground/OS input.
+            check_script_press_key_params(&key, &params)?;
             let wv = real_input_target(&state, &tab_id)?;
-            tokio::select! {
+            // Same abort token discipline as typeText: timeout and Stop abort
+            // the blocking key sequence, and dropping the wrapper future on a
+            // select! exit also aborts via its internal guard.
+            let seq = crate::agent::input::InputSeq::new();
+            let outcome: Result<(), String> = tokio::select! {
+                biased;
+                _ = wait_run_cancelled(&run) => Err(RUN_CANCELLED_ERR.to_string()),
                 r = tokio::time::timeout(
                     Duration::from_secs(10),
-                    crate::agent::input::press_key_with_foreground(wv, key.clone()),
-                ) => r.map_err(|_| "pressKey 超时".to_string())??,
-                _ = wait_run_cancelled(&run) => return Err(RUN_CANCELLED_ERR.into()),
+                    crate::agent::input::press_key_with_foreground_cancellable(
+                        seq.clone(),
+                        wv,
+                        key.clone(),
+                    ),
+                ) => match r {
+                    Ok(inner) => inner,
+                    Err(_) => Err("pressKey 超时，已中止按键注入".to_string()),
+                },
+            };
+            if let Err(e) = outcome {
+                seq.abort();
+                return Err(e);
+            }
+            if run_stopped(&run) {
+                seq.abort();
+                return Err(RUN_CANCELLED_ERR.into());
             }
             Ok(json!({ "ok": true, "key": key }))
         }
@@ -1367,5 +1457,97 @@ mod tests {
                 .is_err(),
             "run-less input never reports script cancellation"
         );
+    }
+
+    #[test]
+    fn has_active_script_runs_counts_active_non_cancelled_runs_and_inflight() {
+        // Isolated registry: exact true/false transitions with tombstones ignored.
+        let mut reg = test_registry();
+        assert!(!reg.has_active_runs());
+        reg.cancel("tomb-cancel");
+        reg.finish("tomb-finish");
+        assert!(!reg.has_active_runs(), "terminal tombstones are not active runs");
+
+        let rid = format!("has-active-{}", uuid::Uuid::new_v4());
+        reg.action_handle(&rid).unwrap();
+        assert!(reg.has_active_runs(), "registered Active run counts");
+        reg.finish(&rid);
+        assert!(!reg.has_active_runs(), "finished run no longer counts");
+
+        let rid2 = format!("has-active-cancel-{}", uuid::Uuid::new_v4());
+        reg.action_handle(&rid2).unwrap();
+        assert!(reg.has_active_runs());
+        reg.cancel(&rid2);
+        assert!(!reg.has_active_runs(), "cancelled run no longer counts");
+
+        // Active phase but cancel flag set / empty id also excluded.
+        reg.action_handle("flag-set").unwrap();
+        reg.runs
+            .get("flag-set")
+            .unwrap()
+            .cancel
+            .store(true, Ordering::SeqCst);
+        assert!(!reg.has_active_runs());
+
+        // Global wrapper: registering a unique Active runId makes
+        // `has_active_script_runs()` true; finish+remove retires it. (Do not
+        // assert global false after cleanup: parallel tests may have their own
+        // active runs / in-flight actions in the shared process.)
+        let global_rid = format!("global-has-active-{}", uuid::Uuid::new_v4());
+        test_register_active_run(&global_rid);
+        assert!(is_active_script_run(&global_rid));
+        assert!(
+            has_active_script_runs(),
+            "global has_active_script_runs must report true with a live Active run"
+        );
+        test_remove_run(&global_rid);
+        assert!(!is_active_script_run(&global_rid));
+        assert!(!SCRIPT_RUNS.lock().runs.contains_key(&global_rid));
+
+        // In-flight run-less script_action counter also drives the predicate.
+        INFLIGHT_SCRIPT_ACTIONS.fetch_add(1, Ordering::SeqCst);
+        assert!(has_active_script_runs(), "in-flight run-less action counts");
+        INFLIGHT_SCRIPT_ACTIONS.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn press_key_blocks_system_shortcuts_by_default_and_requires_explicit_true() {
+        for blocked in [
+            "alt+f4",
+            "alt+tab",
+            "shift+alt+tab",
+            "alt+shift+tab",
+            "ALT + SHIFT + TAB",
+            "alt+esc",
+            "alt+escape",
+            "ALT + TAB",
+            "ctrl+w",
+            "ctrl+shift+w",
+            "ctrl+esc",
+            "win+r",
+            "meta+enter",
+            "cmd",
+        ] {
+            for params in [
+                json!({}),
+                json!({ "allowSystemShortcuts": false }),
+                json!({ "allowSystemShortcuts": null }),
+                json!({ "allowSystemShortcuts": "true" }),
+                json!({ "allowSystemShortcuts": 1 }),
+            ] {
+                let err = check_script_press_key_params(blocked, &params).unwrap_err();
+                assert!(err.contains("allowSystemShortcuts"), "{err}");
+            }
+            // Explicit boolean true is the ONLY bypass.
+            assert!(
+                check_script_press_key_params(blocked, &json!({ "allowSystemShortcuts": true }))
+                    .is_ok(),
+                "explicit opt-out should allow {blocked}"
+            );
+        }
+
+        for allowed in ["enter", "ctrl+a", "escape", "tab", "a"] {
+            assert!(check_script_press_key_params(allowed, &json!({})).is_ok());
+        }
     }
 }

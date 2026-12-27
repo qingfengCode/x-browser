@@ -170,9 +170,104 @@ fn client_config_json(host: &str, port: u16, token: &str) -> String {
     serde_json::to_string_pretty(&cfg).unwrap_or_default()
 }
 
+/// Per-listener cancellation handle (R-015).
+///
+/// Wraps a `tokio::sync::watch` flag driving both `axum::serve`'s graceful
+/// shutdown future and `BrowserMcp::call_tool`'s cancellation `select!` branch,
+/// plus a hook that cancels rmcp's
+/// `StreamableHttpServerConfig.cancellation_token` (closing rmcp SSE streams
+/// and stopping new request dispatch).
+///
+/// Note on types: `tokio-util` is a transitive dependency only (absent from
+/// `Cargo.toml` and not re-exported by rmcp 3.1), so we never name
+/// `tokio_util::...` in type positions. We get `config.cancellation_token` via
+/// type inference on the public field and capture a clone in a closure.
+#[derive(Clone)]
+pub struct ListenerCancellation {
+    tx: tokio::sync::watch::Sender<bool>,
+    on_cancel: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Default for ListenerCancellation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ListenerCancellation {
+    pub fn new() -> Self {
+        Self::with_cancel_hook(|| {})
+    }
+
+    pub fn with_cancel_hook<F>(hook: F) -> Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        Self {
+            tx,
+            on_cancel: std::sync::Arc::new(hook),
+        }
+    }
+
+    pub fn cancel(&self) {
+        // `send_replace` updates state even with zero current receivers.
+        let _ = self.tx.send_replace(true);
+        (self.on_cancel)();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    pub async fn cancelled(&self) {
+        let mut rx = self.tx.subscribe();
+        if *rx.borrow() {
+            return;
+        }
+        // If all senders are dropped (router/state torn down), Err also means closed.
+        let _ = rx.changed().await;
+    }
+}
+
+/// Handle to the `LocalSessionManager` of one listener so `stop_listener` can
+/// close every active session explicitly (closing `SessionEvent::Close` on each
+/// session worker) instead of leaving idle sessions alive until the 24h
+/// keep-alive timeout.
+#[derive(Clone)]
+pub struct ListenerSessions {
+    manager: std::sync::Arc<LocalSessionManager>,
+}
+
+impl ListenerSessions {
+    pub async fn close_all(&self) {
+        use rmcp::transport::streamable_http_server::session::SessionManager;
+        // Snapshot IDs and DROP the read guard BEFORE `close_session` (which
+        // acquires `sessions.write()`) — otherwise read→write self-deadlock.
+        let ids: Vec<_> = {
+            let guard = self.manager.sessions.read().await;
+            guard.keys().cloned().collect()
+        };
+        for id in ids {
+            // `LocalSessionHandle::close` enqueues `SessionEvent::Close` (it
+            // does not wait on worker exit), so this loop is quick.
+            let _ = self.manager.close_session(&id).await;
+        }
+    }
+}
+
 /// Tracks the running MCP server task so it can be stopped/restarted on demand.
 pub struct McpServerState {
     pub handle: parking_lot::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    /// Cancellation token for the currently running listener (independent per
+    /// `start_server` generation). Taken and cancelled by `stop_listener`.
+    pub cancellation: parking_lot::Mutex<Option<ListenerCancellation>>,
+    /// Session registry of the currently running listener (paired with
+    /// `cancellation` on `start_server` / `stop_listener`).
+    pub sessions: parking_lot::Mutex<Option<ListenerSessions>>,
+    /// Closes rmcp transport streams AFTER handlers have had a chance to send
+    /// their cancellation response (otherwise client calls can hang on EOF).
+    transport_close: parking_lot::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     /// Set while the serve loop is alive; the spawned task clears it when it
     /// exits (bind/serve error), so status can tell "running" from a leftover
     /// handle without `JoinHandle::is_finished` (not exposed by
@@ -200,6 +295,9 @@ impl McpServerState {
     pub fn new() -> Self {
         Self {
             handle: parking_lot::Mutex::new(None),
+            cancellation: parking_lot::Mutex::new(None),
+            sessions: parking_lot::Mutex::new(None),
+            transport_close: parking_lot::Mutex::new(None),
             alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             server_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             lifecycle_lock: tokio::sync::Mutex::new(()),
@@ -296,6 +394,37 @@ async fn auth_middleware(
 ) -> axum::response::Response {
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
+
+    // Origin / DNS-rebinding defense in depth (R-053). `disable_allowed_hosts`
+    // stays on below so LAN IP and machine-name Host headers keep working;
+    // browsers still enforce `Origin` on cross-origin requests, so validating
+    // Origin here blocks cross-site browser calls to a rebound LAN/loopback IP.
+    if let Some(origin_val) = req.headers().get(axum::http::header::ORIGIN) {
+        let Ok(origin) = origin_val.to_str() else {
+            return (StatusCode::FORBIDDEN, "forbidden: invalid Origin header").into_response();
+        };
+        let host_header = req
+            .headers()
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok());
+        if !origin_allowed(origin, host_header) {
+            return (StatusCode::FORBIDDEN, "forbidden: Origin not allowed").into_response();
+        }
+    }
+
+    // Disabled servers must reject requests immediately, even on a listener
+    // that has not finished stopping (R-049 config/stop race window).
+    let (enabled, token) = app
+        .try_state::<SettingsState>()
+        .map(|s| {
+            let g = s.0.lock();
+            (g.mcp_server.enabled, g.mcp_server.api_key.clone())
+        })
+        .unwrap_or((false, String::new()));
+    if !enabled {
+        return (StatusCode::SERVICE_UNAVAILABLE, "mcp server is disabled").into_response();
+    }
+
     let source_ip = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
@@ -321,10 +450,6 @@ async fn auth_middleware(
             })
             .unwrap_or(false)
     };
-    let token = app
-        .try_state::<SettingsState>()
-        .map(|s| s.0.lock().mcp_server.api_key.clone())
-        .unwrap_or_default();
     if token.is_empty() {
         // Enabled servers always get a token generated at apply/spawn time —
         // if the stored token is somehow empty anyway, deny rather than serve
@@ -443,15 +568,125 @@ pub(crate) fn is_loopback_host(host: &str) -> bool {
     }
 }
 
+/// Split a `Host` header value into `(lowercase host without brackets, port)`.
+/// Rejects authorities containing path/userinfo/whitespace or malformed ports.
+fn split_host_header(value: &str) -> Option<(String, Option<u16>)> {
+    let h = value.trim();
+    if h.is_empty()
+        || h.contains(['/', '\\', '@'])
+        || h.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    if let Some(rest) = h.strip_prefix('[') {
+        let (v6, after) = rest.split_once(']')?;
+        let host: std::net::Ipv6Addr = v6.parse().ok()?;
+        let port = if after.is_empty() {
+            None
+        } else {
+            let p = after.strip_prefix(':')?;
+            if p.is_empty() {
+                return None;
+            }
+            Some(p.parse::<u16>().ok()?)
+        };
+        Some((host.to_string(), port))
+    } else if let Some((host, p)) = h.rsplit_once(':') {
+        if host.contains(':') || p.is_empty() {
+            return None; // unbracketed IPv6-with-port is invalid Host syntax
+        }
+        Some((host.to_ascii_lowercase(), Some(p.parse::<u16>().ok()?)))
+    } else {
+        Some((h.to_ascii_lowercase(), None))
+    }
+}
+
+/// Pure Origin-vs-Host policy for the MCP endpoint (R-053):
+/// - Empty/missing Origin -> `true` (native MCP clients such as Claude Desktop,
+///   Cursor and `reqwest` send no `Origin`; `auth_middleware` skips the call
+///   entirely when the header is absent).
+/// - `"null"` (opaque / sandboxed iframe / local file origins), malformed URLs
+///   and non-http(s) schemes -> `false`.
+/// - Loopback origins (`localhost`, `127.0.0.0/8`, `::1`, IPv4-mapped loopback)
+///   -> `true` regardless of port: loopback origins cannot originate from a
+///   remote domain's DNS rebinding, and local dev UIs on another loopback port
+///   remain usable. (Policy decision: localhost with a different port is
+///   allowed; `Origin: null` is NOT.)
+/// - Any other (LAN / domain) origin -> allowed ONLY when its host matches the
+///   request `Host` header's host (case-insensitive; IP literals compared by
+///   parsed address) AND its effective port (`port_or_known_default`) matches
+///   the `Host` port (defaulting to 80 for this plain-HTTP server when `Host`
+///   carries no port). Thus `Origin: http://evil.example` hitting a rebound
+///   `Host: 192.168.1.20:16699` is rejected while same-origin LAN pages pass.
+fn origin_allowed(origin: &str, host_header: Option<&str>) -> bool {
+    let o = origin.trim();
+    if o.is_empty() {
+        return true;
+    }
+    if o.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Ok(u) = url::Url::parse(o) else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    // `Url::host_str()` keeps IPv6 brackets ("[fd00::1]") while
+    // `split_host_header` returns bare IPv6 ("fd00::1"); using typed `u.host()`
+    // and normalizing both sides through `parse_ip_literal` avoids comparing
+    // mismatched bracket spellings as strings.
+    let origin_host = match u.host() {
+        Some(url::Host::Ipv6(v6)) => v6.to_string(),
+        Some(url::Host::Ipv4(v4)) => v4.to_string(),
+        Some(url::Host::Domain(d)) if !d.is_empty() => d.to_string(),
+        _ => return false,
+    };
+    if is_loopback_host(&origin_host) {
+        return true;
+    }
+    let Some(h_raw) = host_header else {
+        return false;
+    };
+    let Some((h_host, h_port)) = split_host_header(h_raw) else {
+        return false;
+    };
+    let hosts_match = match (parse_ip_literal(&h_host), parse_ip_literal(&origin_host)) {
+        (Some(a), Some(b)) => a == b,
+        _ => h_host.trim_end_matches('.') == origin_host.trim_end_matches('.'),
+    };
+    if !hosts_match {
+        return false;
+    }
+    let origin_port = u.port_or_known_default();
+    origin_port == Some(h_port.unwrap_or(80))
+}
+
+/// Parse an IP literal after stripping at most one surrounding `[...]` pair.
+fn parse_ip_literal(s: &str) -> Option<std::net::IpAddr> {
+    let bare = s
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(s);
+    bare.parse::<std::net::IpAddr>().ok()
+}
+
 /// Build the axum `/mcp` router with Bearer `auth_middleware` (shared by the
 /// production listener and the real HTTP transport tests, so tests exercise
 /// the exact production router without constructing a window or EventLoop).
-fn mcp_router(app: AppHandle) -> axum::Router {
-    // rmcp 默认只放行 loopback Host（防 DNS rebinding），局域网 IP 的
-    // 请求会 403 "Host header is not allowed"。本服务监听局域网并凭
-    // Bearer Token 认证（auth_middleware），以 Token 作为唯一凭证，
-    // 关闭 Host 过滤。
+#[cfg(test)]
+fn mcp_router(app: AppHandle, local_mode: bool) -> axum::Router {
+    // rmcp 默认只放行 loopback Host（防 DNS rebinding），局域网 IP / 机器名 的
+    // 请求会被 403 "Host header is not allowed"。局域网访问是本产品的受支持
+    // 场景（Bearer Token 认证 + auth_middleware 的 Origin 纵深防护），因此
+    // 保留关闭 Host 过滤。
     let config = StreamableHttpServerConfig::default().disable_allowed_hosts();
+    let listener_cancel = ListenerCancellation::new();
+    let session_manager = default_session_manager();
+    mcp_router_with_runtime(app, local_mode, config, session_manager, listener_cancel)
+}
+
+fn default_session_manager() -> std::sync::Arc<LocalSessionManager> {
     // rmcp 默认 5 分钟无 JSON-RPC 消息即关闭会话（挂着的长连接不算活动），
     // 客户端若不按规范在 404 后重新 initialize，之后每次调用都会持续报
     // "Session not found"。本地桌面场景下两次工具调用间空闲超过 5 分钟
@@ -459,10 +694,27 @@ fn mcp_router(app: AppHandle) -> axum::Router {
     // 就重连时，僵尸会话最终会被回收，而不是无上限累积 task 与 map 项。
     let mut session_manager = LocalSessionManager::default();
     session_manager.session_config.keep_alive = Some(std::time::Duration::from_secs(24 * 60 * 60));
+    std::sync::Arc::new(session_manager)
+}
+
+fn mcp_router_with_runtime(
+    app: AppHandle,
+    local_mode: bool,
+    config: StreamableHttpServerConfig,
+    session_manager: std::sync::Arc<LocalSessionManager>,
+    listener_cancel: ListenerCancellation,
+) -> axum::Router {
     let factory_app = app.clone();
+    let factory_cancel = listener_cancel.clone();
     let service = StreamableHttpService::new(
-        move || Ok(BrowserMcp::new(factory_app.clone())),
-        session_manager.into(),
+        move || {
+            Ok(BrowserMcp::new(
+                factory_app.clone(),
+                local_mode,
+                factory_cancel.clone(),
+            ))
+        },
+        session_manager,
         config,
     );
     axum::Router::new()
@@ -471,7 +723,8 @@ fn mcp_router(app: AppHandle) -> axum::Router {
 }
 
 /// Bind the listener and serve the MCP endpoint on the given port. Stores the
-/// task handle in `McpServerState` so `apply_mcp_server` can stop it later.
+/// task handle and listener cancellation token in `McpServerState` so
+/// `stop_listener` / `apply_mcp_server` can stop it (and its sessions) later.
 async fn start_server(app: AppHandle, cfg: McpServerSettings) -> Result<McpServerStatus, String> {
     let bind = format!("{}:{}", cfg.host, cfg.port);
     // The endpoint can execute arbitrary JS in tabs and inject OS-level keys —
@@ -492,6 +745,31 @@ async fn start_server(app: AppHandle, cfg: McpServerSettings) -> Result<McpServe
         .map_err(|e| format!("无法监听 {}: {}", bind, e))?;
     log::info!("MCP server listening on {}/mcp", bind);
 
+    // `StreamableHttpServerConfig::default()` creates a FRESH `CancellationToken`
+    // per call; cloning the handle shares the same underlying token state. Link
+    // our `ListenerCancellation` hook to it so `cancel()` fires rmcp's token
+    // (closing SSE streams) AND our watch flag (dropping `call_tool` futures).
+    let http_config = StreamableHttpServerConfig::default().disable_allowed_hosts();
+    let rmcp_ct = http_config.cancellation_token.clone();
+    // Tool futures are cancelled by our watch token first so their error
+    // responses can flush; rmcp's transport token is closed only after the
+    // bounded graceful drain (or immediately on teardown fallback).
+    let listener_cancel = ListenerCancellation::new();
+    let transport_close_cb: std::sync::Arc<dyn Fn() + Send + Sync> =
+        std::sync::Arc::new(move || rmcp_ct.cancel());
+    let local_mode = is_loopback_host(&cfg.host);
+    let session_manager = default_session_manager();
+    let listener_sessions = ListenerSessions {
+        manager: session_manager.clone(),
+    };
+    let router = mcp_router_with_runtime(
+        app.clone(),
+        local_mode,
+        http_config,
+        session_manager,
+        listener_cancel.clone(),
+    );
+
     // Allocate this server's generation BEFORE spawning; the task clears
     // `alive` on exit ONLY if `server_gen` is still its own generation.
     let state = app.try_state::<McpServerState>();
@@ -508,15 +786,17 @@ async fn start_server(app: AppHandle, cfg: McpServerSettings) -> Result<McpServe
         .wrapping_add(1);
     alive.store(true, std::sync::atomic::Ordering::SeqCst);
 
-    let app2 = app.clone();
+    let shutdown_cancel = listener_cancel.clone();
     let task_alive = alive.clone();
     let task_gen = current_gen.clone();
     let handle = tauri::async_runtime::spawn(async move {
-        let router = mcp_router(app2);
         if let Err(e) = axum::serve(
             listener,
             router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
+        .with_graceful_shutdown(async move {
+            shutdown_cancel.cancelled().await;
+        })
         .await
         {
             if task_gen.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
@@ -527,8 +807,25 @@ async fn start_server(app: AppHandle, cfg: McpServerSettings) -> Result<McpServe
         clear_alive_if_current(&task_alive, &task_gen, my_gen);
     });
     if let Some(state) = state.as_ref() {
-        let old = state.handle.lock().replace(handle);
-        if let Some(old) = old {
+        // Short independent lock scopes (never hold two mutexes together).
+        let old_handle = state.handle.lock().replace(handle);
+        let old_cancel = state.cancellation.lock().replace(listener_cancel);
+        let old_sessions = state.sessions.lock().replace(listener_sessions);
+        let old_transport_close = state.transport_close.lock().replace(transport_close_cb);
+        // Clean up any previous listener replaced by a direct `start_server`
+        // call that did not go through `stop_listener`.
+        if let Some(c) = old_cancel {
+            c.cancel();
+        }
+        if let Some(close) = old_transport_close {
+            close();
+        }
+        if let Some(s) = old_sessions {
+            tauri::async_runtime::spawn(async move {
+                s.close_all().await;
+            });
+        }
+        if let Some(old) = old_handle {
             old.abort();
         }
     }
@@ -625,12 +922,26 @@ pub async fn apply_if_changed(
 /// set — the generated token is persisted so it survives restarts and the
 /// client config shown in the UI keeps working. A token that is still the
 /// scrubbed sentinel ("••••••") keeps the existing value.
+/// Serializes the OUTERMOST local-MCP config writers (`apply_mcp_server` and
+/// `save_settings`) across both persistence and runtime apply/rollback.
+/// Distinct from non-reentrant `lifecycle_lock`: never acquired inside
+/// `apply_mcp_server_inner` or `apply_if_changed`, which callers already hold
+/// this lock to invoke. Order when also held with inner locks:
+/// `mcp_config_write_lock` → `lifecycle_lock` → `STORE_WRITE_LOCK` (persist).
+static MCP_CONFIG_WRITE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+pub(crate) fn mcp_config_write_lock() -> &'static tokio::sync::Mutex<()> {
+    &MCP_CONFIG_WRITE_LOCK
+}
+
 #[tauri::command]
 pub async fn apply_mcp_server(
     app: AppHandle,
     settings: McpServerSettings,
     regenerate_token: bool,
 ) -> Result<McpServerStatus, crate::error::AppError> {
+    let _cfg_guard = mcp_config_write_lock().lock().await;
     apply_mcp_server_with_before(app, settings, regenerate_token, None).await
 }
 
@@ -666,21 +977,48 @@ async fn persist_mcp_with(
         .map_err(crate::error::AppError::from)
 }
 
-/// Stop any current listener handle and await task teardown so its socket is
-/// released before a rebind. Lock on the handle mutex is dropped before await.
+/// Stop the current listener:
+/// 1. Fire `ListenerCancellation` so `BrowserMcp::call_tool` drops tool futures.
+/// 2. Give `axum::serve` a bounded window to send cancellation responses and drain.
+/// 3. Close rmcp transport streams and all `LocalSessionManager` sessions, aborting
+///    any remaining serve task so the socket is released.
+///
 /// Does NOT lock `lifecycle_lock` itself (callers hold it; never re-acquire).
 async fn stop_listener(app: &AppHandle) {
-    let (old, gen_at_stop) = match app.try_state::<McpServerState>() {
-        Some(state) => {
-            let old = state.handle.lock().take();
-            let g = state.server_gen.load(std::sync::atomic::Ordering::SeqCst);
-            (old, Some(g))
+    let (old, gen_at_stop, cancel, sessions, transport_close) =
+        match app.try_state::<McpServerState>() {
+            Some(state) => {
+                let old = state.handle.lock().take();
+                let cancel = state.cancellation.lock().take();
+                let sessions = state.sessions.lock().take();
+                let transport_close = state.transport_close.lock().take();
+                let g = state.server_gen.load(std::sync::atomic::Ordering::SeqCst);
+                (old, Some(g), cancel, sessions, transport_close)
+            }
+            None => (None, None, None, None, None),
+        };
+    // First cancel tool futures while session workers and HTTP response streams
+    // are still alive, so clients receive a cancelled result instead of hanging.
+    if let Some(cancel) = &cancel {
+        cancel.cancel();
+    }
+    if let Some(mut h) = old {
+        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut h)
+            .await
+            .is_err()
+        {
+            if let Some(close) = &transport_close {
+                close();
+            }
+            h.abort();
+            let _ = h.await;
         }
-        None => (None, None),
-    };
-    if let Some(h) = old {
-        h.abort();
-        let _ = h.await;
+    }
+    if let Some(close) = &transport_close {
+        close();
+    }
+    if let Some(sessions) = sessions {
+        sessions.close_all().await;
     }
     if let Some(state) = app.try_state::<McpServerState>() {
         if gen_at_stop
@@ -715,9 +1053,16 @@ async fn apply_mcp_server_with_before(
 ///   config (`persist` with `before`) and the previous runtime (`before`) are
 ///   restored before returning `Err` — so an error means "not applied".
 /// - `before_override == Some` (`apply_if_changed` after `save_settings`):
-///   settings are ALREADY persisted; never write them a second time. On
+///   settings are ALREADY persisted; never write them a second time. Because
+///   `SettingsState` ALREADY holds the new config while an old listener may
+///   still be running (possibly waiting on `lifecycle_lock` for a long time),
+///   stop the old listener FIRST inside the lock when a restart is needed so
+///   old sessions never execute against the new SettingsState (R-049). On
 ///   failure leave `alive=false` and return `Err` so `save_settings` runs its
 ///   single compensation rollback (disk/mirror + `apply_if_changed` old).
+/// - `direct_command` persists first (so a failed persist never disturbs the
+///   running listener and `needs_restart` compares normalized `after`), with
+///   NO `.await` points between persist completing and `stop_listener` below.
 ///
 /// Holds `lifecycle_lock` for the entire stop → start → rollback/compensation
 /// transaction (and reads `before`/`after`/`running` after acquiring it). All
@@ -748,6 +1093,17 @@ async fn apply_mcp_server_inner(
 
     if direct_command {
         persist_mcp_with(&app, settings.clone(), &persist).await?;
+    } else if running_flag(&app) {
+        let live = app
+            .try_state::<SettingsState>()
+            .map(|s| s.0.lock().mcp_server.clone())
+            .unwrap_or_else(|| settings.clone());
+        let running = running_flag(&app);
+        if needs_restart(&before, &live) || live.enabled != running {
+            // Stop old sessions/listener BEFORE reading `after` or executing
+            // any other work under the already-updated SettingsState.
+            stop_listener(&app).await;
+        }
     }
     // Use the persisted/normalized config from SettingsState where available
     // (production setter updates it; test persist closure updates it too).
@@ -923,7 +1279,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}/mcp");
 
-        let router = mcp_router(app_handle.clone());
+        let router = mcp_router(app_handle.clone(), true);
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let mut server_task = tokio::spawn(async move {
             let _ = axum::serve(
@@ -1781,6 +2137,444 @@ mod tests {
 
         stop_listener(&handle).await;
         assert!(!get_mcp_server_status(handle).running);
+        drop(app);
+    }
+
+    #[test]
+    fn origin_allowed_handles_null_loopback_and_lan_host_matching() {
+        // Missing / empty Origin: native MCP clients pass.
+        assert!(origin_allowed("", None));
+        assert!(origin_allowed("", Some("127.0.0.1:16699")));
+        // "null" opaque origins are never legitimate remote MCP callers.
+        assert!(!origin_allowed("null", Some("127.0.0.1:16699")));
+        assert!(!origin_allowed("NULL", Some("localhost:16699")));
+
+        // Loopback origins are allowed across ports by documented policy.
+        assert!(origin_allowed(
+            "http://localhost:3000",
+            Some("127.0.0.1:16699")
+        ));
+        assert!(origin_allowed(
+            "http://127.0.0.1:9999",
+            Some("localhost:16699")
+        ));
+        assert!(origin_allowed("http://[::1]:3000", Some("127.0.0.1:16699")));
+
+        // Remote web origin rebound to loopback or LAN is rejected.
+        assert!(!origin_allowed(
+            "http://evil.example",
+            Some("127.0.0.1:16699")
+        ));
+        assert!(!origin_allowed(
+            "https://evil.example",
+            Some("192.168.1.20:16699")
+        ));
+        assert!(!origin_allowed("http://192.168.1.20:16699", None));
+
+        // Same-origin LAN pages (IP or machine name, case-insensitive) pass.
+        assert!(origin_allowed(
+            "http://192.168.1.20:16699",
+            Some("192.168.1.20:16699")
+        ));
+        assert!(
+            !origin_allowed("http://192.168.1.20:16699", Some("192.168.1.20")),
+            "explicit non-default origin port vs default Host port mismatch"
+        );
+        assert!(origin_allowed(
+            "http://mypc.local:16699",
+            Some("MYPC.LOCAL:16699")
+        ));
+        assert!(!origin_allowed(
+            "http://192.168.1.21:16699",
+            Some("192.168.1.20:16699")
+        ));
+
+        // Malformed / non-http(s) origins rejected.
+        assert!(!origin_allowed("not a url", Some("127.0.0.1:16699")));
+        assert!(!origin_allowed(
+            "chrome-extension://abcdef",
+            Some("127.0.0.1:16699")
+        ));
+
+        // Host header parser rejects ambiguous authorities.
+        assert_eq!(
+            split_host_header("[::1]:16699"),
+            Some(("::1".to_string(), Some(16699)))
+        );
+        assert_eq!(split_host_header("::1:16699"), None);
+        assert_eq!(split_host_header("example.com/path"), None);
+        assert_eq!(split_host_header("example.com:"), None);
+    }
+
+    #[test]
+    fn origin_allowed_matches_non_loopback_ipv6_host_and_port() {
+        // Same non-loopback IPv6 origin and Host (with brackets on both sides).
+        assert!(origin_allowed(
+            "http://[fd00::1]:16699",
+            Some("[fd00::1]:16699")
+        ));
+        assert!(origin_allowed(
+            "http://[2001:db8::5]:16699",
+            Some("[2001:db8::5]:16699")
+        ));
+        // Equivalent IPv6 spellings (case / zero compression) still match.
+        assert!(origin_allowed(
+            "http://[fd00::1]:16699",
+            Some("[FD00:0:0:0:0:0:0:1]:16699")
+        ));
+        assert!(origin_allowed(
+            "http://[2001:db8::5]:16699",
+            Some("[2001:0db8:0000:0000:0000:0000:0000:0005]:16699")
+        ));
+
+        // Different IPv6 address, different port, or missing non-default port
+        // in Host must still be rejected.
+        assert!(!origin_allowed(
+            "http://[fd00::1]:16699",
+            Some("[fd00::2]:16699")
+        ));
+        assert!(!origin_allowed(
+            "http://[fd00::1]:16699",
+            Some("[fd00::1]:16700")
+        ));
+        assert!(!origin_allowed("http://[fd00::1]:16699", Some("[fd00::1]")));
+        // Explicit default port (or omitted origin port) matches portless Host.
+        assert!(origin_allowed("http://[fd00::1]:80", Some("[fd00::1]")));
+        assert!(origin_allowed("http://[fd00::1]", Some("[fd00::1]")));
+        assert!(!origin_allowed(
+            "http://[fd00::1]:16699",
+            Some("192.168.1.20:16699")
+        ));
+        assert!(!origin_allowed("http://[fd00::1]:16699", None));
+
+        // IPv6 loopback still short-circuits via is_loopback_host.
+        assert!(origin_allowed("http://[::1]:3000", Some("[::1]:16699")));
+    }
+
+    #[tokio::test]
+    async fn listener_cancellation_notifies_watchers_and_fires_hook() {
+        let hook_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h2 = hook_calls.clone();
+        let token = ListenerCancellation::with_cancel_hook(move || {
+            h2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(!token.is_cancelled());
+        let waiter = {
+            let t = token.clone();
+            tokio::spawn(async move { t.cancelled().await })
+        };
+        tokio::task::yield_now().await;
+        token.cancel();
+        assert!(token.is_cancelled());
+        assert_eq!(hook_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("watcher finishes after cancel")
+            .expect("watcher joined");
+        tokio::time::timeout(Duration::from_secs(1), token.cancelled())
+            .await
+            .expect("late cancelled() resolves immediately");
+    }
+
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "tao EventLoop requires the process main thread on macOS"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stop_listener_cancels_token_and_releases_socket() {
+        let port = free_port();
+        let cfg = test_mcp_cfg(port, true);
+        let app = build_test_app(cfg.clone());
+        let handle = app.handle().clone();
+
+        start_server(handle.clone(), cfg)
+            .await
+            .expect("listener starts");
+        assert!(running_flag(&handle));
+        let token = handle
+            .state::<McpServerState>()
+            .cancellation
+            .lock()
+            .clone()
+            .expect("cancellation token stored in state");
+        assert!(!token.is_cancelled());
+
+        let t0 = std::time::Instant::now();
+        stop_listener(&handle).await;
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "graceful stop stays well bounded (took {:?})",
+            t0.elapsed()
+        );
+        assert!(
+            token.is_cancelled(),
+            "stop_listener must fire listener token"
+        );
+        assert!(
+            handle
+                .state::<McpServerState>()
+                .cancellation
+                .lock()
+                .is_none(),
+            "stopped token removed from state"
+        );
+        assert!(!running_flag(&handle));
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_err(),
+            "socket released after graceful stop"
+        );
+        drop(app);
+    }
+
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "tao EventLoop requires the process main thread on macOS"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stop_listener_cancels_inflight_slow_tool_over_http() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        AUTH_FAILURES.lock().clear();
+        let port = free_port();
+        let cfg = test_mcp_cfg(port, true);
+        let app = build_test_app(cfg.clone());
+        let handle = app.handle().clone();
+
+        start_server(handle.clone(), cfg.clone())
+            .await
+            .expect("listener starts");
+        let url = format!("http://127.0.0.1:{port}/mcp");
+        crate::net::ensure_crypto_provider();
+        let http_client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("http client");
+        let transport =
+            StreamableHttpClientTransport::<reqwest::Client>::spawn(StreamableHttpClientWorker::<
+                reqwest::Client,
+            >::new(
+                http_client,
+                StreamableHttpClientTransportConfig::with_uri(url).auth_header(cfg.api_key.clone()),
+            ));
+        let running = serve_client(TestClientHandler, transport)
+            .await
+            .expect("client initializes");
+        assert!(!running
+            .list_all_tools()
+            .await
+            .expect("tools/list")
+            .is_empty());
+
+        // `wait` sleeps purely on tokio timer (no webview needed) for 60s if
+        // NOT cancelled. Listener stop must cancel it immediately.
+        let call_task = tokio::spawn({
+            let peer = running.peer().clone();
+            async move {
+                peer.call_tool(
+                    CallToolRequestParams::new("wait").with_arguments(
+                        serde_json::json!({ "duration_ms": 60_000 })
+                            .as_object()
+                            .unwrap()
+                            .clone(),
+                    ),
+                )
+                .await
+            }
+        });
+        // Give the request time to reach the handler and start sleeping.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            !call_task.is_finished(),
+            "slow wait tool is still in flight"
+        );
+
+        let stop_start = std::time::Instant::now();
+        stop_listener(&handle).await;
+        assert!(stop_start.elapsed() < Duration::from_secs(4));
+
+        let joined = tokio::time::timeout(Duration::from_secs(5), call_task)
+            .await
+            .expect("in-flight call task finishes after listener stop")
+            .expect("call task did not panic");
+        if let Ok(res) = joined {
+            assert_eq!(
+                res.is_error,
+                Some(true),
+                "cancelled slow call must not report success: {res:?}"
+            );
+        }
+
+        drop(running);
+        assert!(!running_flag(&handle));
+        drop(app);
+        AUTH_FAILURES.lock().clear();
+    }
+
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "tao EventLoop requires the process main thread on macOS"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn auth_middleware_rejects_disabled_server_and_bad_origin() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        AUTH_FAILURES.lock().clear();
+        let token = random_token();
+        let cfg = McpServerSettings {
+            enabled: true,
+            host: "127.0.0.1".into(),
+            api_key: token.clone(),
+            audit_log_persist: false,
+            ..Default::default()
+        };
+        let app = build_test_app(cfg);
+        let app_handle = app.handle().clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/mcp");
+        let router = mcp_router(app_handle.clone(), true);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut server_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+        });
+
+        crate::net::ensure_crypto_provider();
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let init_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "origin-test", "version": "1.0" }
+            }
+        });
+        let post = |body: &serde_json::Value| {
+            http.post(&url)
+                .header("Authorization", format!("Bearer {token}"))
+                .header("Accept", "application/json, text/event-stream")
+                .header("MCP-Protocol-Version", "2025-03-26")
+                .json(body)
+        };
+
+        // Sanity: enabled + valid token + no Origin (native client) succeeds.
+        let ok_init = post(&init_body).send().await.expect("send init");
+        assert_eq!(ok_init.status().as_u16(), 200);
+        let session_id = ok_init
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
+        // 1. enabled=false (published into SettingsState while old listener is
+        //    still bound): old client with valid token is rejected immediately.
+        app_handle
+            .state::<SettingsState>()
+            .0
+            .lock()
+            .mcp_server
+            .enabled = false;
+        let mut req1 = post(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}
+        }));
+        if let Some(sid) = &session_id {
+            req1 = req1.header("Mcp-Session-Id", sid.clone());
+        }
+        let r1 = req1.send().await.unwrap();
+        assert_eq!(
+            r1.status().as_u16(),
+            503,
+            "disabled server must reject old requests"
+        );
+
+        // Restore enabled so we isolate Origin behaviour below.
+        app_handle
+            .state::<SettingsState>()
+            .0
+            .lock()
+            .mcp_server
+            .enabled = true;
+
+        // 2. Foreign Origin and null Origin rejected with 403; loopback Origin
+        //    on another port allowed (policy), no Origin allowed.
+        for (origin, expect_forbidden) in [
+            ("http://evil.example", true),
+            ("null", true),
+            ("http://127.0.0.1:9999", false),
+        ] {
+            let mut req_o = post(&serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "ping"
+            }))
+            .header("Origin", origin);
+            if let Some(sid) = &session_id {
+                req_o = req_o.header("Mcp-Session-Id", sid.clone());
+            }
+            let r = req_o.send().await.unwrap();
+            let is_forbidden = r.status().as_u16() == 403;
+            assert_eq!(
+                is_forbidden,
+                expect_forbidden,
+                "Origin {origin} unexpected status {}",
+                r.status()
+            );
+        }
+
+        let _ = shutdown_tx.send(());
+        if tokio::time::timeout(Duration::from_secs(3), &mut server_task)
+            .await
+            .is_err()
+        {
+            server_task.abort();
+            let _ = server_task.await;
+        }
+        audit::flush_blocking(&app_handle);
+        drop(app);
+        AUTH_FAILURES.lock().clear();
+    }
+
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "tao EventLoop requires the process main thread on macOS"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bulk_apply_stops_old_listener_before_failed_restart() {
+        let before = test_mcp_cfg(free_port(), true);
+        let app = build_test_app(before.clone());
+        let handle = app.handle().clone();
+        start_server(handle.clone(), before.clone())
+            .await
+            .expect("initial listener");
+
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut after = before.clone();
+        after.port = occupied.local_addr().unwrap().port();
+        // `save_settings` already wrote `after` into SettingsState before us.
+        handle.state::<SettingsState>().0.lock().mcp_server = after.clone();
+
+        let persist: PersistMcpFn =
+            std::sync::Arc::new(|_, _| panic!("apply_if_changed path must never call persist"));
+        let res =
+            apply_mcp_server_inner(handle.clone(), after, false, Some(before.clone()), persist)
+                .await;
+        assert!(res.is_err(), "busy target port fails start");
+        assert!(!running_flag(&handle));
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", before.port))
+                .await
+                .is_err(),
+            "old listener must be stopped immediately, not left serving new SettingsState"
+        );
         drop(app);
     }
 }

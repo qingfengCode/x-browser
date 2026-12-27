@@ -6,6 +6,10 @@ use super::*;
 
 /// Attach the hooks to a freshly created tab webview:
 ///
+/// - **navigation redirect tracking** — WebView2's `NavigationStarting` exposes
+///   `IsRedirected`, which Tauri's URL-only callback drops; `native_nav_hook`
+///   flips true only once this hook is live so the URL-only callback steps
+///   aside (either handler order books a navigation exactly once, R-099);
 /// - **zoom mirror** — the page zooms itself natively (Ctrl+wheel, pinch,
 ///   Ctrl + `=`/`-` in any frame, a site's remembered factor on navigation);
 ///   `ZoomFactorChanged` keeps the tab ledger, and so the percentage in the
@@ -22,11 +26,16 @@ use super::*;
 /// falls back to WebView2's own handling, a full-screen page simply stays
 /// inside the content area.
 #[cfg(windows)]
-pub(super) fn attach(app: &AppHandle, wv: &Webview, tab_id: &str) {
+pub(super) fn attach(
+    app: &AppHandle,
+    wv: &Webview,
+    tab_id: &str,
+    native_nav_hook: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     use webview2_com::{
-        ContainsFullScreenElementChangedEventHandler, DownloadStartingEventHandler,
+        take_pwstr, ContainsFullScreenElementChangedEventHandler, DownloadStartingEventHandler,
         Microsoft::Web::WebView2::Win32::{ICoreWebView2, ICoreWebView2_4},
-        ZoomFactorChangedEventHandler,
+        NavigationStartingEventHandler, ZoomFactorChangedEventHandler,
     };
     use windows_core::Interface;
 
@@ -43,6 +52,61 @@ pub(super) fn attach(app: &AppHandle, wv: &Webview, tab_id: &str) {
                 return;
             }
         };
+
+        // R-099: read `IsRedirected` directly from WebView2. Runs on the main
+        // thread inside the synchronous NavigationStarting dispatch, before
+        // navigation commits. Works whether it runs before or after wry's own
+        // NavigationStarting handler (checks `Cancel`, app-local and bridge
+        // pseudo-URLs itself; sets `native_nav_hook` so wry's callback skips).
+        let app_n = app.clone();
+        let label_n = format!("tab-{tab_id}");
+        let nav_hook_flag = native_nav_hook.clone();
+        let nav_attached = unsafe {
+            core.add_NavigationStarting(
+                &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else { return Ok(()) };
+                    let mut cancelled = windows_core::BOOL::default();
+                    let cancel_known = args.Cancel(&mut cancelled).is_ok();
+                    if cancel_known && cancelled.as_bool() {
+                        return Ok(());
+                    }
+                    let uri = {
+                        let mut p = windows_core::PWSTR::null();
+                        args.Uri(&mut p)?;
+                        take_pwstr(p)
+                    };
+                    if uri.starts_with("xbr-internal:") {
+                        return Ok(());
+                    }
+                    let Ok(parsed) = url::Url::parse(&uri) else {
+                        return Ok(());
+                    };
+                    if is_app_local_url_for_app(&app_n, &parsed) {
+                        return Ok(());
+                    }
+                    let mut redirected = windows_core::BOOL::default();
+                    let is_redirect = args
+                        .IsRedirected(&mut redirected)
+                        .map(|_| redirected.as_bool())
+                        .unwrap_or(false);
+                    if let Some(state) = app_n.try_state::<WebviewManager>() {
+                        super::record_real_navigation_with_redirect(
+                            &app_n,
+                            &state,
+                            &label_n,
+                            &parsed,
+                            is_redirect,
+                        );
+                    }
+                    Ok(())
+                })),
+                &mut 0,
+            )
+        };
+        match nav_attached {
+            Ok(()) => nav_hook_flag.store(true, std::sync::atomic::Ordering::SeqCst),
+            Err(e) => log::warn!("WebView2 navigation redirect hook for tab {tab_id}: {e}"),
+        }
 
         let app_z = app.clone();
         let tab_z = tab_id.clone();
@@ -113,6 +177,13 @@ pub(super) fn attach(app: &AppHandle, wv: &Webview, tab_id: &str) {
     }
 }
 
-/// WebView2 only — see the Windows twin.
+/// WebView2 only — see the Windows twin. Off Windows `native_nav_hook` stays
+/// false and the Tauri URL-only callback keeps fallback bookkeeping.
 #[cfg(not(windows))]
-pub(super) fn attach(_app: &AppHandle, _wv: &Webview, _tab_id: &str) {}
+pub(super) fn attach(
+    _app: &AppHandle,
+    _wv: &Webview,
+    _tab_id: &str,
+    _native_nav_hook: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+}

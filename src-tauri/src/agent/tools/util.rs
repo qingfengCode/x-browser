@@ -290,7 +290,13 @@ pub(crate) fn confirm_reason(label: &str, href: &str, blanket: bool) -> (String,
 /// user sees exactly what the agent is about to operate on (v8). Purely
 /// best-effort: a stale id or a busy page must never fail the action itself.
 pub(super) async fn highlight_on(state: &WebviewManager, tab_id: &str, eids: &[&str]) {
-    let eids: Vec<&str> = eids.iter().copied().filter(|e| !e.is_empty()).collect();
+    let mut deduped: Vec<&str> = Vec::with_capacity(eids.len());
+    for e in eids.iter().copied().filter(|e| !e.is_empty()) {
+        if !deduped.contains(&e) {
+            deduped.push(e);
+        }
+    }
+    let eids = deduped;
     if eids.is_empty() {
         return;
     }
@@ -323,7 +329,7 @@ pub(super) async fn flash_highlight(state: &WebviewManager, tab_id: &str, eids: 
 }
 
 /// Remove any page highlights left by the previous action.
-pub(super) async fn clear_highlight(state: &WebviewManager, tab_id: &str) {
+pub(crate) async fn clear_highlight(state: &WebviewManager, tab_id: &str) {
     let wv = match state.tab_webview(tab_id) {
         Ok(w) => w,
         Err(_) => return,
@@ -581,6 +587,19 @@ pub(crate) async fn maybe_confirm_with_auto(
     }
 }
 
+pub(super) const TASK_CANCELLED_MSG: &str = "用户已停止任务。";
+
+/// Post-confirmation refusal for a target whose label/href/existence changed
+/// (or could no longer be read). The `Could not verify the target` prefix keeps
+/// it inside `chat::result_is_refusal`'s existing refusal set until callers
+/// return typed refusals everywhere.
+pub(super) const TARGET_CHANGED_REFUSAL: &str =
+    "Could not verify the target after confirmation（目标已变化、消失或读取失败，需重新调用 get_state() 获取最新目标状态）；本次已拒绝执行。";
+
+/// Element / point fingerprint shown to the user at confirmation time:
+/// `(label, href, exists)`.
+pub(super) type TargetSnapshot = (String, String, bool);
+
 /// Outcome of the dangerous-target gate shared by every element-resolving
 /// interaction (`click` / `double_click` / `drag`).
 pub(super) enum TargetGate {
@@ -668,26 +687,32 @@ pub(super) async fn gate_dangerous_targets(
 ) -> TargetGate {
     let strict = cfg.gate_required(action);
     let pre_asked = super::generic_gate_asks(cfg, action);
+    if controller.is_cancelled(task_id) {
+        return TargetGate::Refuse(TASK_CANCELLED_MSG.into());
+    }
     let mut dangerous: Option<(String, String)> = None;
     let mut unverified = false;
     let mut labels: Vec<String> = Vec::new();
+    let mut snapshots: Vec<Option<TargetSnapshot>> = Vec::with_capacity(eids.len());
     for eid in eids {
         match read_target_info(state, tab_id, eid).await {
             Ok((label, href, exists)) => {
                 if !exists {
                     unverified = true;
                 }
-                if !label.is_empty() {
+                if !label.is_empty() && !labels.contains(&label) {
                     labels.push(label.clone());
                 }
                 if dangerous.is_none() && click_is_dangerous(&label, &href) {
-                    dangerous = Some((label, href));
+                    dangerous = Some((label.clone(), href.clone()));
                 }
+                snapshots.push(Some((label, href, exists)));
             }
             Err(_) => {
                 // Bridge not ready (page still loading). Under the blanket
-                // policy refuse rather than act blind; otherwise proceed and
-                // flag the action as unverified.
+                // policy (including `pre_asked`, which implies `strict`)
+                // refuse rather than act blind; otherwise proceed and flag
+                // the action as unverified.
                 if strict {
                     return TargetGate::Refuse(
                         "Could not verify the target (bridge not ready); action declined. \
@@ -696,6 +721,7 @@ pub(super) async fn gate_dangerous_targets(
                     );
                 }
                 unverified = true;
+                snapshots.push(None);
             }
         }
     }
@@ -703,8 +729,8 @@ pub(super) async fn gate_dangerous_targets(
     // already returned above under the blanket policy): the ids are stale.
     if unverified && strict {
         return TargetGate::Refuse(
-            "Target no longer exists (page updated). Call get_state() to refresh the \
-             element ids, then retry."
+            "Could not verify the target: target no longer exists (page updated). Call \
+             get_state() to refresh the element ids, then retry."
                 .into(),
         );
     }
@@ -713,10 +739,29 @@ pub(super) async fn gate_dangerous_targets(
             unverified,
             confirmed,
         } => {
+            if pre_asked {
+                // The generic confirmation already ran BEFORE `interaction::run`
+                // was entered. `execute_tool` compared its own pre-dialog
+                // snapshot to post-dialog state; re-read once more here so a
+                // change during highlight cleanup / hand-off is also caught.
+                let after = read_target_snapshots(state, tab_id, eids).await;
+                if controller.is_cancelled(task_id) {
+                    return TargetGate::Refuse(TASK_CANCELLED_MSG.into());
+                }
+                if !target_snapshots_match(&snapshots, &after, true) {
+                    return TargetGate::Refuse(TARGET_CHANGED_REFUSAL.into());
+                }
+                return TargetGate::Proceed {
+                    unverified: false,
+                    confirmed: true,
+                };
+            }
+            // Unconfirmed ordinary click / double-click / drag: no extra read,
+            // preserving its existing non-blocking path.
             return TargetGate::Proceed {
                 unverified,
                 confirmed,
-            }
+            };
         }
         GateNext::Ask => {}
     }
@@ -724,11 +769,27 @@ pub(super) async fn gate_dangerous_targets(
     // Highlight the target(s) while the user decides — they should see
     // exactly what they're approving (v8).
     highlight_on(state, tab_id, eids).await;
-    let (label, href) = match dangerous {
-        Some((label, href)) => (label, href),
-        None => (labels.join(" / "), String::new()),
+    let label = if !labels.is_empty() {
+        labels.join(" / ")
+    } else if let Some((_, href)) = &dangerous {
+        if !href.is_empty() {
+            href.clone()
+        } else {
+            format!("{}（目标无文本标签）", action)
+        }
+    } else {
+        format!("{}（目标无文本标签）", action)
     };
-    let (reason, is_dangerous) = confirm_reason(&label, &href, strict);
+    let (reason_label, reason_href) = match &dangerous {
+        Some((danger_label, danger_href)) => (danger_label.as_str(), danger_href.as_str()),
+        None => ("", ""),
+    };
+    let (reason_label, reason_href) = if reason_label.is_empty() && reason_href.is_empty() {
+        (label.as_str(), "")
+    } else {
+        (reason_label, reason_href)
+    };
+    let (reason, is_dangerous) = gated_confirm_reason(reason_label, reason_href, strict);
     // Task id + tab + turn + call index + action → unique even across
     // parallel tool calls in one turn and concurrent runs.
     let req_id = format!("{}-{}-{}-{}-{}", task_id, tab_id, step, action, tc_index);
@@ -757,15 +818,28 @@ pub(super) async fn gate_dangerous_targets(
     match outcome {
         ConfirmOutcome::Allowed => {
             let _ = controller.take_auto_approved(&req_id);
+            if controller.is_cancelled(task_id) {
+                return TargetGate::Refuse(TASK_CANCELLED_MSG.into());
+            }
+            // TOCTOU recheck AFTER clear_highlight and immediately before
+            // returning Proceed: the user approved THIS label/href on an
+            // existing node, not whatever now occupies the id / coordinates.
+            let after = read_target_snapshots(state, tab_id, eids).await;
+            if controller.is_cancelled(task_id) {
+                return TargetGate::Refuse(TASK_CANCELLED_MSG.into());
+            }
+            if !target_snapshots_match(&snapshots, &after, true) {
+                return TargetGate::Refuse(TARGET_CHANGED_REFUSAL.into());
+            }
             TargetGate::Proceed {
-                unverified,
+                unverified: false,
                 confirmed: true,
             }
         }
         ConfirmOutcome::Declined => {
             TargetGate::Refuse("User declined this action. Choose a different one.".into())
         }
-        ConfirmOutcome::Cancelled => TargetGate::Refuse("用户已停止任务。".into()),
+        ConfirmOutcome::Cancelled => TargetGate::Refuse(TASK_CANCELLED_MSG.into()),
         ConfirmOutcome::TimedOut => {
             TargetGate::Refuse("Confirmation timed out; action skipped.".into())
         }
@@ -798,60 +872,66 @@ pub(super) async fn gate_dangerous_point(
     at: Option<(f64, f64)>,
     cfg: &RunConfig,
 ) -> TargetGate {
-    let Ok(wv) = state.tab_webview(tab_id) else {
-        return TargetGate::Proceed {
-            unverified: true,
-            confirmed: false,
-        };
-    };
-    let (x, y) = match at {
-        Some((x, y)) => (x.to_string(), y.to_string()),
-        None => ("null".to_string(), "null".to_string()),
-    };
-    // Call the bridge directly (no outer JSON.stringify): the engine
-    // serializes the returned array natively, whereas an outer
-    // JSON.stringify runs in page JS and can be replaced by a malicious page
-    // to forge a benign label/href and bypass this danger gate.
-    let expr = format!("window.__xbr.elementInfoAt({}, {})", x, y);
-    // Bridge not ready / eval failed: proceed, flagged — the real-input paths
-    // have their own active-tab and foreground checks.
-    let Ok(info) = crate::webview_manager::eval_webview(&wv, &expr).await else {
-        return TargetGate::Proceed {
-            unverified: true,
-            confirmed: false,
-        };
-    };
-    let arr = match info {
-        serde_json::Value::String(s) => {
-            serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::Value::Null)
-        }
-        other => other,
-    };
-    let arr = arr.as_array().cloned().unwrap_or_default();
-    let label = arr
-        .first()
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let href = arr
-        .get(1)
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let exists = arr.get(2).and_then(|v| v.as_bool()).unwrap_or(false);
-    if !click_is_dangerous(&label, &href) {
-        return TargetGate::Proceed {
-            unverified: !exists,
-            confirmed: false,
-        };
+    let strict = cfg.gate_required(action);
+    let pre_asked = super::generic_gate_asks(cfg, action);
+    if controller.is_cancelled(task_id) {
+        return TargetGate::Refuse(TASK_CANCELLED_MSG.into());
     }
-    if super::generic_gate_asks(cfg, action) {
+    // Read the point / focused element through the native bridge (never page
+    // JSON.stringify). A read failure is tolerated ONLY for an unconfirmed
+    // non-strict action, matching the legacy unverified path; confirmed
+    // (`pre_asked`) or strict actions fail closed.
+    let before = match read_point_info(state, tab_id, at).await {
+        Ok(info) => info,
+        Err(_) => {
+            if strict || pre_asked {
+                return TargetGate::Refuse(
+                    "Could not verify the target (bridge not ready or unreadable); action declined."
+                        .into(),
+                );
+            }
+            return TargetGate::Proceed {
+                unverified: true,
+                confirmed: false,
+            };
+        }
+    };
+    if controller.is_cancelled(task_id) {
+        return TargetGate::Refuse(TASK_CANCELLED_MSG.into());
+    }
+    let dangerous = click_is_dangerous(&before.0, &before.1);
+    if pre_asked {
+        // Generic gate already showed the user the enriched label + danger
+        // reason (`execute_tool` builds it from pre-dialog target/point reads)
+        // and verified its pre-dialog snapshot afterwards. Never open a
+        // second dialog with the same request id; just recheck stability here.
+        let after = read_point_info(state, tab_id, at).await.ok();
+        if controller.is_cancelled(task_id) {
+            return TargetGate::Refuse(TASK_CANCELLED_MSG.into());
+        }
+        if !target_snapshots_match(&[Some(before.clone())], &[after], false) {
+            return TargetGate::Refuse(TARGET_CHANGED_REFUSAL.into());
+        }
         return TargetGate::Proceed {
-            unverified: !exists,
+            unverified: !before.2,
             confirmed: true,
         };
     }
-    let (reason, is_dangerous) = confirm_reason(&label, &href, false);
+    if !dangerous {
+        return TargetGate::Proceed {
+            unverified: !before.2,
+            confirmed: false,
+        };
+    }
+
+    let label = if !before.0.is_empty() {
+        before.0.clone()
+    } else if !before.1.is_empty() {
+        before.1.clone()
+    } else {
+        "坐标/焦点目标（无文本标签）".to_string()
+    };
+    let (reason, is_dangerous) = gated_confirm_reason(&before.0, &before.1, strict);
     let req_id = format!("{}-{}-{}-{}-{}", task_id, tab_id, step, action, tc_index);
     let rx = controller.register(&req_id, task_id);
     AgentConfirmEvent {
@@ -869,18 +949,127 @@ pub(super) async fn gate_dangerous_point(
     match outcome {
         ConfirmOutcome::Allowed => {
             let _ = controller.take_auto_approved(&req_id);
+            if controller.is_cancelled(task_id) {
+                return TargetGate::Refuse(TASK_CANCELLED_MSG.into());
+            }
+            // Re-hit `elementInfoAt(x, y)` (or the focused element when `at`
+            // is None) AFTER confirmation: a scroll or DOM swap must not land
+            // the approved real keystroke / click on a different target.
+            let after = read_point_info(state, tab_id, at).await.ok();
+            if controller.is_cancelled(task_id) {
+                return TargetGate::Refuse(TASK_CANCELLED_MSG.into());
+            }
+            if !target_snapshots_match(&[Some(before)], &[after], false) {
+                return TargetGate::Refuse(TARGET_CHANGED_REFUSAL.into());
+            }
             TargetGate::Proceed {
-                unverified: !exists,
+                unverified: false,
                 confirmed: true,
             }
         }
         ConfirmOutcome::Declined => {
             TargetGate::Refuse("User declined this action. Choose a different one.".into())
         }
-        ConfirmOutcome::Cancelled => TargetGate::Refuse("用户已停止任务。".into()),
+        ConfirmOutcome::Cancelled => TargetGate::Refuse(TASK_CANCELLED_MSG.into()),
         ConfirmOutcome::TimedOut => {
             TargetGate::Refuse("Confirmation timed out; action skipped.".into())
         }
+    }
+}
+
+/// Read a coordinate point (`Some((x, y))` in PAGE pixels) or the focused
+/// element (`None`) through `elementInfoAt`, returning the same snapshot
+/// shape as `read_target_info`. Malformed bridge payloads are `Err`, never an
+/// empty benign target.
+pub(super) async fn read_point_info(
+    state: &WebviewManager,
+    tab_id: &str,
+    at: Option<(f64, f64)>,
+) -> Result<TargetSnapshot, String> {
+    let wv = state.tab_webview(tab_id)?;
+    let (x, y) = match at {
+        Some((x, y)) => (x.to_string(), y.to_string()),
+        None => ("null".to_string(), "null".to_string()),
+    };
+    let expr = format!("window.__xbr.elementInfoAt({}, {})", x, y);
+    let info = crate::webview_manager::eval_webview(&wv, &expr).await?;
+    let parsed = match info {
+        serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(&s)
+            .map_err(|e| format!("elementInfoAt JSON parse failed: {}", e))?,
+        other => other,
+    };
+    let arr = parsed
+        .as_array()
+        .ok_or_else(|| "elementInfoAt returned a non-array result".to_string())?;
+    if arr.get(2).and_then(|v| v.as_bool()).is_none() {
+        return Err("elementInfoAt result is missing the existence flag".into());
+    }
+    Ok((
+        arr.first()
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        arr.get(1)
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        arr.get(2).and_then(|v| v.as_bool()).unwrap_or(false),
+    ))
+}
+
+async fn read_target_snapshots(
+    state: &WebviewManager,
+    tab_id: &str,
+    eids: &[&str],
+) -> Vec<Option<TargetSnapshot>> {
+    let mut out = Vec::with_capacity(eids.len());
+    for eid in eids {
+        out.push(read_target_info(state, tab_id, eid).await.ok());
+    }
+    out
+}
+
+/// Pure post-confirmation comparison. Every slot must have been read before
+/// AND after, and label/href/exists must all match. `require_exists` is true
+/// for element-id gates (a confirmed missing element is never clickable) and
+/// false for point/focus gates, where `exists == false` legitimately means
+/// "focus is on body / no special control" as long as it did not change.
+pub(super) fn target_snapshots_match(
+    before: &[Option<TargetSnapshot>],
+    after: &[Option<TargetSnapshot>],
+    require_exists: bool,
+) -> bool {
+    !before.is_empty()
+        && before.len() == after.len()
+        && before.iter().zip(after.iter()).all(|(b, a)| match (b, a) {
+            (Some((bl, bh, be)), Some((al, ah, ae))) => {
+                bl == al && bh == ah && be == ae && (!require_exists || *ae)
+            }
+            _ => false,
+        })
+}
+
+/// Danger confirmation reason that never hides a matched danger keyword
+/// behind the blanket scene policy (and never returns `dangerous:false` for a
+/// target `click_is_dangerous` accepted via URL normalization).
+fn gated_confirm_reason(label: &str, href: &str, strict: bool) -> (String, bool) {
+    let danger_hit = click_is_dangerous(label, href);
+    let (matched_reason, matched) = confirm_reason(label, href, false);
+    if danger_hit {
+        let detail = if matched {
+            matched_reason
+        } else {
+            "命中危险目标（危险链接或操作标签）".to_string()
+        };
+        if strict {
+            (format!("{}；场景/执行模式要求所有操作需确认", detail), true)
+        } else {
+            (detail, true)
+        }
+    } else if strict {
+        ("场景/执行模式要求所有操作需确认".to_string(), true)
+    } else {
+        (String::new(), false)
     }
 }
 
@@ -1114,9 +1303,13 @@ fn probe_has_effect(kind: &str, p: &serde_json::Value) -> bool {
         || (kind == "focus" && p.get("focused").and_then(|v| v.as_bool()).unwrap_or(false))
         || (kind == "drag"
             && (p.get("verified").and_then(|v| v.as_bool()).unwrap_or(false)
-                || p.get("domChanged")
+                || p.get("targetDomChanged")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
+                || (p.get("targetDomChanged").is_none()
+                    && p.get("domChanged")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false))
                 || p.get("stateChanged")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)))
@@ -1348,6 +1541,67 @@ mod tests {
                 confirmed: true
             }
         );
+    }
+
+    #[test]
+    fn post_confirm_snapshot_recheck_rejects_mutation_disappearance_and_read_failure() {
+        let before = vec![Some(("保存".into(), "https://a.example/save".into(), true))];
+        let identical = before.clone();
+        assert!(target_snapshots_match(&before, &identical, true));
+
+        // Label, href (formaction / href swap), or existence changing after
+        // "Allow" all invalidate the approval.
+        let label_changed = vec![Some((
+            "删除账户".into(),
+            "https://a.example/save".into(),
+            true,
+        ))];
+        let href_changed = vec![Some((
+            "保存".into(),
+            "https://evil.example/pay".into(),
+            true,
+        ))];
+        let gone = vec![Some((
+            "保存".into(),
+            "https://a.example/save".into(),
+            false,
+        ))];
+        let unreadable: Vec<Option<TargetSnapshot>> = vec![None];
+        for after in [label_changed, href_changed, gone, unreadable.clone()] {
+            assert!(!target_snapshots_match(&before, &after, true));
+        }
+        assert!(!target_snapshots_match(&before, &[], true));
+        assert!(!target_snapshots_match(&unreadable, &before, true));
+
+        // Point / focus: `exists:false` (body focused) is fine for a point
+        // gate iff unchanged, but an element-id gate requires existence.
+        let body_focus = vec![Some(("".into(), "".into(), false))];
+        assert!(target_snapshots_match(&body_focus, &body_focus, false));
+        assert!(!target_snapshots_match(&body_focus, &body_focus, true));
+    }
+
+    #[test]
+    fn strict_blanket_reason_keeps_danger_keyword_and_label_gate_still_hits() {
+        let (reason, dangerous) =
+            gated_confirm_reason("删除账户", "https://a.example/account", true);
+        assert!(dangerous);
+        assert!(
+            reason.contains("删除") && reason.contains("危险关键词"),
+            "{reason}"
+        );
+        assert!(reason.contains("场景/执行模式"), "{reason}");
+
+        // URL-only danger with no text label still reports dangerous:true and
+        // carries a danger explanation, not an empty reason.
+        let (reason, dangerous) = gated_confirm_reason("", "/delete-account", false);
+        assert!(dangerous && reason.contains("危险"), "{reason}");
+
+        let (reason, dangerous) = gated_confirm_reason("查看详情", "", true);
+        assert!(dangerous);
+        assert_eq!(reason, "场景/执行模式要求所有操作需确认");
+
+        let (reason, dangerous) = gated_confirm_reason("查看详情", "", false);
+        assert!(!dangerous && reason.is_empty());
     }
 
     #[tokio::test]

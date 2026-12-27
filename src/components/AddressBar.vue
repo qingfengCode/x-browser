@@ -53,14 +53,27 @@ const value = ref("");
 const focused = ref(false);
 const starred = ref(false);
 
+/** Monotonic ticket for explicit star toggles (only a newer toggle supersedes
+ *  one in flight) and for passive isBookmarked queries. */
+let bookmarkToggleTicket = 0;
+let bookmarkQueryTicket = 0;
+
+function activeMatches(id: string, url: string): boolean {
+  const cur = tabs.active;
+  return !!cur && cur.id === id && cur.url === url;
+}
+
 // Watch a STABLE key, not a fresh array literal: a getter that returns a new
 // array is never `Object.is`-equal to the previous one, so the callback re-ran
 // on EVERY `xbr://tab-updated` (each navigation, title change, loading flip,
 // zoom step, pin…) — one extra `is_bookmarked` IPC round-trip per event. The
-// stale-reply guard below kept it correct, just wasteful.
+// stale-reply guard below kept it correct, just wasteful. Include tab id so
+// switching to another tab that happens to share the URL re-checks its star.
 watch(
-  () => `${tabs.active?.url ?? ""}\u0000${tabs.active?.isNewtab ? 1 : 0}`,
+  () =>
+    `${tabs.active?.id ?? ""}\u0000${tabs.active?.url ?? ""}\u0000${tabs.active?.isNewtab ? 1 : 0}`,
   async () => {
+    const tabId = tabs.active?.id;
     const url = tabs.active?.url;
     // The start page shows an empty address bar (keyed off isNewtab, since the
     // underlying webview is about:blank).
@@ -68,16 +81,19 @@ watch(
     if (!focused.value) value.value = shown ?? "";
     // Refresh bookmark state for the current url. The await can resolve AFTER
     // the user has switched to another tab — only apply the result if the
-    // active url is still the one we queried (a stale reply used to paint the
-    // old url's star onto the new tab).
-    if (url && url.startsWith("http")) {
+    // active tab+url is still the one we queried and no newer toggle/query
+    // superseded this read (a stale reply used to paint the old url's star
+    // onto the new tab).
+    if (tabId && url && url.startsWith("http")) {
+      const qt = ++bookmarkQueryTicket;
       try {
         const b = await api.isBookmarked(url);
-        if (tabs.active?.url === url) starred.value = b;
+        if (qt === bookmarkQueryTicket && activeMatches(tabId, url)) starred.value = b;
       } catch {
-        if (tabs.active?.url === url) starred.value = false;
+        if (qt === bookmarkQueryTicket && activeMatches(tabId, url)) starred.value = false;
       }
     } else {
+      bookmarkQueryTicket++;
       starred.value = false;
     }
   },
@@ -87,25 +103,41 @@ watch(
 async function toggleBookmark() {
   const tab = tabs.active;
   if (!tab || !tab.url.startsWith("http")) return;
+  const tabId = tab.id;
+  const tabUrl = tab.url;
   const wasStarred = starred.value;
+  const ticket = ++bookmarkToggleTicket;
+  // Any passive query started before this toggle is stale once it lands.
+  bookmarkQueryTicket++;
+  const stillCurrent = () => ticket === bookmarkToggleTicket && activeMatches(tabId, tabUrl);
   try {
     if (wasStarred) {
-      await api.removeBookmark(tab.url);
-      starred.value = false;
+      await api.removeBookmark(tabUrl);
+      if (stillCurrent()) {
+        bookmarkQueryTicket++;
+        starred.value = false;
+      }
     } else {
-      await api.addBookmark(tab.url, tab.title || tab.url);
-      starred.value = true;
+      await api.addBookmark(tabUrl, tab.title || tabUrl);
+      if (stillCurrent()) {
+        bookmarkQueryTicket++;
+        starred.value = true;
+      }
     }
     refreshBookmarks();
   } catch (e) {
     // On failure the star used to keep the optimistic value while the
-    // backend disagreed. Re-read the truth instead.
+    // backend disagreed. Re-read the truth instead — but ONLY for the tab
+    // that is still active and only if no newer toggle superseded us.
     console.error("[address] toggleBookmark failed:", e);
-    // Say why: an unreadable bookmark store makes the backend refuse every
-    // save, and the star simply not moving looks like a dead button.
+    if (!stillCurrent()) return;
     toast.error(wasStarred ? "取消收藏失败" : "添加书签失败", e);
+    // A newer passive query (bookmarkVersion watch) must win over this
+    // fallback re-read even if it resolves earlier.
+    const qt = ++bookmarkQueryTicket;
     try {
-      starred.value = await api.isBookmarked(tab.url);
+      const b = await api.isBookmarked(tabUrl);
+      if (stillCurrent() && qt === bookmarkQueryTicket) starred.value = b;
     } catch {
       /* keep the previous value */
     }
@@ -115,13 +147,15 @@ async function toggleBookmark() {
 // Re-check bookmark state when bookmarks change elsewhere (e.g. BookmarksBar
 // delete, LibraryView). Same stale-response guard as the main watch above.
 watch(bookmarkVersion, async () => {
+  const tabId = tabs.active?.id;
   const url = tabs.active?.url;
-  if (url && url.startsWith("http")) {
+  if (tabId && url && url.startsWith("http")) {
+    const qt = ++bookmarkQueryTicket;
     try {
       const b = await api.isBookmarked(url);
-      if (tabs.active?.url === url) starred.value = b;
+      if (qt === bookmarkQueryTicket && activeMatches(tabId, url)) starred.value = b;
     } catch {
-      if (tabs.active?.url === url) starred.value = false;
+      if (qt === bookmarkQueryTicket && activeMatches(tabId, url)) starred.value = false;
     }
   }
 });
@@ -348,7 +382,9 @@ async function stillPage() {
 }
 
 watch([typed, historyPages, bookmarks], () => {
-  suggestions.value = focused.value ? suggest(typed.value, historyPages.value, bookmarks.value) : [];
+  suggestions.value = focused.value
+    ? suggest(typed.value, historyPages.value, bookmarks.value)
+    : [];
   // Enter takes the first row only where that row is the completion
   // (`rowForEnter`); otherwise it takes the typed text, as it does when the
   // list is empty.

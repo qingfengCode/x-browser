@@ -38,6 +38,8 @@ const props = defineProps<{ initialTab?: string }>();
 
 const settings = useSettingsStore();
 const saving = ref(false);
+/** True while RemoteSection runs apply / regenerate-token IPC. */
+const remoteApplying = ref(false);
 const saved = ref(false);
 const saveErr = ref("");
 /** Handle for the "已保存" flash — cleared on unmount (closing the dialog
@@ -75,20 +77,22 @@ watch(
 // Sections mount once the store has loaded, seeded from this snapshot. The
 // snapshot never mutates afterwards, so later store reloads (e.g. cross-window
 // settings-changed) cannot clobber in-progress edits in the open dialog.
-const snapshot = ref<{
+interface SettingsSnapshot {
   providers: Record<string, ProviderConfig>;
   active: string | null;
   mcpServers: Record<string, McpServerConfig>;
   proxy: ProxySettings;
   mcpServer: McpServerSettings;
   agentExec: AgentExecSettings;
-} | null>(null);
+}
 
-// Set when the initial load fails: the form then shows the backend's raw
-// state (possibly stale/empty) and saving is disabled — a failed load used to
-// leave a half-empty form silently editable, so the user could "save" and
-// wipe their provider config with the blank mirror.
+const snapshot = ref<SettingsSnapshot | null>(null);
+
+// Set when a load fails or is superseded: a first-load failure keeps `snapshot`
+// null, and a later failure keeps saving locked until a load actually applies —
+// never letting the user "save" a half-empty/stale store mirror.
 const loadFailed = ref(false);
+const loadingInitial = ref(false);
 
 // Search engine URL: single field, owned here and bound to SearchSection
 // via v-model (no local copy needed).
@@ -107,23 +111,72 @@ const remoteRef = ref<InstanceType<typeof RemoteSection> | null>(null);
 const auditRef = ref<InstanceType<typeof AuditSection> | null>(null);
 const execRef = ref<InstanceType<typeof AgentExecSection> | null>(null);
 
-onMounted(async () => {
+function buildSnapshotFromStore(): SettingsSnapshot | null {
+  if (!settings.loaded || !settings.providers || !settings.mcpServers) return null;
+  if (!settings.proxy || !settings.mcpServer || !settings.agentExec) return null;
   try {
-    await settings.load();
+    return {
+      providers: JSON.parse(JSON.stringify(settings.providers)) as Record<string, ProviderConfig>,
+      active: settings.active,
+      mcpServers: JSON.parse(JSON.stringify(settings.mcpServers)) as Record<
+        string,
+        McpServerConfig
+      >,
+      proxy: { ...settings.proxy },
+      mcpServer: {
+        ...settings.mcpServer,
+        exposedTools: [...(settings.mcpServer.exposedTools ?? [])],
+        exposedSkills: [...(settings.mcpServer.exposedSkills ?? [])],
+      },
+      agentExec: {
+        mode: settings.agentExec.mode,
+        autoApprove: [...(settings.agentExec.autoApprove ?? [])],
+      },
+    };
   } catch (e) {
-    loadFailed.value = true;
-    console.error("[settings] load failed:", e);
+    console.error("[settings] failed to build editable snapshot:", e);
+    return null;
   }
-  snapshot.value = {
-    providers: JSON.parse(JSON.stringify(settings.providers)),
-    active: settings.active,
-    mcpServers: JSON.parse(JSON.stringify(settings.mcpServers)),
-    proxy: { ...settings.proxy },
-    mcpServer: { ...settings.mcpServer },
-    agentExec: { mode: settings.agentExec.mode, autoApprove: [...(settings.agentExec.autoApprove ?? [])] },
-  };
-  searchEngineUrl.value = settings.searchEngineUrl;
-});
+}
+
+let loadRequestSeq = 0;
+
+async function loadInitial() {
+  const myLoad = ++loadRequestSeq;
+  loadingInitial.value = true;
+  try {
+    const applied = await settings.load();
+    if (myLoad !== loadRequestSeq) return;
+    // `false` means this load was superseded or raced a local mutation and did
+    // NOT apply its response. Never build an editable snapshot from whatever
+    // the store happened to hold before the real authoritative load lands.
+    const next = applied ? buildSnapshotFromStore() : null;
+    if (!next) {
+      loadFailed.value = true;
+      if (!saving.value) {
+        saveErr.value = applied
+          ? "设置加载未完成，请重试加载成功后再保存"
+          : "设置加载已被更新的请求取代，请重试加载";
+      }
+      return;
+    }
+    snapshot.value = next;
+    searchEngineUrl.value = settings.searchEngineUrl;
+    loadFailed.value = false;
+    if (!saving.value) saveErr.value = "";
+  } catch (e) {
+    if (myLoad !== loadRequestSeq) return;
+    // Keep `snapshot` null on a first-load failure (and an existing verified
+    // snapshot locked via `loadFailed` on a later failure).
+    loadFailed.value = true;
+    saveErr.value = "设置加载失败：" + errorMessage(e);
+    console.error("[settings] load failed:", e);
+  } finally {
+    if (myLoad === loadRequestSeq) loadingInitial.value = false;
+  }
+}
+
+onMounted(loadInitial);
 
 /** Run one section's collect(); on validation error switch to that section's
  *  tab so the user sees the offending field, then let the outer catch surface
@@ -138,6 +191,19 @@ function tryCollect<T>(tabId: TabId, fn: () => T): T {
 }
 
 async function save() {
+  // R-002: never collect or persist while settings are still loading or after
+  // the initial load failed — sections may not be mounted and the store may
+  // still hold blank initial state that would wipe providers/keys on save.
+  if (remoteApplying.value) {
+    saveErr.value = "远程控制配置正在应用中，请稍候再保存";
+    return;
+  }
+  if (!snapshot.value || loadFailed.value || loadingInitial.value) {
+    saveErr.value = loadFailed.value
+      ? "设置加载失败，请重试加载成功后再保存"
+      : "设置尚未加载完成，请稍候再保存";
+    return;
+  }
   saving.value = true;
   saveErr.value = "";
   // Snapshot before mutating the store: on a failed save the mirror used to
@@ -159,29 +225,38 @@ async function save() {
     // switch (or cross-window settings-changed) updates `settings.active`
     // without touching this dialog's frozen snapshot or ModelSection radio.
     const latestStoreActive = settings.active;
-    const model = tryCollect("model", () => modelRef.value?.collect());
-    if (model) {
-      settings.providers = model.providers;
-      // Only overwrite `active` from ModelSection when the user actually
-      // changed its radio from the dialog's initial value (or when the store's
-      // active provider was just deleted in ModelSection). Tradeoff: if the
-      // user changed the radio away and back to initial while store moved
-      // elsewhere, store's fresh value wins — avoids clobbering concurrent
-      // model-selector switches in the common case.
-      const initialActive = snapshot.value?.active ?? null;
-      if (model.active !== initialActive) settings.active = model.active;
-      else settings.active = latestStoreActive;
-      if (settings.active && !model.providers[settings.active]) {
-        settings.active = model.active;
-      }
+    const model = tryCollect("model", () => {
+      if (!modelRef.value) throw new Error("模型设置面板尚未就绪，请稍后重试");
+      const r = modelRef.value.collect();
+      if (!r) throw new Error("模型设置读取失败，请稍后重试");
+      return r;
+    });
+    settings.providers = model.providers;
+    // Only overwrite `active` from ModelSection when the user actually
+    // changed its radio from the dialog's initial value (or when the store's
+    // active provider was just deleted in ModelSection). Tradeoff: if the
+    // user changed the radio away and back to initial while store moved
+    // elsewhere, store's fresh value wins — avoids clobbering concurrent
+    // model-selector switches in the common case.
+    const initialActive = snapshot.value.active;
+    if (model.active !== initialActive) settings.active = model.active;
+    else settings.active = latestStoreActive;
+    if (settings.active && !model.providers[settings.active]) {
+      settings.active = model.active;
     }
-    settings.mcpServers = tryCollect("mcp", () => mcpRef.value?.collect()) ?? settings.mcpServers;
+    settings.mcpServers = tryCollect("mcp", () => {
+      if (!mcpRef.value) throw new Error("MCP 工具设置面板尚未就绪，请稍后重试");
+      const r = mcpRef.value.collect();
+      if (!r) throw new Error("MCP 工具设置读取失败，请稍后重试");
+      return r;
+    });
     settings.searchEngineUrl = searchEngineUrl.value.trim();
     // The local MCP server tab and the audit-log tab both edit parts of
     // McpServerSettings; merge ONLY AuditSection's own whitelist fields on top
     // of the server draft (never spread an object that could carry stale port
     // / apiKey / exposedTools from a snapshot).
-    const remoteDraft = tryCollect("remote", () => remoteRef.value?.collect()) ?? settings.mcpServer;
+    const remoteDraft =
+      tryCollect("remote", () => remoteRef.value?.collect()) ?? settings.mcpServer;
     const auditDraft = tryCollect("audit", () => auditRef.value?.collect());
     const mergedMcpServer: McpServerSettings = { ...remoteDraft };
     if (auditDraft) {
@@ -192,6 +267,19 @@ async function save() {
     settings.agentExec = tryCollect("exec", () => execRef.value?.collect()) ?? settings.agentExec;
     settings.proxy = tryCollect("proxy", () => proxyRef.value?.collect()) ?? settings.proxy;
     await settings.save();
+    // R-060: footer save persists mcpServer (and may restart the local MCP
+    // server on the backend). Sync RemoteSection's local draft from the saved
+    // config and refresh runtime status / client configJson so it never keeps
+    // showing or copying a stale URL/token/tool list.
+    try {
+      if (remoteRef.value && typeof remoteRef.value.syncFromSaved === "function") {
+        await remoteRef.value.syncFromSaved(settings.mcpServer);
+      } else {
+        await remoteRef.value?.refreshStatus?.();
+      }
+    } catch {
+      // Status sync is best-effort; the settings save itself already succeeded.
+    }
     saved.value = true;
     clearTimeout(savedTimer);
     savedTimer = window.setTimeout(() => (saved.value = false), 1500);
@@ -202,12 +290,31 @@ async function save() {
     // (and run compensating rollback), and blind local rollback used to show
     // "model A" while the backend kept using another model. Only fall back to
     // the local pre-save snapshot when even reloading from backend fails.
+    let recovered = false;
+    let reloadFailed = false;
     try {
-      await settings.load();
+      const applied = await settings.load();
+      const next = applied ? buildSnapshotFromStore() : null;
+      if (next) {
+        snapshot.value = next;
+        searchEngineUrl.value = settings.searchEngineUrl;
+        loadFailed.value = false;
+        recovered = true;
+      }
     } catch {
-      Object.assign(settings, prev);
+      reloadFailed = true;
     }
-    saveErr.value = "保存失败：" + errorMessage(e);
+    if (!recovered) {
+      // Only a thrown (unreachable) reload falls back to local pre-save state;
+      // a superseded `load()` (`false`) must never overwrite newer state. In
+      // either case keep saving locked until an authoritative load succeeds.
+      if (reloadFailed) Object.assign(settings, prev);
+      loadFailed.value = true;
+    }
+    saveErr.value =
+      "保存失败：" +
+      errorMessage(e) +
+      (loadFailed.value ? "（设置恢复加载未完成，请重试加载）" : "");
   } finally {
     saving.value = false;
   }
@@ -223,7 +330,9 @@ onBeforeUnmount(() => {
     <div class="settings-modal modal-card">
       <header>
         <h2>设置</h2>
-        <button class="close" aria-label="关闭" @click="emit('close')"><Icon name="close" :size="16" /></button>
+        <button class="close" aria-label="关闭" @click="emit('close')">
+          <Icon name="close" :size="16" />
+        </button>
       </header>
 
       <!-- Grouped vertical nav: agent family on top, browser family below.
@@ -249,7 +358,9 @@ onBeforeUnmount(() => {
         </nav>
 
         <div class="body">
-          <div v-if="!snapshot" class="body-loading">正在加载设置…</div>
+          <div v-if="!snapshot" class="body-loading">
+            {{ loadFailed ? "设置加载失败，请点击下方重试加载" : "正在加载设置…" }}
+          </div>
           <!-- Sections stay mounted (v-show): unsaved drafts must survive nav
                switches, and the footer 保存 collects every section regardless
                of which one is visible. -->
@@ -266,11 +377,7 @@ onBeforeUnmount(() => {
               :initial-servers="snapshot.mcpServers"
             />
             <MemorySection v-show="tab === 'memory'" :active="tab === 'memory'" />
-            <AgentExecSection
-              v-show="tab === 'exec'"
-              ref="execRef"
-              :initial="snapshot.agentExec"
-            />
+            <AgentExecSection v-show="tab === 'exec'" ref="execRef" :initial="snapshot.agentExec" />
             <SearchSection v-show="tab === 'search'" v-model="searchEngineUrl" />
             <ProxySection v-show="tab === 'proxy'" ref="proxyRef" :initial="snapshot.proxy" />
             <!-- 划词问 AI / 启动 / 下载 apply themselves immediately (no
@@ -283,7 +390,10 @@ onBeforeUnmount(() => {
               ref="remoteRef"
               :initial="snapshot.mcpServer"
               :active="tab === 'remote'"
+              :disabled="loadFailed"
+              :saving="saving"
               @running="remoteRunning = $event"
+              @apply-busy="remoteApplying = $event"
             />
             <AuditSection
               v-show="tab === 'audit'"
@@ -298,7 +408,20 @@ onBeforeUnmount(() => {
       <footer>
         <span v-if="saved" class="ok">已保存 ✓</span>
         <span v-else-if="saveErr" class="err">{{ saveErr }}</span>
-        <button class="primary" :disabled="saving || loadFailed" @click="save">
+        <button
+          v-if="loadFailed"
+          type="button"
+          class="retry-load"
+          :disabled="loadingInitial"
+          @click="loadInitial"
+        >
+          {{ loadingInitial ? "加载中…" : "重试加载" }}
+        </button>
+        <button
+          class="primary"
+          :disabled="saving || remoteApplying || loadFailed || loadingInitial || !snapshot"
+          @click="save"
+        >
           {{ saving ? "保存中…" : "保存" }}
         </button>
       </footer>
@@ -390,7 +513,9 @@ h2 {
   border-radius: var(--radius);
   cursor: pointer;
   white-space: nowrap;
-  transition: background var(--dur-fast), color var(--dur-fast);
+  transition:
+    background var(--dur-fast),
+    color var(--dur-fast);
 }
 .side-nav button:hover {
   color: var(--text);
@@ -460,5 +585,18 @@ footer {
 }
 .primary:disabled {
   opacity: 0.5;
+}
+.retry-load {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: var(--radius);
+  padding: 6px 12px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.retry-load:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 </style>

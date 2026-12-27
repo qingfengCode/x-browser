@@ -3,7 +3,9 @@ import {
   buildWorkerModuleSource,
   isWhitelistedXbrMethod,
   MAX_LOG_LINES,
+  MAX_WORKSPACE_IO_BYTES,
   MAX_LOG_TEXT_CHARS,
+  SCRIPT_FS_DRAIN_TIMEOUT_MS,
   ScriptStoppedError,
   ScriptTimeoutError,
   startScriptWorkerSession,
@@ -22,7 +24,7 @@ interface VmLike {
   runInNewContext(
     code: string,
     sandbox: Record<string, unknown>,
-    options?: { timeout?: number }
+    options?: { timeout?: number },
   ): unknown;
 }
 
@@ -62,7 +64,7 @@ class ManualWorker implements ScriptWorkerLike {
   lastRpcReplies(): Array<Record<string, unknown>> {
     return this.received.filter(
       (m): m is Record<string, unknown> =>
-        !!m && typeof m === "object" && (m as { type?: unknown }).type === "xbr-rpc-result"
+        !!m && typeof m === "object" && (m as { type?: unknown }).type === "xbr-rpc-result",
     );
   }
 }
@@ -186,7 +188,7 @@ interface Harness {
   logs: Array<{ level: ScriptLogLevel; text: string }>;
   start: (
     code: string,
-    extra?: Partial<Parameters<typeof startScriptWorkerSession>[1]>
+    extra?: Partial<Parameters<typeof startScriptWorkerSession>[1]>,
   ) => ScriptWorkerSession;
 }
 
@@ -243,7 +245,7 @@ function startVmRun(
     runId?: string;
     extraSandbox?: Record<string, unknown>;
     onWorker?: (w: VmWorker) => void;
-  } = {}
+  } = {},
 ): VmRun {
   const io = opts.io ?? makeIo();
   const logs: Array<{ level: ScriptLogLevel; text: string }> = [];
@@ -301,10 +303,10 @@ describe("scriptRunner sandbox and whitelist RPC", () => {
   });
 
   it("embeds code verbatim in an async function module body without eval/Function and never runs it on the host", async () => {
-    const code = 'while (true) { globalThis.__chromeMarker = true; }\nconst x = 1;';
+    const code = "while (true) { globalThis.__chromeMarker = true; }\nconst x = 1;";
     const source = buildWorkerModuleSource(code, "run-abc");
     expect(source).toContain(
-      'const __userMain = async function(xbr, console) { "use strict";\n' + code + "\n  };"
+      'const __userMain = async function(xbr, console) { "use strict";\n' + code + "\n  };",
     );
     expect(source).not.toContain("AsyncFunction");
     expect(source).not.toMatch(/new\s+Function|\beval\s*\(/);
@@ -357,13 +359,13 @@ describe("scriptRunner sandbox and whitelist RPC", () => {
           EventSource: function Es() {},
           importScripts: () => {},
         },
-      }
+      },
     );
     await run.getWorker().ready;
     await run.session.done;
 
     expect(textLogs(run.logs)).toContain(
-      "log:globals undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined"
+      "log:globals undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined undefined",
     );
     expect(textLogs(run.logs)).toContain("log:math 42");
     expect(networkFetch).not.toHaveBeenCalled();
@@ -461,7 +463,13 @@ describe("scriptRunner sandbox and whitelist RPC", () => {
     const w = h.workers[0];
     w.emit({ type: "xbr-rpc", runId: "run-test", id: 1, method: "getState", args: [123] });
     w.emit({ type: "xbr-rpc", runId: "run-test", id: 2, method: "setViewport", args: [NaN, 800] });
-    w.emit({ type: "xbr-rpc", runId: "run-test", id: 3, method: "setViewport", args: [Infinity, 800] });
+    w.emit({
+      type: "xbr-rpc",
+      runId: "run-test",
+      id: 3,
+      method: "setViewport",
+      args: [Infinity, 800],
+    });
     w.emit({ type: "xbr-rpc", runId: "run-test", id: 4, method: "setAutomation", args: ["yes"] });
     w.emit({ type: "xbr-rpc", runId: "run-test", id: 5, method: "fill", args: [1, {}] });
     await vi.waitFor(() => expect(w.lastRpcReplies()).toHaveLength(5));
@@ -486,27 +494,111 @@ describe("scriptRunner sandbox and whitelist RPC", () => {
     await session.done.catch(() => {});
   });
 
+  it("pressKey supports optional tabId, options object or boolean and validates allowSystemShortcuts", async () => {
+    const scriptAction = vi.fn().mockResolvedValue({ ok: true });
+    const io = makeIo({ scriptAction });
+    const run = startVmRun(
+      `
+      await xbr.pressKey("ctrl+a");
+      await xbr.pressKey("alt+f4", true);
+      await xbr.pressKey("alt+tab", "t2", { allowSystemShortcuts: true });
+      await xbr.pressKey("win+r", false);
+      await xbr.pressKey("alt+esc", { allowSystemShortcuts: true, tabId: "t3" });
+      `,
+      { io },
+    );
+    await run.session.done;
+    expect(scriptAction).toHaveBeenCalledTimes(5);
+    expect(scriptAction).toHaveBeenNthCalledWith(1, "pressKey", {
+      key: "ctrl+a",
+      runId: "run-vm",
+    });
+    expect(scriptAction).toHaveBeenNthCalledWith(2, "pressKey", {
+      key: "alt+f4",
+      allowSystemShortcuts: true,
+      runId: "run-vm",
+    });
+    expect(scriptAction).toHaveBeenNthCalledWith(3, "pressKey", {
+      key: "alt+tab",
+      tabId: "t2",
+      allowSystemShortcuts: true,
+      runId: "run-vm",
+    });
+    expect(scriptAction).toHaveBeenNthCalledWith(4, "pressKey", {
+      key: "win+r",
+      allowSystemShortcuts: false,
+      runId: "run-vm",
+    });
+    expect(scriptAction).toHaveBeenNthCalledWith(5, "pressKey", {
+      key: "alt+esc",
+      tabId: "t3",
+      allowSystemShortcuts: true,
+      runId: "run-vm",
+    });
+
+    // Non-boolean allowSystemShortcuts is rejected before script_action.
+    scriptAction.mockClear();
+    const h = manualHarness({ scriptAction });
+    const session = h.start("noop");
+    const w = h.workers[0];
+    w.emit({
+      type: "xbr-rpc",
+      runId: "run-test",
+      id: 1,
+      method: "pressKey",
+      args: ["alt+f4", { allowSystemShortcuts: "true" }],
+    });
+    w.emit({
+      type: "xbr-rpc",
+      runId: "run-test",
+      id: 2,
+      method: "pressKey",
+      args: ["alt+f4", 123],
+    });
+    await vi.waitFor(() => expect(w.lastRpcReplies()).toHaveLength(2));
+    expect(w.lastRpcReplies().every((r) => r.ok === false)).toBe(true);
+    expect(scriptAction).not.toHaveBeenCalled();
+    session.stop();
+    await session.done.catch(() => {});
+  });
+
   it("ignores mismatched runId, replayed/non-monotonic ids, and post-stop messages", async () => {
     const h = manualHarness();
     const session = h.start("noop");
     const w = h.workers[0];
     const handler = w.onmessage!;
 
-    handler({ data: { type: "xbr-rpc", runId: "run-other", id: 1, method: "listTabs", args: [] } } as MessageEvent);
-    handler({ data: { type: "xbr-rpc", runId: "run-test", id: 1, method: "listTabs", args: [] } } as MessageEvent);
+    handler({
+      data: { type: "xbr-rpc", runId: "run-other", id: 1, method: "listTabs", args: [] },
+    } as MessageEvent);
+    handler({
+      data: { type: "xbr-rpc", runId: "run-test", id: 1, method: "listTabs", args: [] },
+    } as MessageEvent);
     await vi.waitFor(() => expect(h.io.scriptAction).toHaveBeenCalledTimes(1));
 
     // Duplicate id 1 and stale id 0 ignored; id 10 accepted then older id 9 ignored.
-    handler({ data: { type: "xbr-rpc", runId: "run-test", id: 1, method: "listTabs", args: [] } } as MessageEvent);
-    handler({ data: { type: "xbr-rpc", runId: "run-test", id: 0, method: "listTabs", args: [] } } as MessageEvent);
-    handler({ data: { type: "xbr-rpc", runId: "run-test", id: 10, method: "listTabs", args: [] } } as MessageEvent);
-    handler({ data: { type: "xbr-rpc", runId: "run-test", id: 9, method: "listTabs", args: [] } } as MessageEvent);
+    handler({
+      data: { type: "xbr-rpc", runId: "run-test", id: 1, method: "listTabs", args: [] },
+    } as MessageEvent);
+    handler({
+      data: { type: "xbr-rpc", runId: "run-test", id: 0, method: "listTabs", args: [] },
+    } as MessageEvent);
+    handler({
+      data: { type: "xbr-rpc", runId: "run-test", id: 10, method: "listTabs", args: [] },
+    } as MessageEvent);
+    handler({
+      data: { type: "xbr-rpc", runId: "run-test", id: 9, method: "listTabs", args: [] },
+    } as MessageEvent);
     await vi.waitFor(() => expect(h.io.scriptAction).toHaveBeenCalledTimes(2));
 
     session.stop();
     await session.done.catch(() => {});
-    handler({ data: { type: "xbr-rpc", runId: "run-test", id: 11, method: "listTabs", args: [] } } as MessageEvent);
-    handler({ data: { type: "xbr-log", runId: "run-test", level: "log", text: "late log" } } as MessageEvent);
+    handler({
+      data: { type: "xbr-rpc", runId: "run-test", id: 11, method: "listTabs", args: [] },
+    } as MessageEvent);
+    handler({
+      data: { type: "xbr-log", runId: "run-test", level: "log", text: "late log" },
+    } as MessageEvent);
     await new Promise((r) => setTimeout(r, 10));
     expect(h.io.scriptAction).toHaveBeenCalledTimes(2);
     expect(h.logs).toHaveLength(0);
@@ -516,7 +608,10 @@ describe("scriptRunner sandbox and whitelist RPC", () => {
   it("stop immediately terminates Worker, clears pending RPC/sleeps, and ignores late backend replies", async () => {
     let releaseLate!: (v: unknown) => void;
     const scriptAction = vi.fn(
-      () => new Promise<unknown>((resolve) => { releaseLate = resolve; })
+      () =>
+        new Promise<unknown>((resolve) => {
+          releaseLate = resolve;
+        }),
     );
     const h = manualHarness({ scriptAction });
     const order: string[] = [];
@@ -556,7 +651,7 @@ describe("scriptRunner sandbox and whitelist RPC", () => {
     const session = h.start("noop", { rpcTimeoutMs: 1_000, timeoutMs: 60_000 });
     const outcome = session.done.then(
       () => "resolved",
-      (e: unknown) => e
+      (e: unknown) => e,
     );
     const w = h.workers[0];
     w.emit({ type: "xbr-rpc", runId: "run-test", id: 1, method: "listTabs", args: [] });
@@ -627,7 +722,7 @@ describe("scriptRunner sandbox and whitelist RPC", () => {
       setInterval(() => { globalThis.__leakedTimer = true; }, 1);
       console.log("done-body");
       `,
-      { io }
+      { io },
     );
     await run.session.done;
 
@@ -668,6 +763,225 @@ describe("scriptRunner sandbox and whitelist RPC", () => {
     expect(io.cancelScriptRun).not.toHaveBeenCalled();
   });
 
+  it("writeFile rejects >10MiB UTF-8 CJK content on host before workspaceWrite (4Mi chars = 12MiB)", async () => {
+    const workspaceWrite = vi.fn().mockResolvedValue(undefined);
+    const h = manualHarness({ workspaceWrite });
+    const session = h.start("noop");
+    const w = h.workers[0];
+
+    w.emit({
+      type: "xbr-rpc",
+      runId: "run-test",
+      id: 1,
+      method: "writeFile",
+      args: ["notes/big.txt", "汉".repeat(4 * 1024 * 1024)],
+    });
+    await vi.waitFor(() => expect(w.lastRpcReplies()).toHaveLength(1));
+
+    const reply = w.lastRpcReplies()[0];
+    expect(reply.ok).toBe(false);
+    expect(String(reply.error)).toContain("字节");
+    expect(String(reply.error)).toContain("10 MiB");
+    expect(workspaceWrite).not.toHaveBeenCalled();
+
+    session.stop();
+    await expect(session.done).rejects.toBeInstanceOf(ScriptStoppedError);
+  });
+
+  it("writeFile allows content at the 10MiB UTF-8 byte boundary and dispatches workspaceWrite", async () => {
+    const workspaceWrite = vi.fn().mockResolvedValue(undefined);
+    const content = "x".repeat(MAX_WORKSPACE_IO_BYTES);
+    const h = manualHarness({ workspaceWrite });
+    const session = h.start("noop");
+    const w = h.workers[0];
+
+    w.emit({
+      type: "xbr-rpc",
+      runId: "run-test",
+      id: 1,
+      method: "writeFile",
+      args: ["notes/exact.bin", content],
+    });
+    await vi.waitFor(() => expect(w.lastRpcReplies()).toHaveLength(1));
+
+    expect(w.lastRpcReplies()[0].ok).toBe(true);
+    expect(workspaceWrite).toHaveBeenCalledTimes(1);
+    expect(workspaceWrite).toHaveBeenCalledWith("notes/exact.bin", content);
+
+    session.stop();
+    await expect(session.done).rejects.toBeInstanceOf(ScriptStoppedError);
+  });
+
+  it("readFile returns a 6MiB control-char string despite JSON \\u00XX escape expansion", async () => {
+    // JSON.stringify length is ~36Mi chars (> old 32Mi char RPC cap), while the
+    // actual UTF-8 file content is only 6 MiB and well inside Rust's 10 MiB cap.
+    const content = "\x01".repeat(6 * 1024 * 1024);
+    expect(JSON.stringify(content).length).toBeGreaterThan(32 * 1024 * 1024);
+    const workspaceRead = vi.fn().mockResolvedValue(content);
+    const h = manualHarness({ workspaceRead });
+    const session = h.start("noop");
+    const w = h.workers[0];
+
+    w.emit({
+      type: "xbr-rpc",
+      runId: "run-test",
+      id: 1,
+      method: "readFile",
+      args: ["notes/control.txt"],
+    });
+    await vi.waitFor(() => expect(w.lastRpcReplies()).toHaveLength(1));
+
+    const reply = w.lastRpcReplies()[0];
+    expect(reply.ok).toBe(true);
+    expect(reply.result).toBe(content);
+    expect(workspaceRead).toHaveBeenCalledWith("notes/control.txt");
+
+    session.stop();
+    await expect(session.done).rejects.toBeInstanceOf(ScriptStoppedError);
+  });
+
+  it("readFile rejects non-string results and >10MiB UTF-8 strings with bounded errors", async () => {
+    const workspaceRead = vi
+      .fn()
+      .mockResolvedValueOnce({ not: "a string" })
+      .mockResolvedValueOnce("y".repeat(MAX_WORKSPACE_IO_BYTES + 1));
+    const h = manualHarness({ workspaceRead });
+    const session = h.start("noop");
+    const w = h.workers[0];
+
+    for (const id of [1, 2]) {
+      w.emit({
+        type: "xbr-rpc",
+        runId: "run-test",
+        id,
+        method: "readFile",
+        args: [`notes/bad-${id}.txt`],
+      });
+    }
+    await vi.waitFor(() => expect(w.lastRpcReplies()).toHaveLength(2));
+
+    expect(w.lastRpcReplies()[0].ok).toBe(false);
+    expect(String(w.lastRpcReplies()[0].error)).toContain("字符串");
+    expect(w.lastRpcReplies()[1].ok).toBe(false);
+    expect(String(w.lastRpcReplies()[1].error)).toContain("10 MiB");
+
+    session.stop();
+    await expect(session.done).rejects.toBeInstanceOf(ScriptStoppedError);
+  });
+
+  it("stop waits for dispatched workspaceWrite before settling done and blocks new writes (R-096)", async () => {
+    let resolveFirst!: () => void;
+    const firstWrite = new Promise<void>((resolve) => {
+      resolveFirst = resolve;
+    });
+    const workspaceWrite = vi.fn(() => firstWrite);
+    const h = manualHarness({ workspaceWrite });
+    const session = h.start("noop");
+    const w = h.workers[0];
+    const handler = w.onmessage!;
+
+    handler({
+      data: {
+        type: "xbr-rpc",
+        runId: "run-test",
+        id: 1,
+        method: "writeFile",
+        args: ["notes/a.txt", "first"],
+      },
+    } as MessageEvent);
+    await vi.waitFor(() => expect(workspaceWrite).toHaveBeenCalledTimes(1));
+
+    // Queue a second write, but stop synchronously BEFORE its dispatchRpc
+    // microtask can invoke spec.run -> workspaceWrite.
+    handler({
+      data: {
+        type: "xbr-rpc",
+        runId: "run-test",
+        id: 2,
+        method: "writeFile",
+        args: ["notes/b.txt", "second"],
+      },
+    } as MessageEvent);
+
+    let state = "pending";
+    const observed = session.done.then(
+      () => {
+        state = "resolved";
+        return undefined;
+      },
+      (err: unknown) => {
+        state = "rejected";
+        return err;
+      },
+    );
+
+    session.stop();
+    expect(session.closed).toBe(true);
+    expect(w.terminate).toHaveBeenCalledTimes(1);
+    expect(session.pendingCount()).toBe(0);
+
+    // Even though cancelScriptRun + finishScriptRun resolve immediately, done
+    // must stay pending while the already-dispatched OS write is unsettled.
+    await new Promise((r) => setTimeout(r, 30));
+    expect(state).toBe("pending");
+    expect(h.io.cancelScriptRun).toHaveBeenCalledWith("run-test");
+    expect(h.io.finishScriptRun).toHaveBeenCalledWith("run-test");
+
+    // Late/post-stop write messages on the saved handler are ignored too.
+    handler({
+      data: {
+        type: "xbr-rpc",
+        runId: "run-test",
+        id: 3,
+        method: "writeFile",
+        args: ["notes/c.txt", "third"],
+      },
+    } as MessageEvent);
+    expect(workspaceWrite).toHaveBeenCalledTimes(1);
+    expect(state).toBe("pending");
+
+    resolveFirst();
+    const err = await observed;
+    expect(state).toBe("rejected");
+    expect(err).toBeInstanceOf(ScriptStoppedError);
+    expect(workspaceWrite).toHaveBeenCalledTimes(1);
+    expect(workspaceWrite).toHaveBeenCalledWith("notes/a.txt", "first");
+  });
+
+  it("stop FS write drain is bounded when a backend write hangs forever (R-096)", async () => {
+    vi.useFakeTimers();
+    const workspaceWrite = vi.fn(() => new Promise<void>(() => {}));
+    const h = manualHarness({ workspaceWrite });
+    const session = h.start("noop");
+    const w = h.workers[0];
+    w.emit({
+      type: "xbr-rpc",
+      runId: "run-test",
+      id: 1,
+      method: "writeFile",
+      args: ["notes/hang.txt", "x"],
+    });
+
+    for (let i = 0; i < 10 && workspaceWrite.mock.calls.length === 0; i++) {
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(workspaceWrite).toHaveBeenCalledTimes(1);
+
+    const outcome = session.done.then(
+      () => "resolved",
+      (e: unknown) => e,
+    );
+    session.stop();
+    await vi.advanceTimersByTimeAsync(SCRIPT_FS_DRAIN_TIMEOUT_MS - 10);
+    // Lifecycle IPC grace has elapsed long ago; still waiting on bounded FS drain.
+    expect(session.closed).toBe(true);
+    await vi.advanceTimersByTimeAsync(20);
+    const err = await outcome;
+    expect(err).toBeInstanceOf(ScriptStoppedError);
+    expect(String((err as Error).message)).toContain("可能稍后落盘");
+    expect(workspaceWrite).toHaveBeenCalledTimes(1);
+  });
+
   it("xbr.evaluate routes to script_action evaluate with native result and rejects on backend Err (M20)", async () => {
     const realIo: ScriptRunnerIo = {
       scriptAction,
@@ -692,7 +1006,7 @@ describe("scriptRunner sandbox and whitelist RPC", () => {
         console.log("eval-err", e.message);
       }
       `,
-      { io: realIo }
+      { io: realIo },
     );
     await run.session.done;
 
@@ -754,14 +1068,50 @@ describe("scriptRunner sandbox and whitelist RPC", () => {
     const session = h.start("noop");
     const w = h.workers[0];
 
-    w.emit({ type: "xbr-rpc", runId: "run-test", id: 1, method: "waitForSelector", args: [".slow", { timeout: 120_001 }] });
+    w.emit({
+      type: "xbr-rpc",
+      runId: "run-test",
+      id: 1,
+      method: "waitForSelector",
+      args: [".slow", { timeout: 120_001 }],
+    });
     w.emit({ type: "xbr-rpc", runId: "run-test", id: 2, method: "waitForLoad", args: [120_001] });
-    w.emit({ type: "xbr-rpc", runId: "run-test", id: 3, method: "waitForText", args: ["x", 120_001] });
-    w.emit({ type: "xbr-rpc", runId: "run-test", id: 4, method: "waitForNetworkIdle", args: [{ timeout: 120_001 }] });
-    w.emit({ type: "xbr-rpc", runId: "run-test", id: 5, method: "waitForSelector", args: [".ok", { timeout: 120_000 }] });
+    w.emit({
+      type: "xbr-rpc",
+      runId: "run-test",
+      id: 3,
+      method: "waitForText",
+      args: ["x", 120_001],
+    });
+    w.emit({
+      type: "xbr-rpc",
+      runId: "run-test",
+      id: 4,
+      method: "waitForNetworkIdle",
+      args: [{ timeout: 120_001 }],
+    });
+    w.emit({
+      type: "xbr-rpc",
+      runId: "run-test",
+      id: 5,
+      method: "waitForSelector",
+      args: [".ok", { timeout: 120_000 }],
+    });
     w.emit({ type: "xbr-rpc", runId: "run-test", id: 6, method: "waitForLoad", args: [120_000] });
-    w.emit({ type: "xbr-rpc", runId: "run-test", id: 7, method: "waitForText", args: ["x", 120_000] });
-    w.emit({ type: "xbr-rpc", runId: "run-test", id: 8, method: "waitForNetworkIdle", args: [{ timeout: 120_000 }] });
+    w.emit({
+      type: "xbr-rpc",
+      runId: "run-test",
+      id: 7,
+      method: "waitForText",
+      args: ["x", 120_000],
+    });
+    w.emit({
+      type: "xbr-rpc",
+      runId: "run-test",
+      id: 8,
+      method: "waitForNetworkIdle",
+      args: [{ timeout: 120_000 }],
+    });
 
     await vi.waitFor(() => expect(w.lastRpcReplies()).toHaveLength(8));
     const byId = new Map(w.lastRpcReplies().map((r) => [r.id, r]));
@@ -775,7 +1125,7 @@ describe("scriptRunner sandbox and whitelist RPC", () => {
     expect(h.io.scriptAction).toHaveBeenCalledTimes(4);
     expect(h.io.scriptAction).toHaveBeenCalledWith(
       "waitForSelector",
-      expect.objectContaining({ timeout: 120_000 })
+      expect.objectContaining({ timeout: 120_000 }),
     );
     session.stop();
     await session.done.catch(() => {});
@@ -794,7 +1144,7 @@ describe("scriptRunner sandbox and whitelist RPC", () => {
       try { await xbr.locateElement("[[bad", { by: "selector" }); console.log("loc-unexpected-ok"); }
       catch (e) { console.log("loc-rejected", e.message); }
       `,
-      { io: makeIo({ scriptAction }) }
+      { io: makeIo({ scriptAction }) },
     );
     await run.session.done;
     const texts = textLogs(run.logs);
@@ -830,11 +1180,11 @@ describe("scriptRunner sandbox and whitelist RPC", () => {
     const io = makeIo({ scriptAction });
     const run = startVmRun(
       `try { await xbr.listTabs(); } catch (e) { console.log("user-caught"); } console.log("after-catch");`,
-      { io, rpcTimeoutMs: 1_000, timeoutMs: 60_000 }
+      { io, rpcTimeoutMs: 1_000, timeoutMs: 60_000 },
     );
     const outcome = run.session.done.then(
       () => "resolved",
-      (e: unknown) => e
+      (e: unknown) => e,
     );
 
     for (let i = 0; i < 20 && scriptAction.mock.calls.length === 0; i++) {
@@ -858,7 +1208,7 @@ describe("scriptRunner sandbox and whitelist RPC", () => {
     const scriptAction = vi
       .fn()
       .mockImplementationOnce(
-        () => new Promise((resolve) => setTimeout(() => resolve({ title: "real" }), 20))
+        () => new Promise((resolve) => setTimeout(() => resolve({ title: "real" }), 20)),
       )
       .mockResolvedValueOnce({ active: "t-after", tabs: [] });
 
@@ -892,7 +1242,7 @@ describe("scriptRunner sandbox and whitelist RPC", () => {
             });
           }, 5);
         },
-      }
+      },
     );
     await run.session.done;
     expect(forgedSent).toBe(true);
@@ -906,7 +1256,10 @@ describe("scriptRunner sandbox and whitelist RPC", () => {
     // Drive onerror explicitly (as WebView2 does when module parsing fails).
     const session = h.start("const = ; syntax error");
     const w = h.workers[0];
-    w.onerror?.({ message: "SyntaxError: Unexpected token =", preventDefault: () => {} } as ErrorEvent);
+    w.onerror?.({
+      message: "SyntaxError: Unexpected token =",
+      preventDefault: () => {},
+    } as ErrorEvent);
     await expect(session.done).rejects.toThrow(/SyntaxError/);
     expect(w.terminate).toHaveBeenCalledTimes(1);
     expect(h.revoked).toEqual([w.url]);

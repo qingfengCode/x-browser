@@ -6,11 +6,13 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { PendingPageAskKey } from "./lib/injection-keys";
 import type { PageAskPayload } from "./lib/tauri";
 
-// Page↔AI cold-start handoff races: the slot bridges pre-listener delivery,
-// while live events and the take IPC response can complete in any order.
+// Page↔AI cold-start handoff races: the slot bridges pre-listener delivery via
+// peek (read-only) + compare-seq ack (never consumes on read, never acks a
+// newer slot by accident), while live events and peek IPC resolve in any order.
 const {
   onPageAskAi,
-  takePendingPageAsk,
+  peekPendingPageAsk,
+  ackPendingPageAsk,
   onTabsUpdated,
   onActiveChanged,
   onRerunRequest,
@@ -20,9 +22,11 @@ const {
   listTabs,
   activeTab,
   getSettings,
+  invoke,
 } = vi.hoisted(() => ({
   onPageAskAi: vi.fn(),
-  takePendingPageAsk: vi.fn(),
+  peekPendingPageAsk: vi.fn(),
+  ackPendingPageAsk: vi.fn(),
   onTabsUpdated: vi.fn(),
   onActiveChanged: vi.fn(),
   onRerunRequest: vi.fn(),
@@ -32,10 +36,11 @@ const {
   listTabs: vi.fn(),
   activeTab: vi.fn(),
   getSettings: vi.fn(),
+  invoke: vi.fn(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn().mockResolvedValue(undefined),
+  invoke,
   convertFileSrc: (path: string) => path,
 }));
 
@@ -44,7 +49,8 @@ vi.mock("./lib/tauri", async (importOriginal) => {
   return {
     ...orig,
     onPageAskAi,
-    takePendingPageAsk,
+    peekPendingPageAsk,
+    ackPendingPageAsk,
     onTabsUpdated,
     onActiveChanged,
     onRerunRequest,
@@ -94,10 +100,10 @@ function payload(seq: number, text: string): PageAskPayload {
   } as PageAskPayload;
 }
 
-describe("SidebarApp — page-ask cold-start handoff", () => {
-  let wrapper: VueWrapper | undefined;
+describe("SidebarApp — page-ask peek/ack cold-start handoff", () => {
+  let wrappers: VueWrapper[] = [];
   let livePageAsk: ((p: PageAskPayload) => void) | undefined;
-  let unlistenPageAsk: UnlistenFn;
+  let pageAskUnlistens: UnlistenFn[] = [];
   let unlistenTabs: UnlistenFn;
   let unlistenActive: UnlistenFn;
   let unlistenRerun: UnlistenFn;
@@ -106,11 +112,15 @@ describe("SidebarApp — page-ask cold-start handoff", () => {
   beforeEach(() => {
     setActivePinia(createPinia());
     providedAsks.length = 0;
+    wrappers = [];
     livePageAsk = undefined;
+    pageAskUnlistens = [];
 
     for (const m of [
+      invoke,
       onPageAskAi,
-      takePendingPageAsk,
+      peekPendingPageAsk,
+      ackPendingPageAsk,
       onTabsUpdated,
       onActiveChanged,
       onRerunRequest,
@@ -124,7 +134,6 @@ describe("SidebarApp — page-ask cold-start handoff", () => {
       m.mockReset();
     }
 
-    unlistenPageAsk = vi.fn();
     unlistenTabs = vi.fn();
     unlistenActive = vi.fn();
     unlistenRerun = vi.fn();
@@ -132,9 +141,12 @@ describe("SidebarApp — page-ask cold-start handoff", () => {
 
     onPageAskAi.mockImplementation(async (cb: (p: PageAskPayload) => void) => {
       livePageAsk = cb;
-      return unlistenPageAsk;
+      const u = vi.fn();
+      pageAskUnlistens.push(u);
+      return u;
     });
-    takePendingPageAsk.mockResolvedValue(null);
+    peekPendingPageAsk.mockResolvedValue(null);
+    ackPendingPageAsk.mockResolvedValue(true);
     onTabsUpdated.mockResolvedValue(unlistenTabs);
     onActiveChanged.mockResolvedValue(unlistenActive);
     onRerunRequest.mockResolvedValue(unlistenRerun);
@@ -144,17 +156,23 @@ describe("SidebarApp — page-ask cold-start handoff", () => {
     listTabs.mockResolvedValue([]);
     activeTab.mockResolvedValue(null);
     getSettings.mockResolvedValue({});
+    invoke.mockResolvedValue(undefined);
   });
 
   afterEach(() => {
-    wrapper?.unmount();
-    wrapper = undefined;
+    for (const w of wrappers.splice(0)) {
+      try {
+        w.unmount();
+      } catch {
+        // Already unmounted in the test body.
+      }
+    }
     useAgentStore().detach();
     document.body.innerHTML = "";
   });
 
   function mountSidebar() {
-    wrapper = mount(SidebarApp, {
+    const w = mount(SidebarApp, {
       global: {
         stubs: {
           AiSidebar: AiSidebarStub,
@@ -163,52 +181,77 @@ describe("SidebarApp — page-ask cold-start handoff", () => {
         },
       },
     });
-    return wrapper;
+    wrappers.push(w);
+    return w;
   }
 
-  it("keeps live P2 when stale cold-start P1 resolves later and never re-takes on live", async () => {
-    const initialTake = deferred<PageAskPayload | null>();
-    takePendingPageAsk.mockImplementation(() => initialTake.promise);
+  function unmountOne(w: VueWrapper) {
+    w.unmount();
+    wrappers = wrappers.filter((x) => x !== w);
+  }
+
+  it("keeps live P2 when stale cold-start peek P1 resolves later and never re-peeks on live", async () => {
+    const initialPeek = deferred<PageAskPayload | null>();
+    peekPendingPageAsk.mockImplementation(() => initialPeek.promise);
 
     const w = mountSidebar();
     await flushPromises();
 
     expect(livePageAsk).toBeDefined();
-    expect(takePendingPageAsk).toHaveBeenCalledTimes(1);
-    expect(takePendingPageAsk).toHaveBeenCalledWith(0);
+    expect(peekPendingPageAsk).toHaveBeenCalledTimes(1);
+    expect(peekPendingPageAsk).toHaveBeenCalledWith(0);
     const askRef = providedAsks[0]!;
     expect(askRef.value).toBeNull();
 
-    // Live P2 arrives while the initial take IPC is still in flight.
+    // Live P2 arrives while the initial peek IPC is still in flight.
     livePageAsk!(payload(2, "P2"));
     await flushPromises();
     expect(askRef.value).toMatchObject({ seq: 2, text: "P2" });
     expect(w.find(".ai-sidebar-stub").text()).toBe("P2");
-    // Live delivery must NOT fire an extra takePendingPageAsk.
-    expect(takePendingPageAsk).toHaveBeenCalledTimes(1);
+    expect(ackPendingPageAsk).toHaveBeenCalledWith(2);
+    // Live delivery must NOT fire an extra peekPendingPageAsk.
+    expect(peekPendingPageAsk).toHaveBeenCalledTimes(1);
 
-    // Stale cold-start slot copy P1 resolves after P2 was already displayed.
-    initialTake.resolve(payload(1, "P1"));
+    // Stale cold-start copy P1 resolves after P2 was already displayed.
+    initialPeek.resolve(payload(1, "P1"));
     await flushPromises();
 
     expect(askRef.value).toMatchObject({ seq: 2, text: "P2" });
     expect(w.find(".ai-sidebar-stub").text()).toBe("P2");
-    expect(takePendingPageAsk).toHaveBeenCalledTimes(1);
+    expect(peekPendingPageAsk).toHaveBeenCalledTimes(1);
   });
 
-  it("applies cold-start slot when nothing arrived live and dedupes equal/older seq", async () => {
-    takePendingPageAsk.mockResolvedValueOnce(payload(1, "P1"));
+  it("applies cold-start peek before acking and dedupes equal/older seq", async () => {
+    let backendSlot: PageAskPayload | null = payload(1, "P1");
+    let textWhenAcked: string | null | undefined;
+    peekPendingPageAsk.mockImplementation(async () =>
+      backendSlot ? { ...backendSlot } : null,
+    );
+    ackPendingPageAsk.mockImplementation(async (seq: number) => {
+      if (seq === 1 && backendSlot?.seq === 1) {
+        textWhenAcked = providedAsks[0]?.value?.text ?? null;
+      }
+      if (backendSlot && backendSlot.seq === seq) {
+        backendSlot = null;
+        return true;
+      }
+      return false;
+    });
 
     const w = mountSidebar();
     await flushPromises();
 
     const askRef = providedAsks[0]!;
-    expect(takePendingPageAsk).toHaveBeenCalledTimes(1);
-    expect(takePendingPageAsk).toHaveBeenCalledWith(0);
+    expect(peekPendingPageAsk).toHaveBeenCalledTimes(1);
+    expect(peekPendingPageAsk).toHaveBeenCalledWith(0);
     expect(askRef.value).toMatchObject({ seq: 1, text: "P1" });
+    // Apply happened BEFORE ack; ack cleared the slot for this seq.
+    expect(textWhenAcked).toBe("P1");
+    expect(ackPendingPageAsk).toHaveBeenCalledWith(1);
+    expect(backendSlot).toBeNull();
     expect(w.find(".ai-sidebar-stub").text()).toBe("P1");
 
-    // Duplicate P1 (equal seq) is ignored; a newer P3 wins.
+    // Duplicate P1 (equal seq) is ignored; a newer P3 wins and is acked.
     livePageAsk!(payload(1, "P1"));
     await flushPromises();
     expect(askRef.value).toMatchObject({ seq: 1, text: "P1" });
@@ -216,43 +259,46 @@ describe("SidebarApp — page-ask cold-start handoff", () => {
     livePageAsk!(payload(3, "P3"));
     await flushPromises();
     expect(askRef.value).toMatchObject({ seq: 3, text: "P3" });
-    expect(takePendingPageAsk).toHaveBeenCalledTimes(1);
+    expect(ackPendingPageAsk).toHaveBeenCalledWith(3);
+    expect(peekPendingPageAsk).toHaveBeenCalledTimes(1);
   });
 
-  it("clears local ref on unmount during take and ignores late resolutions without consuming the slot again", async () => {
-    const initialTake = deferred<PageAskPayload | null>();
-    takePendingPageAsk.mockImplementation(() => initialTake.promise);
+  it("clears local ref on unmount during peek and neither applies nor acks the late response", async () => {
+    const initialPeek = deferred<PageAskPayload | null>();
+    peekPendingPageAsk.mockImplementation(() => initialPeek.promise);
 
     const w = mountSidebar();
     await flushPromises();
-    expect(takePendingPageAsk).toHaveBeenCalledTimes(1);
+    expect(peekPendingPageAsk).toHaveBeenCalledTimes(1);
     const askRef = providedAsks[0]!;
 
     livePageAsk!(payload(2, "P2"));
     await flushPromises();
     expect(askRef.value).toMatchObject({ seq: 2, text: "P2" });
 
-    w.unmount();
-    wrapper = undefined;
+    unmountOne(w);
+    await flushPromises();
+    const ackCallsAtUnmount = ackPendingPageAsk.mock.calls.length;
 
-    expect(unlistenPageAsk).toHaveBeenCalledTimes(1);
+    expect(pageAskUnlistens[0]).toHaveBeenCalledTimes(1);
     expect(askRef.value).toBeNull();
-    // Unmount must NOT call takePendingPageAsk to clear the backend slot.
-    expect(takePendingPageAsk).toHaveBeenCalledTimes(1);
 
-    // Late live callback and late take response must not write refs.
+    // Late live callback and late peek response must not write refs or ack.
     livePageAsk!(payload(3, "P3"));
-    initialTake.resolve(payload(3, "P3"));
+    initialPeek.resolve(payload(3, "P3"));
     await flushPromises();
 
     expect(askRef.value).toBeNull();
-    expect(takePendingPageAsk).toHaveBeenCalledTimes(1);
+    expect(ackPendingPageAsk.mock.calls.length).toBe(ackCallsAtUnmount);
+    expect(peekPendingPageAsk).toHaveBeenCalledTimes(1);
+    expect(onTabsUpdated).not.toHaveBeenCalled();
+    expect(onActiveChanged).not.toHaveBeenCalled();
     expect(onRerunRequest).not.toHaveBeenCalled();
     expect(onSettingsChanged).not.toHaveBeenCalled();
   });
 
   it("unlistens a listener whose promise resolves after unmount and halts the remaining chain", async () => {
-    takePendingPageAsk.mockResolvedValueOnce(payload(1, "P1"));
+    peekPendingPageAsk.mockResolvedValueOnce(payload(1, "P1"));
     const rerunListen = deferred<UnlistenFn>();
     onRerunRequest.mockImplementation(() => rerunListen.promise);
 
@@ -260,14 +306,13 @@ describe("SidebarApp — page-ask cold-start handoff", () => {
     await flushPromises();
 
     expect(onRerunRequest).toHaveBeenCalledTimes(1);
-    expect(takePendingPageAsk).toHaveBeenCalledTimes(1);
+    expect(peekPendingPageAsk).toHaveBeenCalledTimes(1);
     const askRef = providedAsks[0]!;
     expect(askRef.value).toMatchObject({ seq: 1, text: "P1" });
 
-    w.unmount();
-    wrapper = undefined;
+    unmountOne(w);
 
-    expect(unlistenPageAsk).toHaveBeenCalledTimes(1);
+    expect(pageAskUnlistens[0]).toHaveBeenCalledTimes(1);
     expect(unlistenTabs).toHaveBeenCalledTimes(1);
     expect(unlistenActive).toHaveBeenCalledTimes(1);
     expect(unlistenRerun).not.toHaveBeenCalled();
@@ -281,28 +326,131 @@ describe("SidebarApp — page-ask cold-start handoff", () => {
     expect(lateRerunUnlisten).toHaveBeenCalledTimes(1);
     expect(onSettingsChanged).not.toHaveBeenCalled();
     expect(onAgentStatus).not.toHaveBeenCalled();
-    expect(takePendingPageAsk).toHaveBeenCalledTimes(1);
+    expect(peekPendingPageAsk).toHaveBeenCalledTimes(1);
   });
 
-  it("never calls takePendingPageAsk when unmounted before the first (page-ask) listener resolves", async () => {
+  it("never calls peekPendingPageAsk or ack when unmounted before the page-ask listener resolves", async () => {
     const firstListen = deferred<UnlistenFn>();
     onPageAskAi.mockImplementation(() => firstListen.promise);
 
     const w = mountSidebar();
     await flushPromises();
     expect(onPageAskAi).toHaveBeenCalledTimes(1);
-    expect(takePendingPageAsk).not.toHaveBeenCalled();
+    expect(peekPendingPageAsk).not.toHaveBeenCalled();
 
-    w.unmount();
-    wrapper = undefined;
+    unmountOne(w);
 
     const lateUnlisten = vi.fn();
     firstListen.resolve(lateUnlisten);
     await flushPromises();
 
     expect(lateUnlisten).toHaveBeenCalledTimes(1);
-    expect(takePendingPageAsk).not.toHaveBeenCalled();
+    expect(peekPendingPageAsk).not.toHaveBeenCalled();
+    expect(ackPendingPageAsk).not.toHaveBeenCalled();
     expect(onTabsUpdated).not.toHaveBeenCalled();
     expect(onActiveChanged).not.toHaveBeenCalled();
+  });
+
+  it("A peek slow then A unmounts: B peeks seq1 and acks it, A's late peek is dropped without apply/ack", async () => {
+    const p1 = payload(1, "P1-COLD");
+    let backendSlot: PageAskPayload | null = p1;
+    const aPeek = deferred<PageAskPayload | null>();
+
+    peekPendingPageAsk
+      .mockImplementationOnce(() => {
+        // Peek snapshots seq1 for A's response, but NEVER consumes the slot.
+        return aPeek.promise;
+      })
+      .mockImplementation(async () => (backendSlot ? { ...backendSlot } : null));
+
+    ackPendingPageAsk.mockImplementation(async (seq: number) => {
+      if (backendSlot && backendSlot.seq === seq) {
+        backendSlot = null;
+        return true;
+      }
+      return false;
+    });
+
+    const a = mountSidebar();
+    await flushPromises();
+    expect(peekPendingPageAsk).toHaveBeenCalledTimes(1);
+    expect(peekPendingPageAsk).toHaveBeenCalledWith(0);
+    expect(backendSlot).toEqual(p1); // peek did not consume the slot
+    expect(providedAsks[0]!.value).toBeNull();
+
+    // A unmounts before its peek IPC resolves: no put-back, no ack needed.
+    unmountOne(a);
+    expect(pageAskUnlistens[0]).toHaveBeenCalledTimes(1);
+    expect(ackPendingPageAsk).not.toHaveBeenCalled();
+
+    // Instance B mounts immediately: because A never consumed seq1, B peeks it.
+    const b = mountSidebar();
+    await flushPromises();
+    expect(peekPendingPageAsk).toHaveBeenCalledTimes(2);
+    expect(providedAsks[1]!.value).toMatchObject({ seq: 1, text: "P1-COLD" });
+    expect(b.find(".ai-sidebar-stub").text()).toBe("P1-COLD");
+    // B applied then acked seq1 -> slot cleared exactly once.
+    expect(ackPendingPageAsk).toHaveBeenCalledTimes(1);
+    expect(ackPendingPageAsk).toHaveBeenCalledWith(1);
+    expect(backendSlot).toBeNull();
+
+    // A's delayed peek response finally arrives — A is disposed and must drop
+    // it (no apply, no duplicate ack, no continuation of A's listener chain).
+    aPeek.resolve(p1);
+    await flushPromises();
+
+    expect(providedAsks[0]!.value).toBeNull();
+    expect(providedAsks[1]!.value).toMatchObject({ seq: 1, text: "P1-COLD" });
+    expect(ackPendingPageAsk).toHaveBeenCalledTimes(1);
+    expect(onTabsUpdated).toHaveBeenCalledTimes(1);
+    expect(backendSlot).toBeNull();
+  });
+
+  it("stale ack(seq1) after live seq2 never deletes a slot holding seq2", async () => {
+    const p1 = payload(1, "P1");
+    const p2 = payload(2, "P2");
+    // Backend `remember_page_ask` stored seq1; peek snapshots seq1 for reply.
+    let backendSlot: PageAskPayload | null = p1;
+    const initialPeek = deferred<PageAskPayload | null>();
+    const liveAck2Gate = deferred<void>();
+    const ackOrder: number[] = [];
+
+    peekPendingPageAsk.mockImplementation(() => initialPeek.promise);
+    ackPendingPageAsk.mockImplementation(async (seq: number) => {
+      ackOrder.push(seq);
+      // Simulate live ack(seq2) IPC still in flight on the wire while the
+      // stale peek's ack(seq1) arrives at the backend first.
+      if (seq === 2) await liveAck2Gate.promise;
+      if (backendSlot && backendSlot.seq === seq) {
+        backendSlot = null;
+        return true;
+      }
+      return false;
+    });
+
+    const w = mountSidebar();
+    await flushPromises();
+
+    // Backend remembers seq2 in slot BEFORE emitting live seq2.
+    backendSlot = { ...p2 };
+    livePageAsk!(p2);
+    await flushPromises();
+    const askRef = providedAsks[0]!;
+    expect(askRef.value).toMatchObject({ seq: 2, text: "P2" });
+
+    // Stale peek seq1 resolves while slot holds seq2 and live ack(2) is in flight.
+    initialPeek.resolve(p1);
+    await flushPromises();
+
+    // UI never regressed to P1; stale ack(1) ran and did NOT delete seq2.
+    expect(ackOrder).toEqual([2, 1]);
+    expect(askRef.value).toMatchObject({ seq: 2, text: "P2" });
+    expect(w.find(".ai-sidebar-stub").text()).toBe("P2");
+    expect(backendSlot).toEqual(p2);
+
+    // Live ack(2) finishes: it matches seq2 and clears the slot.
+    liveAck2Gate.resolve();
+    await flushPromises();
+    expect(backendSlot).toBeNull();
   });
 });

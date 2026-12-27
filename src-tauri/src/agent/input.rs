@@ -447,14 +447,29 @@ fn normalized_chord(key: &str) -> (Vec<&'static str>, String) {
     let (mut mods, main) = split_chord(key);
     mods.sort_unstable();
     mods.dedup();
-    (mods, main.to_ascii_lowercase())
+    let main_lower = main.to_ascii_lowercase();
+    // Canonicalize aliases accepted by vk_of_key_pure (e.g. f04, control) so
+    // block checks see the exact key that press_key will send.
+    let canonical_main = match main_lower.as_str() {
+        "control" => "ctrl".to_string(),
+        "escape" => "escape".to_string(),
+        _ => vk_of_key_pure(&main_lower)
+            .map(|(vk, _)| match vk {
+                0x09 => "tab".to_string(),
+                0x1B => "escape".to_string(),
+                0x70..=0x7B => format!("f{}", vk - 0x70 + 1),
+                _ => main_lower.clone(),
+            })
+            .unwrap_or(main_lower),
+    };
+    (mods, canonical_main)
 }
 
 /// Whether a key chord is window/OS-level and must be refused by tools:
-/// bare Win/Meta/Cmd, any Win/Cmd/Meta combo, `alt+f4`, `ctrl+w`,
-/// `ctrl+shift+w`, `ctrl+esc`/`ctrl+escape` and their `ctrl+shift` variants.
-/// Tab/newline/Unicode-whitespace padding after modifiers cannot bypass it
-/// because it shares `press_key`'s parser.
+/// bare Win/Meta/Cmd, any Win/Cmd/Meta combo, `alt+f4`, `alt+tab`,
+/// `alt+esc`/`alt+escape`, `ctrl+w`, `ctrl+shift+w`, `ctrl+esc`/`ctrl+escape`
+/// and their `ctrl+shift` variants. Tab/newline/Unicode-whitespace padding
+/// after modifiers cannot bypass it because it shares `press_key`'s parser.
 pub(crate) fn key_press_is_blocked(key: &str) -> bool {
     let (mods, main) = normalized_chord(key);
     if mods.contains(&"meta") {
@@ -466,6 +481,12 @@ pub(crate) fn key_press_is_blocked(key: &str) -> bool {
     matches!(
         (mods.as_slice(), main.as_str()),
         (["alt"], "f4")
+            | (["alt"], "tab")
+            | (["alt", "shift"], "tab")
+            | (["alt"], "esc")
+            | (["alt"], "escape")
+            | (["alt", "shift"], "esc")
+            | (["alt", "shift"], "escape")
             | (["ctrl"], "w")
             | (["ctrl", "shift"], "w")
             | (["ctrl"], "esc")
@@ -666,7 +687,10 @@ mod windows_impl {
     use windows_sys::Win32::System::Memory::{
         GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
     };
-    use windows_sys::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_UNICODETEXT};
+    use windows_sys::Win32::System::Ole::{
+        CF_BITMAP, CF_DIB, CF_DIBV5, CF_DSPBITMAP, CF_DSPENHMETAFILE, CF_DSPMETAFILEPICT,
+        CF_ENHMETAFILE, CF_HDROP, CF_METAFILEPICT, CF_OWNERDISPLAY, CF_UNICODETEXT,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         MapVirtualKeyW, SendInput, VkKeyScanW, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC,
         MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
@@ -742,7 +766,11 @@ mod windows_impl {
 
     fn page_host_hwnd(wv: &Webview, main_hwnd: HWND) -> Result<usize, String> {
         let key = wv.label().to_string();
-        if let Some(h) = HOST_HWND_CACHE.lock().get(&key).copied() {
+        // Copy the cached value and release the mutex BEFORE any branch that may
+        // lock it again. An `if let` scrutinee temporary guard lives through the
+        // whole branch and would self-deadlock on `lock().remove(...)`.
+        let cached = { HOST_HWND_CACHE.lock().get(&key).copied() };
+        if let Some(h) = cached {
             let hwnd = h as HWND;
             if unsafe { IsWindow(hwnd) } != 0
                 && (unsafe { IsChild(main_hwnd, hwnd) } != 0
@@ -1066,6 +1094,9 @@ mod windows_impl {
     /// the landing point to belong to the target page WebView (WindowFromPoint
     /// + IsChild, never chrome or another app).
     pub(crate) fn mouse_move_to(x: i32, y: i32) -> Result<(), String> {
+        if input_aborted() {
+            return Err("输入已中止（超时/取消），后续鼠标动作未发送".into());
+        }
         verify_current_watch(Some((x, y)), true)?;
         if unsafe { SetCursorPos(x, y) } == 0 {
             let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
@@ -1096,6 +1127,9 @@ mod windows_impl {
     /// blocking closure). Once down is sent, up is ALWAYS sent (never gated on
     /// focus, so a click-triggered focus change cannot stick a button down).
     fn click_here(x: i32, y: i32, button: &str) -> Result<(), String> {
+        if input_aborted() {
+            return Err("输入已中止（超时/取消），点击未发送".into());
+        }
         let (down, up) = match button {
             "right" => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
             "middle" => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
@@ -1108,6 +1142,9 @@ mod windows_impl {
     }
 
     pub(crate) fn mouse_wheel_at(x: i32, y: i32, dy: i32) -> Result<(), String> {
+        if input_aborted() {
+            return Err("输入已中止（超时/取消），滚轮未发送".into());
+        }
         mouse_move_to(x, y)?;
         verify_current_watch(Some((x, y)), true)?;
         let delta = dy.saturating_mul(120);
@@ -1124,6 +1161,9 @@ mod windows_impl {
     }
     impl HeldMouseButton {
         fn press(&mut self) -> Result<(), String> {
+            if input_aborted() {
+                return Err("输入已中止（超时/取消），鼠标键未按下".into());
+            }
             send_mouse(MOUSEEVENTF_LEFTDOWN, 0)?;
             self.down = true;
             Ok(())
@@ -1309,6 +1349,9 @@ mod windows_impl {
     /// `key_press_is_blocked`, and preserves Shift/AltGr required by the main
     /// key itself (VkKeyScanW high byte / case-preserved single letters).
     pub(crate) fn press_key(key: &str) -> Result<(), String> {
+        if input_aborted() {
+            return Err("输入已中止（超时/取消），按键未发送".into());
+        }
         verify_current_watch(None, false)?;
         let (mod_names, main_key) = super::split_chord(key);
         if main_key.is_empty() {
@@ -1434,7 +1477,10 @@ mod windows_impl {
         /// Press `vk` (down event) and remember it as held.
         fn press(&mut self, vk: u16) -> Result<(), String> {
             // Guard key-DOWN only; releases (release_last / Drop) call key_event
-            // directly and are NEVER blocked by focus/foreground checks.
+            // directly and are NEVER blocked by focus/foreground/abort checks.
+            if input_aborted() {
+                return Err("输入已中止（超时/取消），后续按键未发送".into());
+            }
             verify_current_watch(None, false)?;
             key_event(vk, false)?;
             self.vks.push(vk);
@@ -1506,9 +1552,64 @@ mod windows_impl {
         formats
     });
 
+    /// Handle/window-backed formats that cannot be snapshotted byte-wise and
+    /// faithfully reconstructed with `SetClipboardData`. If any is currently
+    /// advertised by the non-empty clipboard (including CF_HDROP copied files
+    /// and CF_BITMAP images), paste refuses to overwrite it at all.
+    const UNSNAPSHOTABLE_FORMATS: [u32; 8] = [
+        CF_BITMAP as u32,
+        CF_METAFILEPICT as u32,
+        CF_ENHMETAFILE as u32,
+        CF_HDROP as u32,
+        CF_OWNERDISPLAY as u32,
+        CF_DSPBITMAP as u32,
+        CF_DSPMETAFILEPICT as u32,
+        CF_DSPENHMETAFILE as u32,
+    ];
+
+    #[cfg(test)]
+    fn is_unsnapshotable_format(format: u32) -> bool {
+        UNSNAPSHOTABLE_FORMATS.contains(&format)
+    }
+
+    fn unsupported_clipboard_format_present() -> Option<u32> {
+        UNSNAPSHOTABLE_FORMATS
+            .iter()
+            .copied()
+            .find(|&f| unsafe { IsClipboardFormatAvailable(f) != 0 })
+    }
+
+    /// RAII owner of an `OpenClipboard` session. Drop closes in every branch;
+    /// no caller ever has to pair manual CloseClipboard with `?` returns.
+    struct ClipboardOpenGuard;
+
+    impl Drop for ClipboardOpenGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    fn open_clipboard() -> Result<ClipboardOpenGuard, String> {
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                Err("OpenClipboard failed".into())
+            } else {
+                Ok(ClipboardOpenGuard)
+            }
+        }
+    }
+
     /// The user's clipboard content as it was before our pastes.
+    #[derive(Clone)]
     struct ClipboardSnapshot {
         formats: Vec<(u32, Vec<u8>)>,
+        /// Sequence number of OUR paste text currently sitting on the OS
+        /// clipboard for which this user snapshot is owed. `None` before the
+        /// paste write commits. Guards against reusing a stale pending slot
+        /// after an external app (or a finished restore) changed the clipboard.
+        last_write_seq: Option<u32>,
     }
 
     /// The displaced clipboard waiting to be put back, and the ticket of the
@@ -1525,18 +1626,61 @@ mod windows_impl {
     impl RestoreQueue {
         /// The snapshot owed by the paste in flight, taking one now (through
         /// `save`, with the clipboard open) when none is pending.
+        #[cfg(test)]
         fn track(&mut self, save: impl FnOnce() -> ClipboardSnapshot) -> &ClipboardSnapshot {
             &self.slot.get_or_insert_with(|| (save(), 0)).0
         }
 
         /// Stamp the paste in flight as the one whose restorer may act — every
         /// later paste supersedes it. Returns the new ticket.
+        #[cfg(test)]
         fn stamp(&mut self) -> u64 {
             self.tickets += 1;
             if let Some(slot) = self.slot.as_mut() {
                 slot.1 = self.tickets;
             }
             self.tickets
+        }
+
+        /// Record a successfully written paste's user snapshot and its new OS
+        /// clipboard sequence + ticket, replacing any older/stale slot.
+        fn commit(&mut self, mut snapshot: ClipboardSnapshot, new_seq: u32) -> u64 {
+            self.tickets += 1;
+            snapshot.last_write_seq = Some(new_seq);
+            self.slot = Some((snapshot, self.tickets));
+            self.tickets
+        }
+
+        /// Reuse the pending user snapshot ONLY while the OS clipboard still
+        /// has the exact sequence number of our last paste. If an external app
+        /// copied new content meanwhile, returns None so the caller snapshots
+        /// THAT new content instead of restoring a stale old snapshot.
+        fn reusable_snapshot_for_seq(&self, observed_seq: u32) -> Option<ClipboardSnapshot> {
+            self.slot.as_ref().and_then(|(snap, _)| {
+                (snap.last_write_seq == Some(observed_seq)).then(|| snap.clone())
+            })
+        }
+
+        /// Current pending snapshot without removing it. Restorers clone this
+        /// BEFORE `OpenClipboard` so an `OpenClipboard` failure never loses the
+        /// only copy of the user's content.
+        fn peek(&self, ticket: u64) -> Option<ClipboardSnapshot> {
+            self.slot
+                .as_ref()
+                .filter(|slot| slot.1 == ticket)
+                .map(|slot| slot.0.clone())
+        }
+
+        /// Current pending snapshot regardless of ticket (test assertion helper).
+        #[cfg(test)]
+        fn current(&self) -> Option<ClipboardSnapshot> {
+            self.slot.as_ref().map(|slot| slot.0.clone())
+        }
+
+        /// Complete `ticket` only if it is still the newest ticket. A newer
+        /// paste's slot is never removed by an older worker.
+        fn complete(&mut self, ticket: u64) -> bool {
+            self.take(ticket).is_some()
         }
 
         /// Take the snapshot for `ticket`'s restorer. None when a later paste
@@ -1555,6 +1699,16 @@ mod windows_impl {
             slot: None,
             tickets: 0,
         });
+
+    /// Process-wide serialization for the WHOLE overwrite -> Ctrl+V -> target
+    /// read window, not merely `OpenClipboard`. Two concurrent CJK pastes used
+    /// to interleave between SetClipboardData and Ctrl+V so A's keystroke read
+    /// B's text. Lock order is strictly:
+    ///   `PASTE_SERIAL` -> `OpenClipboard` -> `RESTORE_QUEUE`
+    /// for paste; restore workers NEVER take `PASTE_SERIAL` and NEVER hold
+    /// `RESTORE_QUEUE` across sleep, `OpenClipboard`, or any clipboard call.
+    /// Hence no lock cycle (and no queue lock is held across a Sleep).
+    static PASTE_SERIAL: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
     /// Copy one clipboard format's memory. Call with the clipboard open. None
     /// when the format is absent or not delivered as memory.
@@ -1582,14 +1736,28 @@ mod windows_impl {
     }
 
     /// Snapshot the formats this build can restore. Call with the clipboard
-    /// open, before it is emptied.
-    fn save_clipboard() -> ClipboardSnapshot {
-        ClipboardSnapshot {
-            formats: SNAPSHOT_FORMATS
-                .iter()
-                .filter_map(|f| read_clipboard_format(*f).map(|bytes| (*f, bytes)))
-                .collect(),
+    /// open, before it is emptied. Conservative on delayed-render failures:
+    /// when a format advertises availability (`IsClipboardFormatAvailable`)
+    /// but its bytes cannot be read/locked, REFUSE to overwrite rather than
+    /// silently dropping that format from the restore list.
+    fn save_clipboard() -> Result<ClipboardSnapshot, String> {
+        let mut formats = Vec::new();
+        for &f in SNAPSHOT_FORMATS.iter() {
+            if unsafe { IsClipboardFormatAvailable(f) } == 0 {
+                continue;
+            }
+            let bytes = read_clipboard_format(f).ok_or_else(|| {
+                format!(
+                    "剪贴板格式 {} 暂时无法读取（可能为延迟渲染），已拒绝覆盖剪贴板",
+                    f
+                )
+            })?;
+            formats.push((f, bytes));
         }
+        Ok(ClipboardSnapshot {
+            formats,
+            last_write_seq: None,
+        })
     }
 
     /// Hand a snapshot back. Call with the clipboard open and emptied;
@@ -1615,20 +1783,47 @@ mod windows_impl {
         }
     }
 
+    /// Outcome of one restore attempt. `Busy` leaves the queue slot intact so
+    /// a later retry (or the next paste) still owns the user's snapshot.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ClipboardRestoreStatus {
+        Restored,
+        SequenceChanged,
+        Busy,
+    }
+
+    /// Pure sequence guard shared by BOTH checks in `restore_clipboard`:
+    /// before `OpenClipboard` and again AFTER `OpenClipboard` succeeds. The
+    /// post-open recheck closes the window in which the user copied something
+    /// new between our first sequence read and acquiring the clipboard.
+    fn sequence_is_unchanged(ours_seq: u32, observed_seq: u32) -> bool {
+        ours_seq == observed_seq
+    }
+
     /// Put the user's clipboard back — only while it still holds what OUR
     /// paste wrote (`ours_seq`). A different sequence number means the user
-    /// (or another app) changed the clipboard since, and theirs wins.
-    fn restore_clipboard(snapshot: &ClipboardSnapshot, ours_seq: u32) {
+    /// (or another app) changed the clipboard since, and theirs wins. Never
+    /// touches `RESTORE_QUEUE` or `PASTE_SERIAL`, so it can safely be called
+    /// without any mutex held (and without holding a lock across `OpenClipboard`).
+    fn restore_clipboard(snapshot: &ClipboardSnapshot, ours_seq: u32) -> ClipboardRestoreStatus {
         unsafe {
-            if GetClipboardSequenceNumber() != ours_seq {
-                return;
+            if !sequence_is_unchanged(ours_seq, GetClipboardSequenceNumber()) {
+                return ClipboardRestoreStatus::SequenceChanged;
             }
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
-                return;
+            let _clip = match open_clipboard() {
+                Ok(c) => c,
+                Err(_) => return ClipboardRestoreStatus::Busy,
+            };
+            // Re-check AFTER OpenClipboard: another writer may have changed
+            // the clipboard while we were opening it.
+            if !sequence_is_unchanged(ours_seq, GetClipboardSequenceNumber()) {
+                return ClipboardRestoreStatus::SequenceChanged;
             }
-            let _ = EmptyClipboard();
+            if EmptyClipboard() == 0 {
+                return ClipboardRestoreStatus::Busy;
+            }
             restore_clipboard_formats(snapshot);
-            let _ = CloseClipboard();
+            ClipboardRestoreStatus::Restored
         }
     }
 
@@ -1637,92 +1832,112 @@ mod windows_impl {
     /// the clipboard only when it gets round to the Ctrl+V keystroke. A busy
     /// page can take a long moment to do that, and restoring sooner made it
     /// paste the USER'S old clipboard text (or nothing at all) instead of
-    /// what was typed. The wait runs on its own thread, so typing itself
-    /// pays no delay.
+    /// what was typed.
     const CLIPBOARD_RESTORE_DELAY_MS: u64 = 2_500;
+    /// Fixed target-read window held under `PASTE_SERIAL` after Ctrl+V so no
+    /// next paste can overwrite the clipboard while the target is still
+    /// consuming this Ctrl+V (well inside `CLIPBOARD_RESTORE_DELAY_MS`).
+    const PASTE_TARGET_READ_WINDOW_MS: u64 = 200;
+    const CLIPBOARD_RESTORE_BUSY_RETRIES: u32 = 20;
+    const CLIPBOARD_RESTORE_BUSY_RETRY_MS: u64 = 50;
 
-    /// Put the clipboard back [`CLIPBOARD_RESTORE_DELAY_MS`] after paste
-    /// `ticket` — unless a later paste has superseded that ticket by then.
-    fn schedule_clipboard_restore(ticket: u64, ours_seq: u32) {
-        let spawned = std::thread::Builder::new()
-            .name("xbr-clipboard-restore".into())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS));
-                // (A plain `let`, so the queue lock is gone before the
-                // clipboard work below — a paste in flight never waits on it.)
-                let snapshot = RESTORE_QUEUE.lock().take(ticket);
-                if let Some(snapshot) = snapshot {
-                    restore_clipboard(&snapshot, ours_seq);
+    fn run_scheduled_clipboard_restore(ticket: u64, ours_seq: u32) {
+        std::thread::sleep(Duration::from_millis(CLIPBOARD_RESTORE_DELAY_MS));
+        for attempt in 0..=CLIPBOARD_RESTORE_BUSY_RETRIES {
+            // Lock is scoped ONLY around memory lookup — dropped before any
+            // sleep or clipboard API call.
+            let snapshot = { RESTORE_QUEUE.lock().peek(ticket) };
+            let Some(snapshot) = snapshot else {
+                // Superseded by a newer paste, or already restored.
+                return;
+            };
+            match restore_clipboard(&snapshot, ours_seq) {
+                ClipboardRestoreStatus::Restored | ClipboardRestoreStatus::SequenceChanged => {
+                    let mut queue = RESTORE_QUEUE.lock();
+                    queue.complete(ticket);
+                    return;
                 }
-            });
-        if spawned.is_err() {
-            // No thread to do it later — do it now rather than never.
-            let snapshot = RESTORE_QUEUE.lock().take(ticket);
-            if let Some(snapshot) = snapshot {
-                restore_clipboard(&snapshot, ours_seq);
+                ClipboardRestoreStatus::Busy => {
+                    if attempt < CLIPBOARD_RESTORE_BUSY_RETRIES {
+                        std::thread::sleep(Duration::from_millis(CLIPBOARD_RESTORE_BUSY_RETRY_MS));
+                    }
+                    // After final failure leave the slot pending: clipboard
+                    // still holds our paste, and a following paste reuses this
+                    // snapshot instead of snapshotting our own paste text.
+                }
             }
         }
     }
 
-    /// Put a string on the clipboard and paste it (Ctrl+V). Used for
-    /// characters/strings (CJK etc.) that have no virtual-key code.
-    ///
-    /// This overwrites the user's clipboard, so what was there is snapshotted
-    /// first and put back afterwards — shared across consecutive pastes
-    /// (`RestoreQueue`) and deferred past the keystroke
-    /// (`CLIPBOARD_RESTORE_DELAY_MS`).
-    fn paste_text(text: &str) -> Result<(), String> {
-        verify_current_watch(None, false)?;
-        let utf16: Vec<u16> = text.encode_utf16().collect();
-        let (ticket, ours_seq) = unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
-                return Err("OpenClipboard failed".into());
-            }
-            let size = (utf16.len() + 1) * 2;
-            let h = GlobalAlloc(GMEM_MOVEABLE, size);
-            if h.is_null() {
-                let _ = CloseClipboard();
-                return Err("GlobalAlloc failed".into());
-            }
-            let dst = GlobalLock(h) as *mut u16;
-            if dst.is_null() {
-                // Locking failed: the allocation is still uninitialized —
-                // handing it to SetClipboardData anyway (the old behavior)
-                // pasted GARBAGE. Bail out cleanly instead.
-                let _ = GlobalFree(h);
-                let _ = CloseClipboard();
-                return Err("GlobalLock failed".into());
-            }
-            for (i, u) in utf16.iter().enumerate() {
-                *dst.add(i) = *u;
-            }
-            *dst.add(utf16.len()) = 0; // NUL terminator
-            let _ = GlobalUnlock(h);
+    type RestoreJob = Box<dyn FnOnce() + Send + 'static>;
 
-            // The clipboard is about to be emptied — remember what's on it.
-            // The queue stays locked through the write so a pending restorer
-            // can't put the old content back between our EmptyClipboard and
-            // SetClipboardData.
-            let mut queue = RESTORE_QUEUE.lock();
-            let snapshot = queue.track(save_clipboard);
-            let _ = EmptyClipboard();
-            if SetClipboardData(CF_UNICODETEXT.into(), h).is_null() {
-                let _ = GlobalFree(h);
-                // Nothing was pasted — put the displaced content straight back.
-                restore_clipboard_formats(snapshot);
-                let _ = CloseClipboard();
-                return Err("SetClipboardData failed".into());
+    /// Put the clipboard back [`CLIPBOARD_RESTORE_DELAY_MS`] after paste
+    /// `ticket` — unless a later paste has superseded that ticket by then.
+    /// Returns Err when no restore thread could be scheduled; in that case the
+    /// original snapshot is restored IMMEDIATELY and `paste_text` MUST return
+    /// Err without sending Ctrl+V (never restore-then-paste into old content).
+    fn schedule_clipboard_restore(ticket: u64, ours_seq: u32) -> Result<(), String> {
+        schedule_clipboard_restore_with(ticket, ours_seq, |job| {
+            std::thread::Builder::new()
+                .name("xbr-clipboard-restore".into())
+                .spawn(job)
+                .map(drop)
+        })
+    }
+
+    fn schedule_clipboard_restore_with(
+        ticket: u64,
+        ours_seq: u32,
+        spawn: impl FnOnce(RestoreJob) -> std::io::Result<()>,
+    ) -> Result<(), String> {
+        let spawned = spawn(Box::new(move || {
+            run_scheduled_clipboard_restore(ticket, ours_seq);
+        }));
+        if let Err(e) = spawned {
+            let mut outcome = None;
+            for attempt in 0..=CLIPBOARD_RESTORE_BUSY_RETRIES {
+                let snapshot = { RESTORE_QUEUE.lock().peek(ticket) };
+                let Some(snapshot) = snapshot else {
+                    break;
+                };
+                match restore_clipboard(&snapshot, ours_seq) {
+                    ClipboardRestoreStatus::Restored => {
+                        let mut queue = RESTORE_QUEUE.lock();
+                        queue.complete(ticket);
+                        outcome = Some(ClipboardRestoreStatus::Restored);
+                        break;
+                    }
+                    ClipboardRestoreStatus::SequenceChanged => {
+                        let mut queue = RESTORE_QUEUE.lock();
+                        queue.complete(ticket);
+                        outcome = Some(ClipboardRestoreStatus::SequenceChanged);
+                        break;
+                    }
+                    ClipboardRestoreStatus::Busy => {
+                        if attempt < CLIPBOARD_RESTORE_BUSY_RETRIES {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                    }
+                }
             }
-            let ticket = queue.stamp();
-            drop(queue);
-            let seq = GetClipboardSequenceNumber();
-            let _ = CloseClipboard();
-            (ticket, seq)
-        };
-        // The paste is only read once the target gets round to the keystroke,
-        // so the restore has to outlive this call — and survive an abort
-        // mid-combo. Schedule it before any key goes out.
-        schedule_clipboard_restore(ticket, ours_seq);
+            let detail = match outcome {
+                Some(ClipboardRestoreStatus::Restored) => "已立即恢复原剪贴板",
+                Some(ClipboardRestoreStatus::SequenceChanged) => {
+                    "剪贴板已被外部更新，未覆盖外部内容"
+                }
+                _ => "原剪贴板暂被占用，已保留恢复快照且未继续发送按键",
+            };
+            return Err(format!(
+                "无法安排剪贴板恢复（{e}），已中止粘贴且未发送 Ctrl+V：{detail}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn send_paste_keystroke() -> Result<(), String> {
+        if input_aborted() {
+            return Err("输入已中止（超时/取消），粘贴按键未发送".into());
+        }
         // Ctrl+V. HeldMods re-sends the releases when a keystroke fails
         // mid-combo, so Ctrl can't stay stuck down.
         let mut held = HeldMods::default();
@@ -1735,6 +1950,90 @@ mod windows_impl {
         held.release_last()?;
         pause(20);
         Ok(())
+    }
+
+    /// Put a string on the clipboard and paste it (Ctrl+V). Used for
+    /// characters/strings (CJK etc.) that have no virtual-key code.
+    ///
+    /// `PASTE_SERIAL` serializes save/write -> restore scheduling -> Ctrl+V ->
+    /// `PASTE_TARGET_READ_WINDOW_MS` target read window. Concurrent pastes
+    /// cannot overwrite the clipboard before the previous paste's Ctrl+V has
+    /// been sent and given the target a fixed read window.
+    fn paste_text(text: &str) -> Result<(), String> {
+        let _serial = PASTE_SERIAL.lock();
+        if input_aborted() {
+            return Err("输入已中止（超时/取消），已取消剪贴板粘贴".into());
+        }
+        verify_current_watch(None, false)?;
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let (ticket, ours_seq) = {
+            let _clip = open_clipboard()?;
+            unsafe {
+                if let Some(f) = unsupported_clipboard_format_present() {
+                    return Err(format!(
+                        "剪贴板包含暂不支持安全快照恢复的格式（{}，如复制文件/位图），已拒绝覆盖",
+                        f
+                    ));
+                }
+
+                // Hold RESTORE_QUEUE only for memory bookkeeping + snapshot
+                // bytes while clipboard is open (no Sleep, no restore worker
+                // calls clipboard APIs while holding RESTORE_QUEUE). Mutate
+                // the queue slot ONLY after SetClipboardData succeeds, so a
+                // failed write never leaves a stale synthetic slot behind.
+                let mut queue = RESTORE_QUEUE.lock();
+                let before_seq = GetClipboardSequenceNumber();
+                let pending = queue.reusable_snapshot_for_seq(before_seq);
+                let snapshot = match pending {
+                    Some(s) => s,
+                    None => save_clipboard()?,
+                };
+
+                let size = (utf16.len() + 1) * 2;
+                let h = GlobalAlloc(GMEM_MOVEABLE, size);
+                if h.is_null() {
+                    return Err("GlobalAlloc failed".into());
+                }
+                let dst = GlobalLock(h) as *mut u16;
+                if dst.is_null() {
+                    let _ = GlobalFree(h);
+                    return Err("GlobalLock failed".into());
+                }
+                for (i, u) in utf16.iter().enumerate() {
+                    *dst.add(i) = *u;
+                }
+                *dst.add(utf16.len()) = 0; // NUL terminator
+                let _ = GlobalUnlock(h);
+
+                if EmptyClipboard() == 0 {
+                    let _ = GlobalFree(h);
+                    return Err("EmptyClipboard failed，已拒绝覆盖剪贴板".into());
+                }
+                if SetClipboardData(CF_UNICODETEXT.into(), h).is_null() {
+                    let _ = GlobalFree(h);
+                    // EmptyClipboard succeeded: clipboard is already open and
+                    // ours, so put the displaced snapshot straight back.
+                    restore_clipboard_formats(&snapshot);
+                    return Err("SetClipboardData failed".into());
+                }
+                // Still inside our exclusive OpenClipboard session: this is
+                // the exact sequence number of the paste text just written.
+                let seq = GetClipboardSequenceNumber();
+                let ticket = queue.commit(snapshot, seq);
+                (ticket, seq)
+            }
+            // `queue` (unsafe block) drops before `_clip` (outer block), so
+            // RESTORE_QUEUE is released before CloseClipboard.
+        };
+        // Restore MUST be scheduled before any key goes out. If scheduling
+        // fails it has already synchronously attempted to restore the original
+        // clipboard; return Err and NEVER send Ctrl+V afterwards.
+        schedule_clipboard_restore(ticket, ours_seq)?;
+        let key_result = send_paste_keystroke();
+        // Hold PASTE_SERIAL through a fixed target-read window even if the key
+        // release reported an error (a Ctrl+V may already have gone out).
+        pause(PASTE_TARGET_READ_WINDOW_MS);
+        key_result
     }
 
     /// Map a key name (or single character, case preserved) to a Windows
@@ -1772,6 +2071,7 @@ mod windows_impl {
         fn snap(tag: &str) -> ClipboardSnapshot {
             ClipboardSnapshot {
                 formats: vec![(13, tag.as_bytes().to_vec())],
+                last_write_seq: None,
             }
         }
 
@@ -1832,6 +2132,128 @@ mod windows_impl {
             // once each.
             for id in formats.iter().copied().filter(|f| *f >= 0xC000) {
                 assert_eq!(formats.iter().filter(|&&f| f == id).count(), 1);
+            }
+        }
+
+        #[test]
+        fn copied_files_and_bitmap_handle_formats_are_refused_before_overwrite() {
+            for f in [
+                CF_HDROP as u32,
+                CF_BITMAP as u32,
+                CF_METAFILEPICT as u32,
+                CF_ENHMETAFILE as u32,
+                CF_OWNERDISPLAY as u32,
+            ] {
+                assert!(
+                    is_unsnapshotable_format(f),
+                    "handle/owner format {f} must not be overwritten"
+                );
+            }
+            for f in [CF_UNICODETEXT as u32, CF_DIB as u32, CF_DIBV5 as u32] {
+                assert!(
+                    !is_unsnapshotable_format(f),
+                    "memory format {f} is snapshotted"
+                );
+            }
+        }
+
+        #[test]
+        fn restore_queue_peek_and_complete_never_drop_superseded_ownership() {
+            let mut q = RestoreQueue {
+                slot: None,
+                tickets: 0,
+            };
+            let t1 = q.commit(snap("user-original"), 101);
+            assert_eq!(text_of(&q.peek(t1).unwrap()), "user-original");
+            // Second paste while clipboard sequence is still our first paste
+            // (101) reuses the FIRST user snapshot, then stamps new seq 102.
+            let second_snapshot = q
+                .reusable_snapshot_for_seq(101)
+                .expect("our own sequence still on clipboard -> reuse user snapshot");
+            let t2 = q.commit(second_snapshot, 102);
+            assert_ne!(t1, t2);
+            assert!(q.peek(t1).is_none(), "t1 superseded by t2");
+            assert!(!q.complete(t1), "stale worker cannot complete newer ticket");
+            assert_eq!(
+                text_of(&q.peek(t2).unwrap()),
+                "user-original",
+                "t2 still owes the FIRST user snapshot"
+            );
+            assert!(q.complete(t2));
+            assert!(q.current().is_none(), "completed restore clears the slot");
+        }
+
+        #[test]
+        fn pending_snapshot_is_not_reused_after_external_clipboard_change() {
+            let mut q = RestoreQueue {
+                slot: None,
+                tickets: 0,
+            };
+            let t1 = q.commit(snap("old-user-A"), 500);
+            // Our paste A still owns sequence 500 -> consecutive paste reuses.
+            assert_eq!(
+                text_of(&q.reusable_snapshot_for_seq(500).unwrap()),
+                "old-user-A"
+            );
+            // External app copied "user-B" (sequence 501): stale pending slot
+            // must NOT be reused (and new commit replaces it and bumps ticket).
+            assert!(q.reusable_snapshot_for_seq(501).is_none());
+            let fresh_snapshot = q
+                .reusable_snapshot_for_seq(501)
+                .unwrap_or_else(|| snap("fresh-user-B"));
+            let t2 = q.commit(fresh_snapshot, 502);
+            assert_ne!(t1, t2);
+            assert!(q.peek(t1).is_none());
+            assert_eq!(text_of(&q.peek(t2).unwrap()), "fresh-user-B");
+            assert_eq!(
+                text_of(&q.reusable_snapshot_for_seq(502).unwrap()),
+                "fresh-user-B"
+            );
+            assert!(q.complete(t2));
+        }
+
+        #[test]
+        fn sequence_guard_rechecks_both_before_and_after_open_clipboard() {
+            let ours = 7_654_321u32;
+            // Both the pre-open read and the post-open read must equal ours_seq.
+            assert!(sequence_is_unchanged(ours, ours));
+            assert!(!sequence_is_unchanged(ours, ours + 1));
+            // Simulate: before OpenClipboard seq matched; while opening, the
+            // user copied a file -> after-open sequence differs, so NO restore.
+            let before_open = ours;
+            let after_open = ours.wrapping_add(1);
+            let allow_after_open =
+                sequence_is_unchanged(ours, before_open) && sequence_is_unchanged(ours, after_open);
+            assert!(!allow_after_open);
+        }
+
+        #[test]
+        fn restore_thread_spawn_failure_aborts_before_ctrl_v() {
+            // Real spawn-failure branch with an injected `io::Error`. Use a
+            // guaranteed non-current sequence number so restore_clipboard
+            // refuses without touching the real OS clipboard in unit tests.
+            let (ticket, foreign_seq) = {
+                let current = unsafe { GetClipboardSequenceNumber() };
+                let mut queue = RESTORE_QUEUE.lock();
+                let ticket = queue.commit(snap("unit-test-original"), current);
+                (ticket, current.wrapping_add(1))
+            };
+            let err = schedule_clipboard_restore_with(ticket, foreign_seq, |_| {
+                Err(std::io::Error::other("injected thread spawn failure"))
+            })
+            .unwrap_err();
+            assert!(err.contains("未发送 Ctrl+V"), "{err}");
+            assert!(err.contains("injected thread spawn failure"), "{err}");
+            assert!(
+                RESTORE_QUEUE.lock().peek(ticket).is_none(),
+                "foreign sequence cleaned up without overwriting clipboard"
+            );
+            const {
+                assert!(
+                    PASTE_TARGET_READ_WINDOW_MS > 0
+                        && PASTE_TARGET_READ_WINDOW_MS < CLIPBOARD_RESTORE_DELAY_MS,
+                    "serial read window stays inside deferred restore delay"
+                )
             }
         }
     }
@@ -1918,6 +2340,37 @@ mod windows_impl {
                 ]
             );
             assert!(still_held(&delivered).is_empty());
+        }
+
+        #[test]
+        fn aborted_sequence_stops_before_next_key_down_and_releases_held_mods() {
+            let _rec = Recorder::new(&[]);
+            let seq = InputSeq::new();
+            let result = run_with_seq(&seq, || {
+                let mut held = HeldMods::default();
+                held.press(VK_CONTROL)?;
+                seq.abort();
+                let main_result = held.press('a' as u16);
+                // Release paths never check abort: modifiers already down are
+                // always let go on the abort path.
+                held.release_all()?;
+                main_result.map(|_| ())
+            });
+            assert!(result.is_err());
+            assert_eq!(
+                Recorder::delivered(),
+                vec![(VK_CONTROL, false), (VK_CONTROL, true)],
+                "no key-down may be injected after seq.abort(), and Ctrl is released"
+            );
+
+            // A sequence aborted before press_key starts sends nothing at all.
+            let pre_aborted = InputSeq::new();
+            pre_aborted.abort();
+            assert!(run_with_seq(&pre_aborted, || press_key("ctrl+a")).is_err());
+            assert_eq!(
+                Recorder::delivered(),
+                vec![(VK_CONTROL, false), (VK_CONTROL, true)]
+            );
         }
 
         /// The main key's DOWN fails once Ctrl and Shift are already out (the
@@ -2082,33 +2535,63 @@ mod windows_impl {
 /// two 50ms probes), so calling them straight from an async fn parked a tokio
 /// worker for the whole sequence — every real click cost a worker ~150–250ms,
 /// and that worker is shared with the MCP server, timers and other commands.
+struct InputSeqAbortGuard(InputSeq);
+
+impl Drop for InputSeqAbortGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub(crate) async fn blocking_input<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
+    blocking_input_with_seq(InputSeq::new(), f).await
+}
+
+/// [`blocking_input`] with an explicit sequence token. Dropping the returned
+/// future (timeout / Stop `select!`) aborts the token before dropping the
+/// `spawn_blocking` JoinHandle, so the detached blocking thread stops at its
+/// next mouse/key boundary instead of continuing to inject OS input.
+pub(crate) async fn blocking_input_with_seq<T: Send + 'static>(
+    seq: InputSeq,
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let _abort_guard = InputSeqAbortGuard(seq.clone());
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(windows)]
         let _watch_scope = windows_impl::WatchScope::new();
-        f()
+        run_with_seq(&seq, f)
     })
     .await
     .map_err(|e| format!("输入任务失败: {}", e))?
 }
 
-/// The three real-input wrappers below run [`ensure_foreground`] INSIDE the same
-/// blocking step as the input itself.
-///
-/// `ensure_foreground` exists so a failed window switch aborts instead of
-/// sending events into whatever app the user is actually looking at. Calling it
-/// in a separate `await` left a window — the user Alt-Tabs between the check and
-/// the input — in which that guarantee did not hold, and the keystrokes landed
-/// in another application. `mouse_click`/`mouse_move`/`mouse_wheel` already do
-/// it atomically inside one closure.
+/// The foreground real-input wrappers run [`ensure_foreground`] INSIDE the same
+/// blocking step as the input itself. Each also holds an abort-on-drop guard
+/// for its sequence token: a caller that wraps the future in `timeout` or
+/// `tokio::select!` aborts the detached OS-input thread merely by dropping the
+/// wrapper future.
 pub(crate) async fn press_key_with_foreground(wv: Webview, key: String) -> Result<(), String> {
+    press_key_with_foreground_cancellable(InputSeq::new(), wv, key).await
+}
+
+/// Cancellable [`press_key_with_foreground`]: callers pass the same `InputSeq`
+/// handle to their timeout/cancel branch (and abort it on error) so the
+/// blocking keystroke loop observes Stop directly.
+pub(crate) async fn press_key_with_foreground_cancellable(
+    seq: InputSeq,
+    wv: Webview,
+    key: String,
+) -> Result<(), String> {
+    let _abort_guard = InputSeqAbortGuard(seq.clone());
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(windows)]
         let _watch_scope = windows_impl::WatchScope::new();
-        ensure_foreground(&wv)?;
-        press_key(&key)
+        run_with_seq(&seq, || {
+            ensure_foreground(&wv)?;
+            press_key(&key)
+        })
     })
     .await
     .map_err(|e| format!("输入任务失败: {}", e))?
@@ -2119,11 +2602,14 @@ pub(crate) async fn type_text_with_foreground(
     wv: Webview,
     text: String,
 ) -> Result<(), String> {
+    let _abort_guard = InputSeqAbortGuard(seq.clone());
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(windows)]
         let _watch_scope = windows_impl::WatchScope::new();
-        ensure_foreground(&wv)?;
-        run_with_seq(&seq, || type_text(&text))
+        run_with_seq(&seq, || {
+            ensure_foreground(&wv)?;
+            type_text(&text)
+        })
     })
     .await
     .map_err(|e| format!("输入任务失败: {}", e))?
@@ -2138,11 +2624,14 @@ pub(crate) async fn mouse_drag_with_foreground(
     y2: i32,
     steps: i32,
 ) -> Result<(), String> {
+    let _abort_guard = InputSeqAbortGuard(seq.clone());
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(windows)]
         let _watch_scope = windows_impl::WatchScope::new();
-        ensure_foreground(&wv)?;
-        run_with_seq(&seq, || mouse_drag(x1, y1, x2, y2, steps))
+        run_with_seq(&seq, || {
+            ensure_foreground(&wv)?;
+            mouse_drag(x1, y1, x2, y2, steps)
+        })
     })
     .await
     .map_err(|e| format!("输入任务失败: {}", e))?
@@ -2175,6 +2664,19 @@ mod seq_tests {
         });
         assert!(b_unaffected, "A's abort must not leak into B's section");
         assert!(!input_aborted(), "cleared after the sequence ends");
+    }
+
+    #[test]
+    fn dropping_wrapper_abort_guard_aborts_its_sequence() {
+        let seq = InputSeq::new();
+        {
+            let _guard = InputSeqAbortGuard(seq.clone());
+            assert!(!seq.aborted(), "live wrapper has not aborted its sequence");
+        }
+        assert!(
+            seq.aborted(),
+            "dropping wrapper future (timeout/select) aborts blocking seq"
+        );
     }
 }
 
@@ -2263,6 +2765,18 @@ mod chord_and_drag_tests {
             "ctrl+shift+esc",
             "ctrl+shift+escape",
             "shift+control+escape",
+            "alt+tab",
+            "ALT + TAB",
+            "alt+\tTab",
+            "alt+esc",
+            "alt+escape",
+            "alt+\nescape",
+            "ALT + ESC",
+            "shift+alt+tab",
+            "alt+shift+tab",
+            "alt+shift+esc",
+            "shift+alt+escape",
+            "alt+f04",
             "win+r",
             "win+\tr",
             "cmd+r",
@@ -2283,7 +2797,8 @@ mod chord_and_drag_tests {
             "esc",
             "w",
             "f4",
-            "alt+tab",
+            "alt",
+            "shift+tab",
             "shift+w",
             "shift+esc",
             "ctrl+s",

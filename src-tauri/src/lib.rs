@@ -227,7 +227,8 @@ pub fn run() {
             // Standalone sidebar window
             sidebar::toggle_sidebar,
             sidebar::open_sidebar_if_closed,
-            sidebar::take_pending_page_ask,
+            sidebar::peek_pending_page_ask,
+            sidebar::ack_pending_page_ask,
             sidebar::notify_rerun,
             sidebar::notify_open_settings,
             sidebar::start_divider_drag,

@@ -9,7 +9,12 @@ import { useTabsStore } from "../stores/tabs";
 import { useSettingsStore } from "../stores/settings";
 import { useInputHistory } from "../composables/useInputHistory";
 import { useDragResize } from "../composables/useDragResize";
-import { newId, IMAGE_ONLY_CONTENT, useSessionHistory, type SavedSession } from "../composables/useSessionHistory";
+import {
+  newId,
+  IMAGE_ONLY_CONTENT,
+  useSessionHistory,
+  type SavedSession,
+} from "../composables/useSessionHistory";
 import { parseSkill, useSkills } from "../composables/useSkills";
 import { useToastStore } from "../stores/toast";
 import SkillManager from "./SkillManager.vue";
@@ -17,11 +22,7 @@ import { fmtTime } from "../lib/format";
 import * as api from "../lib/tauri";
 import { errorMessage, friendlyError } from "../lib/errors";
 import { settleReply } from "../lib/chatReply";
-import {
-  GenericTaskKey,
-  PendingRerunKey,
-  PendingPageAskKey,
-} from "../lib/injection-keys";
+import { GenericTaskKey, PendingRerunKey, PendingPageAskKey } from "../lib/injection-keys";
 import type { DropdownOption } from "./Dropdown.vue";
 import ModeModelPicker from "./ModeModelPicker.vue";
 import ModelPicker from "./ModelPicker.vue";
@@ -113,8 +114,7 @@ function toggleReasoning(i: number) {
 // session and revisit old ones from the 🕘 history popup. Persistence (cap /
 // upsert / drop) lives in the useSessionHistory composable; this component
 // owns the snapshot builders, which orchestrate live refs + panel handles.
-const { sessions, currentId, upsertSession, removeSession, archiveScriptRun } =
-  useSessionHistory();
+const { sessions, currentId, upsertSession, removeSession, archiveScriptRun } = useSessionHistory();
 const showHistory = ref(false);
 const histEl = ref<HTMLElement | null>(null);
 // "More" menu anchored under the header's ⋯ button (ContextMenu instance).
@@ -138,8 +138,8 @@ provide(GenericTaskKey, genericTask);
  *  through the unconfigured CTAs (welcome / 前往设置 links). */
 function moreItems(): MenuItem[] {
   const items: MenuItem[] = [
-    { label: "会话记录", action: () => (showHistory.value = true, showSkills.value = false) },
-    { label: "技能管理", action: () => (showSkills.value = true, showHistory.value = false) },
+    { label: "会话记录", action: () => ((showHistory.value = true), (showSkills.value = false)) },
+    { label: "技能管理", action: () => ((showSkills.value = true), (showHistory.value = false)) },
     // Jobs overlay — same "revisit past output" category as the two above;
     // its old header button was the odd one out beside the close control.
     { label: "任务结果", action: () => emit("openJobs") },
@@ -166,7 +166,11 @@ function moreItems(): MenuItem[] {
  *  `m` lets callers archive a conversation under the mode being LEFT — the
  *  mode watcher fires after `mode.value` already switched, so it must tell
  *  this function which mode's content to read. */
-const extractingUsers = new WeakSet<object>();
+/** Stable ids of user bubbles whose turn is still extracting page context:
+ *  keyed by `UIMsg.id` (string), NEVER by object identity — iterating a `ref`
+ *  array yields reactive proxies so WeakSet.has(rawObj) was always false and
+ *  unanswered in-flight questions leaked into archived sessions. */
+const extractingUsers = new Set<string>();
 
 function saveCurrent(m?: Mode) {
   const cm = m ?? mode.value;
@@ -182,7 +186,7 @@ function saveCurrent(m?: Mode) {
         !m.pending &&
         !m.cancelled &&
         !m.kind &&
-        !extractingUsers.has(m)
+        !extractingUsers.has(m.id),
     );
     if (!msgs.length) {
       // Conversation emptied (turns deleted, or a first-turn stop during
@@ -254,7 +258,7 @@ function scheduleSave() {
  *  timeout) and a stream keeps mutating a detached message list. */
 function stopModeRun(m: Mode) {
   if (m === "ask") {
-    if (busy.value) cancelTask();
+    if (busy.value || sending.value) cancelTask();
   } else if (m === "agent" || m === "auto") {
     // Auto mode renders the SAME AgentPanel (the v-else branch). Leaving it
     // out let "new conversation" abandon a live run that kept driving the
@@ -366,9 +370,7 @@ function currentSessionText(): string | null {
   if (mode.value === "ask") {
     const msgs = messages.value.filter((m) => m.content);
     if (!msgs.length) return null;
-    return msgs
-      .map((m) => `${m.role === "user" ? "用户" : "AI"}: ${m.content}`)
-      .join("\n\n");
+    return msgs.map((m) => `${m.role === "user" ? "用户" : "AI"}: ${m.content}`).join("\n\n");
   }
   if (mode.value === "agent") {
     const turns = agentRef.value?.getTurns() || [];
@@ -379,7 +381,7 @@ function currentSessionText(): string | null {
         ...(t.items ?? []).map((it) =>
           it.kind === "action"
             ? `动作(${it.name ?? ""}): ${JSON.stringify(it.args ?? {})}\n结果: ${it.result ?? ""}${it.ok === false ? "（失败）" : ""}`
-            : `说明: ${it.text ?? ""}`
+            : `说明: ${it.text ?? ""}`,
         ),
       ])
       .join("\n\n");
@@ -397,6 +399,10 @@ async function saveCurrentAsSkill() {
   if (skillBusy.value || !configured.value) return;
   const text = currentSessionText();
   if (!text) return;
+  // Capture the session identity up front: a slow chat() reply must still save
+  // under the session it summarized, and only flag "已总结" on THAT session.
+  const titleAtStart = convTitle.value;
+  const sessionIdAtStart = currentId.value;
   skillBusy.value = true;
   try {
     const prompt = `你是技能提炼助手。请把下面的浏览器会话内容总结为一条可复用的「技能」（skill），供之后直接作为提示词让 AI 执行类似任务。
@@ -408,10 +414,12 @@ async function saveCurrentAsSkill() {
 ${text.slice(0, 12000)}
 =====`;
     const resp = await api.chat([{ role: "user", content: prompt }]);
-    addSkill(parseSkill(resp, convTitle.value), convTitle.value);
-    skillSaved.value = true;
-    clearTimeout(skillSavedTimer);
-    skillSavedTimer = window.setTimeout(() => (skillSaved.value = false), 2000);
+    const ok = await addSkill(parseSkill(resp, titleAtStart), titleAtStart);
+    if (ok && currentId.value === sessionIdAtStart) {
+      skillSaved.value = true;
+      clearTimeout(skillSavedTimer);
+      skillSavedTimer = window.setTimeout(() => (skillSaved.value = false), 2000);
+    }
   } catch (e) {
     // The button just stops spinning otherwise — no trace of a failure.
     console.error("[skill] 总结失败:", e);
@@ -443,6 +451,37 @@ function useSkill(id: string) {
   if (mode.value === "agent") selectAgentSkill(id);
   else loadSkillIntoInput(id);
   showSkills.value = false;
+}
+
+/** SkillManager CRUD handlers: report the real persistence outcome back to
+ *  the popup so it only closes / clears its draft on success. */
+async function saveSkillEdit(
+  id: string,
+  patch: { name: string; description: string; content: string },
+  done?: (ok: boolean) => void,
+) {
+  let ok = false;
+  try {
+    ok = await updateSkill(id, patch);
+  } catch (e) {
+    console.error("[skill] 更新失败:", e);
+    toast.error("技能保存失败", e);
+  }
+  done?.(ok);
+}
+
+async function createSkillManual(
+  draft: { name: string; description: string; content: string },
+  done?: (ok: boolean) => void,
+) {
+  let ok = false;
+  try {
+    ok = await addSkill(draft, "手动创建");
+  } catch (e) {
+    console.error("[skill] 新建失败:", e);
+    toast.error("技能保存失败", e);
+  }
+  done?.(ok);
 }
 
 /** Header 💾 (task mode): ping the active GenericPanel to open its
@@ -548,7 +587,7 @@ function useExample(t: string) {
 /** Image attachments need a multimodal model — the "+" menu's 插入图片 (and
  *  image paste) is gated on the active provider being able to see images. */
 const multimodal = computed(
-  () => (settings.active ? settings.providers[settings.active] : undefined)?.multimodal !== false
+  () => (settings.active ? settings.providers[settings.active] : undefined)?.multimodal !== false,
 );
 
 // --- rerun from JobsView ---
@@ -607,11 +646,21 @@ async function insertMsgToPage(text: string) {
   try {
     const res = await api.insertToPage(id, text);
     if (!res.ok) {
-      messages.value.push({ id: newId(), role: "assistant", kind: "hint", content: "⚠ 无法填入页面：" + (res.error || "请先点击页面上的输入框") });
+      messages.value.push({
+        id: newId(),
+        role: "assistant",
+        kind: "hint",
+        content: "⚠ 无法填入页面：" + (res.error || "请先点击页面上的输入框"),
+      });
       scrollToBottom();
     }
   } catch (e) {
-    messages.value.push({ id: newId(), role: "assistant", kind: "hint", content: "⚠ 填入失败：" + errorMessage(e) });
+    messages.value.push({
+      id: newId(),
+      role: "assistant",
+      kind: "hint",
+      content: "⚠ 填入失败：" + errorMessage(e),
+    });
     scrollToBottom();
   }
 }
@@ -725,29 +774,44 @@ function readFileAsDataURL(file: File): Promise<string> {
   });
 }
 
-/** In-flight FileReader decodes. send() waits for these before snapshotting
- *  attachments — picking a large image and hitting Enter instantly used to
- *  send WITHOUT the image (it attaches right after the message went out). */
-let pendingReads: Promise<unknown>[] = [];
+/** In-flight FileReader BATCH promises (each resolving to this batch's
+ *  successfully decoded data URIs in pick order). Each `addFiles` starts every
+ *  read in that batch at once and registers ONE batch promise, removed only
+ *  when the whole batch settles — send() snapshots and awaits ONLY the batches
+ *  already in flight when send began, never batches added afterwards. */
+let pendingReads: Promise<string[]>[] = [];
 
-async function addFiles(files: FileList | File[]) {
+function addFiles(files: FileList | File[]) {
   const arr = Array.from(files).filter((f) => f.type.startsWith("image/"));
-  for (const f of arr) {
-    const p = readFileAsDataURL(f).then((uri) => {
-      attachedImages.value.push(uri);
-    });
-    pendingReads.push(p);
-    try {
-      await p;
-    } catch (e) {
-      // A FileReader failure rejects `p`; without this the callers (which do
-      // not await) saw an unhandled rejection and the attachment silently
-      // never appeared.
-      toast.error("图片读取失败", e);
-    } finally {
-      pendingReads = pendingReads.filter((x) => x !== p);
-    }
-  }
+  if (!arr.length) return;
+  const uris: Array<string | null> = new Array(arr.length).fill(null);
+  // Kick off ALL FileReaders synchronously (a slow first image used to hold
+  // up starting the second one because the loop awaited per file).
+  const tasks = arr.map((f, i) =>
+    readFileAsDataURL(f).then(
+      (uri) => {
+        uris[i] = uri;
+      },
+      (e) => {
+        // A FileReader failure is toasted per failed image (as before) and
+        // does not reject the batch or drop the other images.
+        toast.error("图片读取失败", e);
+      },
+    ),
+  );
+  // Append successful decodes in pick order ONLY once the whole batch has
+  // settled, then remove THIS batch from pendingReads (before batch resolves).
+  // The push keeps `attachedImages` previews working for unsent drafts; send()
+  // also reads each snapshotted batch's returned URI array so post-send batches
+  // never leak into the in-flight message (and removes only its own URIs from
+  // the preview afterwards).
+  const batch: Promise<string[]> = Promise.all(tasks).then(() => {
+    const ready = uris.filter((u): u is string => !!u);
+    if (ready.length) attachedImages.value.push(...ready);
+    pendingReads = pendingReads.filter((x) => x !== batch);
+    return ready;
+  });
+  pendingReads.push(batch);
 }
 
 function onPaste(e: ClipboardEvent) {
@@ -801,19 +865,51 @@ function scheduleScroll() {
   }
 }
 
+/** Monotonic token of the active send: Stop (`cancelTask`) bumps `sendEpoch`
+ *  and releases `sending` immediately; an older send's `finally` only clears
+ *  the lock when its token still owns the current epoch. */
+let sendEpoch = 0;
+/** Token of the most recently STARTED send (unlike `sendEpoch`, Stop does not
+ *  change it): tells an older send whether a new send succeeded it or it was
+ *  merely stopped by the user. */
+let lastSendToken = 0;
+
 async function send() {
   // `sending` is a SYNCHRONOUS re-entry lock: `busy` only turns on after the
   // (slow) page-context extraction below, so a double Enter / double click
   // used to slip through and start two streams. Set it before any await.
   if (mode.value !== "ask" || busy.value || sending.value) return;
-  if (!input.value.trim() && !attachedImages.value.length) return;
+  if (!input.value.trim() && !attachedImages.value.length && !pendingReads.length) return;
+  // Snapshot composer text, already-attached images and the CURRENT read
+  // batches synchronously on entry: anything typed or attached after this
+  // point belongs to the next draft, not this message.
+  const rawTextAtSend = input.value;
+  const text = rawTextAtSend.trim();
+  const initialImages = [...attachedImages.value];
+  const batchesAtSend = pendingReads.slice();
   sending.value = true;
+  const token = ++sendEpoch;
+  lastSendToken = token;
   try {
-    // Wait for in-flight image decodes so the snapshot below includes images
-    // the user attached a moment ago (see `pendingReads`).
-    if (pendingReads.length) await Promise.allSettled(pendingReads);
-    const text = input.value.trim();
-    const imgs = [...attachedImages.value];
+    // Wait ONLY for batches that already existed at send entry — never loop
+    // on `pendingReads` (which would absorb later picks into this message).
+    // No-await fast path when no decodes are pending, as before.
+    let decodedInBatches: string[] = [];
+    if (batchesAtSend.length) {
+      const settled = await Promise.allSettled(batchesAtSend);
+      decodedInBatches = settled.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
+    }
+    if (token !== sendEpoch || mode.value !== "ask") return;
+    // Combine pre-attached images with this send's batch results in order,
+    // deduping URIs (batch `.then` also pushes them into `attachedImages`).
+    const seenUris = new Set<string>();
+    const imgs: string[] = [];
+    for (const uri of [...initialImages, ...decodedInBatches]) {
+      if (uri && !seenUris.has(uri)) {
+        seenUris.add(uri);
+        imgs.push(uri);
+      }
+    }
     if (!text && !imgs.length) return;
 
     if (!configured.value) {
@@ -835,10 +931,14 @@ async function send() {
     const convId = currentId.value;
     const epochAtSend = sessionEpoch;
     messages.value.push(userMsg);
-    extractingUsers.add(userMsg);
+    extractingUsers.add(userMsg.id);
     if (text) pushHistory(text);
-    input.value = "";
-    attachedImages.value = [];
+    // Consume ONLY what this message took: leave `input` alone if the user
+    // edited/appended to it while decodes were pending, and remove only the
+    // consumed URIs from the preview (images from later batches stay).
+    if (input.value === rawTextAtSend) input.value = "";
+    const consumedUris = new Set(imgs);
+    attachedImages.value = attachedImages.value.filter((uri) => !consumedUris.has(uri));
     stickToBottom.value = true;
     scrollToBottom(true);
 
@@ -847,7 +947,8 @@ async function send() {
     // `extractTab` must be able to cancel this turn (busy is what makes the
     // button a stop button), and this send must verify it's still valid
     // afterwards instead of streaming into a detached message list.
-    const jobId = "chat-" + (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2));
+    const jobId =
+      "chat-" + (crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).slice(2));
     currentJob.value = jobId;
 
     // Create the reply placeholder BEFORE the slow page-context extraction:
@@ -855,24 +956,32 @@ async function send() {
     // needs a pending assistant bubble to mark/stop (without one, the stop
     // button did nothing, the typed text vanished, and the orphan user message
     // stayed in the conversation).
-    const placeholder = reactive<UIMsg>({ id: newId(), role: "assistant", content: "", pending: true });
+    const placeholder = reactive<UIMsg>({
+      id: newId(),
+      role: "assistant",
+      content: "",
+      pending: true,
+    });
     messages.value.push(placeholder);
 
     let pageContext = "";
     const id = tabs.activeId;
-    if (id) {
-      try {
-        const ext = await api.extractTab(id);
-        pageContext = ext.text || "";
-      } catch {
-        /* ignore — chat without context */
+    try {
+      if (id) {
+        try {
+          const ext = await api.extractTab(id);
+          pageContext = ext.text || "";
+        } catch {
+          /* ignore — chat without context */
+        }
       }
+    } finally {
+      extractingUsers.delete(userMsg.id);
     }
 
-    extractingUsers.delete(userMsg);
     // Cancelled or superseded while extracting context → abandon this send
     // (and release the busy lock — it would otherwise stick forever).
-    if (mode.value !== "ask" || currentJob.value !== jobId) {
+    if (mode.value !== "ask" || currentJob.value !== jobId || token !== sendEpoch) {
       placeholder.pending = false;
       placeholder.cancelled = true;
       if (currentJob.value === jobId) currentJob.value = null;
@@ -889,10 +998,13 @@ async function send() {
       if (userUnanswered) removeMsgAt(ui);
 
       // Restore the draft and sync the archive ONLY into the SAME conversation
-      // this send started in — never into a session opened/switched meanwhile.
+      // this send started in AND when no newer send took over meanwhile. If a
+      // new send started after Stop, its input/draft/stream must not be
+      // overwritten by this old send's restored text/images or archive save.
       const sameSession =
         mode.value === "ask" && currentId.value === convId && sessionEpoch === epochAtSend;
-      if (sameSession) {
+      const supersededByNewerSend = lastSendToken !== token;
+      if (sameSession && !supersededByNewerSend) {
         clearScheduledSave();
         if (userUnanswered) {
           if (!input.value.trim()) input.value = text;
@@ -957,43 +1069,54 @@ async function send() {
     // WITHOUT a reply says which kind of nothing it was (`settleReply`) —
     // it used to read "(空回复)" whether the provider said nothing, thought
     // without answering, was cut off, or never answered at all.
-    const end = { sawEvent: false, sawDone: false, sawThinking: false, truncated: false, failed: false };
+    const end = {
+      sawEvent: false,
+      sawDone: false,
+      sawThinking: false,
+      truncated: false,
+      failed: false,
+    };
     try {
-      await api.chatStream(history, pageContext, (e) => {
-        // Ignore everything after the user hit stop.
-        if (placeholder.cancelled) return;
-        end.sawEvent = true;
-        if (e.kind === "thinking") {
-          end.sawThinking = true;
-          thinkingBuf += e.text;
-          queueFlush();
-        } else if (e.kind === "delta") {
-          deltaBuf += e.text;
-          queueFlush();
-        } else if (e.kind === "done") {
-          end.sawDone = true;
-          end.truncated = !!e.truncated;
-          // Land any buffered deltas first, then the canonical full text.
-          flushNow();
-          placeholder.content = e.full || placeholder.content;
-        } else if (e.kind === "error") {
-          end.failed = true;
-          flushNow();
-          // The tab bar's global stop cancels the backend task WITHOUT going
-          // through cancelTask(), so the stop arrives as a terminal error event.
-          // Render it as the stop it is, not as "出错了：已取消".
-          if (/已取消|cancelled/i.test(e.message || "")) {
-            placeholder.cancelled = true;
-            if (!placeholder.content) {
-              placeholder.content = "⏹ 已终止";
+      await api.chatStream(
+        history,
+        pageContext,
+        (e) => {
+          // Ignore everything after the user hit stop.
+          if (placeholder.cancelled) return;
+          end.sawEvent = true;
+          if (e.kind === "thinking") {
+            end.sawThinking = true;
+            thinkingBuf += e.text;
+            queueFlush();
+          } else if (e.kind === "delta") {
+            deltaBuf += e.text;
+            queueFlush();
+          } else if (e.kind === "done") {
+            end.sawDone = true;
+            end.truncated = !!e.truncated;
+            // Land any buffered deltas first, then the canonical full text.
+            flushNow();
+            placeholder.content = e.full || placeholder.content;
+          } else if (e.kind === "error") {
+            end.failed = true;
+            flushNow();
+            // The tab bar's global stop cancels the backend task WITHOUT going
+            // through cancelTask(), so the stop arrives as a terminal error event.
+            // Render it as the stop it is, not as "出错了：已取消".
+            if (/已取消|cancelled/i.test(e.message || "")) {
+              placeholder.cancelled = true;
+              if (!placeholder.content) {
+                placeholder.content = "⏹ 已终止";
+                placeholder.kind = "hint";
+              }
+            } else {
+              placeholder.content = "出错了：" + friendlyError(e.message || "");
               placeholder.kind = "hint";
             }
-          } else {
-            placeholder.content = "出错了：" + friendlyError(e.message || "");
-            placeholder.kind = "hint";
           }
-        }
-      }, jobId);
+        },
+        jobId,
+      );
     } catch (e) {
       end.failed = true;
       flushNow();
@@ -1021,19 +1144,31 @@ async function send() {
       // Only clear the job if this stream still owns it (a stop may have already
       // cleared it, or a newer send may have taken over).
       if (currentJob.value === jobId) currentJob.value = null;
-      scrollToBottom();
-      focusComposer();
-      scheduleSave(); // auto-archive the finished turn (debounced)
+      // A Stop bumps `sendEpoch` (so the stopped turn still needs its final
+      // archive/focus), while a NEWER send bumps `lastSendToken` (this old
+      // send must then leave the UI alone).
+      if (token === lastSendToken) {
+        scrollToBottom();
+        focusComposer();
+        scheduleSave(); // auto-archive the finished/stopped turn (debounced)
+      }
     }
   } finally {
-    sending.value = false;
+    // Never release a NEWER send's lock (or resurrect one after Stop cleared
+    // it): only the send that still owns the epoch touches `sending`.
+    if (token === sendEpoch) sending.value = false;
   }
 }
 
 /** User hit stop: mark the reply cancelled and ask the backend to halt. */
 function cancelTask() {
+  // Release the synchronous send lock and invalidate the active send's token
+  // right away — even if Stop was hit during `extractTab` while an old async
+  // chain is still unwinding, a new message must be sendable immediately.
+  sendEpoch++;
+  sending.value = false;
   const id = currentJob.value;
-  if (!busy.value || !id) return;
+  if (!id) return;
   // Find the actual streaming placeholder — the LAST message may be a
   // "fill into page" hint pushed after the placeholder (insertMsgToPage), so
   // taking messages[length-1] could mark the wrong message and leave the
@@ -1041,17 +1176,17 @@ function cancelTask() {
   // as an error instead of a clean stop).
   const last = [...messages.value]
     .reverse()
-    .find((m) => m.role === "assistant" && m.pending);
+    .find((m) => m.role === "assistant" && m.pending && !m.cancelled);
   if (last) {
     last.cancelled = true;
+    last.pending = false;
     // A reply stopped before its first token only shows our placeholder.
     if (!last.content) {
       last.content = "⏹ 已终止";
       last.kind = "hint";
     }
-    // `extractingUsers` WeakSet already excludes pre-extraction user bubbles
-    // from interim archives while extraction is still in flight; once in the
-    // stream phase a visible user question must stay archived with its turn.
+    // `extractingUsers` (by message id) already excludes pre-extraction user
+    // bubbles from interim archives while extraction is still in flight.
   }
   api.cancelAgentTask(id).catch(() => {});
   currentJob.value = null; // release the input immediately; backend drains in background
@@ -1108,7 +1243,7 @@ watch(
   // body still holds `openingSession = true`. With the default "pre" flush
   // the watcher fires in a microtask after openSession() returns — the guard
   // was always false and session restores got overwritten by this reset.
-  { flush: "sync" }
+  { flush: "sync" },
 );
 </script>
 
@@ -1134,7 +1269,15 @@ watch(
         @mousedown.stop
         @click="agentRef?.toggleTabs()"
       >
-        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">
+        <svg
+          viewBox="0 0 16 16"
+          width="13"
+          height="13"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.4"
+          stroke-linejoin="round"
+        >
           <rect x="2.5" y="5" width="8" height="8" rx="1" />
           <path d="M5.5 5V3.5a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H11" />
         </svg>
@@ -1143,17 +1286,20 @@ watch(
       <!-- New conversation: high-frequency action, kept as a direct button
            left of the ⋯ menu. -->
       <button class="head-btn" title="新建会话" @click="newConversation">
-        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+        <svg
+          viewBox="0 0 16 16"
+          width="13"
+          height="13"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.5"
+          stroke-linecap="round"
+        >
           <path d="M8 3.5v9M3.5 8h9" />
         </svg>
       </button>
       <!-- More: review/history entries (history / skills / jobs) + template. -->
-      <button
-        class="head-btn"
-        :class="{ on: !!moreMenu }"
-        title="更多"
-        @click="openMoreMenu"
-      >
+      <button class="head-btn" :class="{ on: !!moreMenu }" title="更多" @click="openMoreMenu">
         <svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor">
           <circle cx="3.5" cy="8" r="1.3" />
           <circle cx="8" cy="8" r="1.3" />
@@ -1163,7 +1309,15 @@ watch(
       <!-- Close at the very edge (used to live in SidebarApp's drag strip;
            the jobs button that kept it company moved into the ⋯ menu). -->
       <button class="head-btn win-close" title="关闭 AI 助手" @click="emit('closeSidebar')">
-        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+        <svg
+          viewBox="0 0 16 16"
+          width="13"
+          height="13"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.5"
+          stroke-linecap="round"
+        >
           <path d="M4 4l8 8M12 4l-8 8" />
         </svg>
       </button>
@@ -1192,12 +1346,20 @@ watch(
           @click="openSession(s)"
           @keydown.enter="openSession(s)"
         >
-          <span class="hist-icon"><Icon :name="s.mode === 'script' ? 'list' : 'sparkles'" :size="12" /></span>
+          <span class="hist-icon"
+            ><Icon :name="s.mode === 'script' ? 'list' : 'sparkles'" :size="12"
+          /></span>
           <span class="hist-text">{{ s.title || "未命名会话" }}</span>
           <span class="hist-time">{{ fmtTime(s.ts) }}</span>
           <!-- `keydown.stop` only: Enter / Space on the focused button is a
                native click, and must not also reach the row's open handler. -->
-          <button class="hist-del" title="删除" aria-label="删除会话" @click.stop="deleteSession(s.id)" @keydown.stop>
+          <button
+            class="hist-del"
+            title="删除"
+            aria-label="删除会话"
+            @click.stop="deleteSession(s.id)"
+            @keydown.stop
+          >
             <Icon name="trash" :size="12" />
           </button>
         </div>
@@ -1212,10 +1374,10 @@ watch(
       :skills="skills"
       :can-use="mode === 'ask' || mode === 'agent'"
       @close="showSkills = false"
-      @update="updateSkill"
+      @update="saveSkillEdit"
       @remove="removeSkill"
       @use="useSkill"
-      @create="(d) => addSkill(d, '手动创建')"
+      @create="createSkillManual"
     />
 
     <!-- Ask mode: chat -->
@@ -1227,15 +1389,23 @@ watch(
             <div class="welcome-title">AI 助手</div>
             <div v-if="!settings.loaded" class="welcome-sub">正在加载模型配置…</div>
             <template v-else-if="!configured">
-              <div class="welcome-sub">欢迎使用 AI 浏览器<br />支持 OpenAI / 智谱 GLM / DeepSeek / Ollama 等兼容接口</div>
-              <button class="welcome-cta" @click="emit('openSettings')"><Icon name="settings" :size="13" /> 配置 AI 模型</button>
+              <div class="welcome-sub">
+                欢迎使用 AI 浏览器<br />支持 OpenAI / 智谱 GLM / DeepSeek / Ollama 等兼容接口
+              </div>
+              <button class="welcome-cta" @click="emit('openSettings')">
+                <Icon name="settings" :size="13" /> 配置 AI 模型
+              </button>
             </template>
             <template v-else>
-              <div class="welcome-sub">向 AI 提问关于当前页面的问题，<br />或让它总结、翻译网页内容。</div>
+              <div class="welcome-sub">
+                向 AI 提问关于当前页面的问题，<br />或让它总结、翻译网页内容。
+              </div>
               <div class="welcome-chips">
                 <button v-for="ex in examples" :key="ex" @click="useExample(ex)">{{ ex }}</button>
               </div>
-              <div class="welcome-note">在输入框左下角可切换「任务 / 智能体 / 脚本」，让 AI 自动操作网页</div>
+              <div class="welcome-note">
+                在输入框左下角可切换「任务 / 智能体 / 脚本」，让 AI 自动操作网页
+              </div>
             </template>
           </div>
         </div>
@@ -1255,7 +1425,9 @@ watch(
                 <img v-for="(img, j) in m.images" :key="j" :src="img" class="msg-img" />
               </div>
               <!-- Streaming with nothing to show yet: animated typing dots -->
-              <span v-if="m.pending && !m.content && !m.reasoning" class="dots"><i></i><i></i><i></i></span>
+              <span v-if="m.pending && !m.content && !m.reasoning" class="dots"
+                ><i></i><i></i><i></i
+              ></span>
               <MarkdownText v-else-if="m.role === 'assistant' && !m.pending" :text="m.content" />
               <!-- Streaming bubbles render as a plain text node (zero markdown
                    parse / DOM rebuild per token); markdown kicks in on landing. -->
@@ -1271,32 +1443,80 @@ watch(
                 title="重新生成这条回复"
                 @click="regenerate(i)"
               >
-                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <svg
+                  viewBox="0 0 16 16"
+                  width="13"
+                  height="13"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
                   <path d="M13.2 8a5.2 5.2 0 1 1-1.6-3.75" />
                   <path d="M13.2 3.4v3h-3" />
                 </svg>
               </button>
               <button title="复制" @click="copyMsg(m.content)">
-                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+                <svg
+                  viewBox="0 0 16 16"
+                  width="13"
+                  height="13"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.4"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
                   <rect x="5.5" y="5.5" width="8" height="8" rx="1.4" />
                   <path d="M10.5 3.5h-6a1.4 1.4 0 0 0-1.4 1.4v6" />
                 </svg>
               </button>
               <button title="填入页面输入框" @click="insertMsgToPage(m.content)">
-                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M11.3 2.9a1.15 1.15 0 0 1 1.63 0l.17.17a1.15 1.15 0 0 1 0 1.63L5.8 12 3.2 12.8 4 10.2z" />
+                <svg
+                  viewBox="0 0 16 16"
+                  width="13"
+                  height="13"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.4"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path
+                    d="M11.3 2.9a1.15 1.15 0 0 1 1.63 0l.17.17a1.15 1.15 0 0 1 0 1.63L5.8 12 3.2 12.8 4 10.2z"
+                  />
                 </svg>
               </button>
               <button title="搜索此内容" @click="searchMsg(m.content)">
-                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+                <svg
+                  viewBox="0 0 16 16"
+                  width="13"
+                  height="13"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                >
                   <circle cx="7" cy="7" r="4.2" />
                   <path d="M10.2 10.2 13.4 13.4" />
                 </svg>
               </button>
             </template>
             <button class="del" title="删除这条对话（连同对应的提问/回答）" @click="deleteTurn(i)">
-              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M3 4.5h10M6.5 4.5V3.2c0-.4.3-.7.7-.7h1.6c.4 0 .7.3.7.7v1.3M5 4.5l.5 8c0 .55.45 1 1 1h3c.55 0 1-.45 1-1l.5-8" />
+              <svg
+                viewBox="0 0 16 16"
+                width="13"
+                height="13"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.4"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path
+                  d="M3 4.5h10M6.5 4.5V3.2c0-.4.3-.7.7-.7h1.6c.4 0 .7.3.7.7v1.3M5 4.5l.5 8c0 .55.45 1 1 1h3c.55 0 1-.45 1-1l.5-8"
+                />
               </svg>
             </button>
           </div>
@@ -1330,7 +1550,11 @@ watch(
     <div v-else-if="mode === 'script'" class="scene-area">
       <ScriptPanel ref="scriptRef" @run-finished="archiveScriptRun">
         <template #picker>
-          <ModeModelPicker :model-value="mode" borderless @update:model-value="(v) => (mode = v as Mode)" />
+          <ModeModelPicker
+            :model-value="mode"
+            borderless
+            @update:model-value="(v) => (mode = v as Mode)"
+          />
         </template>
       </ScriptPanel>
     </div>
@@ -1345,7 +1569,12 @@ watch(
         @turn-done="saveCurrent"
       >
         <template #picker>
-          <ModeModelPicker :model-value="mode" no-model borderless @update:model-value="(v) => (mode = v as Mode)" />
+          <ModeModelPicker
+            :model-value="mode"
+            no-model
+            borderless
+            @update:model-value="(v) => (mode = v as Mode)"
+          />
         </template>
         <!-- Model picker: first left of the send button (all modes). -->
         <template #send-left>
@@ -1397,7 +1626,14 @@ watch(
               @skill="loadSkillIntoInput"
               @delete="removeSkill"
             />
-            <input ref="fileInput" type="file" accept="image/*" multiple class="file-hidden" @change="onFilePick" />
+            <input
+              ref="fileInput"
+              type="file"
+              accept="image/*"
+              multiple
+              class="file-hidden"
+              @change="onFilePick"
+            />
           </div>
           <div class="right-tools">
             <!-- Model picker docked left of the send button, borderless so it
@@ -1412,7 +1648,14 @@ watch(
             >
               <!-- Stop square while streaming, arrow-up otherwise (SVG so the
                    icon renders crisp and centred at the button's small size). -->
-              <svg v-if="busy" class="ic" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+              <svg
+                v-if="busy"
+                class="ic"
+                viewBox="0 0 16 16"
+                width="12"
+                height="12"
+                aria-hidden="true"
+              >
                 <rect x="3.5" y="3.5" width="9" height="9" rx="1.5" fill="currentColor" />
               </svg>
               <svg v-else class="ic" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">
@@ -1529,7 +1772,10 @@ watch(
   color: var(--text);
   letter-spacing: 0.3px;
 }
-.welcome-sub { font-size: 11.5px; line-height: 1.7; }
+.welcome-sub {
+  font-size: 11.5px;
+  line-height: 1.7;
+}
 .welcome-cta {
   margin-top: 8px;
   display: inline-flex;
@@ -1544,10 +1790,16 @@ watch(
   padding: 7px 16px;
   cursor: pointer;
   box-shadow: 0 4px 14px rgba(var(--accent-rgb) / 0.35);
-  transition: filter var(--dur-fast), transform var(--dur-fast);
+  transition:
+    filter var(--dur-fast),
+    transform var(--dur-fast);
 }
-.welcome-cta:hover { filter: brightness(1.1); }
-.welcome-cta:active { transform: scale(0.97); }
+.welcome-cta:hover {
+  filter: brightness(1.1);
+}
+.welcome-cta:active {
+  transform: scale(0.97);
+}
 .welcome-chips {
   display: flex;
   flex-direction: column;
@@ -1566,15 +1818,24 @@ watch(
   font-family: inherit;
   cursor: pointer;
   text-align: left;
-  transition: border-color var(--dur-fast), background var(--dur-fast), color var(--dur-fast), transform var(--dur-fast);
+  transition:
+    border-color var(--dur-fast),
+    background var(--dur-fast),
+    color var(--dur-fast),
+    transform var(--dur-fast);
 }
 .welcome-chips button:hover {
   border-color: var(--accent);
   background: var(--accent-dim);
   color: var(--text);
 }
-.welcome-chips button:active { transform: scale(0.98); }
-.welcome-note { margin-top: 12px; font-size: 11px; }
+.welcome-chips button:active {
+  transform: scale(0.98);
+}
+.welcome-note {
+  margin-top: 12px;
+  font-size: 11px;
+}
 /* Gradient orb marking assistant turns (user turns stay avatar-less). */
 .avatar {
   flex: 0 0 auto;
@@ -1708,7 +1969,9 @@ watch(
      or focused row makes it live again, and the pill overlaps its own row's
      bottom 6px, so the pointer reaches it without leaving the row. */
   pointer-events: none;
-  transition: opacity var(--dur-fast), border-color var(--dur-fast);
+  transition:
+    opacity var(--dur-fast),
+    border-color var(--dur-fast);
 }
 .msg:hover .msg-actions,
 .msg:focus-within .msg-actions {
@@ -1737,7 +2000,9 @@ watch(
   color: var(--text-faint);
   cursor: pointer;
   border-radius: 50%;
-  transition: background var(--dur-fast), color var(--dur-fast);
+  transition:
+    background var(--dur-fast),
+    color var(--dur-fast);
 }
 .msg-actions button:hover {
   background: var(--hover);
@@ -1864,7 +2129,9 @@ watch(
   opacity: 1;
 }
 @media (pointer: coarse) {
-  .hist-del { opacity: 0.6; }
+  .hist-del {
+    opacity: 0.6;
+  }
 }
 .hist-del:hover {
   background: rgba(var(--danger-rgb) / 0.2);

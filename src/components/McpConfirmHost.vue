@@ -40,7 +40,6 @@ const {
   answerConfirmById,
   submitAskById,
   skipAskById,
-  removeLocalById,
   snapshotAskAnswers,
 } = useAgentDialogs({
   isCurrent: (taskId) => isGlobalDialogTask(taskId),
@@ -73,22 +72,71 @@ const askTitle = computed(() =>
 // approved action run, queued cards are HELD (not shown, not parking the page).
 const suppressCard = ref(false);
 const holdNext = ref(false);
+/** Grace window after an approval during which newly arriving confirmations
+ *  stay HELD even if the queue was empty at click time (the approved action
+ *  typically triggers the next confirmation within moments — letting it pop
+ *  immediately re-parked the page right on top of the action being watched). */
+const HOLD_GRACE_MS = 3000;
+let holdGraceUntil = 0;
+let holdTimer = 0;
+
+function releaseHold() {
+  window.clearTimeout(holdTimer);
+  holdTimer = 0;
+  holdGraceUntil = 0;
+  holdNext.value = false;
+}
+
+function startHoldGrace() {
+  holdGraceUntil = Date.now() + HOLD_GRACE_MS;
+  holdNext.value = true;
+  window.clearTimeout(holdTimer);
+  const armTimer = (delay: number) => {
+    holdTimer = window.setTimeout(
+      () => {
+        holdTimer = 0;
+        if (!holdNext.value) return;
+        const remaining = holdGraceUntil - Date.now();
+        if (remaining > 0) {
+          // Timers can fire slightly early / wall-clock can step backwards:
+          // reschedule instead of silently leaving holdNext stuck forever.
+          armTimer(remaining);
+          return;
+        }
+        // Only an EMPTY queue releases automatically: queued cards stay behind
+        // the title-bar button (so an action lasting >3s is not re-parked over
+        // by the next confirm), while a later queue-empty transition releases
+        // through the watch below.
+        if (queueSize.value === 0) {
+          holdGraceUntil = 0;
+          holdNext.value = false;
+        }
+      },
+      Math.max(0, delay),
+    );
+  };
+  armTimer(HOLD_GRACE_MS);
+}
+
 const dialogOpen = computed(
-  () =>
-    !suppressCard.value &&
-    !holdNext.value &&
-    !!(pendingConfirm.value || pendingAsk.value),
+  () => !suppressCard.value && !holdNext.value && !!(pendingConfirm.value || pendingAsk.value),
 );
 watch(
   [queueSize, holdNext],
-  ([n, held]) => {
-    mcpPendingQueueCount.value = held ? n : 0;
-    if (n === 0 && held) holdNext.value = false;
+  () => {
+    // `n === 0` NEVER clears holdNext on its own (that was the race: queue hit
+    // 0 after answering c1, so holdNext flipped off just before c2 arrived).
+    // Only the grace timer / expiry check, mcpOpenNextSignal (title-bar button)
+    // or unmount releases it.
+    if (holdNext.value && holdGraceUntil > 0 && Date.now() >= holdGraceUntil) {
+      if (queueSize.value === 0) releaseHold();
+    }
+    mcpPendingQueueCount.value = holdNext.value ? queueSize.value : 0;
   },
   { immediate: true },
 );
 watch(mcpOpenNextSignal, () => {
-  holdNext.value = false;
+  releaseHold();
 });
 // mcpDialogOpen has ONE source of truth: dialogOpen. Never set it false by hand
 // inside releaseThen — while another item is still queued dialogOpen stays true
@@ -159,7 +207,7 @@ async function releaseThen(action: "allow" | "deny" | "submit" | "skip") {
   if (!c && !a) return;
   const kind = c ? "confirm" : "ask";
   const id = (c ?? a)!.requestId;
-  const arm = action === "allow" && rememberAllow.value && !(c?.noAutoAllow);
+  const arm = action === "allow" && rememberAllow.value && !c?.noAutoAllow;
   const answers = action === "submit" ? snapshotAskAnswers() : undefined;
 
   releasing.value = true;
@@ -169,27 +217,37 @@ async function releaseThen(action: "allow" | "deny" | "submit" | "skip") {
       await nextTick();
       // If queue was suppressed, overlayOpen loses mcpDialogOpen (unless a
       // Settings/other modal is also open) and App calls showContent("overlay").
-      await contentApplied();
+      const unparked = await contentApplied();
+      if (unparked === false) {
+        // The show IPC itself FAILED: local reasons may already be cleared
+        // (isContentHidden() false) while the page webview is still parked
+        // off-screen. Never approve real input into an invisible page.
+        suppressCard.value = false;
+        useToastStore().show("恢复页面显示失败，请重试批准", "error");
+        return;
+      }
       if (isContentHidden()) {
         // Another modal/reason still parks the page: never approve real input
         // into a hidden page. Restore this card unanswered for the user.
         suppressCard.value = false;
-        useToastStore().show(
-          "仍有其他弹窗遮挡页面，请先关闭其他弹窗再批准操作",
-          "error",
-        );
+        useToastStore().show("仍有其他弹窗遮挡页面，请先关闭其他弹窗再批准操作", "error");
         return;
       }
-      await answerConfirmById(id, true, arm);
-      // Keep any later queued requests un-shown (and page unparked) until the
-      // user explicitly opens the next one from the title bar.
-      holdNext.value = queueSize.value > 0;
+      const answered = await answerConfirmById(id, true, arm);
+      if (answered) {
+        // Hold any later queued (or imminent) requests un-shown (and page
+        // unparked) for the action grace window — even if the queue is empty
+        // right now — until the user opens the next one from the title bar.
+        // On failure the card stays in the queue and must remain visible for
+        // retry (a non-empty queue never auto-releases holdNext).
+        startHoldGrace();
+      }
       return;
     }
 
-    // Non-allow verdicts never trigger real input; remove and resolve at once,
-    // keeping remaining cards queued without takeover false/[] answers.
-    removeLocalById(id);
+    // Non-allow verdicts never trigger real input; resolve and let the helper
+    // remove the card ONLY on success (a failed IPC keeps the card so the
+    // toast "请重试" actually has something to retry).
     if (kind === "confirm") {
       await answerConfirmById(id, false, false);
     } else if (action === "skip") {
@@ -207,6 +265,9 @@ onMounted(() => document.addEventListener("keydown", onEscape, true));
 onBeforeUnmount(() => {
   document.removeEventListener("keydown", onEscape, true);
   window.clearTimeout(disarmTimer);
+  window.clearTimeout(holdTimer);
+  holdTimer = 0;
+  holdGraceUntil = 0;
   holdNext.value = false;
   suppressCard.value = false;
   mcpPendingQueueCount.value = 0;
@@ -231,7 +292,9 @@ function describeAction(action: string): string {
     <div v-if="pendingConfirm" class="modal-card mcp-dialog">
       <div class="title">{{ confirmTitle }}</div>
       <div class="body">
-        请求{{ describeAction(pendingConfirm.action) }}「{{ pendingConfirm.label || pendingConfirm.elementId }}」
+        请求{{ describeAction(pendingConfirm.action) }}「{{
+          pendingConfirm.label || pendingConfirm.elementId
+        }}」
       </div>
       <div v-if="pendingConfirm.reason" class="reason">{{ pendingConfirm.reason }}</div>
       <label v-if="!pendingConfirm.noAutoAllow" class="remember">

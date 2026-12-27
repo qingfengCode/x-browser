@@ -463,14 +463,37 @@ impl WebviewManager {
     /// An empty session (nothing to restore) is written too: it replaces the
     /// one from before.
     fn session_snapshot(&self) -> SavedSession {
-        // The two locks are taken one after the other, never nested:
-        // `close_tab_inner` takes active_id → tabs, and two opposite orders
-        // are a deadlock (see the note in `emit_tabs`).
-        let info = {
-            let tabs = self.tabs.lock();
-            Self::list_info_locked(&tabs)
-        };
-        let active = self.active_id.lock().clone();
+        // R-101: read `active_id` and `tabs` under ONE simultaneous lock hold,
+        // in canonical nested order `active_id` → `tabs` (never reverse — all
+        // other nested sites, `set_active_id` and `list_tabs_snapshot`, use
+        // `active_id` → `tabs`; `close_tab_inner` scopes `tabs` and `active_id`
+        // sequentially inside `transition`, so it never nests them in reverse).
+        // Old code released `tabs` before locking `active_id`, letting a close
+        // land in between and resurrect the closed tab under a new active id.
+        // Writers update `tabs` then `active_id` in two lock steps; if a read
+        // lands in that tiny window with a dangling active id, drop BOTH locks
+        // and yield/retry so we save a consistent pair. Never hold transition
+        // here: `session_snapshot` runs on blocking worker threads (session
+        // debounce) and `transition` is main-thread-only.
+        let mut chosen: Option<(Vec<TabInfo>, Option<String>)> = None;
+        for attempt in 0..8 {
+            let pair = {
+                let active_guard = self.active_id.lock();
+                let tabs_guard = self.tabs.lock();
+                (Self::list_info_locked(&tabs_guard), active_guard.clone())
+            }; // both inner guards released together here, before retrying
+            let active_in_tabs = pair.1.is_none()
+                || pair
+                    .1
+                    .as_ref()
+                    .is_some_and(|id| pair.0.iter().any(|t| &t.id == id));
+            if active_in_tabs || attempt == 7 {
+                chosen = Some(pair);
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let (info, active) = chosen.unwrap_or_default();
         SavedSession {
             restore: self
                 .restore_enabled
