@@ -20,7 +20,6 @@ pub(super) async fn run(
         task_id,
         step,
         tc_index,
-        unattended,
         ..
     } = ctx;
     let (step, tc_index) = (*step, *tc_index);
@@ -122,16 +121,9 @@ pub(super) async fn run(
                     }
                 }
                 None => {
-                    controller.dismiss_ask(&req_id);
-                    match approval_timeout(task_id, *unattended) {
-                        // Unattended run (MCP / script): nobody will ever
-                        // answer — released so the run is not deadlocked in
-                        // plan mode. NOT an approval, and worded that way.
-                        Some(plan) => Ok(unattended_release_message(&plan)),
-                        // Interactive run: the user has not answered, so
-                        // nothing is approved — plan mode stays on.
-                        None => Ok(crate::agent::plan::APPROVAL_EXPIRED_MESSAGE.into()),
-                    }
+                    // The ask Drop guard already dismissed the pending entry
+                    // and emitted `dialog-closed`.
+                    Ok(approval_timeout(task_id))
                 }
             }
         }
@@ -166,34 +158,15 @@ pub(super) async fn run(
     }
 }
 
-/// What an unanswered plan approval means for the run.
-///
-/// - Unattended (MCP server / script runner): nobody will ever answer — leave
-///   plan mode and hand back the pending plan, so the run is not deadlocked.
-///   This is a timeout release, never an approval.
-/// - Interactive (scene runner / chat sidebar): the user simply has not
-///   answered, so the plan is NOT approved — plan mode stays on, and later
-///   submissions are refused so the model cannot loop on the 120s dialog.
-///
-/// Returns the plan the run may proceed with, if any. Before this split, a
-/// timeout always left plan mode: a user who took two minutes to read the
-/// plan had "approved" it.
-fn approval_timeout(task_id: &str, unattended: bool) -> Option<String> {
-    if unattended {
-        crate::agent::plan::force_exit(task_id)
-    } else {
-        crate::agent::plan::expire_approval(task_id);
-        None
-    }
-}
-
-/// The tool result for the unattended timeout release — it must never read
-/// as "the user approved".
-fn unattended_release_message(plan: &str) -> String {
-    format!(
-        "用户未在 120 秒内审批计划（无人值守运行超时放行，并非用户批准）。已自动退出 plan mode——请只按已提交的计划执行，不要扩大范围；危险操作仍需确认。\n\n继续以该计划为准执行：\n\n{}",
-        plan
-    )
+/// What an unanswered plan approval means for the run: ALWAYS keep plan mode
+/// active and never treat a timeout as permission to execute (`script-`,
+/// `mcp-` and `task-` runs now have a visible global dialog host, and letting
+/// "unattended" runs auto-exit plan mode on timeout failed OPEN while their
+/// dangerous tools failed closed on timeout). Latch further submissions for
+/// this run so the model does not loop on 120s dialogs.
+fn approval_timeout(task_id: &str) -> String {
+    crate::agent::plan::expire_approval(task_id);
+    crate::agent::plan::APPROVAL_EXPIRED_MESSAGE.to_string()
 }
 
 /// Whether a free-text plan verdict means "approve".
@@ -270,7 +243,7 @@ fn is_plan_approval(verdict: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{approval_timeout, is_plan_approval, unattended_release_message};
+    use super::{approval_timeout, is_plan_approval};
 
     #[test]
     fn option_labels_are_classified() {
@@ -326,43 +299,39 @@ mod tests {
         assert!(!is_plan_approval("再想想"));
     }
 
-    /// Only an unattended run is released from plan mode on timeout. An
-    /// interactive run keeps plan mode (nothing is approved) and refuses to
-    /// re-open the dialog; the unattended release is never worded as an
-    /// approval.
+    /// NO run kind — interactive, `script-`, `mcp-` or `task-` — ever exits
+    /// plan mode on an unanswered approval timeout. Plan mode stays active,
+    /// nothing is approved, and further submissions are refused so the model
+    /// cannot loop on the 120s dialog.
     #[test]
-    fn approval_timeout_keeps_interactive_runs_in_plan_mode() {
+    fn approval_timeout_keeps_every_run_kind_in_plan_mode() {
         use crate::agent::plan;
-        const INTERACTIVE: &str = "meta-interactive-timeout";
-        const UNATTENDED: &str = "meta-unattended-timeout";
-
-        plan::enter(INTERACTIVE).unwrap();
-        plan::submit_exit(INTERACTIVE, "# interactive plan").unwrap();
-        assert_eq!(approval_timeout(INTERACTIVE, false), None);
-        assert!(
-            plan::is_active(INTERACTIVE),
-            "an interactive timeout must not leave plan mode"
-        );
-        assert!(plan::approval_expired(INTERACTIVE));
-        assert!(
-            plan::submit_exit(INTERACTIVE, "# again").is_err(),
-            "no second 120s dialog"
-        );
-
-        plan::enter(UNATTENDED).unwrap();
-        plan::submit_exit(UNATTENDED, "# unattended plan").unwrap();
-        let released = approval_timeout(UNATTENDED, true).unwrap();
-        assert!(released.contains("# unattended plan"));
-        assert!(
-            !plan::is_active(UNATTENDED),
-            "an unattended run must not deadlock in plan mode"
-        );
-        assert!(!plan::approval_expired(UNATTENDED));
-        let msg = unattended_release_message(&released);
-        assert!(msg.contains("并非用户批准"), "{msg}");
-        assert!(!msg.contains("已批准") && !msg.contains("批准了"), "{msg}");
-
-        plan::clear(INTERACTIVE);
-        plan::clear(UNATTENDED);
+        for id in [
+            "meta-interactive-timeout",
+            "meta-unattended-timeout",
+            "script-123",
+            "mcp-abc",
+            "task-def",
+        ] {
+            plan::enter(id).unwrap();
+            plan::submit_exit(id, "# submitted plan").unwrap();
+            let msg = approval_timeout(id);
+            assert!(
+                plan::is_active(id),
+                "{id}: timeout must NOT leave plan mode"
+            );
+            assert!(
+                plan::approval_expired(id),
+                "{id}: latch further submissions"
+            );
+            assert!(
+                plan::submit_exit(id, "# again").is_err(),
+                "{id}: no second 120s dialog"
+            );
+            assert!(msg.contains("未在 120 秒内审批计划"), "{id}: {msg}");
+            assert!(msg.contains("plan mode 保持开启"), "{id}: {msg}");
+            assert!(msg.contains("计划未获批准"), "{id}: {msg}");
+            plan::clear(id);
+        }
     }
 }

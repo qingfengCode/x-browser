@@ -108,7 +108,7 @@ pub(crate) fn atomic_replace_bytes(path: &Path, bytes: &[u8]) -> std::io::Result
 static REPLACE_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(windows)]
-fn replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     extern "system" {
@@ -148,7 +148,7 @@ fn replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(tmp: &Path, dst: &Path) -> std::io::Result<()> {
     std::fs::rename(tmp, dst)
 }
 
@@ -607,7 +607,11 @@ const CORRUPT_BACKUP_SUFFIX: &str = ".json";
 /// [`settings_to_disk`] which replaces secrets with keyring references.
 pub struct SettingsState(
     pub parking_lot::Mutex<Settings>,
-    parking_lot::Mutex<std::collections::BTreeSet<String>>,
+    /// Unread secret references: base account (`provider:<id>`) → the EXACT
+    /// vault account string on disk after `keyring:` (legacy unversioned or
+    /// content-addressed versioned). Preserving the full string means a later
+    /// save never rewrites a versioned unread ref back to the bare base name.
+    parking_lot::Mutex<std::collections::BTreeMap<String, String>>,
 );
 
 impl Default for SettingsState {
@@ -620,19 +624,23 @@ impl SettingsState {
     pub fn new() -> Self {
         Self(
             parking_lot::Mutex::new(Settings::default()),
-            parking_lot::Mutex::new(std::collections::BTreeSet::new()),
+            parking_lot::Mutex::new(std::collections::BTreeMap::new()),
         )
     }
 
-    /// Accounts whose `keyring:` reference the vault could not READ this
-    /// launch. Their in-memory value is `""`, but the disk form keeps the
-    /// reference: an empty value there would drop the saved key for good.
-    pub(crate) fn set_unread_secrets(&self, accounts: impl IntoIterator<Item = String>) {
-        *self.1.lock() = accounts.into_iter().collect();
+    /// Accounts (base names) whose `keyring:` reference the vault could not
+    /// READ this launch. Their in-memory value is `""`, but the disk form keeps
+    /// the saved reference until the user explicitly clears/replaces it.
+    fn unread_secret_accounts(&self) -> std::collections::BTreeSet<String> {
+        self.1.lock().keys().cloned().collect()
     }
 
-    fn unread_secret_accounts(&self) -> std::collections::BTreeSet<String> {
+    fn unread_secret_refs(&self) -> std::collections::BTreeMap<String, String> {
         self.1.lock().clone()
+    }
+
+    fn set_unread_secret_refs(&self, refs: std::collections::BTreeMap<String, String>) {
+        *self.1.lock() = refs;
     }
 }
 
@@ -649,6 +657,25 @@ fn provider_secret_account(id: &str) -> String {
 
 fn mcp_client_secret_account(id: &str) -> String {
     format!("mcp-client:{id}")
+}
+
+/// FNV-1a 64-bit hash (deterministic across runs and platforms — never use
+/// `DefaultHasher`, whose keys/algorithm are not a persistence contract).
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// Content-addressed vault account for `(base_account, plaintext)`: every new
+/// secret value gets its OWN vault entry, so syncing before the `settings.json`
+/// commit never overwrites the value still referenced by the committed file
+/// (H08). Only used for non-empty real plaintext secrets.
+fn versioned_secret_account(base_account: &str, plaintext: &str) -> String {
+    format!("{base_account}-{:016x}", fnv1a64(plaintext.as_bytes()))
 }
 
 /// Abstraction over the OS keyring so migration / save / clear logic can be
@@ -719,24 +746,31 @@ fn for_each_secret_ref(s: &Settings, f: &mut impl FnMut(&str, &str)) {
 /// [`settings_to_disk_unread`] with the mirror's unread set.
 #[cfg(test)]
 pub(crate) fn settings_to_disk(s: &Settings) -> Settings {
-    settings_to_disk_unread(s, &std::collections::BTreeSet::new())
+    settings_to_disk_unread(s, &std::collections::BTreeMap::new())
 }
 
-/// [`settings_to_disk`] for the live mirror: an account whose reference the
-/// vault could not read this launch keeps that reference on disk while its
-/// memory value is empty (`SettingsState::set_unread_secrets`).
-fn settings_to_disk_unread(s: &Settings, unread: &std::collections::BTreeSet<String>) -> Settings {
+/// [`settings_to_disk`] for the live mirror: `unread_refs` maps a base account
+/// to the exact saved vault ref account to keep while its in-memory value is
+/// empty. Non-empty plaintext becomes `keyring:<versioned_account>` (computed
+/// from the plaintext BEFORE `*val` is overwritten).
+fn settings_to_disk_unread(
+    s: &Settings,
+    unread_refs: &std::collections::BTreeMap<String, String>,
+) -> Settings {
     let mut disk = s.clone();
     for_each_secret_mut(&mut disk, &mut |account, val| {
+        if val.starts_with(KEYRING_REF_PREFIX) {
+            // Already a reference (kept verbatim; verified on resolution).
+            return;
+        }
         if val.is_empty() || val == KEY_SENTINEL {
-            // A reference the vault could not read this launch must survive on
-            // disk: writing "" here would drop the saved key for good.
             val.clear();
-            if unread.contains(account) {
-                *val = format!("{KEYRING_REF_PREFIX}{account}");
+            if let Some(saved_ref) = unread_refs.get(account) {
+                *val = format!("{KEYRING_REF_PREFIX}{saved_ref}");
             }
-        } else if !val.starts_with(KEYRING_REF_PREFIX) {
-            *val = format!("{KEYRING_REF_PREFIX}{account}");
+        } else {
+            let vacct = versioned_secret_account(account, val);
+            *val = format!("{KEYRING_REF_PREFIX}{vacct}");
         }
     });
     disk
@@ -752,6 +786,9 @@ pub(crate) struct SecretMigrationReport {
     /// opposed to "no entry"): the saved key still exists, so its reference
     /// must stay on disk until a launch can read it again.
     pub unread_accounts: Vec<String>,
+    /// Base account → exact vault ref account string (without `keyring:`) for
+    /// every entry of `unread_accounts`.
+    pub unread_refs: std::collections::BTreeMap<String, String>,
 }
 
 /// Startup secret pass over a `Settings` deserialized from disk:
@@ -794,6 +831,9 @@ pub(crate) fn resolve_and_migrate_secrets(
                 Err(e) => {
                     log::error!("failed to resolve keyring secret {lookup}: {e}");
                     report.unread_accounts.push(account.to_string());
+                    report
+                        .unread_refs
+                        .insert(account.to_string(), lookup.to_string());
                     val.clear();
                 }
             }
@@ -813,10 +853,11 @@ pub(crate) fn resolve_and_migrate_secrets(
     (s, report)
 }
 
-/// Ensure every non-empty secret in `s` (memory values, real plaintext) is
-/// present in `secrets` BEFORE any disk write. Never writes `KEY_SENTINEL` or
-/// a `keyring:` reference into the vault. Skips values already equal in the
-/// vault so repeat saves don't hammer Credential Manager.
+/// Ensure every non-empty plaintext secret in `s` is present in `secrets` at
+/// its CONTENT-ADDRESSED versioned account BEFORE any disk write. Old versioned
+/// accounts are NEVER overwritten here, so a later failure on another provider
+/// or on `settings.json` cannot change what the committed file resolves to
+/// (H08). Never writes `KEY_SENTINEL` or a `keyring:` reference into the vault.
 fn sync_secrets_to_keyring(
     s: &Settings,
     secrets: &dyn SecretStore,
@@ -832,14 +873,15 @@ fn sync_secrets_to_keyring(
                 .get_or_insert_with(|| "密钥占位符或引用未回填为真实密钥，已拒绝保存".to_string());
             return;
         }
-        if matches!(secrets.get_secret(account), Ok(Some(existing)) if existing == val) {
+        let vacct = versioned_secret_account(account, val);
+        if matches!(secrets.get_secret(&vacct), Ok(Some(existing)) if existing == val) {
             return;
         }
-        if let Err(e) = secrets.set_secret(account, val) {
+        if let Err(e) = secrets.set_secret(&vacct, val) {
             if tolerate_failures {
-                log::error!("补偿回滚期间写入 keyring 失败 ({account}): {e}");
+                log::error!("写入版本化 keyring 条目失败 ({vacct}): {e}");
             } else {
-                log::error!("saving secret to OS keyring failed ({account}): {e}");
+                log::error!("saving secret to OS keyring failed ({vacct}): {e}");
                 first_err.get_or_insert_with(|| {
                     "无法将密钥保存到系统钥匙串，设置未写入磁盘，请重试".to_string()
                 });
@@ -852,24 +894,65 @@ fn sync_secrets_to_keyring(
     }
 }
 
-/// Best-effort deletion of keyring entries for providers/MCP servers removed
-/// or whose key was explicitly cleared — called ONLY after the disk commit
-/// succeeded, so a failed save never deletes keys the old config still uses.
-/// Errors only log a warning and never block saving.
-fn cleanup_removed_secrets(current: &Settings, next: &Settings, secrets: &dyn SecretStore) {
-    let mut live_accounts = std::collections::HashSet::new();
-    for_each_secret_ref(next, &mut |account, val| {
-        if !val.is_empty() {
-            live_accounts.insert(account.to_lowercase());
+/// Best-effort deletion of vault entries no longer referenced after a commit.
+/// `next_disk` is the exact disk form just committed: every `keyring:<ref>`
+/// account in it is LIVE and protected (exact account set, so shared refs are
+/// never deleted). Candidates are the previous versioned/base accounts, saved
+/// unread refs, and explicit-clear base accounts — deleted only when absent
+/// from `next_refs`. Runs ONLY after disk commit succeeds.
+fn cleanup_removed_secrets(
+    current: &Settings,
+    next_disk: &Settings,
+    prev_unread_refs: &std::collections::BTreeMap<String, String>,
+    force_delete_bases: &std::collections::BTreeSet<String>,
+    secrets: &dyn SecretStore,
+) {
+    let mut next_refs = std::collections::BTreeSet::new();
+    for_each_secret_ref(next_disk, &mut |account, val| {
+        if let Some(ref_acct) = val
+            .strip_prefix(KEYRING_REF_PREFIX)
+            .filter(|r| !r.is_empty())
+        {
+            next_refs.insert(ref_acct.to_string());
+        } else if !val.starts_with(KEYRING_REF_PREFIX) && !val.is_empty() && val != KEY_SENTINEL {
+            next_refs.insert(versioned_secret_account(account, val));
         }
     });
+
+    let mut candidates = std::collections::BTreeSet::new();
     for_each_secret_ref(current, &mut |account, val| {
-        if !val.is_empty() && !live_accounts.contains(&account.to_lowercase()) {
-            if let Err(e) = secrets.delete_secret(account) {
-                log::warn!("cleaning removed keyring entry {account} failed: {e}");
-            }
+        // Legacy unversioned account (also covers orphan bases of cleared keys).
+        candidates.insert(account.to_string());
+        if let Some(ref_acct) = val
+            .strip_prefix(KEYRING_REF_PREFIX)
+            .filter(|r| !r.is_empty())
+        {
+            candidates.insert(ref_acct.to_string());
+        } else if !val.starts_with(KEYRING_REF_PREFIX) && !val.is_empty() && val != KEY_SENTINEL {
+            candidates.insert(versioned_secret_account(account, val));
         }
     });
+    for (base, saved_ref) in prev_unread_refs {
+        candidates.insert(base.clone());
+        if !saved_ref.is_empty() {
+            candidates.insert(saved_ref.clone());
+        }
+    }
+    for base in force_delete_bases {
+        candidates.insert(base.clone());
+        if let Some(saved_ref) = prev_unread_refs.get(base).filter(|r| !r.is_empty()) {
+            candidates.insert(saved_ref.clone());
+        }
+    }
+
+    for cand in candidates {
+        if next_refs.contains(&cand) {
+            continue;
+        }
+        if let Err(e) = secrets.delete_secret(&cand) {
+            log::warn!("cleaning removed keyring entry {cand} failed: {e}");
+        }
+    }
 }
 
 /// Structural redaction for a `llm` JSON object: any non-empty `apiKey` that
@@ -882,7 +965,14 @@ fn scrub_llm_value_refs(llm: &mut serde_json::Value) {
         let replace = match v.as_str() {
             Some(s) if s.is_empty() || s.starts_with(KEYRING_REF_PREFIX) => None,
             Some(s) if s == KEY_SENTINEL => Some(String::new()),
-            Some(_) => Some(format!("{KEYRING_REF_PREFIX}{account}")),
+            // Versioned content-addressed account: the migration commits the
+            // vault entry under this account and cleanup deletes the legacy
+            // base account. Writing the unversioned base ref into `.bak`
+            // produced backups that resolved to nothing after recovery.
+            Some(s) => Some(format!(
+                "{KEYRING_REF_PREFIX}{}",
+                versioned_secret_account(&account, s)
+            )),
             None => None,
         };
         if let Some(rep) = replace {
@@ -1080,6 +1170,34 @@ pub(crate) fn clean_store_map_for_disk(
     clean
 }
 
+/// Whether the store map's `llm` section still holds any user-supplied
+/// plaintext secret (not empty / sentinel / `keyring:` ref). Used by `AppStore`
+/// when healing an initial read failure: such keys must be migrated before any
+/// unrelated transaction scrubs them into dangling references.
+pub(crate) fn llm_value_has_plaintext_secret(
+    map: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    fn is_plain_secret(v: Option<&serde_json::Value>) -> bool {
+        v.and_then(|v| v.as_str()).is_some_and(|s| {
+            !s.is_empty() && s != KEY_SENTINEL && !s.starts_with(KEYRING_REF_PREFIX)
+        })
+    }
+    fn entry_has_secret(entry: &serde_json::Value) -> bool {
+        is_plain_secret(entry.get("apiKey")) || is_plain_secret(entry.get("api_key"))
+    }
+    let Some(llm) = map.get(SETTINGS_KEY) else {
+        return false;
+    };
+    let section_has = |key: &str| {
+        llm.get(key)
+            .and_then(|v| v.as_object())
+            .is_some_and(|obj| obj.values().any(entry_has_secret))
+    };
+    section_has("providers")
+        || section_has("mcpServers")
+        || llm.get("mcpServer").is_some_and(entry_has_secret)
+}
+
 /// Write `new_bytes` to `path` atomically, keeping a `.bak` of the previous
 /// file when the previous file is a valid JSON object (never overwrite a good
 /// `.bak` with a corrupt main file). With `scrub_bak` the copy's `llm` secrets
@@ -1150,6 +1268,7 @@ where
     F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<T, String>,
 {
     let store = open_store(app).ok_or("store unavailable")?;
+    ensure_settings_synced_with_store_locked(app, &store);
     run_store_transaction(&store, mutate)
 }
 
@@ -1175,21 +1294,68 @@ pub(crate) fn commit_settings_transaction(
     secrets: &dyn SecretStore,
     tolerate_keyring_errors: bool,
 ) -> Result<(), String> {
-    sync_secrets_to_keyring(next, secrets, tolerate_keyring_errors)?;
-    let disk_value = serde_json::to_value(settings_to_disk_unread(
+    commit_settings_transaction_with_clears(
+        current,
         next,
-        &mirror.unread_secret_accounts(),
-    ))
-    .map_err(|e| e.to_string())?;
+        store,
+        mirror,
+        secrets,
+        tolerate_keyring_errors,
+        &std::collections::BTreeSet::new(),
+    )
+}
+
+/// Commit variant carrying `force_delete_bases`: base secret accounts the user
+/// explicitly cleared (including previously unread accounts whose memory value
+/// is `""`) or removed. Those accounts do NOT keep their old unread ref on disk,
+/// their vault entries are deleted AFTER commit (unless still referenced by
+/// the new disk config), and their unread state is cleared from the mirror on
+/// success. Accounts that received NEW plaintext in `next` also stop being
+/// unread once committed.
+#[allow(clippy::too_many_arguments)]
+fn commit_settings_transaction_with_clears(
+    current: &Settings,
+    next: &Settings,
+    store: &AppStore,
+    mirror: &SettingsState,
+    secrets: &dyn SecretStore,
+    tolerate_keyring_errors: bool,
+    force_delete_bases: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    let prev_unread_refs = mirror.unread_secret_refs();
+    let mut effective_unread = prev_unread_refs.clone();
+    for base in force_delete_bases {
+        effective_unread.remove(base);
+    }
+    let mut nonempty_next_bases = std::collections::BTreeSet::new();
+    for_each_secret_ref(next, &mut |account, val| {
+        if !val.is_empty() && val != KEY_SENTINEL {
+            nonempty_next_bases.insert(account.to_string());
+        }
+    });
+    effective_unread.retain(|base, _| !nonempty_next_bases.contains(base));
+
+    // Sync versioned vault entries FIRST: any failure returns Err before disk
+    // or mirror/cache changes, and never overwrites old referenced accounts.
+    sync_secrets_to_keyring(next, secrets, tolerate_keyring_errors)?;
+    let next_disk = settings_to_disk_unread(next, &effective_unread);
+    let disk_value = serde_json::to_value(&next_disk).map_err(|e| e.to_string())?;
     run_store_transaction(store, |candidate| {
         candidate.insert(SETTINGS_KEY.to_string(), disk_value);
         Ok(())
     })?;
     *mirror.0.lock() = next.clone();
+    mirror.set_unread_secret_refs(effective_unread);
     // From here the cache's `llm` entry is pure references to vault entries
     // that exist, so unrelated store transactions may scrub it again.
     store.resume_secret_scrub();
-    cleanup_removed_secrets(current, next, secrets);
+    cleanup_removed_secrets(
+        current,
+        &next_disk,
+        &prev_unread_refs,
+        force_delete_bases,
+        secrets,
+    );
     Ok(())
 }
 
@@ -1202,17 +1368,36 @@ fn persist_settings_locked(
     secrets: &dyn SecretStore,
     tolerate_keyring_errors: bool,
 ) -> Result<(), String> {
+    persist_settings_locked_with_clears(
+        app,
+        current,
+        next,
+        secrets,
+        tolerate_keyring_errors,
+        &std::collections::BTreeSet::new(),
+    )
+}
+
+fn persist_settings_locked_with_clears(
+    app: &AppHandle,
+    current: &Settings,
+    next: &Settings,
+    secrets: &dyn SecretStore,
+    tolerate_keyring_errors: bool,
+    force_delete_bases: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
     let state = app
         .try_state::<SettingsState>()
         .ok_or("settings state unavailable")?;
     let store = open_store(app).ok_or("store unavailable")?;
-    commit_settings_transaction(
+    commit_settings_transaction_with_clears(
         current,
         next,
         &store,
         state.inner(),
         secrets,
         tolerate_keyring_errors,
+        force_delete_bases,
     )
 }
 
@@ -1336,16 +1521,86 @@ pub(crate) fn init_settings_with_store(app: &AppHandle, secrets: &dyn SecretStor
     let Some(store) = open_store(app) else {
         return;
     };
-    let (loaded, from_bak) = load_raw(app, &store);
     let Some(state) = app.try_state::<SettingsState>() else {
         return;
     };
-    if !startup_secret_pass(&store, &state, loaded, from_bak, secrets) {
+    let _ = sync_settings_from_store_locked(app, &state, &store, secrets);
+    // A transient read failure at startup leaves the mirror stale (and the
+    // disk keys untouched). Keep retrying in the background so a later
+    // recovery also reloads settings + migrates secrets before any user write.
+    let needs_retry = store.is_load_failed();
+    drop(_guard);
+    if needs_retry {
+        spawn_retry_settings_init(app);
+    }
+}
+
+/// Load settings from a readable store and run the startup secret pass.
+/// Returns false when the store is still unreadable (nothing changed) or the
+/// secret pass failed. Caller holds `STORE_WRITE_LOCK`.
+fn sync_settings_from_store_locked(
+    app: &AppHandle,
+    state: &SettingsState,
+    store: &AppStore,
+    secrets: &dyn SecretStore,
+) -> bool {
+    if store.is_load_failed() && !store.try_heal_initial_load() {
+        return false;
+    }
+    let was_stale = store.settings_mirror_stale();
+    let (loaded, from_bak) = load_raw(app, store);
+    let ok = startup_secret_pass(store, state, loaded, from_bak, secrets);
+    store.mark_settings_mirror_synced();
+    if was_stale {
+        // Recovered after a transient startup read failure: tell any window
+        // that loaded defaults meanwhile to reload the real settings.
+        let _ = app.emit("xbr://settings-changed", ());
+    }
+    if ok {
+        if let Some(dir) = store_file_path(app).and_then(|p| p.parent().map(Path::to_path_buf)) {
+            sanitize_secret_backups_on_disk(&dir);
+        }
+    }
+    ok
+}
+
+/// Called under `STORE_WRITE_LOCK` before any settings read/write: if the
+/// startup read failed but the file is readable again (or a prior write healed
+/// the cache), reload the mirror + migrate secrets BEFORE using the mirror.
+pub(crate) fn ensure_settings_synced_with_store_locked(app: &AppHandle, store: &AppStore) {
+    if !store.settings_mirror_stale() {
         return;
     }
-    if let Some(dir) = store_file_path(app).and_then(|p| p.parent().map(Path::to_path_buf)) {
-        sanitize_secret_backups_on_disk(&dir);
-    }
+    let Some(state) = app.try_state::<SettingsState>() else {
+        return;
+    };
+    let _ = sync_settings_from_store_locked(app, &state, store, &KeyringSecretStore);
+}
+
+fn spawn_retry_settings_init(app: &AppHandle) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        for _ in 0..240u32 {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let done = {
+                let _guard = STORE_WRITE_LOCK.lock();
+                let Some(store) = open_store(&app) else {
+                    break;
+                };
+                if !store.settings_mirror_stale() {
+                    break;
+                }
+                if let Some(state) = app.try_state::<SettingsState>() {
+                    let _ =
+                        sync_settings_from_store_locked(&app, &state, &store, &KeyringSecretStore);
+                }
+                !store.settings_mirror_stale()
+            };
+            if done {
+                break;
+            }
+        }
+    });
 }
 
 /// The secret half of [`init_settings_with_store`], free of the `AppHandle` so
@@ -1366,7 +1621,7 @@ fn startup_secret_pass(
 ) -> bool {
     let (resolved, report) = resolve_and_migrate_secrets(loaded, secrets);
     *mirror.0.lock() = resolved.clone();
-    mirror.set_unread_secrets(report.unread_accounts.iter().cloned());
+    mirror.set_unread_secret_refs(report.unread_refs.clone());
 
     if !report.failed_accounts.is_empty() {
         log::error!(
@@ -1393,6 +1648,10 @@ fn startup_secret_pass(
             commit_settings_transaction(&resolved, &resolved, store, mirror, secrets, false)
         {
             log::error!("重写引用形式的 settings.json 失败: {e}");
+            // The disk still holds legacy plaintext the vault may not have
+            // accepted: keep scrub off so unrelated writes cannot turn it
+            // into references that resolve to nothing.
+            store.hold_secret_scrub();
             return false;
         }
     }
@@ -1412,20 +1671,31 @@ fn startup_secret_pass(
 /// We send back the provider list but scrub API keys to avoid leaking them to
 /// the frontend UI; keys are only ever used server-side.
 #[tauri::command]
-pub fn get_settings(state: State<'_, SettingsState>) -> SettingsView {
-    settings_view(&state.0.lock())
+pub fn get_settings(app: tauri::AppHandle, state: State<'_, SettingsState>) -> SettingsView {
+    {
+        let _guard = STORE_WRITE_LOCK.lock();
+        if let Some(store) = open_store(&app) {
+            ensure_settings_synced_with_store_locked(&app, &store);
+        }
+    }
+    let unread = state.unread_secret_accounts();
+    settings_view(&state.0.lock(), &unread)
 }
 
 /// The frontend-facing copy of `s`: API keys replaced by the sentinel, every
-/// non-secret section included.
-fn settings_view(s: &Settings) -> SettingsView {
+/// non-secret section included. An unread saved key (memory `""` only because
+/// the vault read failed) is ALSO shown as the sentinel so the UI offers
+/// "unchanged" (`KEY_SENTINEL`) vs explicit clear (`""`) — never a blank box
+/// that silently round-trips as a clear (M41).
+fn settings_view(s: &Settings, unread: &std::collections::BTreeSet<String>) -> SettingsView {
     let mut providers = std::collections::BTreeMap::new();
     for (k, v) in s.providers.iter() {
         let mut scrubbed = v.clone();
-        scrubbed.api_key = if v.api_key.is_empty() {
-            String::new()
-        } else {
+        scrubbed.api_key = if !v.api_key.is_empty() || unread.contains(&provider_secret_account(k))
+        {
             KEY_SENTINEL.to_string()
+        } else {
+            String::new()
         };
         providers.insert(k.clone(), scrubbed);
     }
@@ -1433,11 +1703,12 @@ fn settings_view(s: &Settings) -> SettingsView {
     let mut mcp_servers = std::collections::BTreeMap::new();
     for (k, v) in s.mcp_servers.iter() {
         let mut scrubbed = v.clone();
-        scrubbed.api_key = if v.api_key.is_empty() {
-            String::new()
-        } else {
-            KEY_SENTINEL.to_string()
-        };
+        scrubbed.api_key =
+            if !v.api_key.is_empty() || unread.contains(&mcp_client_secret_account(k)) {
+                KEY_SENTINEL.to_string()
+            } else {
+                String::new()
+            };
         mcp_servers.insert(k.clone(), scrubbed);
     }
     // The local MCP server token is intentionally NOT scrubbed: the settings
@@ -1735,7 +2006,7 @@ pub async fn save_settings(
     settings: Settings,
 ) -> Result<(), crate::error::AppError> {
     let app2 = app.clone();
-    let previous =
+    let (previous, committed_mcp) =
         tauri::async_runtime::spawn_blocking(move || save_settings_inner(&app2, settings))
             .await
             .map_err(crate::error::AppError::from)??;
@@ -1747,11 +2018,10 @@ pub async fn save_settings(
             let mcp_failed_after = app
                 .try_state::<SettingsState>()
                 .map(|s| s.0.lock().mcp_server.clone())
-                .unwrap_or_else(|| mcp_before.clone());
+                .unwrap_or_else(|| committed_mcp.clone());
             let app_rb = app.clone();
-            let prev_rb = previous.clone();
             let rollback_disk = tauri::async_runtime::spawn_blocking(move || {
-                rollback_settings_inner(&app_rb, prev_rb)
+                rollback_settings_inner(&app_rb, &mcp_before, &committed_mcp)
             })
             .await
             .map_err(|e| e.to_string())
@@ -1793,16 +2063,50 @@ fn compensation_error(
     }
 }
 
-fn rollback_settings_inner(app: &AppHandle, previous: Settings) -> Result<(), String> {
+/// Scope a failed-MCP-apply compensation to what THIS save could have broken:
+/// only the local `mcp_server` block, and only while it is still the exact
+/// `mcp_server` this save committed. Concurrent provider/proxy/active/MCP-client
+/// edits saved after us are NEVER reverted; if a newer save already moved
+/// `mcp_server` on, rollback is skipped (`None`) because newer config won.
+fn mcp_server_eq(a: &McpServerSettings, b: &McpServerSettings) -> bool {
+    // `McpServerSettings` intentionally has no `PartialEq` derive (it holds
+    // `ExecutionMode` etc.); compare its serialized shape, which is the exact
+    // field set persisted and applied.
+    serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+}
+
+fn scoped_rollback_target(
+    current_now: &Settings,
+    previous_mcp: &McpServerSettings,
+    expected_committed_mcp: &McpServerSettings,
+) -> Option<Settings> {
+    if !mcp_server_eq(&current_now.mcp_server, expected_committed_mcp) {
+        return None;
+    }
+    let mut target = current_now.clone();
+    target.mcp_server = previous_mcp.clone();
+    Some(target)
+}
+
+fn rollback_settings_inner(
+    app: &AppHandle,
+    previous_mcp: &McpServerSettings,
+    expected_committed_mcp: &McpServerSettings,
+) -> Result<(), String> {
     let _guard = STORE_WRITE_LOCK.lock();
     let current_now = app
         .try_state::<SettingsState>()
         .map(|s| s.0.lock().clone())
         .ok_or("settings state unavailable")?;
-    if mcp_servers_changed(&current_now.mcp_servers, &previous.mcp_servers) {
-        crate::agent::mcp_client::clear_tool_approvals();
-    }
-    persist_settings_locked(app, &current_now, &previous, &KeyringSecretStore, true)?;
+    let Some(target) = scoped_rollback_target(&current_now, previous_mcp, expected_committed_mcp)
+    else {
+        log::warn!("跳过本地 MCP 配置补偿回滚：保存后已有更新配置覆盖 mcp_server");
+        return Ok(());
+    };
+    // Strict keyring errors on rollback too (H08): versioned vault entries
+    // never overwrite the currently live ones, and a failed vault write must
+    // abort rather than write refs to missing vault values on disk.
+    persist_settings_locked(app, &current_now, &target, &KeyringSecretStore, false)?;
     drop(_guard);
     crate::mcp::sync_settings(app);
     let _ = app.emit("xbr://settings-changed", ());
@@ -1848,18 +2152,63 @@ fn mcp_servers_changed(
         })
 }
 
+/// Raw incoming keys are inspected BEFORE `merge_settings` turns `KEY_SENTINEL`
+/// into the current memory value (`""` for unread keys): sentinel means keep,
+/// exact `""` means clear, and absence from the map means the provider/MCP
+/// server was removed (both must drop the saved unread vault ref post-commit).
+fn explicit_unread_clears(
+    current: &Settings,
+    incoming: &Settings,
+    prev_unread_refs: &std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    for id in current.providers.keys() {
+        let base = provider_secret_account(id);
+        if prev_unread_refs.contains_key(&base)
+            && incoming
+                .providers
+                .get(id)
+                .is_none_or(|p| p.api_key.is_empty())
+        {
+            out.insert(base);
+        }
+    }
+    for id in current.mcp_servers.keys() {
+        let base = mcp_client_secret_account(id);
+        if prev_unread_refs.contains_key(&base)
+            && incoming
+                .mcp_servers
+                .get(id)
+                .is_none_or(|m| m.api_key.is_empty())
+        {
+            out.insert(base);
+        }
+    }
+    out
+}
+
 /// Merge + normalize + atomic commit inside `STORE_WRITE_LOCK`. Returns the
 /// pre-save `previous` settings so async `save_settings` can roll back to
 /// them if `apply_if_changed` fails after commit.
 fn save_settings_inner(
     app: &AppHandle,
     settings: Settings,
-) -> Result<Settings, crate::error::AppError> {
+) -> Result<(Settings, McpServerSettings), crate::error::AppError> {
     let state = app
         .try_state::<SettingsState>()
         .ok_or("settings state unavailable")?;
     let _guard = STORE_WRITE_LOCK.lock();
+    if let Some(store) = open_store(app) {
+        ensure_settings_synced_with_store_locked(app, &store);
+    }
     let current = state.0.lock().clone();
+    // M41: inspect RAW incoming keys BEFORE merge/sentinel backfill for unread
+    // accounts. UI sends KEY_SENTINEL for "keep" (view shows sentinel for unread
+    // accounts) and `""` for explicit clear; omitting an unread provider/MCP id
+    // removes it and must clean its saved vault reference after commit.
+    let prev_unread_refs = state.unread_secret_refs();
+    let explicit_cleared_unread = explicit_unread_clears(&current, &settings, &prev_unread_refs);
+
     let mut next = current.clone();
     merge_settings(&mut next, settings)?;
     let library = crate::storage::skill_library::skill_library_snapshot(app);
@@ -1872,8 +2221,15 @@ fn save_settings_inner(
     );
     preflight_mcp_bind(&current.mcp_server, &next.mcp_server)
         .map_err(crate::error::AppError::invalid)?;
-    persist_settings_locked(app, &current, &next, &KeyringSecretStore, false)
-        .map_err(crate::error::AppError::from)?;
+    persist_settings_locked_with_clears(
+        app,
+        &current,
+        &next,
+        &KeyringSecretStore,
+        false,
+        &explicit_cleared_unread,
+    )
+    .map_err(crate::error::AppError::from)?;
     // External MCP server configs changed: previously cached first-use tool
     // approvals belong to the old server set/endpoints and must not carry over.
     if mcp_servers_changed(&current.mcp_servers, &next.mcp_servers) {
@@ -1883,7 +2239,8 @@ fn save_settings_inner(
     // Tell every window to reload so a provider/model/proxy change applies
     // everywhere, not just in the window that saved it.
     let _ = app.emit("xbr://settings-changed", ());
-    Ok(current)
+    let committed_mcp = next.mcp_server.clone();
+    Ok((current, committed_mcp))
 }
 
 /// A provider as the settings page refers to it in an error: its display name,
@@ -1926,10 +2283,10 @@ pub(crate) fn normalize_base_url(raw: &str) -> Result<String, String> {
     Ok(format!("{url}{}", &trimmed[split..]))
 }
 
-/// The manual-proxy precondition of `proxy::webview_args`: there an unusable
-/// host/port silently falls back to the system proxy, while the UI kept
-/// showing "manual". Rejecting it here means what the page shows is what the
-/// next tab uses.
+/// The manual-proxy precondition of `proxy::webview_args`: backend HTTP and
+/// WebView2 now both fail closed on an unusable Manual proxy (never silently
+/// fall back to system/direct), and rejecting it at save time surfaces the
+/// config error directly in the settings dialog.
 fn validate_proxy(proxy: &ProxySettings) -> Result<(), crate::error::AppError> {
     if proxy.mode != ProxyMode::Manual {
         return Ok(());
@@ -1951,10 +2308,43 @@ fn validate_proxy(proxy: &ProxySettings) -> Result<(), crate::error::AppError> {
 /// must never carry is preserved. Every invalid value is rejected BEFORE
 /// anything is written. Called on a copy by [`merged_settings`] — a rejected
 /// save must leave the mirror exactly as it was.
+/// L13: provider / external-MCP map keys become keyring account segments and
+/// map keys. Reject blank, untrimmed, or control-char ids, and ids that collide
+/// case-insensitively (`P1` vs `p1`) so keyring accounts / UI lookups cannot
+/// alias two different entries onto one credential.
+fn validate_secret_map_ids<T>(
+    map: &std::collections::BTreeMap<String, T>,
+    label: &str,
+) -> Result<(), crate::error::AppError> {
+    let mut lower_seen = std::collections::HashSet::new();
+    for k in map.keys() {
+        if k.is_empty() || k != k.trim() || k.chars().any(char::is_control) {
+            return Err(crate::error::AppError::invalid(format!(
+                "{label}的 id 无效（不能为空、首尾空白或含控制字符）：{k:?}"
+            )));
+        }
+        if !lower_seen.insert(k.to_ascii_lowercase()) {
+            return Err(crate::error::AppError::invalid(format!(
+                "{label}的 id 存在大小写冲突（不区分大小写须唯一）：「{k}」"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn merge_settings(
     current: &mut Settings,
     mut settings: Settings,
 ) -> Result<(), crate::error::AppError> {
+    validate_secret_map_ids(&settings.providers, "模型配置")?;
+    validate_secret_map_ids(&settings.mcp_servers, "MCP 服务器")?;
+    if let Some(active) = settings.active.as_deref() {
+        if !settings.providers.contains_key(active) {
+            return Err(crate::error::AppError::invalid(format!(
+                "激活的模型提供方不存在：「{active}」，请先保存该模型配置或取消激活"
+            )));
+        }
+    }
     for (id, p) in settings.providers.iter_mut() {
         p.base_url = normalize_base_url(&p.base_url).map_err(|e| {
             crate::error::AppError::invalid(format!(
@@ -2186,7 +2576,8 @@ mod tests {
             },
             ..Settings::default()
         };
-        let v = serde_json::to_value(settings_view(&s)).expect("view serializes");
+        let v = serde_json::to_value(settings_view(&s, &std::collections::BTreeSet::new()))
+            .expect("view serializes");
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
         assert!(
             keys.contains(&"agentExec"),
@@ -2209,6 +2600,7 @@ mod tests {
         // What the settings page sends (camelCase, like every other key).
         let sent: Settings = serde_json::from_value(serde_json::json!({
             "active": "p1",
+            "providers": { "p1": { "baseUrl": "https://api.openai.com/v1" } },
             "agentExec": { "mode": "manual", "autoApprove": ["click", " fill"] }
         }))
         .expect("frontend payload parses");
@@ -2865,6 +3257,17 @@ mod persistence_l15_tests {
         }
     }
 
+    fn vref(base: &str, plaintext: &str) -> String {
+        format!(
+            "{KEYRING_REF_PREFIX}{}",
+            versioned_secret_account(base, plaintext)
+        )
+    }
+
+    fn vacct(base: &str, plaintext: &str) -> String {
+        versioned_secret_account(base, plaintext)
+    }
+
     fn raw_disk_map(path: &Path) -> serde_json::Map<String, serde_json::Value> {
         serde_json::from_slice(&std::fs::read(path).expect("read main store file"))
             .expect("main store file is valid JSON object")
@@ -3191,7 +3594,7 @@ mod persistence_l15_tests {
 
         let mirror = SettingsState::new();
         commit_settings_transaction(
-            &Settings::default(),
+            &resolved,
             &resolved,
             store.as_ref(),
             &mirror,
@@ -3231,15 +3634,15 @@ mod persistence_l15_tests {
         let disk_map = raw_disk_map(&path);
         assert_eq!(
             disk_map[SETTINGS_KEY]["providers"]["p1"]["apiKey"],
-            "keyring:provider:p1"
+            vref("provider:p1", "sk-live-plaintext-1")
         );
         assert_eq!(
             disk_map[SETTINGS_KEY]["mcpServers"]["m1"]["apiKey"],
-            "keyring:mcp-client:m1"
+            vref("mcp-client:m1", "remote-mcp-key-777")
         );
         assert_eq!(
             disk_map[SETTINGS_KEY]["mcpServer"]["apiKey"],
-            "keyring:mcp-server:local"
+            vref("mcp-server:local", "local-mcp-token-999")
         );
         assert_eq!(disk_map["bookmarks"], serde_json::json!([1, 2, 3]));
 
@@ -3251,7 +3654,7 @@ mod persistence_l15_tests {
             assert_eq!(mem.mcp_server.api_key, "local-mcp-token-999");
 
             // get_settings scrubs provider & external MCP keys to sentinel — refs never leak to UI.
-            let view = settings_view(&mem);
+            let view = settings_view(&mem, &std::collections::BTreeSet::new());
             assert_eq!(view.providers["p1"].api_key, KEY_SENTINEL);
             assert_eq!(view.mcp_servers["m1"].api_key, KEY_SENTINEL);
             let providers_json = serde_json::to_string(&view.providers).unwrap();
@@ -3377,11 +3780,11 @@ mod persistence_l15_tests {
         let disk2 = raw_disk_map(&path);
         assert_eq!(
             disk2[SETTINGS_KEY]["providers"]["p1"]["apiKey"],
-            "keyring:provider:p1"
+            vref("provider:p1", "sk-keep-p1")
         );
         assert_eq!(
             disk2[SETTINGS_KEY]["providers"]["p2"]["apiKey"],
-            "keyring:provider:p2"
+            vref("provider:p2", "sk-keep-p2")
         );
         assert_eq!(
             disk2["bookmarks"],
@@ -3453,7 +3856,7 @@ mod persistence_l15_tests {
         );
         assert_eq!(
             disk[SETTINGS_KEY]["providers"]["p2"]["apiKey"],
-            "keyring:provider:p2"
+            vref("provider:p2", "sk-plain-p2")
         );
         assert_eq!(
             secrets.get("provider:p1").as_deref(),
@@ -3582,7 +3985,10 @@ mod persistence_l15_tests {
             false,
         )
         .unwrap();
-        assert_eq!(secrets.get("provider:p1").as_deref(), Some("sk-p1"));
+        assert_eq!(
+            secrets.get(&vacct("provider:p1", "sk-p1")).as_deref(),
+            Some("sk-p1")
+        );
 
         // Incoming keeps only p1 with EXPLICIT EMPTY (clear), removes p2 and m1,
         // and clears local MCP token (disabled server allows empty token).
@@ -3610,7 +4016,7 @@ mod persistence_l15_tests {
         )
         .is_err());
         assert_eq!(
-            secrets.get("provider:p2").as_deref(),
+            secrets.get(&vacct("provider:p2", "sk-p2")).as_deref(),
             Some("sk-p2"),
             "failed save must not delete vault keys"
         );
@@ -3622,20 +4028,24 @@ mod persistence_l15_tests {
         commit_settings_transaction(&current, &next, store.as_ref(), &mirror, &secrets, false)
             .unwrap();
         assert_eq!(
-            secrets.get("provider:p1"),
+            secrets.get(&vacct("provider:p1", "sk-p1")),
             None,
-            "explicit \"\" clears keyring entry"
+            "explicit \"\" clears versioned keyring entry"
         );
         assert_eq!(
-            secrets.get("provider:p2"),
+            secrets.get(&vacct("provider:p2", "sk-p2")),
             None,
-            "deleted provider cleans keyring entry"
+            "deleted provider cleans versioned keyring entry"
         );
-        assert_eq!(secrets.get("mcp-client:m1"), None);
         assert_eq!(
-            secrets.get("mcp-server:local"),
+            secrets.get(&vacct("mcp-client:m1", "tok-m1")),
             None,
-            "cleared local token deletes keyring entry"
+            "removed MCP server cleans versioned keyring entry"
+        );
+        assert_eq!(
+            secrets.get(&vacct("mcp-server:local", "local-token-xyz")),
+            None,
+            "cleared local token deletes versioned keyring entry"
         );
         assert_eq!(mirror.0.lock().providers["p1"].api_key, "");
         assert_eq!(
@@ -3671,7 +4081,7 @@ mod persistence_l15_tests {
             "p2".into(),
             provider_cfg("https://api.openai.com/v1", "sk-new-topsecret-999"),
         );
-        secrets.fail_set_for("provider:p2");
+        secrets.fail_set_for(&vacct("provider:p2", "sk-new-topsecret-999"));
 
         let err =
             commit_settings_transaction(&current, &next, store.as_ref(), &mirror, &secrets, false)
@@ -3750,14 +4160,15 @@ mod persistence_l15_tests {
         .unwrap();
         assert_eq!(mirror.0.lock().active.as_deref(), Some("p2"));
 
-        // Runtime apply failed -> compensating rollback commit of `previous`.
+        // Runtime apply failed -> compensating rollback commit of `previous`
+        // with STRICT keyring errors (tolerate=false, H08).
         commit_settings_transaction(
             &failed_new,
             &previous,
             store.as_ref(),
             &mirror,
             &secrets,
-            true,
+            false,
         )
         .expect("rollback commit succeeds");
         assert_eq!(mirror.0.lock().active.as_deref(), Some("p1"));
@@ -3770,9 +4181,17 @@ mod persistence_l15_tests {
         );
         assert_eq!(
             raw_disk_map(&path)[SETTINGS_KEY]["providers"]["p1"]["apiKey"],
-            "keyring:provider:p1"
+            vref("provider:p1", "sk-before")
         );
-        assert_eq!(secrets.get("provider:p1").as_deref(), Some("sk-before"));
+        assert_eq!(
+            secrets.get(&vacct("provider:p1", "sk-before")).as_deref(),
+            Some("sk-before")
+        );
+        assert_eq!(
+            secrets.get(&vacct("provider:p2", "sk-after")),
+            None,
+            "rolled-back provider's unreferenced versioned entry was cleaned"
+        );
 
         let apply_err = crate::error::AppError::new(AppErrorCode::InvalidInput, "端口被占用");
         let rolled = compensation_error(&apply_err, Ok(()), Ok(()));
@@ -3921,7 +4340,7 @@ mod persistence_l15_tests {
             mcp_server: mcp,
             ..Settings::default()
         };
-        let view = settings_view(&s);
+        let view = settings_view(&s, &std::collections::BTreeSet::new());
         assert!(view
             .mcp_server
             .exposed_skills
@@ -3978,5 +4397,544 @@ mod persistence_l15_tests {
             redact_secret_fields_in_text("plain body 中文 {}"),
             "plain body 中文 {}"
         );
+    }
+
+    #[test]
+    fn versioned_secret_accounts_are_deterministic_fnv1a_and_value_specific() {
+        assert_eq!(fnv1a64(b""), 0xcbf29ce484222325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63dc4c8601ec8c);
+        let a = versioned_secret_account("provider:p1", "secret-value");
+        assert_eq!(a, versioned_secret_account("provider:p1", "secret-value"));
+        assert_ne!(a, versioned_secret_account("provider:p1", "other-value"));
+        assert_ne!(a, versioned_secret_account("provider:p2", "secret-value"));
+        let hash_part = a.strip_prefix("provider:p1-").expect("base prefix kept");
+        assert_eq!(hash_part.len(), 16);
+        assert!(hash_part.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn h08_partial_keyring_failure_never_overwrites_committed_secret_or_disk() {
+        let dir = temp_test_dir("h08-partial-vault-fail");
+        let path = dir.join(STORE_FILE);
+        let store = AppStore::open_at_path(path.clone());
+        let mirror = SettingsState::new();
+        let secrets = MockSecretStore::new();
+
+        let mut current = incoming_one("p1", "sk-old-p1");
+        current.providers.insert(
+            "p2".into(),
+            provider_cfg("https://api.openai.com/v1", "sk-old-p2"),
+        );
+        commit_settings_transaction(
+            &Settings::default(),
+            &current,
+            &store,
+            &mirror,
+            &secrets,
+            false,
+        )
+        .unwrap();
+
+        let disk_before = std::fs::read(&path).unwrap();
+        assert_eq!(
+            raw_disk_map(&path)[SETTINGS_KEY]["providers"]["p1"]["apiKey"],
+            vref("provider:p1", "sk-old-p1")
+        );
+
+        let mut next = current.clone();
+        next.active = Some("p2".into());
+        next.providers.get_mut("p1").unwrap().api_key = "sk-new-p1".into();
+        next.providers.get_mut("p2").unwrap().api_key = "sk-new-p2".into();
+        // p1 sorts BEFORE p2: p1's NEW versioned entry gets written first, then
+        // p2's vault write fails — p1's OLD vault entry must be untouched.
+        secrets.fail_set_for(&vacct("provider:p2", "sk-new-p2"));
+        assert!(
+            commit_settings_transaction(&current, &next, &store, &mirror, &secrets, false).is_err()
+        );
+
+        assert_eq!(std::fs::read(&path).unwrap(), disk_before);
+        assert_eq!(
+            secrets.get(&vacct("provider:p1", "sk-old-p1")).as_deref(),
+            Some("sk-old-p1"),
+            "old committed vault value was not overwritten"
+        );
+        // Simulate a fresh launch resolving the on-disk references.
+        let loaded_from_disk: Settings =
+            serde_json::from_value(raw_disk_map(&path)[SETTINGS_KEY].clone()).unwrap();
+        let (resolved_disk, report) = resolve_and_migrate_secrets(loaded_from_disk, &secrets);
+        assert!(report.unread_accounts.is_empty());
+        assert_eq!(resolved_disk.providers["p1"].api_key, "sk-old-p1");
+        assert_eq!(resolved_disk.providers["p2"].api_key, "sk-old-p2");
+        assert_eq!(mirror.0.lock().providers["p1"].api_key, "sk-old-p1");
+
+        // Once vault heals, the same save succeeds and moves refs atomically.
+        secrets.state.lock().fail_set_accounts.clear();
+        commit_settings_transaction(&current, &next, &store, &mirror, &secrets, false).unwrap();
+        assert_eq!(
+            raw_disk_map(&path)[SETTINGS_KEY]["providers"]["p1"]["apiKey"],
+            vref("provider:p1", "sk-new-p1")
+        );
+        assert_eq!(
+            secrets.get(&vacct("provider:p1", "sk-old-p1")),
+            None,
+            "unreferenced old versioned entry cleaned only AFTER commit"
+        );
+        let loaded2: Settings =
+            serde_json::from_value(raw_disk_map(&path)[SETTINGS_KEY].clone()).unwrap();
+        let (resolved2, _) = resolve_and_migrate_secrets(loaded2, &secrets);
+        assert_eq!(resolved2.providers["p1"].api_key, "sk-new-p1");
+        assert_eq!(resolved2.providers["p2"].api_key, "sk-new-p2");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h08_disk_failure_after_vault_sync_keeps_old_entry_and_old_resolution() {
+        let dir = temp_test_dir("h08-disk-fail");
+        let path = dir.join(STORE_FILE);
+        let store = AppStore::open_at_path(path.clone());
+        let mirror = SettingsState::new();
+        let secrets = MockSecretStore::new();
+
+        let current = incoming_one("p1", "old-disk-safe-key");
+        commit_settings_transaction(
+            &Settings::default(),
+            &current,
+            &store,
+            &mirror,
+            &secrets,
+            false,
+        )
+        .unwrap();
+        let main_before = std::fs::read(&path).unwrap();
+
+        let dir_target = dir.join("blocked-dir-target");
+        std::fs::create_dir_all(&dir_target).unwrap();
+        let blocked_store = AppStore::new(dir_target, store.snapshot_map());
+        let mut next = current.clone();
+        next.providers.get_mut("p1").unwrap().api_key = "brand-new-rejected-key".into();
+        assert!(commit_settings_transaction(
+            &current,
+            &next,
+            &blocked_store,
+            &mirror,
+            &secrets,
+            false
+        )
+        .is_err());
+
+        assert_eq!(std::fs::read(&path).unwrap(), main_before);
+        assert_eq!(
+            secrets
+                .get(&vacct("provider:p1", "old-disk-safe-key"))
+                .as_deref(),
+            Some("old-disk-safe-key")
+        );
+        let loaded: Settings =
+            serde_json::from_value(raw_disk_map(&path)[SETTINGS_KEY].clone()).unwrap();
+        let (resolved, _) = resolve_and_migrate_secrets(loaded, &secrets);
+        assert_eq!(resolved.providers["p1"].api_key, "old-disk-safe-key");
+        assert_eq!(mirror.0.lock().providers["p1"].api_key, "old-disk-safe-key");
+        assert_no_tmp_left(&dir);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h08_rollback_is_strict_and_scoped_to_unsuperseded_mcp_field() {
+        let dir = temp_test_dir("h08-strict-rollback");
+        let path = dir.join(STORE_FILE);
+        let store = AppStore::open_at_path(path.clone());
+        let mirror = SettingsState::new();
+        let secrets = MockSecretStore::new();
+
+        let previous = incoming_one("p1", "sk-rollback-old");
+        commit_settings_transaction(
+            &Settings::default(),
+            &previous,
+            &store,
+            &mirror,
+            &secrets,
+            false,
+        )
+        .unwrap();
+        let mut failed_new = previous.clone();
+        failed_new.providers.get_mut("p1").unwrap().api_key = "sk-rollback-failed-new".into();
+        commit_settings_transaction(&previous, &failed_new, &store, &mirror, &secrets, false)
+            .unwrap();
+        // Forward cleanup removed the old versioned entry because disk no
+        // longer referenced it; rollback must re-create it and verify write.
+        assert_eq!(secrets.get(&vacct("provider:p1", "sk-rollback-old")), None);
+        let disk_before_rb = std::fs::read(&path).unwrap();
+        let old_vacct = vacct("provider:p1", "sk-rollback-old");
+        secrets.fail_set_for(&old_vacct);
+        assert!(
+            commit_settings_transaction(&failed_new, &previous, &store, &mirror, &secrets, false)
+                .is_err(),
+            "strict rollback must propagate vault write failure"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), disk_before_rb);
+
+        secrets.state.lock().fail_set_accounts.remove(&old_vacct);
+        commit_settings_transaction(&failed_new, &previous, &store, &mirror, &secrets, false)
+            .unwrap();
+        let loaded: Settings =
+            serde_json::from_value(raw_disk_map(&path)[SETTINGS_KEY].clone()).unwrap();
+        let (resolved, _) = resolve_and_migrate_secrets(loaded, &secrets);
+        assert_eq!(resolved.providers["p1"].api_key, "sk-rollback-old");
+
+        // Scoped rollback merge: concurrent non-MCP edits survive; a newer
+        // mcp_server edit supersedes and skips rollback entirely.
+        let prev_mcp = mcp_cfg(false, "old-local-token-1234567890123456", 16699);
+        let committed_mcp = mcp_cfg(true, "new-local-token-1234567890123456", 17777);
+        let mut current_now = failed_new.clone();
+        current_now.mcp_server = committed_mcp.clone();
+        current_now.active = Some("p1".into());
+        current_now.search_engine_url = Some("https://concurrent.test/s?q={}".into());
+        current_now.providers.insert(
+            "concurrent-p".into(),
+            provider_cfg("https://api.openai.com/v1", "sk-concurrent"),
+        );
+        let target = scoped_rollback_target(&current_now, &prev_mcp, &committed_mcp)
+            .expect("unchanged committed mcp rolls back");
+        assert!(mcp_server_eq(&target.mcp_server, &prev_mcp));
+        assert!(target.providers.contains_key("concurrent-p"));
+        assert_eq!(
+            target.search_engine_url.as_deref(),
+            Some("https://concurrent.test/s?q={}")
+        );
+
+        let mut moved_on = current_now.clone();
+        moved_on.mcp_server.port = 18888;
+        assert!(scoped_rollback_target(&moved_on, &prev_mcp, &committed_mcp).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m41_unread_versioned_and_legacy_refs_keep_clear_replace_and_remove() {
+        let dir = temp_test_dir("m41-unread-lifecycle");
+        let path = dir.join(STORE_FILE);
+        let p1_saved_acct = vacct("provider:p1", "vault-p1-secret");
+        let m1_saved_acct = vacct("mcp-client:m1", "mcp-secret-val");
+
+        let mut on_disk = Settings {
+            active: Some("p1".into()),
+            ..Settings::default()
+        };
+        on_disk.providers.insert(
+            "p1".into(),
+            provider_cfg(
+                "https://a.test/v1",
+                &format!("{KEYRING_REF_PREFIX}{p1_saved_acct}"),
+            ),
+        );
+        on_disk.providers.insert(
+            "p2".into(),
+            provider_cfg("https://a.test/v1", "keyring:provider:p2"),
+        );
+        on_disk.mcp_servers.insert(
+            "m1".into(),
+            McpServerConfig {
+                name: "m".into(),
+                url: "http://127.0.0.1:8/mcp".into(),
+                api_key: format!("{KEYRING_REF_PREFIX}{m1_saved_acct}"),
+            },
+        );
+        let mut raw_map = serde_json::Map::new();
+        raw_map.insert(SETTINGS_KEY.into(), serde_json::to_value(&on_disk).unwrap());
+        raw_map.insert("bookmarks".into(), serde_json::json!([{"id": "b1"}]));
+        std::fs::write(&path, serde_json::to_string_pretty(&raw_map).unwrap()).unwrap();
+
+        let secrets = MockSecretStore::with_pairs(&[
+            (p1_saved_acct.as_str(), "vault-p1-secret"),
+            ("provider:p2", "legacy-p2-secret"),
+            (m1_saved_acct.as_str(), "mcp-secret-val"),
+        ]);
+        for acct in [
+            p1_saved_acct.as_str(),
+            "provider:p2",
+            m1_saved_acct.as_str(),
+        ] {
+            secrets.fail_get_for(acct);
+        }
+        let store = AppStore::open_at_path(path.clone());
+        let mirror = SettingsState::new();
+        let loaded: Settings = serde_json::from_value(store.get(SETTINGS_KEY).unwrap()).unwrap();
+        assert!(!startup_secret_pass(
+            store.as_ref(),
+            &mirror,
+            loaded,
+            false,
+            &secrets
+        ));
+        {
+            let mem = mirror.0.lock();
+            assert_eq!(mem.providers["p1"].api_key, "");
+            assert_eq!(mem.providers["p2"].api_key, "");
+            assert_eq!(mem.mcp_servers["m1"].api_key, "");
+            let view = settings_view(&mem, &mirror.unread_secret_accounts());
+            assert_eq!(view.providers["p1"].api_key, KEY_SENTINEL);
+            assert_eq!(view.providers["p2"].api_key, KEY_SENTINEL);
+            assert_eq!(view.mcp_servers["m1"].api_key, KEY_SENTINEL);
+        }
+
+        // 1) UI roundtrip with KEY_SENTINEL for all three: exact saved refs
+        // (versioned AND legacy) survive byte-for-byte and vault is untouched.
+        let current = mirror.0.lock().clone();
+        let mut sent_keep = current.clone();
+        sent_keep.providers.get_mut("p1").unwrap().api_key = KEY_SENTINEL.into();
+        sent_keep.providers.get_mut("p2").unwrap().api_key = KEY_SENTINEL.into();
+        sent_keep.mcp_servers.get_mut("m1").unwrap().api_key = KEY_SENTINEL.into();
+        sent_keep.search_engine_url = Some("https://keep.test/?q={}".into());
+        assert!(
+            explicit_unread_clears(&current, &sent_keep, &mirror.unread_secret_refs()).is_empty()
+        );
+        let mut next_keep = current.clone();
+        merge_settings(&mut next_keep, sent_keep).unwrap();
+        commit_settings_transaction(&current, &next_keep, &store, &mirror, &secrets, false)
+            .unwrap();
+        let disk_keep = raw_disk_map(&path)[SETTINGS_KEY].clone();
+        assert_eq!(
+            disk_keep["providers"]["p1"]["apiKey"],
+            format!("{KEYRING_REF_PREFIX}{p1_saved_acct}")
+        );
+        assert_eq!(
+            disk_keep["providers"]["p2"]["apiKey"],
+            "keyring:provider:p2"
+        );
+        assert_eq!(
+            disk_keep["mcpServers"]["m1"]["apiKey"],
+            format!("{KEYRING_REF_PREFIX}{m1_saved_acct}")
+        );
+        assert_eq!(
+            secrets.get(&p1_saved_acct).as_deref(),
+            Some("vault-p1-secret")
+        );
+        assert_eq!(mirror.unread_secret_accounts().len(), 3);
+
+        // 2) Explicit clear of unread p1: sentinel vs "" distinguished; failed
+        // disk write keeps unread + vault entry; success removes ref & vault.
+        let cur2 = mirror.0.lock().clone();
+        let mut sent_clear_p1 = cur2.clone();
+        sent_clear_p1
+            .providers
+            .get_mut("p1")
+            .unwrap()
+            .api_key
+            .clear();
+        sent_clear_p1.providers.get_mut("p2").unwrap().api_key = KEY_SENTINEL.into();
+        sent_clear_p1.mcp_servers.get_mut("m1").unwrap().api_key = KEY_SENTINEL.into();
+        let clears1 = explicit_unread_clears(&cur2, &sent_clear_p1, &mirror.unread_secret_refs());
+        let expected_clears: std::collections::BTreeSet<String> =
+            ["provider:p1".to_string()].into_iter().collect();
+        assert_eq!(clears1, expected_clears);
+        let mut next_clear_p1 = cur2.clone();
+        merge_settings(&mut next_clear_p1, sent_clear_p1).unwrap();
+        commit_settings_transaction_with_clears(
+            &cur2,
+            &next_clear_p1,
+            &store,
+            &mirror,
+            &secrets,
+            false,
+            &clears1,
+        )
+        .unwrap();
+        assert_eq!(
+            raw_disk_map(&path)[SETTINGS_KEY]["providers"]["p1"]["apiKey"],
+            ""
+        );
+        assert_eq!(
+            secrets.get(&p1_saved_acct),
+            None,
+            "cleared unread vault entry deleted"
+        );
+        assert!(!mirror.unread_secret_accounts().contains("provider:p1"));
+        assert_eq!(
+            settings_view(&mirror.0.lock(), &mirror.unread_secret_accounts()).providers["p1"]
+                .api_key,
+            "",
+            "cleared key view is now empty, not sentinel"
+        );
+        assert_eq!(
+            raw_disk_map(&path)["bookmarks"],
+            serde_json::json!([{"id": "b1"}]),
+            "unrelated store keys preserved"
+        );
+
+        // 3) Failed write for p2 clear: original ref and unread state survive.
+        let cur3 = mirror.0.lock().clone();
+        let mut sent_clear_p2 = cur3.clone();
+        sent_clear_p2
+            .providers
+            .get_mut("p2")
+            .unwrap()
+            .api_key
+            .clear();
+        sent_clear_p2
+            .providers
+            .get_mut("p1")
+            .unwrap()
+            .api_key
+            .clear();
+        sent_clear_p2.mcp_servers.get_mut("m1").unwrap().api_key = KEY_SENTINEL.into();
+        let clears_p2 = explicit_unread_clears(&cur3, &sent_clear_p2, &mirror.unread_secret_refs());
+        assert!(clears_p2.contains("provider:p2"));
+        let mut next_clear_p2 = cur3.clone();
+        merge_settings(&mut next_clear_p2, sent_clear_p2).unwrap();
+        let blocked_dir = dir.join("m41-blocked-store");
+        std::fs::create_dir_all(&blocked_dir).unwrap();
+        let blocked = AppStore::new(blocked_dir, store.snapshot_map());
+        assert!(commit_settings_transaction_with_clears(
+            &cur3,
+            &next_clear_p2,
+            &blocked,
+            &mirror,
+            &secrets,
+            false,
+            &clears_p2
+        )
+        .is_err());
+        assert!(mirror.unread_secret_accounts().contains("provider:p2"));
+        assert_eq!(
+            secrets.get("provider:p2").as_deref(),
+            Some("legacy-p2-secret")
+        );
+        assert_eq!(
+            raw_disk_map(&path)[SETTINGS_KEY]["providers"]["p2"]["apiKey"],
+            "keyring:provider:p2"
+        );
+
+        // 4) Enter a NEW plaintext key on unread p2: becomes normal readable
+        // key, old unread vault account removed after commit.
+        let cur4 = mirror.0.lock().clone();
+        let mut sent_replace = cur4.clone();
+        sent_replace.providers.get_mut("p2").unwrap().api_key = "sk-new-p2-key".into();
+        sent_replace.mcp_servers.get_mut("m1").unwrap().api_key = KEY_SENTINEL.into();
+        let clears_replace =
+            explicit_unread_clears(&cur4, &sent_replace, &mirror.unread_secret_refs());
+        assert!(clears_replace.is_empty());
+        let mut next_replace = cur4.clone();
+        merge_settings(&mut next_replace, sent_replace).unwrap();
+        commit_settings_transaction_with_clears(
+            &cur4,
+            &next_replace,
+            &store,
+            &mirror,
+            &secrets,
+            false,
+            &clears_replace,
+        )
+        .unwrap();
+        assert_eq!(
+            secrets.get("provider:p2"),
+            None,
+            "superseded unread ref vault entry cleaned"
+        );
+        assert!(!mirror.unread_secret_accounts().contains("provider:p2"));
+        assert_eq!(mirror.0.lock().providers["p2"].api_key, "sk-new-p2-key");
+
+        // 5) Remove unread MCP server m1 from map: vault ref cleaned too.
+        let cur5 = mirror.0.lock().clone();
+        let mut sent_remove = cur5.clone();
+        sent_remove.mcp_servers.remove("m1");
+        let clears_remove =
+            explicit_unread_clears(&cur5, &sent_remove, &mirror.unread_secret_refs());
+        assert!(clears_remove.contains("mcp-client:m1"));
+        let mut next_remove = cur5.clone();
+        merge_settings(&mut next_remove, sent_remove).unwrap();
+        commit_settings_transaction_with_clears(
+            &cur5,
+            &next_remove,
+            &store,
+            &mirror,
+            &secrets,
+            false,
+            &clears_remove,
+        )
+        .unwrap();
+        assert_eq!(secrets.get(&m1_saved_acct), None);
+        assert!(mirror.unread_secret_accounts().is_empty());
+        assert!(raw_disk_map(&path)[SETTINGS_KEY]["mcpServers"]
+            .as_object()
+            .unwrap()
+            .is_empty());
+
+        // Next launch resolves cleanly with no dangling refs.
+        let final_disk: Settings =
+            serde_json::from_value(raw_disk_map(&path)[SETTINGS_KEY].clone()).unwrap();
+        let (final_resolved, final_report) = resolve_and_migrate_secrets(final_disk, &secrets);
+        assert!(final_report.unread_accounts.is_empty());
+        assert_eq!(final_resolved.providers["p2"].api_key, "sk-new-p2-key");
+        assert_eq!(final_resolved.providers["p1"].api_key, "");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l13_merge_rejects_bad_ids_case_collisions_and_missing_active() {
+        let incoming_local = |pairs: &[(&str, &str)]| {
+            let mut s = Settings::default();
+            for (id, url) in pairs {
+                s.providers.insert((*id).to_string(), provider_cfg(url, ""));
+            }
+            s
+        };
+        let mut current = incoming_one("existing", "sk-existing");
+
+        for bad_key in ["", " p1", "p1 ", "p1\nx", "p1\0x"] {
+            let mut sent = incoming_local(&[(bad_key, "https://api.openai.com/v1")]);
+            sent.active = None;
+            let err = merge_settings(&mut current, sent).unwrap_err();
+            assert_eq!(err.code, AppErrorCode::InvalidInput, "{bad_key:?}");
+        }
+
+        // Case-insensitive duplicate ids in providers and MCP servers.
+        let case_dup = incoming_local(&[
+            ("P1", "https://api.openai.com/v1"),
+            ("p1", "https://api.openai.com/v1"),
+        ]);
+        assert_eq!(
+            merge_settings(&mut current, case_dup).unwrap_err().code,
+            AppErrorCode::InvalidInput
+        );
+        let mut mcp_dup = Settings::default();
+        for id in ["Search", "search"] {
+            mcp_dup.mcp_servers.insert(
+                id.into(),
+                McpServerConfig {
+                    name: id.into(),
+                    url: "http://127.0.0.1:9/mcp".into(),
+                    api_key: String::new(),
+                },
+            );
+        }
+        assert_eq!(
+            merge_settings(&mut current, mcp_dup).unwrap_err().code,
+            AppErrorCode::InvalidInput
+        );
+
+        // Active must name a provider present in the merged map.
+        let mut missing_active = incoming_local(&[("p1", "https://api.openai.com/v1")]);
+        missing_active.active = Some("gone".into());
+        assert_eq!(
+            merge_settings(&mut current, missing_active)
+                .unwrap_err()
+                .code,
+            AppErrorCode::InvalidInput
+        );
+        let mut wrong_case_active = incoming_local(&[("p1", "https://api.openai.com/v1")]);
+        wrong_case_active.active = Some("P1".into());
+        assert!(merge_settings(&mut current, wrong_case_active).is_err());
+
+        // Unchanged after every rejection; valid exact active works.
+        assert!(current.providers.contains_key("existing"));
+        assert!(!current.providers.contains_key("p1"));
+        let mut valid = incoming_local(&[("p1", "https://api.openai.com/v1")]);
+        valid.active = Some("p1".into());
+        merge_settings(&mut current, valid).unwrap();
+        assert_eq!(current.active.as_deref(), Some("p1"));
+        assert!(!current.providers.contains_key("existing"));
     }
 }

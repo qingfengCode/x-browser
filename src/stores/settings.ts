@@ -38,6 +38,17 @@ const DEFAULT_PROXY: ProxySettings = {
 
 const DEFAULT_AGENT_EXEC = { mode: "auto" as api.ExecutionMode, autoApprove: [] as string[] };
 
+// Serialize `setActiveProvider` IPCs and coalesce superseded selections.
+// Backend `set_active_provider` uses spawn_blocking, so concurrent IPCs can
+// acquire the settings lock out of order and bounce `active` back to an older
+// model. Sending one at a time (and skipping queued calls a newer click already
+// superseded) guarantees backend order matches user click order.
+let setActiveChain: Promise<void> = Promise.resolve();
+let setActiveSeq = 0;
+/** Latest optimistically selected provider, used to restore the UI choice if
+ *  an older failed call's recovery `load()` lands after a newer selection. */
+let latestActiveId: string | null = null;
+
 /** Sensible default provider entry for a new id — single source shared by the
  *  store's addProvider and the settings dialog's add-modal (three hand-written
  *  copies used to drift). */
@@ -139,28 +150,54 @@ export const useSettingsStore = defineStore("settings", {
     },
 
     /** Switch the active provider at runtime (model selector dropdown) and
-     *  persist it, so chat/agent calls use the newly chosen model. */
+     *  persist it, so chat/agent calls use the newly chosen model.
+     *  Optimistic locally, serialized on the backend and latest-only: rapid
+     *  A→B→C clicks send at most the still-relevant IPCs in click order. */
     async setActive(id: string) {
       if (!this.providers[id] || this.active === id) return;
+      const mySeq = ++setActiveSeq;
+      latestActiveId = id;
       const prev = this.active;
       this.active = id;
-      try {
-        // Only the active field: never ship the whole (possibly stale) store
-        // snapshot — that rolled back MCP tokens / exposed tools / provider
-        // keys saved in another window.
-        await api.setActiveProvider(id);
-      } catch (e) {
-        // Don't leave the UI pointing at a model the backend is not using.
-        // Prefer the backend's real `active` over blind local rollback: on a
-        // committed-but-apply-failed save the backend may already have rolled
-        // back (or committed), which blind local `prev` would misrepresent.
+
+      const run = setActiveChain.then(async () => {
+        // Superseded before our IPC even started: a newer setActive is already
+        // queued behind us and will send its own id — skip this stale IPC.
+        if (mySeq !== setActiveSeq) return;
         try {
-          await this.load();
-        } catch {
-          this.active = prev;
+          // Only the active field: never ship the whole (possibly stale) store
+          // snapshot — that rolled back MCP tokens / exposed tools / provider
+          // keys saved in another window.
+          await api.setActiveProvider(id);
+        } catch (e) {
+          // A newer selection already superseded us while IPC was in flight:
+          // never reload/rollback `this.active` over the newer choice, and
+          // never reject a superseded caller.
+          if (mySeq !== setActiveSeq) return;
+          // Don't leave the UI pointing at a model the backend is not using.
+          // Prefer the backend's real `active` over blind local rollback: on a
+          // committed-but-apply-failed save the backend may already have rolled
+          // back (or committed), which blind local `prev` would misrepresent.
+          try {
+            await this.load();
+          } catch {
+            if (mySeq === setActiveSeq) this.active = prev;
+          }
+          if (mySeq !== setActiveSeq) {
+            // A newer selection was made while the recovery load was in flight
+            // and `load()` overwrote the optimistic `this.active`. Restore the
+            // newest requested selection; its queued IPC is about to persist it.
+            if (latestActiveId && this.providers[latestActiveId]) this.active = latestActiveId;
+            return;
+          }
+          throw e;
         }
-        throw e;
-      }
+      });
+      setActiveChain = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
     },
   },
 });

@@ -100,10 +100,9 @@ pub(crate) fn proxy_fingerprint(proxy: &ProxySettings) -> String {
 ///   Ollama / vLLM prompts and `Authorization` headers never reach a proxy.
 /// - `Off` maps to `Direct` (`.no_proxy()` also disables reqwest's system/env
 ///   proxy matcher, honoring "Direct connection, ignores system proxy").
-/// - `Manual` maps to `Manual(url)` for valid config, else `Direct` (with a
-///   warning logged) rather than panicking or silently falling back to a
-///   system proxy.
-/// - `System` maps to `System` (reqwest system/env proxy matcher enabled).
+/// - `Manual` maps to `Ok(Manual(url))` for valid config, and `Err` for invalid
+///   config (fail-closed: callers must never fall back to direct or system proxy).
+/// - `System` maps to `Ok(System)` (reqwest system/env proxy matcher enabled).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum BackendProxyPlan {
     Direct,
@@ -111,20 +110,24 @@ pub(crate) enum BackendProxyPlan {
     System,
 }
 
-pub(crate) fn backend_proxy_plan(proxy: &ProxySettings, is_loopback: bool) -> BackendProxyPlan {
+pub(crate) fn backend_proxy_plan(
+    proxy: &ProxySettings,
+    is_loopback: bool,
+) -> Result<BackendProxyPlan, String> {
     if is_loopback {
-        return BackendProxyPlan::Direct;
+        // Loopback bypass is intentional in every mode (local Ollama / vLLM
+        // prompts and Authorization headers never leave this machine), so it is
+        // not a fallback when the Manual proxy itself is misconfigured.
+        return Ok(BackendProxyPlan::Direct);
     }
     match proxy.mode {
-        ProxyMode::Off => BackendProxyPlan::Direct,
-        ProxyMode::System => BackendProxyPlan::System,
-        ProxyMode::Manual => match manual_proxy_url(proxy) {
-            Ok(url) => BackendProxyPlan::Manual(url),
-            Err(e) => {
-                log::warn!("{e} — falling back to direct connection (no proxy)");
-                BackendProxyPlan::Direct
-            }
-        },
+        ProxyMode::Off => Ok(BackendProxyPlan::Direct),
+        ProxyMode::System => Ok(BackendProxyPlan::System),
+        ProxyMode::Manual => manual_proxy_url(proxy).map(BackendProxyPlan::Manual).map_err(|e| {
+            format!(
+                "manual proxy is invalid ({e}); refusing to fall back to direct/system proxy (fail-closed)"
+            )
+        }),
     }
 }
 
@@ -133,48 +136,38 @@ pub(crate) fn backend_proxy_plan(proxy: &ProxySettings, is_loopback: bool) -> Ba
 const DEFAULT_WRY_FEATURES: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
 
 /// The WebView2 `additional_browser_args` string for the given proxy config.
-/// Returns `None` when no extra args are needed (follow system default).
+/// Returns `None` for `System` (follow OS default); `Off` returns
+/// `--no-proxy-server`; invalid `Manual` fails CLOSED by pointing at the local
+/// discard port `127.0.0.1:9` (never direct / system proxy).
 pub fn webview_args(proxy: &ProxySettings) -> Option<String> {
     match proxy.mode {
         ProxyMode::System => None,
         ProxyMode::Off => Some(format!("--no-proxy-server {}", DEFAULT_WRY_FEATURES)),
-        ProxyMode::Manual => {
-            if proxy.port == 0 {
-                // Invalid config — fall back to the system default rather than
-                // breaking browsing with a malformed proxy switch.
-                return None;
-            }
-            // Interpolated into a Chromium command-line switch: must be a
-            // canonical IP/domain with no port/path/flags/control characters.
-            let host = match normalized_manual_host(&proxy.host) {
-                Ok(h) => h,
-                Err(e) => {
-                    log::warn!(
-                        "invalid manual proxy host {:?}: {} — ignoring proxy config",
-                        proxy.host,
-                        e
-                    );
-                    return None;
-                }
-            };
-            // Only http / https / socks5 are meaningful to Chromium; anything
-            // else (empty, typo'd) degrades to http.
-            let scheme = if proxy.scheme.eq_ignore_ascii_case("socks5") {
-                "socks5"
-            } else if proxy.scheme.eq_ignore_ascii_case("https") {
-                "https"
-            } else {
-                "http"
-            };
+        ProxyMode::Manual => match manual_proxy_url(proxy) {
+            // `manual_proxy_url` validates scheme/host/port and produces a
+            // canonical `scheme://host:port` safe to interpolate into the
+            // Chromium switch (no userinfo, path, flags or control chars).
             // No bypass list: Chromium already bypasses the proxy for loopback
             // implicitly. `<-loopback>` would REMOVE that bypass (forcing
             // localhost through the proxy — the mitm-proxy trick), which broke
             // every local dev server / the built-in MCP server under Manual.
-            Some(format!(
-                "--proxy-server={}://{}:{} {}",
-                scheme, host, proxy.port, DEFAULT_WRY_FEATURES
-            ))
-        }
+            Ok(url) => Some(format!("--proxy-server={} {}", url, DEFAULT_WRY_FEATURES)),
+            Err(e) => {
+                log::warn!(
+                    "invalid manual proxy config ({e}) — failing closed to local discard proxy 127.0.0.1:9 (never system/direct)"
+                );
+                // Fail closed: point Chromium at the local discard port
+                // 127.0.0.1:9 (nothing serving there → immediate connection
+                // refused) so external page traffic FAILS instead of leaking
+                // straight to the internet or the OS system proxy while Settings
+                // still says Manual. Loopback itself stays implicitly bypassed
+                // by Chromium, matching backend loopback behavior.
+                Some(format!(
+                    "--proxy-server=127.0.0.1:9 {}",
+                    DEFAULT_WRY_FEATURES
+                ))
+            }
+        },
     }
 }
 
@@ -225,15 +218,34 @@ mod tests {
     }
 
     #[test]
-    fn invalid_manual_falls_back_to_system() {
-        assert_eq!(
-            webview_args(&proxy(ProxyMode::Manual, "http", "", 7890)),
-            None
-        );
-        assert_eq!(
-            webview_args(&proxy(ProxyMode::Manual, "http", "  ", 0)),
-            None
-        );
+    fn invalid_manual_fails_closed_to_discard_proxy_not_system_or_direct() {
+        for p in [
+            proxy(ProxyMode::Manual, "http", "", 7890),
+            proxy(ProxyMode::Manual, "http", "  ", 0),
+            proxy(ProxyMode::Manual, "http", "bad host", 7890),
+            proxy(ProxyMode::Manual, "http", "127.0.0.1:7890", 7890),
+            proxy(ProxyMode::Manual, "ftp", "127.0.0.1", 2121),
+            proxy(ProxyMode::Manual, "http", "127.0.0.1", 0),
+        ] {
+            let args = webview_args(&p).expect("invalid Manual must return fail-closed args");
+            assert!(
+                args.contains("--proxy-server=127.0.0.1:9"),
+                "routes to non-routable local discard proxy: {args}"
+            );
+            assert!(
+                !args.contains("--no-proxy-server"),
+                "must never disable proxy (direct leak): {args}"
+            );
+            assert!(
+                args.contains(DEFAULT_WRY_FEATURES),
+                "keeps wry flags: {args}"
+            );
+        }
+        // Valid Manual still uses its own proxy, and Off still disables proxy.
+        let ok = webview_args(&proxy(ProxyMode::Manual, "http", "127.0.0.1", 7890)).unwrap();
+        assert!(ok.contains("--proxy-server=http://127.0.0.1:7890"));
+        let off = webview_args(&proxy(ProxyMode::Off, "http", "", 0)).unwrap();
+        assert!(off.contains("--no-proxy-server") && !off.contains("127.0.0.1:9"));
     }
 
     #[test]
@@ -288,32 +300,42 @@ mod tests {
             let p = proxy(mode, "http", "10.0.0.1", 8080);
             assert_eq!(
                 backend_proxy_plan(&p, true),
-                BackendProxyPlan::Direct,
+                Ok(BackendProxyPlan::Direct),
                 "{mode:?} loopback must bypass proxy"
             );
         }
+        // Loopback bypass is by design, so an invalid Manual config still lets
+        // local loopback requests bypass (while non-loopback fails closed).
+        let bad_manual = proxy(ProxyMode::Manual, "http", "bad host", 7890);
+        assert_eq!(
+            backend_proxy_plan(&bad_manual, true),
+            Ok(BackendProxyPlan::Direct)
+        );
+        assert!(backend_proxy_plan(&bad_manual, false).is_err());
     }
 
     #[test]
     fn backend_plan_off_is_direct_and_system_is_system_and_manual_is_explicit() {
         assert_eq!(
             backend_proxy_plan(&proxy(ProxyMode::Off, "http", "10.0.0.1", 7890), false),
-            BackendProxyPlan::Direct
+            Ok(BackendProxyPlan::Direct)
         );
         assert_eq!(
             backend_proxy_plan(&proxy(ProxyMode::System, "http", "10.0.0.1", 7890), false),
-            BackendProxyPlan::System
+            Ok(BackendProxyPlan::System)
         );
         assert_eq!(
             backend_proxy_plan(&proxy(ProxyMode::Manual, "http", "10.0.0.1", 7890), false),
-            BackendProxyPlan::Manual("http://10.0.0.1:7890".into())
+            Ok(BackendProxyPlan::Manual("http://10.0.0.1:7890".into()))
         );
-        // Invalid Manual falls back to direct (never panics, never silently
-        // routes through an unknown system proxy).
-        assert_eq!(
-            backend_proxy_plan(&proxy(ProxyMode::Manual, "http", "bad host", 7890), false),
-            BackendProxyPlan::Direct
-        );
+        // Invalid Manual fails closed with Err — NEVER direct or system proxy.
+        for bad in [
+            proxy(ProxyMode::Manual, "http", "bad host", 7890),
+            proxy(ProxyMode::Manual, "http", "10.0.0.1", 0),
+            proxy(ProxyMode::Manual, "ftp", "10.0.0.1", 2121),
+        ] {
+            assert!(backend_proxy_plan(&bad, false).is_err());
+        }
     }
 
     #[test]

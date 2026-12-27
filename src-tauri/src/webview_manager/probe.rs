@@ -1,8 +1,61 @@
 //! Shared eval helpers and real-input probe sequences (click/hover).
 
 use super::*;
+use std::sync::LazyLock;
 
 // --- shared eval helper -----------------------------------------------------
+
+/// Shared JS wrapper / promise-poll templates. `wrapper_templates.json` is the
+/// single source of truth shared with the Vitest poison suite (M40) so tests
+/// execute the exact strings Rust sends to `ExecuteScript`, never a hand-copied
+/// mirror.
+static WRAPPER_TEMPLATES: LazyLock<serde_json::Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../injection/wrapper_templates.json"))
+        .expect("valid wrapper_templates.json")
+});
+
+/// Substitute placeholders in template `key` in ONE pass over the template
+/// (`{marker_lit}` / `{slot_lit}` occurrences in the template are all replaced).
+///
+/// Single-pass scanning — never a chain of `str::replace` — guarantees that
+/// substituted VALUES are never re-scanned: a script, promise expression,
+/// marker or slot name containing literal text like `{script}`, `{slot_lit}` or
+/// `{marker_lit}` is inserted verbatim and never corrupted as a placeholder.
+fn render_wrapper_template(key: &str, replacements: &[(&str, &str)]) -> String {
+    let tpl = WRAPPER_TEMPLATES
+        .get(key)
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let mut out = String::with_capacity(tpl.len());
+    let mut rest = tpl;
+    while !rest.is_empty() {
+        // Earliest placeholder occurrence in the remaining template slice.
+        let mut earliest: Option<(usize, usize)> = None; // (byte_pos, rep_index)
+        for (idx, (placeholder, _)) in replacements.iter().enumerate() {
+            if placeholder.is_empty() {
+                continue;
+            }
+            if let Some(pos) = rest
+                .find(placeholder)
+                .filter(|pos| earliest.is_none_or(|(best, _)| *pos < best))
+            {
+                earliest = Some((pos, idx));
+            }
+        }
+        match earliest {
+            Some((pos, idx)) => {
+                out.push_str(&rest[..pos]);
+                out.push_str(replacements[idx].1);
+                rest = &rest[pos + replacements[idx].0.len()..];
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
+}
 
 /// Wrap a script as ONE EXPRESSION so the engine gets its value back — what a
 /// raw `ExecuteScript` returns — inside a 2-element array-literal envelope:
@@ -33,12 +86,10 @@ use super::*;
 /// its own `message`; a bridge call then fails INSIDE the try as
 /// `[2, "…"]`, not as the wrapper's bare `null` ("syntax error / navigating").
 pub(crate) fn wrap_script(script: &str, marker: &str) -> String {
-    format!(
-        "(function(){{var __xbrB = window.__xbr; var __xbrLive = !!(__xbrB && typeof __xbrB.markEval === 'function'); \
-         if (__xbrLive) __xbrB.markEval({marker}); else window.__xbrEvalRan = {marker}; \
-         try{{return [0,(\n{script}\n)]}}\
-         catch(e){{return [2, __xbrLive && typeof __xbrB.errText === 'function' ? __xbrB.errText(e) : ((e && e.message) || e)]}}}})()",
-        marker = js_string(marker)
+    let marker_lit = js_string(marker);
+    render_wrapper_template(
+        "wrap_script",
+        &[("{marker_lit}", &marker_lit), ("{script}", script)],
     )
 }
 
@@ -55,12 +106,10 @@ pub(crate) fn wrap_script(script: &str, marker: &str) -> String {
 /// closure-private ring answers when the bridge is there, the `window`
 /// fallback property otherwise (see [`wrap_script`]).
 pub(crate) fn wrap_script_statements(script: &str, marker: &str) -> String {
-    format!(
-        "(function(){{var __xbrB = window.__xbr; var __xbrLive = !!(__xbrB && typeof __xbrB.hasEvalMarker === 'function'); \
-         if (__xbrLive ? __xbrB.hasEvalMarker({marker}) : window.__xbrEvalRan === {marker}) return [4,'not JSON-serializable']; \
-         try{{return [0,(function(){{\n{script}\n}})()]}}\
-         catch(e){{return [2, __xbrLive && typeof __xbrB.errText === 'function' ? __xbrB.errText(e) : ((e && e.message) || e)]}}}})()",
-        marker = js_string(marker)
+    let marker_lit = js_string(marker);
+    render_wrapper_template(
+        "wrap_script_statements",
+        &[("{marker_lit}", &marker_lit), ("{script}", script)],
     )
 }
 
@@ -299,8 +348,11 @@ enum PollMode {
 /// and stored as an error envelope by `armSlot`. The whole setup is one
 /// expression returning `docId`.
 pub(crate) fn promise_poll_setup(slot: &str, promise_expr: &str) -> String {
-    let slot = serde_json::to_string(slot).unwrap_or_else(|_| "\"_waitSlot\"".into());
-    format!("(window.__xbr.armSlot({slot}, function(){{ return ({promise_expr}); }}))")
+    let slot_lit = js_string(slot);
+    render_wrapper_template(
+        "promise_poll_setup",
+        &[("{slot_lit}", &slot_lit), ("{script}", promise_expr)],
+    )
 }
 
 /// Script that READS a wait slot: `[docId, value]`, the value being `null`
@@ -310,19 +362,16 @@ pub(crate) fn promise_poll_setup(slot: &str, promise_expr: &str) -> String {
 /// `undefined`/`null`/`false` distinct from "not settled" (and avoids the
 /// double-encoding trap of stringifying the payload).
 pub(crate) fn promise_poll_read(slot: &str) -> String {
-    let slot = serde_json::to_string(slot).unwrap_or_else(|_| "\"_waitSlot\"".into());
-    format!(
-        "(function(){{ var v = window.__xbr.getSlot({slot}); \
-         return [window.__xbr.docId, v === undefined ? null : v]; }})()"
-    )
+    let slot_lit = js_string(slot);
+    render_wrapper_template("promise_poll_read", &[("{slot_lit}", &slot_lit)])
 }
 
 /// Script that drops a wait slot — waits are frequent, and without this they
 /// would sit in the page's store for its whole lifetime. An expression too,
 /// so it runs in `eval_webview`'s first attempt.
 pub(crate) fn promise_poll_clear(slot: &str) -> String {
-    let slot = serde_json::to_string(slot).unwrap_or_else(|_| "\"_waitSlot\"".into());
-    format!("(window.__xbr.clearSlot({slot}), 'ok')")
+    let slot_lit = js_string(slot);
+    render_wrapper_template("promise_poll_clear", &[("{slot_lit}", &slot_lit)])
 }
 
 async fn poll_promise(
@@ -379,69 +428,86 @@ where
     let mut armed_doc: Option<String> = None;
     let mut failures: u32 = 0;
     loop {
+        // Cancellation lives at the VERY TOP of the loop so NO branch
+        // (`!same_doc` re-arm included) can skip it (H06). The deadline check
+        // runs AFTER the tick's read: a promise that settled before the
+        // deadline must still be returned by that read even if the sleep
+        // crossed the deadline boundary.
         if mode == PollMode::Wait && cancelled() {
             let _ = eval(clear.clone()).await;
             return Ok(poll_cancelled_result());
         }
-        if armed_doc.is_none() {
-            match eval(setup.clone()).await {
-                Ok(v) => {
-                    armed_doc = Some(v.as_str().unwrap_or("").to_string());
-                    failures = 0;
-                }
-                Err(e) => {
-                    if mode == PollMode::Action {
-                        return Err(e);
+        'tick: {
+            if armed_doc.is_none() {
+                match eval(setup.clone()).await {
+                    Ok(v) => {
+                        armed_doc = Some(v.as_str().unwrap_or("").to_string());
+                        failures = 0;
                     }
-                    failures += 1;
-                    if failures >= POLL_MAX_EVAL_FAILURES || tokio::time::Instant::now() > deadline
-                    {
-                        return Err(e);
-                    }
-                }
-            }
-        }
-        if let Some(current) = armed_doc.clone() {
-            match eval(read.clone()).await {
-                Ok(v) => {
-                    failures = 0;
-                    let doc = v.get(0).and_then(|d| d.as_str()).unwrap_or("");
-                    let settled = v.get(1).cloned().unwrap_or(serde_json::Value::Null);
-                    let same_doc = mode == PollMode::Action || doc == current;
-                    if !same_doc {
-                        // The page navigated: the armed promise belongs to a
-                        // document that no longer exists.
-                        if mode == PollMode::Submit {
-                            // …which is this mode's success: nothing to
-                            // clear on the page that went away.
-                            return Ok(poll_navigated_result());
+                    Err(e) => {
+                        if mode == PollMode::Action {
+                            return Err(e);
                         }
-                        // Re-arm on the new one (Wait mode only — see
-                        // eval_promise_poll_wait).
-                        armed_doc = None;
-                        continue;
-                    }
-                    if settled != serde_json::Value::Null {
-                        // Unwrap the envelope; a late promise resolution
-                        // re-creating the (now cleared) slot is harmless.
-                        let _ = eval(clear.clone()).await;
-                        return Ok(settled
-                            .get("value")
-                            .cloned()
-                            .unwrap_or(serde_json::Value::Null));
+                        failures += 1;
+                        if failures >= POLL_MAX_EVAL_FAILURES
+                            || tokio::time::Instant::now() > deadline
+                        {
+                            return Err(e);
+                        }
+                        // Slot is not armed: skip straight to the shared sleep.
+                        break 'tick;
                     }
                 }
-                Err(e) => {
-                    if mode == PollMode::Action {
-                        return Err(e);
+            }
+            if let Some(current) = armed_doc.clone() {
+                match eval(read.clone()).await {
+                    Ok(v) => {
+                        failures = 0;
+                        let doc = v.get(0).and_then(|d| d.as_str()).unwrap_or("");
+                        let settled = v.get(1).cloned().unwrap_or(serde_json::Value::Null);
+                        let same_doc = mode == PollMode::Action || doc == current;
+                        if !same_doc {
+                            // The page navigated: the armed promise belongs to a
+                            // document that no longer exists.
+                            if mode == PollMode::Submit {
+                                // …which is this mode's success: nothing to
+                                // clear on the page that went away.
+                                return Ok(poll_navigated_result());
+                            }
+                            // Re-arm on the new document on the NEXT tick (Wait
+                            // mode only — pure wait re-arm, never an action).
+                            // Fall through to the bottom sleep — NEVER a bare
+                            // `continue`, which formed an un-slept IPC busy loop
+                            // on continuously reloading pages (H06).
+                            armed_doc = None;
+                            break 'tick;
+                        }
+                        if settled != serde_json::Value::Null {
+                            // Unwrap the envelope; a late promise resolution
+                            // re-creating the (now cleared) slot is harmless.
+                            let _ = eval(clear.clone()).await;
+                            return Ok(settled
+                                .get("value")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null));
+                        }
                     }
-                    failures += 1;
-                    if failures >= POLL_MAX_EVAL_FAILURES {
-                        return Err(e);
+                    Err(e) => {
+                        if mode == PollMode::Action {
+                            return Err(e);
+                        }
+                        failures += 1;
+                        if failures >= POLL_MAX_EVAL_FAILURES
+                            || tokio::time::Instant::now() > deadline
+                        {
+                            return Err(e);
+                        }
                     }
                 }
             }
         }
+        // Every branch (including `!same_doc` re-arm) reaches this deadline
+        // check and the shared 100ms sleep — no branch can `continue` past them.
         if tokio::time::Instant::now() > deadline {
             let _ = eval(clear.clone()).await;
             return Ok(serde_json::json!({ "error": "timed out waiting for async result" }));
@@ -521,8 +587,56 @@ pub(crate) async fn click_with_probe(
     tab_id: &str,
     eid: &str,
 ) -> Result<serde_json::Value, String> {
-    // Bridge calls return native values (WebView2 serializes the value itself).
-    // `unwrap` also tolerates a legacy JSON.stringify string result.
+    click_with_probe_cancellable(state, webview, tab_id, eid, || false).await
+}
+
+/// Result envelope when [`click_with_probe_cancellable`] observes its cancel
+/// flag. Carries `ok:false`, `cancelled:true` and a non-empty `error` so both
+/// shape-checking callers and `error`/`ok` action-checked callers treat it as
+/// stopped rather than a completed click.
+pub(crate) fn click_cancelled_result() -> serde_json::Value {
+    serde_json::json!({ "ok": false, "cancelled": true, "error": "已取消" })
+}
+
+/// Sleep up to `ms` in ≤50ms slices checking `cancelled`, returning `true` when
+/// cancelled before the full duration elapsed. Short slices (rather than one
+/// long sleep or a `select!` that drops the timer) keep stop latency under 50ms
+/// for every probe wait.
+async fn click_sleep_cancellable<C>(cancelled: &std::sync::Arc<C>, ms: u64) -> bool
+where
+    C: Fn() -> bool + Send + Sync + 'static,
+{
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(ms);
+    loop {
+        if cancelled() {
+            return true;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let slice = (deadline - now).min(std::time::Duration::from_millis(50));
+        tokio::time::sleep(slice).await;
+    }
+}
+
+/// [`click_with_probe`] with cooperative cancellation (`M31`): every retry
+/// round, effect-probe loop, sleep slice, `eval` round and — critically — the
+/// `blocking_input` closure itself right before `mouse_click_at` check
+/// `cancelled()`. Once `cancelled()` is true no further click eval or OS mouse
+/// click is dispatched, and the future resolves immediately with
+/// [`click_cancelled_result`].
+pub(crate) async fn click_with_probe_cancellable<C>(
+    state: &WebviewManager,
+    webview: &Webview,
+    tab_id: &str,
+    eid: &str,
+    cancelled: C,
+) -> Result<serde_json::Value, String>
+where
+    C: Fn() -> bool + Send + Sync + 'static,
+{
+    let cancelled = std::sync::Arc::new(cancelled);
     fn unwrap(v: &serde_json::Value) -> serde_json::Value {
         match v {
             serde_json::Value::String(s) => {
@@ -531,55 +645,52 @@ pub(crate) async fn click_with_probe(
             _ => v.clone(),
         }
     }
-    // Pre-action wait (Playwright-style auto-wait): an SPA transition may not
-    // have mounted/enabled the element yet, or a loading overlay still covers
-    // it. Retry the click for up to ~2s instead of failing on the first
-    // millisecond the id happened to resolve to a not-ready element.
-    let mut r = unwrap(&eval_webview(webview, &format!("window.__xbr.click({})", eid)).await?);
+    if cancelled() {
+        return Ok(click_cancelled_result());
+    }
+    let click_expr = format!("window.__xbr.click({})", eid);
+    let probe_expr = format!("window.__xbr.clickProbe({})", eid);
+    // Pre-action wait (Playwright-style auto-wait), cancellable at every tick.
+    let mut r = unwrap(&eval_webview(webview, &click_expr).await?);
     let mut waited = 0u64;
     while !r.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        if cancelled() {
+            return Ok(click_cancelled_result());
+        }
         let err = r.get("error").and_then(|v| v.as_str()).unwrap_or("");
         let retryable =
             err.contains("not found") || err.contains("disabled") || err.contains("covered");
         if !retryable || waited >= 2000 {
             return Ok(r);
         }
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        if click_sleep_cancellable(&cancelled, 150).await || cancelled() {
+            return Ok(click_cancelled_result());
+        }
         waited += 150;
-        r = unwrap(&eval_webview(webview, &format!("window.__xbr.click({})", eid)).await?);
+        r = unwrap(&eval_webview(webview, &click_expr).await?);
     }
-    // Adaptive effect probe: check at 300ms, then poll every 250ms up to
-    // 1500ms total. A fixed 300ms window misreads slow SPA renders as "no
-    // visible effect" and needlessly escalates to a real OS-level click.
-    //
-    // `focused` is deliberately NOT an effect signal: the synthetic click
-    // focuses the target itself, so it is tautologically true for every
-    // focusable element and used to silence the real-input fallback on the
-    // exact buttons/links it exists for. Real effects = url/nav change, target
-    // gone, DOM mutation, or native-state change (checked/value/selected…).
+    // Adaptive effect probe: check at 300ms, then poll every 250ms up to 1500ms
+    // total (see click_with_probe docs for why `focused` is not an effect).
     let tracked = |p: &serde_json::Value| click_probe_tracked(p);
     let probe = |p: &serde_json::Value| click_probe_effect(p);
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let mut p = unwrap(&eval_webview(webview, &format!("window.__xbr.clickProbe({})", eid)).await?);
+    if click_sleep_cancellable(&cancelled, 300).await || cancelled() {
+        return Ok(click_cancelled_result());
+    }
+    let mut p = unwrap(&eval_webview(webview, &probe_expr).await?);
     let mut probed = 300u64;
     while !probe(&p) && tracked(&p) && probed < 1500 {
-        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if click_sleep_cancellable(&cancelled, 250).await || cancelled() {
+            return Ok(click_cancelled_result());
+        }
         probed += 250;
-        p = unwrap(&eval_webview(webview, &format!("window.__xbr.clickProbe({})", eid)).await?);
+        p = unwrap(&eval_webview(webview, &probe_expr).await?);
     }
-    // Only escalate to a REAL OS click when the DOM tracker actually ran: an
-    // untracked probe cannot prove "no effect", and escalating on it double-
-    // clicked buttons that had already opened a dialog/menu.
+    // Only escalate to a REAL OS click when the DOM tracker actually ran AND we
+    // are still not cancelled.
+    if cancelled() {
+        return Ok(click_cancelled_result());
+    }
     if !probe(&p) && tracked(&p) && real_input_blocker(state, tab_id).is_none() {
-        // Real-input fallback (see doc comment). real_input_blocker requires
-        // the ACTIVE tab and refuses while a chrome modal overlay hides the
-        // content (every webview is parked off-screen then, so the computed
-        // screen point would land on the overlay's own controls).
-        // ensure_foreground verifies the switch actually happened before any
-        // input is sent, so a refused foreground switch aborts instead of
-        // clicking another app.
-        // elementCenter now reports VIEWPORT coordinates → convert without
-        // scroll subtraction.
         let c = unwrap(
             &eval_webview(webview, &format!("window.__xbr.elementCenter({})", eid))
                 .await
@@ -589,33 +700,46 @@ pub(crate) async fn click_with_probe(
             c.get("x").and_then(|v| v.as_f64()),
             c.get("y").and_then(|v| v.as_f64()),
         ) {
+            if cancelled() {
+                return Ok(click_cancelled_result());
+            }
             if let Ok((sx, sy)) =
                 crate::agent::input::viewport_to_screen(state, webview, tab_id, cx, cy).await
             {
-                // The real-input calls sleep between events — run them on the
-                // blocking pool, not on this tokio worker.
+                if cancelled() {
+                    return Ok(click_cancelled_result());
+                }
                 let wv2 = webview.clone();
-                let clicked = crate::agent::input::blocking_input(move || {
+                let stop_in_blocking = cancelled.clone();
+                let real_result = crate::agent::input::blocking_input(move || {
+                    if stop_in_blocking() {
+                        return Err("已取消".to_string());
+                    }
                     crate::agent::input::ensure_foreground(&wv2)?;
+                    // Last-moment check on the blocking thread itself: between
+                    // `ensure_foreground` and the physical click a Stop may have
+                    // landed — never click after cancellation (M31).
+                    if stop_in_blocking() {
+                        return Err("已取消".to_string());
+                    }
                     crate::agent::input::mouse_click_at(sx, sy, "left")
                 })
-                .await
-                .is_ok();
-                if clicked {
-                    // Same adaptive window after the real click.
-                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                    p = unwrap(
-                        &eval_webview(webview, &format!("window.__xbr.clickProbe({})", eid))
-                            .await?,
-                    );
+                .await;
+                if cancelled() {
+                    return Ok(click_cancelled_result());
+                }
+                if real_result.is_ok() {
+                    if click_sleep_cancellable(&cancelled, 300).await || cancelled() {
+                        return Ok(click_cancelled_result());
+                    }
+                    p = unwrap(&eval_webview(webview, &probe_expr).await?);
                     let mut probed = 300u64;
                     while !probe(&p) && probed < 1500 {
-                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        if click_sleep_cancellable(&cancelled, 250).await || cancelled() {
+                            return Ok(click_cancelled_result());
+                        }
                         probed += 250;
-                        p = unwrap(
-                            &eval_webview(webview, &format!("window.__xbr.clickProbe({})", eid))
-                                .await?,
-                        );
+                        p = unwrap(&eval_webview(webview, &probe_expr).await?);
                     }
                     if let Some(o) = p.as_object_mut() {
                         o.insert("method".into(), serde_json::json!("real"));
@@ -1589,6 +1713,38 @@ globalThis.window = globalThis;
     }
 
     #[test]
+    fn wrappers_match_templates_exactly_and_never_rewrite_script_text() {
+        let marker = "m-1";
+        let mlit = js_string(marker);
+        let script = "({ literal: '{marker_lit} {slot_lit} {script}' })";
+        let w = wrap_script(script, marker);
+        let tpl = WRAPPER_TEMPLATES["wrap_script"].as_str().unwrap();
+        // Rebuilding directly with literal-only markers yields the same string.
+        let expected = tpl
+            .replace("{marker_lit}", &mlit)
+            .replace("{script}", script);
+        assert_eq!(w, expected);
+        assert!(
+            w.contains("{marker_lit} {slot_lit}"),
+            "script text placeholders must not be substituted: {w}"
+        );
+        assert!(
+            !w.contains("{script}\n"),
+            "no unreplaced script placeholder"
+        );
+
+        let ws = wrap_script_statements("return 1", marker);
+        assert!(ws.contains("hasEvalMarker"));
+        assert!(ws.contains("\nreturn 1\n"));
+
+        let setup = promise_poll_setup("_slotX", "({ v: '{slot_lit}' })");
+        assert_eq!(
+            setup,
+            r#"(window.__xbr.armSlot("_slotX", function(){ return (({ v: '{slot_lit}' })); }))"#
+        );
+    }
+
+    #[test]
     fn cancelled_result_is_flagged_and_still_carries_an_error() {
         let r = poll_cancelled_result();
         assert_eq!(r.get("cancelled").and_then(|v| v.as_bool()), Some(true));
@@ -1893,6 +2049,157 @@ globalThis.window = globalThis;
             page.borrow().slot,
             serde_json::Value::Null,
             "slot cleaned up"
+        );
+    }
+
+    /// H06 regression: a page reloading in every poll round (`!same_doc` on
+    /// EVERY read, so `setup`/`read` succeed and reset `failures` to 0 while
+    /// `docId` keeps changing) used to `continue` past BOTH the deadline check
+    /// and `sleep` — an infinite, zero-delay IPC busy loop. It must now time out
+    /// at the deadline and sleep on every re-arm round.
+    #[tokio::test(start_paused = true)]
+    async fn wait_rearming_on_continuous_reload_respects_deadline_and_sleeps() {
+        let setups = Rc::new(std::cell::Cell::new(0u32));
+        let reads = Rc::new(std::cell::Cell::new(0u32));
+        let clears = Rc::new(std::cell::Cell::new(0u32));
+        let (s2, r2, c2) = (setups.clone(), reads.clone(), clears.clone());
+        let eval = move |script: String| {
+            let s = s2.clone();
+            let r = r2.clone();
+            let c = c2.clone();
+            async move {
+                // Yield cooperatively like real IPC; with the loop's bottom
+                // sleep virtual time advances by 100ms every round.
+                tokio::task::yield_now().await;
+                if script.starts_with("(window.__xbr.armSlot(") {
+                    let n = s.get() + 1;
+                    s.set(n);
+                    return Ok(json!(format!("doc-arm-{n}")));
+                }
+                if script.starts_with("(function(){ var v = window.__xbr.getSlot(") {
+                    let n = r.get() + 1;
+                    r.set(n);
+                    // A brand-new docId on EVERY read — never matches `current`.
+                    return Ok(json!([format!("doc-reload-{n}"), serde_json::Value::Null]));
+                }
+                if script.starts_with("(window.__xbr.clearSlot(") {
+                    c.set(c.get() + 1);
+                    return Ok(json!("ok"));
+                }
+                Err(format!("unexpected script: {script}"))
+            }
+        };
+        let started = tokio::time::Instant::now();
+        let wall = std::time::Instant::now();
+        // timeout_ms 1000 → internal deadline is 1000 + 4000 = 5000ms. Outer
+        // guard is virtual-time 60s so a non-sleeping loop fails fast instead
+        // of hanging.
+        let r = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            poll_promise_with(PROMISE, 1000, PollMode::Wait, || false, eval),
+        )
+        .await
+        .expect("continuous reload poll must finish (no infinite busy loop)")
+        .unwrap();
+        assert_eq!(r, json!({ "error": "timed out waiting for async result" }));
+        assert_eq!(clears.get(), 1, "slot cleared once on timeout");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(5000)
+                && started.elapsed() < std::time::Duration::from_millis(5400),
+            "deadline respected on virtual clock: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            wall.elapsed() < std::time::Duration::from_secs(2),
+            "virtual sleeps must not cost real wall-clock seconds: {:?}",
+            wall.elapsed()
+        );
+        let s = setups.get();
+        assert!(
+            (45..=55).contains(&s),
+            "expected ~50 paced 100ms re-arms over 5s, got {s} setups / {} reads",
+            reads.get()
+        );
+    }
+
+    /// H06: the `read` `Err` branch must ALSO stop at `deadline`, not only after
+    /// `POLL_MAX_EVAL_FAILURES` (50) consecutive failures. With a 500ms budget
+    /// (deadline = 500 + 4000 = 4500ms, ~45 ticks) and 100ms sleeps between
+    /// failures, 50 failures are never reached.
+    #[tokio::test(start_paused = true)]
+    async fn read_errors_stop_at_deadline_before_failure_cap() {
+        let reads = Rc::new(std::cell::Cell::new(0u32));
+        let r2 = reads.clone();
+        let eval = move |script: String| {
+            let r = r2.clone();
+            async move {
+                if script.starts_with("(window.__xbr.armSlot(") {
+                    return Ok(json!("doc-A"));
+                }
+                if script.starts_with("(function(){ var v = window.__xbr.getSlot(") {
+                    r.set(r.get() + 1);
+                    return Err("commit window".to_string());
+                }
+                if script.starts_with("(window.__xbr.clearSlot(") {
+                    return Ok(json!("ok"));
+                }
+                Err(format!("unexpected script: {script}"))
+            }
+        };
+        let res = poll_promise_with(PROMISE, 500, PollMode::Wait, || false, eval).await;
+        // Either the read Err branch's deadline check returned Err(e), or the
+        // top-of-loop deadline check right after the sleep returned the timeout
+        // envelope — both are failure envelopes, never the settled value.
+        match &res {
+            Ok(v) => assert_eq!(v, &json!({ "error": "timed out waiting for async result" })),
+            Err(e) => assert_eq!(e, "commit window"),
+        }
+        let n = reads.get();
+        assert!(
+            (40..POLL_MAX_EVAL_FAILURES).contains(&n),
+            "read failures must stop at the deadline (~45), not 50 cap: {n}"
+        );
+    }
+
+    // --- Cancellable click (M31) ----------------------------------------------
+
+    #[test]
+    fn click_cancelled_envelope_is_failure_and_flagged_cancelled() {
+        let v = click_cancelled_result();
+        assert_eq!(v.get("ok").and_then(|b| b.as_bool()), Some(false));
+        assert_eq!(v.get("cancelled").and_then(|b| b.as_bool()), Some(true));
+        assert!(
+            v.get("error")
+                .and_then(|e| e.as_str())
+                .is_some_and(|s| !s.is_empty()),
+            "error string required for action_checked callers: {v}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn click_sleep_slices_wake_promptly_when_cancel_flag_flips() {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let f2 = flag.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            f2.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let f3 = flag.clone();
+        let flag_check = std::sync::Arc::new(move || f3.load(std::sync::atomic::Ordering::SeqCst));
+        let never = std::sync::Arc::new(|| false);
+        assert!(
+            !click_sleep_cancellable(&never, 100).await,
+            "full sleep completes when not cancelled"
+        );
+        let start = tokio::time::Instant::now();
+        assert!(
+            click_sleep_cancellable(&flag_check, 10_000).await,
+            "long sleep aborts once flag flips"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "cancel observed within a 50ms slice, not after 10s: {:?}",
+            start.elapsed()
         );
     }
 

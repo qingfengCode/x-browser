@@ -62,10 +62,10 @@ fn resolve_tab(state: &WebviewManager, tab_id: &Option<String>) -> Result<String
 }
 
 /// A `script_action` call in flight. The script counts as active for the
-/// whole call, however it exits — that is what keeps its automation lease
-/// alive while an `agentTask` runs for minutes, and what tells the lease it
-/// was abandoned once the calls stop coming (see `ScriptLease` in
-/// webview_manager).
+/// whole call, however it exits — keeping in-flight call accounting accurate.
+/// Automation lease ownership is per-run (`script_automation_set_for_run`),
+/// released on `setAutomation(false)` / cancel / finish, and the lease sweeper
+/// checks `is_active_script_run` so pure-JS waits never expire a live run (M36).
 struct ScriptAction<'a>(&'a WebviewManager);
 
 impl<'a> ScriptAction<'a> {
@@ -303,6 +303,20 @@ static SCRIPT_RUNS: LazyLock<Mutex<ScriptRunRegistry>> = LazyLock::new(|| {
     ))
 });
 
+/// Called by the script-lease sweeper (`webview_manager`) while NOT holding
+/// `script_lease`: true iff `run_id` currently has an `Active` record.
+///
+/// STRICT LOCK ORDER RULE: `SCRIPT_RUNS` and `script_lease` must never nest.
+/// This function only takes `SCRIPT_RUNS` and never calls `script_automation_*`;
+/// `script.rs` never calls `script_automation_*` while holding `SCRIPT_RUNS`.
+pub(crate) fn is_active_script_run(run_id: &str) -> bool {
+    SCRIPT_RUNS
+        .lock()
+        .runs
+        .get(run_id)
+        .is_some_and(|rec| rec.phase == RunPhase::Active)
+}
+
 /// RAII cleanup for one inner `agentTask` job id in a run's job set. Removes
 /// only its own `job_id` on every exit path (return, error, `?`, panic) —
 /// never another concurrent task's entry. Holds no lock across `.await`.
@@ -375,6 +389,53 @@ fn wait_checked(v: Value) -> Result<Value, String> {
     Ok(v)
 }
 
+/// Non-wait structured bridge action envelope check (M39).
+///
+/// Rejects failure envelopes that otherwise arrive inside `Ok(v)` and would
+/// make `xbr.fill(...)` / `xbr.click(...)` / `xbr.extractAll(...)` resolve as if
+/// they succeeded:
+/// - `{ cancelled: true }` → `RUN_CANCELLED_ERR` so a cancelled click stops the script;
+/// - non-empty `error` string (`bridge not ready`, `invalid selector: ...`,
+///   `{ok:false, error: "element ... is disabled"}`, `getState` error, extraction
+///   selector errors);
+/// - `ok == false` — bridge action primitives (`click`/`fill`/`scroll`) use
+///   `ok:false` strictly for failure. Normal empty/miss results from
+///   `locateElement` (`{count:0, candidates:[]}`), `extractAll` (`{count:0, rows:[]}`),
+///   `extractTable` (`{found:false}`) carry neither `ok:false` nor `error` and
+///   keep resolving as `Ok(v)`.
+///
+/// NEVER apply this to `evaluate`: user JS legitimately returns data objects
+/// with their own `error` or `ok: false` keys.
+fn action_checked(v: Value) -> Result<Value, String> {
+    if !v.is_object() {
+        return Ok(v);
+    }
+    if v.get("cancelled").and_then(|c| c.as_bool()) == Some(true) {
+        return Err(RUN_CANCELLED_ERR.into());
+    }
+    if let Some(err) = v
+        .get("error")
+        .and_then(|e| e.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Err(err.to_string());
+    }
+    if v.get("ok").and_then(|b| b.as_bool()) == Some(false) {
+        return Err(format!(
+            "脚本动作未成功: {}",
+            crate::truncate_utf8(&v.to_string(), 200)
+        ));
+    }
+    Ok(v)
+}
+
+fn run_action_checked(run: &Option<ScriptRunHandle>, v: Value) -> Result<Value, String> {
+    if run_stopped(run) {
+        return Err(RUN_CANCELLED_ERR.into());
+    }
+    action_checked(v)
+}
+
 /// Stop one script run: marks its wait/cancel flag and cancels any in-flight
 /// `agentTask` jobs owned by it. Works even before its first `script_action`:
 /// the cancelled run id is recorded as a terminal tombstone.
@@ -383,8 +444,13 @@ pub fn cancel_script_run(app: AppHandle, run_id: String) {
     if run_id.trim().is_empty() {
         return;
     }
-    // Short critical section: release SCRIPT_RUNS before touching AgentController.
+    // Short critical section: release SCRIPT_RUNS before touching AgentController
+    // or `script_lease` (lock order: never nest SCRIPT_RUNS with script_lease).
     let jobs = SCRIPT_RUNS.lock().cancel(&run_id);
+    // Release this run's script automation lease reference immediately so page
+    // dialogs stop being swallowed as soon as the script stops (M36).
+    app.state::<WebviewManager>()
+        .script_automation_release_for_run(&run_id);
     if !jobs.is_empty() {
         let controller = app.state::<crate::agent::AgentController>();
         for job_id in jobs {
@@ -402,7 +468,10 @@ pub fn finish_script_run(app: AppHandle, run_id: String) {
     if run_id.trim().is_empty() {
         return;
     }
+    // Guard temporary drops at `;` — SCRIPT_RUNS is NOT held on the next line.
     let jobs = SCRIPT_RUNS.lock().finish(&run_id);
+    app.state::<WebviewManager>()
+        .script_automation_release_for_run(&run_id);
     if !jobs.is_empty() {
         let controller = app.state::<crate::agent::AgentController>();
         for job_id in jobs {
@@ -458,14 +527,18 @@ pub async fn script_action(app: AppHandle, action: String, params: Value) -> Res
             let url = get_str(&params, "url").ok_or("缺少参数 url")?;
             let id = resolve_tab(&state, &tab_id)?;
             crate::webview_manager::navigate(app.clone(), state, id, url.clone()).await?;
+            if run_stopped(&run) {
+                return Err(RUN_CANCELLED_ERR.into());
+            }
             Ok(json!({ "ok": true, "url": url }))
         }
         "getState" => {
             let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
             let expr = bridge_json_expr("window.__xbr.getState", "window.__xbr.getState()");
-            Ok(crate::webview_manager::unwrap_json_string(
+            let v = crate::webview_manager::unwrap_json_string(
                 crate::webview_manager::eval_webview(&wv, &expr).await?,
-            ))
+            );
+            run_action_checked(&run, v)
         }
         "click" => {
             // as_number_or_string renders string ids as quoted JS literals —
@@ -475,7 +548,23 @@ pub async fn script_action(app: AppHandle, action: String, params: Value) -> Res
             );
             let id = resolve_tab(&state, &tab_id)?;
             let wv = state.tab_webview(&id)?;
-            Ok(crate::webview_manager::click_with_probe(&state, &wv, &id, &eid).await?)
+            if run_stopped(&run) {
+                return Err(RUN_CANCELLED_ERR.into());
+            }
+            // Pass this run's cancel flag into click_with_probe_cancellable so
+            // Stop aborts retries/probe and prevents any real OS click after Stop
+            // (M31). `cancel_handle` is Option<ScriptRunHandle> (Arc<AtomicBool>),
+            // so the closure is Send + Sync + 'static and locks no registry.
+            let cancel_handle = run.clone();
+            let v = crate::webview_manager::click_with_probe_cancellable(
+                &state,
+                &wv,
+                &id,
+                &eid,
+                move || run_stopped(&cancel_handle),
+            )
+            .await?;
+            run_action_checked(&run, v)
         }
         "fill" => {
             let eid = crate::webview_manager::as_number_or_string(
@@ -489,9 +578,10 @@ pub async fn script_action(app: AppHandle, action: String, params: Value) -> Res
                 serde_json::to_string(&value).map_err(|e| e.to_string())?
             );
             let expr = bridge_json_expr("window.__xbr.fill", &call);
-            Ok(crate::webview_manager::unwrap_json_string(
+            let v = crate::webview_manager::unwrap_json_string(
                 crate::webview_manager::eval_webview(&wv, &expr).await?,
-            ))
+            );
+            run_action_checked(&run, v)
         }
         "scroll" => {
             let direction = get_str(&params, "direction").unwrap_or_else(|| "down".into());
@@ -501,16 +591,18 @@ pub async fn script_action(app: AppHandle, action: String, params: Value) -> Res
                 serde_json::to_string(&direction).map_err(|e| e.to_string())?
             );
             let expr = bridge_json_expr("window.__xbr.scroll", &call);
-            Ok(crate::webview_manager::unwrap_json_string(
+            let v = crate::webview_manager::unwrap_json_string(
                 crate::webview_manager::eval_webview(&wv, &expr).await?,
-            ))
+            );
+            run_action_checked(&run, v)
         }
         "extract" => {
             let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
             let expr = bridge_json_expr("window.__xbr.extract", "window.__xbr.extract()");
-            Ok(crate::webview_manager::unwrap_json_string(
+            let v = crate::webview_manager::unwrap_json_string(
                 crate::webview_manager::eval_webview(&wv, &expr).await?,
-            ))
+            );
+            run_action_checked(&run, v)
         }
         "extractAll" => {
             let id = resolve_tab(&state, &tab_id)?;
@@ -518,7 +610,8 @@ pub async fn script_action(app: AppHandle, action: String, params: Value) -> Res
                 "selector": get_str(&params, "selector").unwrap_or_default(),
                 "fields": get(&params, "fields").cloned().unwrap_or_else(|| json!({})),
             });
-            Ok(crate::webview_manager::extract_all(state, id, opts).await?)
+            let v = crate::webview_manager::extract_all(state, id, opts).await?;
+            run_action_checked(&run, v)
         }
         "extractTable" => {
             let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
@@ -528,16 +621,16 @@ pub async fn script_action(app: AppHandle, action: String, params: Value) -> Res
             };
             let call = format!("window.__xbr.extractTable({})", o);
             let expr = bridge_json_expr("window.__xbr.extractTable", &call);
-            Ok(crate::webview_manager::unwrap_json_string(
+            let v = crate::webview_manager::unwrap_json_string(
                 crate::webview_manager::eval_webview(&wv, &expr).await?,
-            ))
+            );
+            run_action_checked(&run, v)
         }
         "extractLinks" => {
             let id = resolve_tab(&state, &tab_id)?;
-            Ok(
-                crate::webview_manager::extract_links(state, id, get_str(&params, "selector"))
-                    .await?,
-            )
+            let v = crate::webview_manager::extract_links(state, id, get_str(&params, "selector"))
+                .await?;
+            run_action_checked(&run, v)
         }
         "waitForSelector" => {
             let selector = get_str(&params, "selector").ok_or("缺少参数 selector")?;
@@ -581,14 +674,15 @@ pub async fn script_action(app: AppHandle, action: String, params: Value) -> Res
         "locateElement" => {
             let query = get_str(&params, "query").ok_or("缺少参数 query")?;
             let id = resolve_tab(&state, &tab_id)?;
-            Ok(crate::webview_manager::locate_element(
+            let v = crate::webview_manager::locate_element(
                 state,
                 id,
                 query,
                 get_str(&params, "by"),
                 get_u64(&params, "limit"),
             )
-            .await?)
+            .await?;
+            run_action_checked(&run, v)
         }
         "waitForLoad" => {
             let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
@@ -687,7 +781,13 @@ pub async fn script_action(app: AppHandle, action: String, params: Value) -> Res
                 .or_else(|| get_str(&params, "code"))
                 .ok_or("缺少参数 expression")?;
             let wv = state.tab_webview(&resolve_tab(&state, &tab_id)?)?;
-            crate::webview_manager::eval_user_code(&wv, &code).await
+            let v = crate::webview_manager::eval_user_code(&wv, &code).await?;
+            if run_stopped(&run) {
+                return Err(RUN_CANCELLED_ERR.into());
+            }
+            // Do NOT action_checked `v`: user JS may legitimately return an
+            // object containing `error` or `ok: false` keys.
+            Ok(v)
         }
         "setZoom" => {
             let factor = get_f64(&params, "factor").ok_or("缺少参数 factor")?;
@@ -744,15 +844,17 @@ pub async fn script_action(app: AppHandle, action: String, params: Value) -> Res
         }
         "setAutomation" => {
             let on = get_bool(&params, "on").unwrap_or(false);
-            // Scoped to the script panel as a lease: ONE reference while the
-            // script is active, gone when the script switches it off or stops
-            // issuing actions. The bare reference count let a script that
-            // enabled capture and never disabled it pin capture on for the
-            // rest of the session.
-            if state.script_automation_set(on) == crate::webview_manager::ScriptLeaseChange::Taken {
+            // Per-run lease reference (M36): concurrent scripts each hold their
+            // own reference under their runId; one script switching automation
+            // off or finishing only releases ITS reference. cancel_script_run /
+            // finish_script_run also release this runId's reference.
+            let lease_key = run_id.as_deref().unwrap_or("default-script");
+            if state.script_automation_set_for_run(lease_key, on)
+                == crate::webview_manager::ScriptLeaseChange::Taken
+            {
                 state.watch_script_lease(&app);
             }
-            Ok(json!({ "ok": true, "on": state.script_automation_held() }))
+            Ok(json!({ "ok": true, "on": on || state.script_automation_held() }))
         }
         "getConsoleMessages" => {
             let id = resolve_tab(&state, &tab_id)?;
@@ -1180,6 +1282,63 @@ mod tests {
         assert!(expr.contains("bridge not ready"));
         assert!(!expr.contains("JSON.stringify"));
         assert!(!expr.contains("eval("));
+    }
+
+    #[test]
+    fn action_checked_preserves_normal_results_and_rejects_failure_envelopes() {
+        for ok in [
+            json!({ "ok": true, "valueMatched": false }),
+            json!({ "count": 0, "rows": [], "url": "https://example.test" }),
+            json!({ "count": 0, "truncated": false, "candidates": [], "query": "x", "by": "text" }),
+            json!({ "found": false, "headers": [], "rows": [], "url": "https://example.test" }),
+            json!({ "count": 0, "links": [], "url": "https://example.test" }),
+            json!({ "url": "https://example.test", "title": "T", "text": "", "truncated": false }),
+            json!({ "error": "" }),
+            json!({ "error": null }),
+            json!({ "answer": 42 }),
+            json!([1, 2, 3]),
+            json!("plain"),
+        ] {
+            assert!(action_checked(ok.clone()).is_ok(), "expected Ok for {ok}");
+        }
+
+        assert_eq!(
+            action_checked(json!({ "error": "bridge not ready" })),
+            Err("bridge not ready".to_string())
+        );
+        let invalid_sel = action_checked(json!({
+            "error": "invalid selector: [[bad (SyntaxError)",
+            "count": 0,
+            "candidates": []
+        }))
+        .unwrap_err();
+        assert!(invalid_sel.contains("invalid selector"));
+        assert_eq!(
+            action_checked(json!({ "ok": false, "error": "element 5 is disabled" })),
+            Err("element 5 is disabled".to_string())
+        );
+        assert!(action_checked(json!({ "ok": false })).is_err());
+        // Cancelled envelopes from click_with_probe_cancellable stop the script.
+        assert_eq!(
+            action_checked(json!({ "ok": false, "cancelled": true, "error": "cancelled by user" })),
+            Err(RUN_CANCELLED_ERR.to_string())
+        );
+        assert_eq!(
+            action_checked(json!({ "cancelled": true })),
+            Err(RUN_CANCELLED_ERR.to_string())
+        );
+    }
+
+    #[test]
+    fn is_active_script_run_tracks_active_phase_only_without_nested_leases() {
+        let rid = format!("active-check-{}", uuid::Uuid::new_v4());
+        assert!(!is_active_script_run(&rid));
+        let handle = SCRIPT_RUNS.lock().action_handle(&rid).unwrap();
+        assert!(is_active_script_run(&rid));
+        assert!(!run_stopped(&Some(handle)));
+        // Statement ends SCRIPT_RUNS guard before any further state work.
+        let _jobs = SCRIPT_RUNS.lock().finish(&rid);
+        assert!(!is_active_script_run(&rid));
     }
 
     #[tokio::test]

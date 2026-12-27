@@ -64,6 +64,9 @@ fn default_restore() -> bool {
 /// or damaged session file put here — is not opened.
 fn restorable_url(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
+    if is_app_local_url(&parsed) {
+        return None;
+    }
     matches!(parsed.scheme(), "http" | "https" | "file").then(|| parsed.to_string())
 }
 
@@ -670,6 +673,15 @@ mod tests {
         assert!(restorable_url("file:///C:/Users/u/a.html").is_some());
         // Custom schemes, `about:`, junk.
         assert!(restorable_url("xbr-internal://key").is_none());
+        for bad in [
+            "http://tauri.localhost/",
+            "https://tauri.localhost/index.html",
+            "tauri://localhost/index.html",
+            "http://asset.localhost/C:/x.html",
+            "asset://localhost/C:/x.html",
+        ] {
+            assert!(restorable_url(bad).is_none(), "{bad} must not restore");
+        }
         assert!(restorable_url("ms-settings:privacy").is_none());
         assert!(restorable_url("about:blank").is_none());
         assert!(restorable_url("").is_none());

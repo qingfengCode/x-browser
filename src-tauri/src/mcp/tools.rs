@@ -33,6 +33,72 @@ fn named_tab(tab_id: &Option<String>) -> Option<&str> {
     tab_id.as_deref().and_then(explicit_tab_ref)
 }
 
+/// Maximum `type_text` length (characters); longer payloads are refused before
+/// touching OS input state.
+const MAX_TYPE_TEXT_CHARS: usize = 50_000;
+/// Audit `client` field cap (bytes, cut on a char boundary) for `clientInfo`
+/// strings reported by the external client.
+const MAX_AUDIT_CLIENT_CHARS: usize = 200;
+/// Compact `evaluate` result cap (bytes) before returning a truncation envelope.
+const MAX_EVAL_RESULT_BYTES: usize = 60 * 1024;
+/// Generous hard cap (bytes) for extraction tool payloads.
+const MAX_EXTRACT_RESULT_BYTES: usize = 200 * 1024;
+
+/// Aborts a running `InputSeq` when the `type_text` future is dropped (e.g. an
+/// MCP client cancellation dropping `router.call(tcc)` in `call_tool`), not only
+/// on the 30s timeout: dropping a `spawn_blocking` JoinHandle alone leaves the
+/// OS typing loop running.
+struct SeqAbortGuard(crate::agent::input::InputSeq);
+
+impl Drop for SeqAbortGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Short, single-line preview for confirmation labels (`max_chars` characters).
+fn preview_chars(s: &str, max_chars: usize) -> String {
+    let mut it = s.chars();
+    let mut out: String = it.by_ref().take(max_chars).collect();
+    if it.next().is_some() {
+        out.push('…');
+    }
+    out.replace(['\n', '\r'], " ")
+}
+
+/// Extract a plain JS string result from `eval_webview` (which returns native
+/// JSON values), tolerating an extra JSON-string layer and opaque `"null"`.
+fn eval_string_field(v: serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => {
+            if s == "null" {
+                return s;
+            }
+            serde_json::from_str::<String>(&s).unwrap_or(s)
+        }
+        _ => String::new(),
+    }
+}
+
+/// Whether `clear_site_data { url }` targets an origin different from the page
+/// currently loaded in the tab (or an unparseable target URL). Mirrors the agent
+/// tool's `foreign_site_needs_confirm` (`net.rs`) with `file:` origin handling
+/// aligned with `session.rs` (`location.origin` is `"file://"`).
+fn foreign_site_needs_confirm(target: &str, current_href: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(target.trim()) else {
+        return true;
+    };
+    let target_origin = parsed.origin().ascii_serialization();
+    if parsed.scheme() == "file" {
+        let cur = current_href.trim();
+        return !(cur.starts_with("file:") || cur == "file://");
+    }
+    match url::Url::parse(current_href.trim()) {
+        Ok(cur) if cur.scheme() != "file" => cur.origin().ascii_serialization() != target_origin,
+        _ => true,
+    }
+}
+
 /// Tools that touch the local file system; only offered in local mode
 /// (loopback bind). Hidden from `tools/list` otherwise, and every handler
 /// still gates calls as defense in depth.
@@ -302,6 +368,47 @@ impl BrowserMcp {
         }
     }
 
+    /// [`Self::json_checked`] with a byte ceiling: normal outputs are unchanged
+    /// (same pretty JSON and `isError` semantics), while an unexpectedly huge
+    /// payload is replaced by a bounded `{truncated, originalChars, preview}`
+    /// envelope instead of pretty-printing/serializing multiple unbounded copies.
+    fn json_checked_capped(v: &serde_json::Value, max_bytes: usize) -> CallToolResult {
+        let v = crate::webview_manager::unwrap_json_string(v.clone());
+        let text = serde_json::to_string_pretty(&v).unwrap_or_default();
+        let failed = action_value_failed(&v);
+        let body = if text.len() <= max_bytes {
+            text
+        } else {
+            serde_json::to_string(&serde_json::json!({
+                "truncated": true,
+                "originalChars": text.chars().count(),
+                "preview": crate::truncate_utf8(&text, max_bytes),
+            }))
+            .unwrap_or_default()
+        };
+        if failed {
+            CallToolResult::error(vec![ContentBlock::text(body)])
+        } else {
+            CallToolResult::success(vec![ContentBlock::text(body)])
+        }
+    }
+
+    /// Bounded `evaluate` result: compact JSON serialization for the size check
+    /// and preview (avoids pretty-print amplification of huge arrays/objects),
+    /// keeping the legacy `Self::json` formatting for normal-sized values.
+    fn eval_result_capped(v: &serde_json::Value) -> CallToolResult {
+        let compact = serde_json::to_string(v).unwrap_or_default();
+        if compact.len() <= MAX_EVAL_RESULT_BYTES {
+            Self::json(v)
+        } else {
+            Self::json(&serde_json::json!({
+                "truncated": true,
+                "originalChars": compact.chars().count(),
+                "preview": crate::truncate_utf8(&compact, 60_000),
+            }))
+        }
+    }
+
     fn err(msg: impl Into<String>) -> CallToolResult {
         CallToolResult::error(vec![ContentBlock::text(msg.into())])
     }
@@ -392,10 +499,16 @@ impl BrowserMcp {
         &self,
         Parameters(ClearSiteDataParams { url, tab_id, all }): Parameters<ClearSiteDataParams>,
     ) -> Result<CallToolResult, ErrorData> {
+        let wv = match self.webview_for(&tab_id).await {
+            Ok(w) => w,
+            Err(r) => return Ok(r),
+        };
         // `all: true` wipes the WHOLE profile — every site's cookies and
         // storage, the user is logged out everywhere. Confirm it in EVERY
-        // exec mode like the agent's tool (under Auto it ran unasked); a
-        // single-site clear follows the execution mode as usual.
+        // exec mode like the agent's tool (under Auto it ran unasked). A
+        // single-site clear to a FOREIGN origin (or unparseable target URL)
+        // also confirms in EVERY mode — and when it does, that one prompt
+        // replaces the blanket exec_gate (no double prompt, net.rs pattern).
         if all == Some(true) {
             if let Err(r) = self
                 .ask_user(
@@ -407,13 +520,33 @@ impl BrowserMcp {
             {
                 return Ok(r);
             }
-        } else if let Err(r) = self.exec_gate("clear_site_data", "清空站点数据").await {
-            return Ok(r);
+        } else {
+            let target = url.as_deref().unwrap_or("").trim().to_string();
+            let foreign = if target.is_empty() {
+                false
+            } else {
+                let current = match crate::webview_manager::eval_webview(&wv, "location.href").await
+                {
+                    Ok(v) => eval_string_field(v),
+                    Err(_) => String::new(),
+                };
+                foreign_site_needs_confirm(&target, &current)
+            };
+            if foreign {
+                if let Err(r) = self
+                    .ask_user(
+                        "clear_site_data",
+                        format!("清除站点 {} 的数据", target),
+                        "跨源目标：将删除目标站点的 Cookie（该站点退出登录），不会清除当前页存储",
+                    )
+                    .await
+                {
+                    return Ok(r);
+                }
+            } else if let Err(r) = self.exec_gate("clear_site_data", "清空站点数据").await {
+                return Ok(r);
+            }
         }
-        let wv = match self.webview_for(&tab_id).await {
-            Ok(w) => w,
-            Err(r) => return Ok(r),
-        };
         match crate::webview_manager::clear_site_data_inner(&wv, url, all).await {
             Ok(v) => Ok(Self::text(
                 serde_json::to_string_pretty(&v).unwrap_or_default(),
@@ -536,7 +669,7 @@ impl BrowserMcp {
             Err(e) => return Err(e),
         };
         match crate::webview_manager::extract_tab(self.app.state::<WebviewManager>(), id).await {
-            Ok(v) => Ok(Self::json_checked(&v)),
+            Ok(v) => Ok(Self::json_checked_capped(&v, MAX_EXTRACT_RESULT_BYTES)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -559,7 +692,7 @@ impl BrowserMcp {
         )
         .await
         {
-            Ok(v) => Ok(Self::json_checked(&v)),
+            Ok(v) => Ok(Self::json_checked_capped(&v, MAX_EXTRACT_RESULT_BYTES)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -593,7 +726,7 @@ impl BrowserMcp {
         let id = self.resolve_tab(&tab_id)?;
         let state = self.app.state::<WebviewManager>();
         match crate::webview_manager::extract_links(state, id, selector).await {
-            Ok(v) => Ok(Self::json_checked(&v)),
+            Ok(v) => Ok(Self::json_checked_capped(&v, MAX_EXTRACT_RESULT_BYTES)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1013,7 +1146,7 @@ impl BrowserMcp {
         match crate::webview_manager::eval_user_code(&wv, &expression).await {
             // A returned value is data even if the user's object itself has an
             // `error` key; actual JS exceptions arrive as `Err` above.
-            Ok(v) => Ok(Self::json(&v)),
+            Ok(v) => Ok(Self::eval_result_capped(&v)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1036,7 +1169,7 @@ impl BrowserMcp {
             "fields": serde_json::to_value(fields.unwrap_or_default()).unwrap_or_default(),
         });
         match crate::webview_manager::extract_all(state, id, opts).await {
-            Ok(v) => Ok(Self::json_checked(&v)),
+            Ok(v) => Ok(Self::json_checked_capped(&v, MAX_EXTRACT_RESULT_BYTES)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1059,7 +1192,7 @@ impl BrowserMcp {
             "fields": serde_json::to_value(fields.unwrap_or_default()).unwrap_or_default(),
         });
         match crate::webview_manager::extract_structured(state, id, opts).await {
-            Ok(v) => Ok(Self::json_checked(&v)),
+            Ok(v) => Ok(Self::json_checked_capped(&v, MAX_EXTRACT_RESULT_BYTES)),
             Err(e) => Ok(Self::err(e)),
         }
     }
@@ -1457,23 +1590,48 @@ impl BrowserMcp {
         &self,
         Parameters(TypeTextParams { text, tab_id }): Parameters<TypeTextParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if let Err(r) = self.exec_gate("type_text", "真实键盘输入文本").await {
+        let len_chars = text.chars().count();
+        if len_chars > MAX_TYPE_TEXT_CHARS {
+            return Ok(Self::err(format!(
+                "type_text refused: text is {} characters (max {})",
+                len_chars, MAX_TYPE_TEXT_CHARS
+            )));
+        }
+        let desc = format!("真实键盘输入文本 {}", preview_chars(&text, 40));
+        if let Err(r) = self.exec_gate("type_text", &desc).await {
             return Ok(r);
         }
-        let wv = match self.webview_for(&tab_id).await {
+        let resolved_tab = self.resolve_tab(&tab_id)?;
+        let wv = match self.webview_for(&Some(resolved_tab.clone())).await {
             Ok(w) => w,
             Err(r) => return Ok(r),
         };
-        if let Err(e) = self.activate_for_real_input(&tab_id).await {
+        if let Err(e) = self
+            .activate_for_real_input(&Some(resolved_tab.clone()))
+            .await
+        {
             return Ok(Self::err(e));
         }
+        // Focused-element danger gate (e.g. focused 支付/删除 control receiving
+        // typed input), confirming in every exec mode when dangerous.
+        let state = self.app.state::<WebviewManager>();
+        let controller = self.app.state::<crate::agent::AgentController>();
+        if let Err(msg) = crate::agent::tools::interaction::gate_real_input_focus_for_mcp(
+            &self.app,
+            &state,
+            &controller,
+            &resolved_tab,
+            &desc,
+        )
+        .await
+        {
+            return Ok(Self::err(msg));
+        }
         let seq = crate::agent::input::InputSeq::new();
-        let fut = crate::agent::input::type_text_with_foreground(seq.clone(), wv, text.clone());
+        let _seq_guard = SeqAbortGuard(seq.clone());
+        let fut = crate::agent::input::type_text_with_foreground(seq.clone(), wv, text);
         match tokio::time::timeout(std::time::Duration::from_secs(30), fut).await {
-            Ok(Ok(())) => Ok(Self::text(format!(
-                "Typed {} characters",
-                text.chars().count()
-            ))),
+            Ok(Ok(())) => Ok(Self::text(format!("Typed {} characters", len_chars))),
             Ok(Err(e)) => Ok(Self::err(e)),
             Err(_) => {
                 // Drop of a spawn_blocking JoinHandle does NOT stop the thread;
@@ -1502,21 +1660,49 @@ impl BrowserMcp {
     }
 
     #[tool(
-        description = "Press a key or modifier COMBO on the REAL keyboard (OS-level input), e.g. \"Enter\", \"ctrl+a\", \"alt+f4\". The app window is brought to the foreground first. Prefer press_key for simple named keys on the page."
+        description = "Press a key or modifier COMBO on the REAL keyboard (OS-level input), e.g. \"Enter\", \"ctrl+a\", \"tab\". The app window is brought to the foreground first. Prefer press_key for simple named keys on the page."
     )]
     async fn key_press(
         &self,
         Parameters(KeyParams { key, tab_id }): Parameters<KeyParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        if let Err(r) = self.exec_gate("key_press", "真实键盘按键").await {
+        // OS/window shortcuts (win+l, alt+f4, ctrl+w, …) are refused outright in
+        // every exec mode — never even offered as a confirmable action.
+        if crate::agent::input::key_press_is_blocked(&key) {
+            return Ok(Self::err(format!(
+                "key_press refused: '{}' 是窗口/系统级快捷键，不允许由工具发送",
+                crate::truncate_utf8(&key, 64)
+            )));
+        }
+        let desc = format!("真实键盘按键 {}", preview_chars(&key, 64));
+        if let Err(r) = self.exec_gate("key_press", &desc).await {
             return Ok(r);
         }
-        let wv = match self.webview_for(&tab_id).await {
+        let resolved_tab = self.resolve_tab(&tab_id)?;
+        let wv = match self.webview_for(&Some(resolved_tab.clone())).await {
             Ok(w) => w,
             Err(r) => return Ok(r),
         };
-        if let Err(e) = self.activate_for_real_input(&tab_id).await {
+        if let Err(e) = self
+            .activate_for_real_input(&Some(resolved_tab.clone()))
+            .await
+        {
             return Ok(Self::err(e));
+        }
+        // Enter on a focused 支付/删除 target is a click: run the focused-element
+        // danger gate after focusing the target tab and before sending keys.
+        let state = self.app.state::<WebviewManager>();
+        let controller = self.app.state::<crate::agent::AgentController>();
+        if let Err(msg) = crate::agent::tools::interaction::gate_real_input_focus_for_mcp(
+            &self.app,
+            &state,
+            &controller,
+            &resolved_tab,
+            &desc,
+        )
+        .await
+        {
+            return Ok(Self::err(msg));
         }
         match crate::agent::input::press_key_with_foreground(wv, key.clone()).await {
             Ok(()) => Ok(Self::text(format!("Pressed {}", key))),
@@ -1542,20 +1728,51 @@ impl BrowserMcp {
             return Ok(Self::err("upload_file: path is required"));
         }
         let id = self.resolve_tab(&tab_id)?;
+        let wv = match self.webview_for(&Some(id.clone())).await {
+            Ok(w) => w,
+            Err(r) => return Ok(r),
+        };
         let eid = match &element_id {
             ElementId::Num(n) => n.to_string(),
             ElementId::Str(s) => s.clone(),
         };
-        // Shipping local file bytes to whatever page the tab is on always asks
+        // Show the receiving origin in the prompt and pass it to
+        // `perform_upload_file` so the SAME eval that injects the file re-checks
+        // `location.origin` and refuses if the page navigated during the dialog.
+        let origin_str = match crate::webview_manager::eval_webview(&wv, "location.origin").await {
+            Ok(v) => eval_string_field(v),
+            Err(e) => {
+                return Ok(Self::err(format!(
+                    "upload_file: 无法读取当前页面 origin，已取消上传 ({e})"
+                )))
+            }
+        };
+        if origin_str.is_empty() {
+            return Ok(Self::err(
+                "upload_file: 当前页面 origin 为空，已取消上传".to_string(),
+            ));
+        }
+        // Shipping local file bytes to whatever origin the tab is on always asks
         // — the same standing as the agent tool (independent of exec mode).
         if let Err(r) = self
-            .ask_user("upload_file", path.clone(), "读取本地文件并上传到当前页面")
+            .ask_user(
+                "upload_file",
+                format!("{} → {}", path, origin_str),
+                "读取本地文件并上传到该来源（仅上传到当前 origin，换源将拒绝执行）",
+            )
             .await
         {
             return Ok(r);
         }
         let state = self.app.state::<WebviewManager>();
-        match crate::agent::tools::interaction::perform_upload_file(&state, &id, &eid, &path).await
+        match crate::agent::tools::interaction::perform_upload_file(
+            &state,
+            &id,
+            &eid,
+            &path,
+            &origin_str,
+        )
+        .await
         {
             Ok(out) => Ok(Self::text(out)),
             Err(e) => Ok(Self::err(e)),
@@ -1718,19 +1935,32 @@ impl ServerHandler for BrowserMcp {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let tool = request.name.to_string();
+        let tool = crate::truncate_utf8(&request.name, 128).to_string();
         let arguments = crate::mcp::summarize_arguments(&tool, request.arguments.as_ref());
         let client = context.client_info().map(|info| {
-            if info.version.is_empty() {
+            let raw = if info.version.is_empty() {
                 info.name
             } else {
                 format!("{} {}", info.name, info.version)
-            }
+            };
+            crate::truncate_utf8(&raw, MAX_AUDIT_CLIENT_CHARS).to_string()
         });
         let started = std::time::Instant::now();
+        // rmcp 3.1 cancels `RequestContext.ct` on `notifications/cancelled` (and
+        // session teardown) WITHOUT aborting the spawned handler task. Race the
+        // tool future against that token and DROP `router.call(tcc)` on cancel:
+        // dropping it aborts inline agent loops (`run_agent_task` + its RunGuard
+        // releasing the concurrency slot), `wait` sleeps, confirm dialogs (via
+        // their Drop guards) and OS `type_text` (via `SeqAbortGuard`). Audit
+        // recording below runs once for both arms.
+        let ct = context.ct.clone();
         let router = self.exposed_router();
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        let result = router.call(tcc).await;
+        let result: Result<CallToolResponse, ErrorData> = tokio::select! {
+            biased;
+            _ = ct.cancelled() => Ok(CallToolResponse::Complete(Self::err("cancelled by client"))),
+            r = router.call(tcc) => r,
+        };
         let (ok, error) = match &result {
             Ok(CallToolResponse::Complete(r)) => {
                 if r.is_error == Some(true) {
@@ -2034,5 +2264,118 @@ mod tests {
         assert_eq!(named_tab(&id("  \t")), None);
         assert_eq!(named_tab(&id(" tab-3 ")), Some("tab-3"));
         assert_eq!(named_tab(&id("0")), Some("0"));
+    }
+
+    fn result_text(r: &CallToolResult) -> &str {
+        r.content
+            .iter()
+            .find_map(|b| match b {
+                ContentBlock::Text(t) => Some(t.text.as_str()),
+                _ => None,
+            })
+            .expect("text content block")
+    }
+
+    #[test]
+    fn foreign_site_needs_confirm_matches_origins_and_fails_closed() {
+        assert!(!foreign_site_needs_confirm(
+            "https://a.example/other",
+            "https://a.example/page"
+        ));
+        assert!(!foreign_site_needs_confirm(
+            "https://a.example:443/x",
+            "https://a.example/page"
+        ));
+        assert!(foreign_site_needs_confirm(
+            "https://b.example/",
+            "https://a.example/page"
+        ));
+        assert!(foreign_site_needs_confirm(
+            "https://a.example:8443/",
+            "https://a.example/page"
+        ));
+        // Unparseable target URL or unreadable page URL fails closed.
+        assert!(foreign_site_needs_confirm(
+            "not a url",
+            "https://a.example/"
+        ));
+        assert!(foreign_site_needs_confirm("https://a.example/", ""));
+        // file: origins (location.origin reports "file://").
+        assert!(!foreign_site_needs_confirm(
+            "file:///tmp/a.html",
+            "file:///tmp/b.html"
+        ));
+        assert!(foreign_site_needs_confirm(
+            "file:///tmp/a.html",
+            "https://a.example/"
+        ));
+        assert!(foreign_site_needs_confirm(
+            "https://a.example/",
+            "file:///tmp/a.html"
+        ));
+    }
+
+    #[test]
+    fn eval_result_capped_keeps_normal_values_and_bounds_huge_ones() {
+        let small = serde_json::json!({"a": 1, "b": [1, 2, 3]});
+        let r = BrowserMcp::eval_result_capped(&small);
+        assert_ne!(r.is_error, Some(true));
+        let v: serde_json::Value = serde_json::from_str(result_text(&r)).unwrap();
+        assert_eq!(v, small);
+
+        let big = serde_json::Value::String("中".repeat(50_000)); // ~150KB UTF-8
+        let r = BrowserMcp::eval_result_capped(&big);
+        assert_ne!(r.is_error, Some(true));
+        let body = result_text(&r);
+        assert!(
+            body.len() < 80 * 1024,
+            "envelope stays bounded: {}",
+            body.len()
+        );
+        let v: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(v.get("truncated").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(
+            v.get("originalChars").and_then(|x| x.as_u64()),
+            Some(50_002) // 50_000 CJK chars + surrounding JSON quotes
+        );
+        let preview = v.get("preview").and_then(|x| x.as_str()).unwrap();
+        assert!(preview.len() <= 60_000);
+        assert!(preview.starts_with('"'));
+    }
+
+    #[test]
+    fn json_checked_capped_preserves_small_payloads_and_error_flag() {
+        let ok_v = serde_json::json!({"text": "hello"});
+        let r = BrowserMcp::json_checked_capped(&ok_v, 1024);
+        assert_ne!(r.is_error, Some(true));
+        assert_eq!(
+            result_text(&r),
+            serde_json::to_string_pretty(&ok_v).unwrap()
+        );
+
+        let bad_small = serde_json::json!({"ok": false});
+        let r = BrowserMcp::json_checked_capped(&bad_small, 1024);
+        assert_eq!(r.is_error, Some(true));
+
+        let bad_big = serde_json::json!({"ok": false, "blob": "x".repeat(20_000)});
+        let r = BrowserMcp::json_checked_capped(&bad_big, 4096);
+        assert_eq!(
+            r.is_error,
+            Some(true),
+            "truncated failure keeps isError=true"
+        );
+        let v: serde_json::Value = serde_json::from_str(result_text(&r)).unwrap();
+        assert_eq!(v.get("truncated").and_then(|x| x.as_bool()), Some(true));
+        assert!(v.get("preview").and_then(|x| x.as_str()).unwrap().len() <= 4096);
+    }
+
+    #[test]
+    fn preview_chars_bounds_and_flattens_newlines() {
+        assert_eq!(preview_chars("ctrl+a", 64), "ctrl+a");
+        assert_eq!(preview_chars("a\nb\rc", 64), "a b c");
+        assert_eq!(
+            preview_chars(&"x".repeat(100), 10),
+            format!("{}…", "x".repeat(10))
+        );
     }
 }

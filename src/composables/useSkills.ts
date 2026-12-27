@@ -23,6 +23,12 @@ const SKILLS_KEY = "xbr-skills";
 export const MAX_LIBRARY_SKILLS = 500;
 /** Maximum skills exposed over MCP at once (matches backend cap). */
 export const MAX_EXPOSED_SKILLS = 50;
+/** Per-field caps on local create/edit — match backend `skill_library.rs`
+ *  (`MAX_SKILL_NAME_CHARS`, `MAX_SKILL_DESCRIPTION_CHARS`, `MAX_SKILL_CONTENT_BYTES`).
+ *  Read paths NEVER truncate fields; caps only apply before writing user input. */
+export const MAX_SKILL_NAME_CHARS = 200;
+export const MAX_SKILL_DESCRIPTION_CHARS = 2000;
+export const MAX_SKILL_CONTENT_BYTES = 64 * 1024;
 
 export interface SavedSkill {
   id: string;
@@ -33,7 +39,7 @@ export interface SavedSkill {
   ts: number;
 }
 
-/** Wire item of `get_skill_library` / `save_skill_library`. */
+/** Wire item of `get_skill_library_state` / `save_skill_library`. */
 export interface SkillLibraryItem {
   id: string;
   name: string;
@@ -43,10 +49,34 @@ export interface SkillLibraryItem {
   ts?: number;
 }
 
+/** State + revision response of `get_skill_library_state` (revision CAS). */
+export interface SkillLibraryState {
+  items: SkillLibraryItem[];
+  revision: number;
+  initialized: boolean;
+}
+
 /** Safe id charset shared with backend `is_valid_skill_id` (also MCP prompt names). */
 export function isValidSkillId(id: string): boolean {
   if (!id || [...id].length > 128) return false;
   return /^[A-Za-z0-9._-]+$/.test(id);
+}
+
+/** UTF-8-byte cap that is a NO-OP for any string already within budget:
+ *  backend-valid <=64 KiB content is returned byte-for-byte unchanged, and
+ *  over-budget input is cut only on code-point boundaries (never mid-UTF-8). */
+export function capUtf8Bytes(s: string, maxBytes: number): string {
+  const enc = new TextEncoder();
+  if (enc.encode(s).length <= maxBytes) return s;
+  let out = "";
+  let used = 0;
+  for (const ch of s) {
+    const n = enc.encode(ch).length;
+    if (used + n > maxBytes) break;
+    out += ch;
+    used += n;
+  }
+  return out;
 }
 
 let idCounter = 0;
@@ -57,7 +87,10 @@ function makeSkillId(): string {
     .slice(2, 6)}`;
 }
 
-/** Dedupe by trimmed id, repair invalid legacy ids, apply field/total caps. */
+/** Dedupe by trimmed id, repair invalid legacy ids, cap total item count.
+ *  NEVER truncates `name`/`description`/`content` here: this normalizes data
+ *  READ from the backend/cache, and truncating on read caused later unrelated
+ *  whole-library saves to permanently destroy valid >8000-char bodies. */
 export function normalizeLibrarySkills(raw: unknown): SavedSkill[] {
   if (!Array.isArray(raw)) return [];
   const out: SavedSkill[] = [];
@@ -71,9 +104,9 @@ export function normalizeLibrarySkills(raw: unknown): SavedSkill[] {
     seen.add(id);
     out.push({
       id,
-      name: typeof o.name === "string" ? o.name.slice(0, 40) : "",
-      description: typeof o.description === "string" ? o.description.slice(0, 200) : "",
-      content: typeof o.content === "string" ? o.content.slice(0, 8000) : "",
+      name: typeof o.name === "string" ? o.name : "",
+      description: typeof o.description === "string" ? o.description : "",
+      content: typeof o.content === "string" ? o.content : "",
       source: typeof o.source === "string" ? o.source : "",
       ts: typeof o.ts === "number" && Number.isFinite(o.ts) ? o.ts : 0,
     });
@@ -165,17 +198,65 @@ export function parseSkill(
 
 // --- Module-shared reactive library (one source across AiSidebar & Remote) --
 
+/** One pending edit intent. Writes are serialized by replaying intents onto
+ *  `committedSkills` (never pre-baked whole-list snapshots), so a failed op
+ *  drops ONLY itself and a cross-window revision conflict can rebase the op
+ *  onto the freshly fetched backend state. */
+export type SkillPatch = { name?: string; description?: string; content?: string };
+export type SkillOp =
+  | { kind: "add"; item: SavedSkill }
+  | { kind: "remove"; id: string }
+  | { kind: "update"; id: string; patch: SkillPatch };
+
+export function applySkillOp(base: SavedSkill[], op: SkillOp): SavedSkill[] {
+  if (op.kind === "add") {
+    const rest = base.filter((s) => s.id !== op.item.id);
+    return [op.item, ...rest].slice(0, MAX_LIBRARY_SKILLS);
+  }
+  if (op.kind === "remove") {
+    return base.filter((s) => s.id !== op.id);
+  }
+  return base.map((s) => {
+    if (s.id !== op.id) return s;
+    const out = { ...s };
+    if (op.patch.name !== undefined) out.name = op.patch.name;
+    if (op.patch.description !== undefined) out.description = op.patch.description;
+    if (op.patch.content !== undefined) out.content = op.patch.content;
+    return out;
+  });
+}
+
+/** Last known authoritative backend items and their CAS revision. */
+let committedSkills: SavedSkill[] = [];
+let serverRevision = 0;
 const sharedSkills: Ref<SavedSkill[]> = ref([]);
 let localSeeded = false;
 let hydrated = false;
-let hydratePromise: Promise<void> | null = null;
+let hydratePromise: Promise<boolean> | null = null;
 let listenerStarted = false;
-let mutationSeq = 0;
 let pendingWrites = 0;
+let pendingOps: Array<{ op: SkillOp }> = [];
+/** Bumped synchronously whenever a local mutation is enqueued. A backend read
+ *  that started before the bump may predate that mutation's save even after
+ *  the write finished, so its response must not overwrite `committedSkills`. */
+let writeEpoch = 0;
 let persistChain: Promise<void> = Promise.resolve();
 /** A backend change event (or a read) arrived while a save was in flight:
  *  pull the backend list again as soon as the writes have settled. */
 let refreshAfterWrites = false;
+
+/** Optimistic UI = last authoritative backend state + all queued ops in order. */
+function recomputeOptimistic(): SavedSkill[] {
+  let out = committedSkills;
+  for (const entry of pendingOps) out = applySkillOp(out, entry.op);
+  return out;
+}
+
+function syncOptimisticUi() {
+  const next = recomputeOptimistic();
+  sharedSkills.value = next;
+  writeLocalCache(next);
+}
 
 function writeLocalCache(items: SavedSkill[]) {
   try {
@@ -196,6 +277,10 @@ function toWireItem(s: SavedSkill): SkillLibraryItem {
   };
 }
 
+function parseRevision(v: unknown, fallback: number): number {
+  return typeof v === "number" && Number.isFinite(v) ? v : fallback;
+}
+
 function notifyBackendSaveError(err: unknown) {
   console.warn("[skills] backend skill library save failed:", err);
   try {
@@ -207,6 +292,20 @@ function notifyBackendSaveError(err: unknown) {
 
 function notifyReloadError(err: unknown) {
   console.warn("[skills] backend skill library load failed:", err);
+  try {
+    useToastStore().error("技能库加载失败，未执行修改以保护已有技能", err);
+  } catch {
+    /* no active Pinia — console warning is enough */
+  }
+}
+
+function notifyNotHydrated() {
+  console.warn("[skills] mutation aborted: skill library is not hydrated");
+  try {
+    useToastStore().show("技能库尚未加载成功，未执行修改以保护已有技能", "error");
+  } catch {
+    /* no active Pinia — console warning is enough */
+  }
 }
 
 function ensureListener() {
@@ -220,7 +319,7 @@ function ensureListener() {
         refreshAfterWrites = true;
         return;
       }
-      void fetchAndApplyFromBackend().catch(() => undefined);
+      void fetchAndApplyFromBackend().catch(notifyReloadError);
     }).catch(() => {
       /* non-Tauri environment (unit tests) — no event bus */
     });
@@ -230,70 +329,80 @@ function ensureListener() {
 }
 
 async function fetchAndApplyFromBackend(): Promise<boolean> {
-  const seqAtFetch = mutationSeq;
-  const items = await invoke<SkillLibraryItem[]>("get_skill_library");
-  if (mutationSeq !== seqAtFetch) {
-    // A local mutation started while this read was in flight: the answer may
-    // predate that mutation's save, so read again instead of showing a list
-    // that lacks it.
-    return fetchAndApplyFromBackend();
+  for (;;) {
+    const epochAtFetch = writeEpoch;
+    const st = await invoke<SkillLibraryState>("get_skill_library_state");
+    if (pendingWrites > 0) {
+      // Answered too late: apply it once the writes in flight have settled.
+      refreshAfterWrites = true;
+      return false;
+    }
+    if (writeEpoch !== epochAtFetch) {
+      // A local mutation was enqueued (and may already have completed) while
+      // this read was in flight, so its answer can predate the mutation.
+      // Read again instead of rolling the UI/revision back to a stale list.
+      continue;
+    }
+    const lib = normalizeLibrarySkills(st?.items);
+    committedSkills = lib;
+    serverRevision = parseRevision(st?.revision, serverRevision);
+    sharedSkills.value = lib;
+    writeLocalCache(lib);
+    hydrated = true;
+    return true;
   }
-  if (pendingWrites > 0) {
-    // Answered too late: apply it once the writes in flight have settled.
-    refreshAfterWrites = true;
-    return false;
-  }
-  const lib = normalizeLibrarySkills(items);
-  sharedSkills.value = lib;
-  writeLocalCache(lib);
-  hydrated = true;
-  return true;
 }
 
-async function ensureHydrated(): Promise<void> {
-  if (hydrated) return;
+/** Initial load: resolves `true` only when the backend library is known and
+ *  cached into `committedSkills`; `false` on any load/migration failure (so
+ *  callers NEVER build a write from the localStorage seed alone). */
+async function ensureHydrated(): Promise<boolean> {
+  if (hydrated) return true;
   if (hydratePromise) return hydratePromise;
-  const seqAtStart = mutationSeq;
   hydratePromise = (async () => {
-    let items: SkillLibraryItem[];
     try {
-      items = await invoke<SkillLibraryItem[]>("get_skill_library");
+      const st = await invoke<SkillLibraryState>("get_skill_library_state");
+      ensureListener();
+      const items = normalizeLibrarySkills(st?.items);
+      const rev = parseRevision(st?.revision, 0);
+      const initialized = st?.initialized === true;
+
+      if (!initialized && items.length === 0) {
+        // First-upgrade migration ONLY when backend file doesn't exist yet:
+        // push localStorage seed once. When initialized === true, backend
+        // `[]` is an authoritative EMPTY library (user deleted everything)
+        // and must NEVER be re-seeded from stale localStorage.
+        const local = loadSavedSkills();
+        if (local.length > 0) {
+          const seed = normalizeLibrarySkills(local);
+          // Omit expectedRevision for the one-time migration write (explicitly
+          // allowed for unconditional initial migration).
+          const newRev = await invoke<number>("save_skill_library", {
+            items: seed.map(toWireItem),
+          });
+          committedSkills = seed;
+          serverRevision = parseRevision(newRev, rev + 1);
+          sharedSkills.value = seed;
+          writeLocalCache(seed);
+          hydrated = true;
+          hydratePromise = null;
+          return true;
+        }
+      }
+
+      committedSkills = items;
+      serverRevision = rev;
+      sharedSkills.value = items;
+      writeLocalCache(items);
+      hydrated = true;
+      hydratePromise = null;
+      return true;
     } catch (e) {
       notifyReloadError(e);
+      hydrated = false;
       hydratePromise = null; // allow retry on next mount / manual reload
-      return;
+      return false;
     }
-    ensureListener();
-    const lib = normalizeLibrarySkills(items);
-    if (lib.length === 0) {
-      const local = sharedSkills.value;
-      if (local.length > 0) {
-        // First upgrade migration: push existing localStorage skills into
-        // backend `skills-library.json` once (only if user hasn't edited
-        // locally in the meantime — their edits already persist themselves).
-        if (mutationSeq !== seqAtStart) {
-          hydrated = true;
-          hydratePromise = null;
-          return;
-        }
-        try {
-          await invoke("save_skill_library", { items: local.map(toWireItem) });
-          writeLocalCache(local);
-          hydrated = true;
-          hydratePromise = null;
-        } catch (e) {
-          notifyBackendSaveError(e);
-          hydratePromise = null;
-        }
-        return;
-      }
-    }
-    if (mutationSeq === seqAtStart) {
-      sharedSkills.value = lib;
-      writeLocalCache(lib);
-    }
-    hydrated = true;
-    hydratePromise = null;
   })();
   return hydratePromise;
 }
@@ -310,27 +419,63 @@ export async function reloadSkillsFromBackend(): Promise<void> {
   }
 }
 
-/** Enqueue a serialized backend write; on failure roll back to `prev` when no
- *  newer local mutation has superseded it, and resolve `false` (never rejects
- *  so fire-and-forget template callers never create unhandled rejections). */
-function enqueuePersist(prev: SavedSkill[], next: SavedSkill[], seqAfter: number): Promise<boolean> {
-  pendingWrites += 1;
-  const task = persistChain.then(async (): Promise<boolean> => {
+/** Execute one queued op intent on top of the latest committed state, with
+ *  revision CAS and rebase-on-conflict retry (up to 2 retries). Returns whether
+ *  this op was persisted; never rejects. */
+async function runSkillOp(entry: { op: SkillOp }): Promise<boolean> {
+  const maxAttempts = 3; // 1 initial try + 2 rebase retries on conflict
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const candidate = applySkillOp(committedSkills, entry.op);
     try {
-      await invoke("save_skill_library", { items: next.map(toWireItem) });
+      const newRev = await invoke<number>("save_skill_library", {
+        items: candidate.map(toWireItem),
+        expectedRevision: serverRevision,
+      });
+      committedSkills = candidate;
+      serverRevision = parseRevision(newRev, serverRevision + 1);
       return true;
     } catch (e) {
-      if (mutationSeq === seqAfter) {
-        sharedSkills.value = prev;
-        writeLocalCache(prev);
+      const msg = e instanceof Error ? e.message : String(e ?? "");
+      const isConflict = msg.includes("SKILL_REVISION_CONFLICT");
+      // Re-read authoritative items + revision so a failed op never rolls UI
+      // back to a stale pre-baked snapshot and conflicts can rebase cleanly.
+      let refreshed = false;
+      try {
+        const st = await invoke<SkillLibraryState>("get_skill_library_state");
+        committedSkills = normalizeLibrarySkills(st?.items);
+        serverRevision = parseRevision(st?.revision, serverRevision);
+        refreshed = true;
+      } catch (refetchErr) {
+        notifyReloadError(refetchErr);
       }
+      if (isConflict && refreshed && attempt + 1 < maxAttempts) continue;
       notifyBackendSaveError(e);
       return false;
+    }
+  }
+  return false;
+}
+
+/** Enqueue an operation intent onto the serialized write chain. Each task
+ *  computes its candidate from `committedSkills` at execution time and
+ *  reconciles UI from `committedSkills + remaining pendingOps` afterwards. */
+function enqueueOp(op: SkillOp): Promise<boolean> {
+  const entry = { op };
+  writeEpoch += 1;
+  pendingOps.push(entry);
+  pendingWrites += 1;
+  syncOptimisticUi();
+
+  const task = persistChain.then(async (): Promise<boolean> => {
+    try {
+      return await runSkillOp(entry);
     } finally {
+      pendingOps = pendingOps.filter((e) => e !== entry);
       pendingWrites -= 1;
+      syncOptimisticUi();
       if (pendingWrites === 0 && refreshAfterWrites) {
         refreshAfterWrites = false;
-        void fetchAndApplyFromBackend().catch(() => undefined);
+        void fetchAndApplyFromBackend().catch(notifyReloadError);
       }
     }
   });
@@ -348,65 +493,61 @@ export function useSkills() {
   }
   void ensureHydrated();
 
-  /** Prepend a parsed skill (newest first), tagged with its source session.
-   *  Optimistically updates `skills` + cache; resolves `true` once persisted
-   *  to the backend, or `false` after rolling back on failure. */
+  /** Prepend a skill (newest first), tagged with its source session.
+   *  Aborts without touching backend if hydration failed. Resolves `true` once
+   *  persisted to the backend, or `false` after dropping only this op. */
   async function addSkill(
     parsed: { name: string; description: string; content: string },
     source: string,
   ): Promise<boolean> {
-    await ensureHydrated();
-    const prev = sharedSkills.value;
+    const ok = await ensureHydrated();
+    if (!ok || !hydrated) {
+      notifyNotHydrated();
+      return false;
+    }
     const item: SavedSkill = {
       id: makeSkillId(),
-      name: parsed.name.slice(0, 40),
-      description: parsed.description.slice(0, 200),
-      content: parsed.content.slice(0, 8000),
-      source,
+      name: (parsed.name ?? "").trim().slice(0, MAX_SKILL_NAME_CHARS),
+      description: (parsed.description ?? "").trim().slice(0, MAX_SKILL_DESCRIPTION_CHARS),
+      content: capUtf8Bytes((parsed.content ?? "").trim(), MAX_SKILL_CONTENT_BYTES),
+      source: (source ?? "").trim().slice(0, MAX_SKILL_NAME_CHARS),
       ts: Date.now(),
     };
-    const next = [item, ...prev].slice(0, MAX_LIBRARY_SKILLS);
-    mutationSeq += 1;
-    const seq = mutationSeq;
-    sharedSkills.value = next;
-    writeLocalCache(next);
-    return enqueuePersist(prev, next, seq);
+    return enqueueOp({ kind: "add", item });
   }
 
   async function removeSkill(id: string): Promise<boolean> {
-    await ensureHydrated();
-    const prev = sharedSkills.value;
-    const next = prev.filter((s) => s.id !== id);
-    if (next.length === prev.length) return true;
-    mutationSeq += 1;
-    const seq = mutationSeq;
-    sharedSkills.value = next;
-    writeLocalCache(next);
-    return enqueuePersist(prev, next, seq);
+    const ok = await ensureHydrated();
+    if (!ok || !hydrated) {
+      notifyNotHydrated();
+      return false;
+    }
+    if (!sharedSkills.value.some((s) => s.id === id)) return true;
+    return enqueueOp({ kind: "remove", id });
   }
 
-  /** Edit an existing skill in place. Fields carry the same caps as
-   *  parseSkill; unknown ids are ignored. */
-  async function updateSkill(
-    id: string,
-    patch: { name?: string; description?: string; content?: string },
-  ): Promise<boolean> {
-    await ensureHydrated();
-    const prev = sharedSkills.value;
-    if (!prev.some((s) => s.id === id)) return true;
-    const next = prev.map((s) => {
-      if (s.id !== id) return s;
-      const out = { ...s };
-      if (patch.name !== undefined) out.name = patch.name.trim().slice(0, 40) || s.name;
-      if (patch.description !== undefined) out.description = patch.description.trim().slice(0, 200);
-      if (patch.content !== undefined) out.content = patch.content.trim().slice(0, 8000);
-      return out;
-    });
-    mutationSeq += 1;
-    const seq = mutationSeq;
-    sharedSkills.value = next;
-    writeLocalCache(next);
-    return enqueuePersist(prev, next, seq);
+  /** Edit an existing skill in place. Write-time caps match backend limits
+   *  (name 200 chars, description 2000 chars, content 64 KiB UTF-8 bytes);
+   *  unknown ids are ignored. */
+  async function updateSkill(id: string, patch: SkillPatch): Promise<boolean> {
+    const ok = await ensureHydrated();
+    if (!ok || !hydrated) {
+      notifyNotHydrated();
+      return false;
+    }
+    if (!sharedSkills.value.some((s) => s.id === id)) return true;
+    const clean: SkillPatch = {};
+    if (patch.name !== undefined) {
+      const n = patch.name.trim().slice(0, MAX_SKILL_NAME_CHARS);
+      if (n) clean.name = n; // whitespace-only name keeps existing name
+    }
+    if (patch.description !== undefined) {
+      clean.description = patch.description.trim().slice(0, MAX_SKILL_DESCRIPTION_CHARS);
+    }
+    if (patch.content !== undefined) {
+      clean.content = capUtf8Bytes(patch.content.trim(), MAX_SKILL_CONTENT_BYTES);
+    }
+    return enqueueOp({ kind: "update", id, patch: clean });
   }
 
   return {

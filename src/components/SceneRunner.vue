@@ -11,7 +11,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import * as api from "../lib/tauri";
 import { errorMessage, friendlyError } from "../lib/errors";
 import { OpenSettingsKey } from "../lib/injection-keys";
-import { isMcpTask } from "../lib/mcpDialog";
+import { isGlobalDialogTask } from "../lib/mcpDialog";
 import { useAgentDialogs } from "../composables/useAgentDialogs";
 import { useAgentStore } from "../stores/agent";
 import { useSettingsStore } from "../stores/settings";
@@ -107,13 +107,14 @@ const {
   toggleAsk,
   pickAsk,
   submitAsk,
+  clearPendingLocal,
 } = useAgentDialogs({
-  // MCP-raised runs ("mcp" / "mcp-<uuid>") are answered by the global
-  // McpConfirmHost. An idle runner treats any task in the agent store as the
-  // one it is showing, so claiming those here too put the SAME request in two
-  // dialogs — and this runner's unmount dismissed its copy with a DENY while
-  // the user was still looking at the host's.
-  isCurrent: (taskId) => !isMcpTask(taskId) && showRun(taskId),
+  // Global-host runs ("mcp"/"mcp-…", "script-…", "task-…") are answered by the
+  // always-mounted McpConfirmHost. An idle runner treats any task in the agent
+  // store as the one it is showing, so claiming those here too put the SAME
+  // request in two dialogs — and this runner's unmount dismissed its copy with
+  // a DENY while the user was still looking at the global host's.
+  isCurrent: (taskId) => !isGlobalDialogTask(taskId) && showRun(taskId),
 });
 
 // A foreign run starting (agent store picks up a new active task that isn't
@@ -253,9 +254,9 @@ async function stop() {
   if (!running.value || stopping.value) return;
   stopping.value = true;
   // The old confirm dialog (if any) belongs to the run we're stopping — its
-  // backend entry is dismissed by the loop, so drop it from the UI too.
-  pendingConfirm.value = null;
-  pendingAsk.value = null;
+  // backend entry is dismissed by the loop, so drop it from the UI too
+  // (through the composable so its expiry timer + remember/ask state clear).
+  clearPendingLocal();
   await api.cancelAgentTask(jobId.value).catch(() => {});
 }
 
@@ -360,10 +361,15 @@ defineExpose({ run });
       <div class="confirm-title"><Icon name="alert" :size="12" /> 需要确认</div>
       <div class="confirm-body">AI 想要{{ pendingConfirm.action === "click" ? "点击" : "操作" }}「{{ pendingConfirm.label || pendingConfirm.elementId }}」</div>
       <div v-if="pendingConfirm.reason" class="confirm-reason"><Icon name="search" :size="12" /> {{ pendingConfirm.reason }}</div>
-      <label class="confirm-remember" title="勾选后点击「允许」，本次会话后续的确认请求将自动通过，不再逐条询问">
+      <label
+        v-if="!pendingConfirm.noAutoAllow"
+        class="confirm-remember"
+        title="勾选后点击「允许」，本次会话后续的确认请求将自动通过，不再逐条询问"
+      >
         <input v-model="rememberAllow" type="checkbox" />
         <span>本会话默认允许</span>
       </label>
+      <div v-else class="confirm-reason">此类高风险操作每次都需要人工确认，不支持本会话默认允许</div>
       <div class="confirm-actions">
         <button class="danger" @click="answerConfirm(true)">允许</button>
         <button class="ghost" @click="answerConfirm(false)">拒绝</button>

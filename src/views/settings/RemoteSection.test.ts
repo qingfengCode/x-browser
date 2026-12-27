@@ -3,7 +3,10 @@ import { flushPromises, mount, type VueWrapper } from "@vue/test-utils";
 import { createPinia, setActivePinia } from "pinia";
 import type { McpServerSettings } from "../../lib/tauri";
 
-const { getMcpServerStatus } = vi.hoisted(() => ({ getMcpServerStatus: vi.fn() }));
+const { getMcpServerStatus, applyMcpServer } = vi.hoisted(() => ({
+  getMcpServerStatus: vi.fn(),
+  applyMcpServer: vi.fn(),
+}));
 const { invokeMock, listenMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
   listenMock: vi.fn(),
@@ -11,7 +14,7 @@ const { invokeMock, listenMock } = vi.hoisted(() => ({
 
 vi.mock("../../lib/tauri", async (importOriginal) => {
   const orig = await importOriginal<typeof import("../../lib/tauri")>();
-  return { ...orig, getMcpServerStatus };
+  return { ...orig, getMcpServerStatus, applyMcpServer };
 });
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: listenMock }));
@@ -52,6 +55,23 @@ describe("RemoteSection exposed skills (L05)", () => {
       allTools: [],
       localMode: true,
     });
+    applyMcpServer.mockReset();
+    applyMcpServer.mockImplementation((cfg: McpServerSettings) =>
+      Promise.resolve({
+        enabled: cfg.enabled,
+        host: cfg.host,
+        port: cfg.port,
+        running: cfg.enabled,
+        url: `http://${cfg.host}:${cfg.port}/mcp`,
+        hasToken: true,
+        token: cfg.apiKey || "generated-token",
+        configJson: null,
+        error: null,
+        tools: [],
+        allTools: [],
+        localMode: true,
+      }),
+    );
     backendItems = Array.from({ length: 60 }, (_, i) => ({
       id: `skill-${i}`,
       name: `技能${i}`,
@@ -61,8 +81,15 @@ describe("RemoteSection exposed skills (L05)", () => {
       ts: 1,
     }));
     invokeMock.mockReset();
-    invokeMock.mockImplementation((cmd: string) => {
+    invokeMock.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_skill_library_state") {
+        return Promise.resolve({ items: backendItems, revision: 1, initialized: true });
+      }
       if (cmd === "get_skill_library") return Promise.resolve(backendItems);
+      if (cmd === "save_skill_library") {
+        backendItems = (args?.items as Array<Record<string, unknown>>) ?? backendItems;
+        return Promise.resolve(2);
+      }
       return Promise.resolve(undefined);
     });
     listenMock.mockReset();
@@ -133,5 +160,127 @@ describe("RemoteSection exposed skills (L05)", () => {
     const wrapper = mountRemote(initialMcp([]));
     expect(wrapper.text()).not.toContain("无需重启服务");
     expect(wrapper.text()).toContain("重启本地 MCP 服务");
+  });
+});
+
+describe("RemoteSection port validation (M56)", () => {
+  const wrappers: VueWrapper[] = [];
+
+  beforeEach(() => {
+    localStorage.clear();
+    setActivePinia(createPinia());
+    getMcpServerStatus.mockReset();
+    getMcpServerStatus.mockResolvedValue({
+      enabled: false,
+      host: "127.0.0.1",
+      port: 16699,
+      running: false,
+      url: "",
+      hasToken: false,
+      token: "",
+      configJson: null,
+      error: null,
+      tools: [],
+      allTools: [],
+      localMode: true,
+    });
+    applyMcpServer.mockReset();
+    applyMcpServer.mockImplementation((cfg: McpServerSettings) =>
+      Promise.resolve({
+        enabled: cfg.enabled,
+        host: cfg.host,
+        port: cfg.port,
+        running: cfg.enabled,
+        url: `http://${cfg.host}:${cfg.port}/mcp`,
+        hasToken: true,
+        token: cfg.apiKey || "generated-token",
+        configJson: null,
+        error: null,
+        tools: [],
+        allTools: [],
+        localMode: true,
+      }),
+    );
+    invokeMock.mockReset();
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd === "get_skill_library_state") {
+        return Promise.resolve({ items: [], revision: 1, initialized: true });
+      }
+      return Promise.resolve(undefined);
+    });
+    listenMock.mockReset();
+    listenMock.mockResolvedValue(() => undefined);
+  });
+
+  afterEach(() => {
+    for (const w of wrappers.splice(0)) w.unmount();
+  });
+
+  function mountRemote(initial: McpServerSettings = initialMcp()) {
+    const w = mount(RemoteSection, {
+      props: { initial, active: true },
+      global: { stubs: { Icon: true } },
+    });
+    wrappers.push(w as unknown as VueWrapper);
+    return w;
+  }
+
+  function portInput(wrapper: VueWrapper) {
+    return wrapper.find('input[type="number"][min="1"][max="65535"]');
+  }
+
+  it("accepts boundary valid ports (1 and 65535) in both collect() and applyLocalMcp()", async () => {
+    for (const port of [1, 65535]) {
+      const wrapper = mountRemote();
+      await flushPromises();
+      await portInput(wrapper).setValue(String(port));
+      expect(wrapper.find(".port-error").exists()).toBe(false);
+
+      const collected = (wrapper.vm as unknown as { collect: () => McpServerSettings }).collect();
+      expect(collected.port).toBe(port);
+
+      const vm = wrapper.vm as unknown as { applyLocalMcp: (r?: boolean) => Promise<void> };
+      await vm.applyLocalMcp();
+      await flushPromises();
+      expect(applyMcpServer).toHaveBeenLastCalledWith(expect.objectContaining({ port }), false);
+      wrapper.unmount();
+    }
+  });
+
+  it("rejects 70000, -1, 65535.5, and 0 (port 0 rejected explicitly) in collect() and applyLocalMcp()", async () => {
+    for (const bad of ["70000", "-1", "65535.5", "0"]) {
+      applyMcpServer.mockClear();
+      const wrapper = mountRemote();
+      await flushPromises();
+      await portInput(wrapper).setValue(bad);
+
+      expect(wrapper.find(".port-error").exists()).toBe(true);
+      expect(wrapper.find(".port-error").text()).toContain("1–65535");
+      expect(() =>
+        (wrapper.vm as unknown as { collect: () => McpServerSettings }).collect(),
+      ).toThrow(/1–65535/);
+
+      const vm = wrapper.vm as unknown as { applyLocalMcp: (r?: boolean) => Promise<void> };
+      await vm.applyLocalMcp();
+      await flushPromises();
+      expect(applyMcpServer).not.toHaveBeenCalled();
+      expect(wrapper.text()).toContain("远程控制端口必须是 1–65535 之间的整数");
+      wrapper.unmount();
+    }
+  });
+
+  it("empty port field falls back to default 16699 in both collect() and applyLocalMcp()", async () => {
+    const wrapper = mountRemote();
+    await flushPromises();
+    await portInput(wrapper).setValue("");
+    expect(wrapper.find(".port-error").exists()).toBe(false);
+
+    const collected = (wrapper.vm as unknown as { collect: () => McpServerSettings }).collect();
+    expect(collected.port).toBe(16699);
+
+    const vm = wrapper.vm as unknown as { applyLocalMcp: (r?: boolean) => Promise<void> };
+    await vm.applyLocalMcp();
+    await flushPromises();
+    expect(applyMcpServer).toHaveBeenCalledWith(expect.objectContaining({ port: 16699 }), false);
   });
 });

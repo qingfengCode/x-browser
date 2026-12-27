@@ -28,17 +28,53 @@ const HANDOVER_MS = 50;
 
 let count = 0;
 
+interface StillAttempt {
+  token: number;
+  path: string;
+  img: HTMLImageElement;
+  parked: boolean;
+  /** Guard so overlapping release()/stale-decode paths never double-clean. */
+  cleaned: boolean;
+}
+
 export function usePageStill() {
-  /** Bumped by every release: a capture that comes back for an earlier still
-   *  is discarded instead of parked. */
+  /** Monotonic token counter bumped by every release/freeze. */
   let live = 0;
-  let path = "";
-  let img: HTMLImageElement | null = null;
-  let parked = false;
+  /** The latest attempt this composable owns — never shared with stale ones. */
+  let current: StillAttempt | null = null;
   const reason = `page-still:${++count}`;
 
   function drop(frame: PageFrame) {
     void api.discardPageFrame(frame.path).catch(() => {});
+  }
+
+  /** Clean ONE specific attempt's DOM node, file and (if it had parked) hide
+   *  reason — never touches `current` or any newer attempt's state. */
+  function disposeEntry(entry: StillAttempt, handover: boolean) {
+    if (entry.cleaned) return;
+    entry.cleaned = true;
+    if (entry.parked) {
+      entry.parked = false;
+      showContent(reason);
+    }
+    const gone = entry.img;
+    const framePath = entry.path;
+    if (handover) {
+      // The real page webview takes a moment to re-place and present: keep the
+      // still on screen AND its BMP on disk for HANDOVER_MS. Only AFTER the
+      // <img> is detached and its src cleared is the BMP deleted — deleting
+      // earlier failed on Windows file locks and leaked BMPs on disk.
+      window.setTimeout(() => {
+        gone.remove();
+        gone.src = "";
+        void api.discardPageFrame(framePath).catch(() => {});
+      }, HANDOVER_MS);
+    } else {
+      // Never displayed over a parked page: remove and discard immediately.
+      gone.remove();
+      gone.src = "";
+      void api.discardPageFrame(framePath).catch(() => {});
+    }
   }
 
   /** Stand a still of the active page in its place and park the page.
@@ -47,6 +83,9 @@ export function usePageStill() {
    *  for (the start page is the chrome's own) — and `false` when no still
    *  could be taken, in which case anything drawn there is covered. */
   async function freeze(): Promise<boolean> {
+    // Clean up any previous attempt on this composable first, then take a
+    // fresh token (`release` bumps live once; ++live bumps once more).
+    release();
     const mine = ++live;
     const tab = useTabsStore().active;
     if (!tab || tab.isNewtab) return true;
@@ -54,7 +93,7 @@ export function usePageStill() {
     try {
       frame = await api.capturePageFrame();
     } catch (e) {
-      console.error("[page-still] capture failed:", e);
+      if (mine === live) console.error("[page-still] capture failed:", e);
       return false;
     }
     // Let go of while the page was being captured: nothing is wanted anymore.
@@ -63,7 +102,7 @@ export function usePageStill() {
       return false;
     }
     if (!frame) return false;
-    path = frame.path;
+
     const still = document.createElement("img");
     still.className = "page-still";
     still.alt = "";
@@ -76,19 +115,32 @@ export function usePageStill() {
     });
     still.src = convertFileSrc(frame.path);
     document.body.appendChild(still);
-    img = still;
+    const entry: StillAttempt = {
+      token: mine,
+      path: frame.path,
+      img: still,
+      parked: false,
+      cleaned: false,
+    };
+    current = entry;
+
     // Decoded …
     try {
       await still.decode();
     } catch {
-      // Not displayable: no still, and the page stays where it is.
-      release();
+      // Not displayable: clean ONLY this attempt. A stale decode failing after
+      // a newer freeze must NEVER call release() and tear down the newer still.
+      if (current?.token === mine) release();
+      else disposeEntry(entry, false);
       return false;
     }
     // … and painted (one frame later).
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
-    if (mine !== live) return false;
-    parked = true;
+    if (mine !== live || current?.token !== mine) {
+      disposeEntry(entry, false);
+      return false;
+    }
+    entry.parked = true;
     hideContent(reason);
     return true;
   }
@@ -97,19 +149,9 @@ export function usePageStill() {
    *  the still, which is only then taken away. */
   function release() {
     live++;
-    if (parked) {
-      parked = false;
-      showContent(reason);
-    }
-    if (img) {
-      const gone = img;
-      img = null;
-      window.setTimeout(() => gone.remove(), HANDOVER_MS);
-    }
-    if (path) {
-      void api.discardPageFrame(path).catch(() => {});
-      path = "";
-    }
+    const entry = current;
+    current = null;
+    if (entry) disposeEntry(entry, entry.parked);
   }
 
   onBeforeUnmount(release);

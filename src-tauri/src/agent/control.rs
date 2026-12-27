@@ -58,6 +58,10 @@ pub struct AgentController {
     /// actions on the same tabs with no arbitration. Slots are released by
     /// the loops' RunGuard on every exit path, including panics.
     active_runs: Mutex<std::collections::HashSet<String>>,
+    /// Cached AppHandle for `xbr://agent-dialog-closed` emissions from paths
+    /// that only hold `&AgentController` (confirm/ask timeout, Drop guards).
+    /// Never held across an `.await` or emitted while locked.
+    app_handle: Mutex<Option<tauri::AppHandle>>,
 }
 
 /// How many agent runs may execute at once. Generous enough for a UI run +
@@ -79,6 +83,23 @@ impl AgentController {
             pending_asks: Mutex::new(HashMap::new()),
             cancelled: Mutex::new(HashMap::new()),
             active_runs: Mutex::new(std::collections::HashSet::new()),
+            app_handle: Mutex::new(None),
+        }
+    }
+
+    /// Cache the AppHandle so background dialog cleanup can emit close events.
+    pub(crate) fn cache_app_handle(&self, app: &tauri::AppHandle) {
+        *self.app_handle.lock() = Some(app.clone());
+    }
+
+    fn cached_app_handle(&self) -> Option<tauri::AppHandle> {
+        self.app_handle.lock().clone()
+    }
+
+    /// Emit `xbr://agent-dialog-closed` without holding any controller lock.
+    fn emit_closed(&self, task_id: Option<&str>, request_ids: &[String]) {
+        if let Some(app) = self.cached_app_handle() {
+            crate::agent::tools::events::emit_dialog_closed(&app, task_id, request_ids);
         }
     }
 
@@ -124,13 +145,45 @@ impl AgentController {
     /// MCP client disconnecting) never reaches the timeout/cancel path that
     /// dismisses its dialogs, and those entries used to stay forever.
     pub fn clear_pending_for_task(&self, task_id: &str) {
-        self.pending
+        let ids = self.take_pending_for_task(task_id);
+        if !ids.is_empty() {
+            self.emit_closed(Some(task_id), &ids);
+        }
+    }
+
+    /// Remove and return the request ids of every pending confirm / ask owned
+    /// by `task_id` (plus any auto-approval flags belonging to it). Does not
+    /// emit — callers decide whether/when to notify the frontend.
+    fn take_pending_for_task(&self, task_id: &str) -> Vec<String> {
+        let mut ids = Vec::new();
+        {
+            let mut map = self.pending.lock();
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, p)| p.owner_task_id == task_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in &keys {
+                map.remove(k);
+            }
+            ids.extend(keys);
+        }
+        {
+            let mut map = self.pending_asks.lock();
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, p)| p.owner_task_id == task_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for k in &keys {
+                map.remove(k);
+            }
+            ids.extend(keys);
+        }
+        self.auto_approved
             .lock()
-            .retain(|_, p| p.owner_task_id != task_id);
-        self.auto_approved.lock().retain(|_, owner| owner != task_id);
-        self.pending_asks
-            .lock()
-            .retain(|_, p| p.owner_task_id != task_id);
+            .retain(|_, owner| owner != task_id);
+        ids
     }
 
     /// Release a run slot (idempotent; called by RunGuard's Drop).
@@ -167,25 +220,31 @@ impl AgentController {
     /// (`auto = true` and `allow = true`) so the awaiting tool can avoid
     /// caching session-auto-allow answers as permanent human approvals.
     pub fn resolve_with_auto(&self, id: &str, allow: bool, auto: bool) -> Result<(), String> {
-        let mut map = self.pending.lock();
-        match map.remove(id) {
-            Some(p) => {
-                {
-                    let mut flags = self.auto_approved.lock();
-                    if allow && auto {
-                        flags.insert(id.to_string(), p.owner_task_id.clone());
-                    } else {
-                        flags.remove(id);
+        let owner = {
+            let mut map = self.pending.lock();
+            match map.remove(id) {
+                Some(p) => {
+                    let owner = p.owner_task_id.clone();
+                    {
+                        let mut flags = self.auto_approved.lock();
+                        if allow && auto {
+                            flags.insert(id.to_string(), owner.clone());
+                        } else {
+                            flags.remove(id);
+                        }
                     }
+                    let _ = p.tx.send(allow);
+                    owner
                 }
-                let _ = p.tx.send(allow);
-                Ok(())
+                None => {
+                    self.auto_approved.lock().remove(id);
+                    return Err(format!("no pending confirmation for id {}", id));
+                }
             }
-            None => {
-                self.auto_approved.lock().remove(id);
-                Err(format!("no pending confirmation for id {}", id))
-            }
-        }
+        };
+        // Close duplicate cards of this request in other windows too.
+        self.emit_closed(Some(&owner), &[id.to_string()]);
+        Ok(())
     }
 
     /// Consume and return whether `id` was auto-approved (`allow && auto`).
@@ -195,12 +254,20 @@ impl AgentController {
         self.auto_approved.lock().remove(id).is_some()
     }
 
-    /// Drop a pending confirmation without delivering a verdict (timeout or
-    /// cancellation). Prevents the map from growing unboundedly when the loop
-    /// gives up on a dialog the user never answered.
+    /// Drop a still-pending confirmation without delivering a verdict
+    /// (timeout, cancellation, Drop-guard cleanup). Idempotent: emits
+    /// `dialog-closed` only when a live pending entry was actually removed.
+    ///
+    /// If the entry was ALREADY resolved (`pending` no longer holds it), this
+    /// is a no-op and deliberately leaves any unconsumed `auto_approved` flag
+    /// for the waiter (`maybe_confirm_with_auto` / standing-danger checks) to
+    /// `take_auto_approved` after `confirm_wait` returns.
     pub fn dismiss(&self, id: &str) {
-        self.pending.lock().remove(id);
-        self.auto_approved.lock().remove(id);
+        let removed = self.pending.lock().remove(id);
+        if let Some(p) = removed {
+            self.auto_approved.lock().remove(id);
+            self.emit_closed(Some(&p.owner_task_id), &[id.to_string()]);
+        }
     }
 
     /// Register a pending `ask_user_question`, returning the receiver that
@@ -221,19 +288,29 @@ impl AgentController {
     /// Deliver answers for a pending `ask_user_question`. Returns Err if no
     /// such request.
     pub fn resolve_ask(&self, id: &str, answers: serde_json::Value) -> Result<(), String> {
-        let mut map = self.pending_asks.lock();
-        match map.remove(id) {
-            Some(p) => {
-                let _ = p.tx.send(answers);
-                Ok(())
+        let owner = {
+            let mut map = self.pending_asks.lock();
+            match map.remove(id) {
+                Some(p) => {
+                    let owner = p.owner_task_id.clone();
+                    let _ = p.tx.send(answers);
+                    owner
+                }
+                None => return Err(format!("no pending ask for id {}", id)),
             }
-            None => Err(format!("no pending ask for id {}", id)),
-        }
+        };
+        self.emit_closed(Some(&owner), &[id.to_string()]);
+        Ok(())
     }
 
-    /// Drop a pending ask without delivering answers (timeout / cancellation).
+    /// Drop a pending ask without delivering answers (timeout / cancellation /
+    /// Drop-guard cleanup). Idempotent; emits `dialog-closed` only when a live
+    /// entry was removed.
     pub fn dismiss_ask(&self, id: &str) {
-        self.pending_asks.lock().remove(id);
+        let removed = self.pending_asks.lock().remove(id);
+        if let Some(p) = removed {
+            self.emit_closed(Some(&p.owner_task_id), &[id.to_string()]);
+        }
     }
 
     /// Mark a task as cancelled. The loop notices at the next step
@@ -284,11 +361,13 @@ fn purge_expired(flags: &mut HashMap<String, Instant>, now: Instant) {
 /// marks a verdict answered automatically by sessionAutoAllow (not a click).
 #[tauri::command]
 pub fn resolve_agent_action(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AgentController>,
     request_id: String,
     allow: bool,
     auto: Option<bool>,
 ) -> Result<(), crate::error::AppError> {
+    state.cache_app_handle(&app);
     state
         .resolve_with_auto(&request_id, allow, auto.unwrap_or(false))
         .map_err(crate::error::AppError::from)
@@ -298,20 +377,33 @@ pub fn resolve_agent_action(
 /// request. `answers` is a JSON array aligned with the questions asked.
 #[tauri::command]
 pub fn resolve_agent_ask(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AgentController>,
     request_id: String,
     answers: serde_json::Value,
 ) -> Result<(), crate::error::AppError> {
-    state.resolve_ask(&request_id, answers).map_err(crate::error::AppError::from)
+    state.cache_app_handle(&app);
+    state
+        .resolve_ask(&request_id, answers)
+        .map_err(crate::error::AppError::from)
 }
 
 /// Tauri command: request cancellation of a running agent task by its job id.
 #[tauri::command]
 pub fn cancel_agent_task(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AgentController>,
     job_id: String,
 ) -> Result<(), crate::error::AppError> {
+    state.cache_app_handle(&app);
+    // Set the cancel flag BEFORE dropping pending entries: dropping their
+    // senders wakes confirm_wait through the closed-channel branch, which
+    // checks `is_cancelled` to report Cancelled (a Stop must not look like a
+    // user "decline"). Then tell every window to close their cards immediately
+    // rather than waiting for each waiter to observe `cancel`.
     state.cancel(&job_id);
+    let ids = state.take_pending_for_task(&job_id);
+    crate::agent::tools::events::emit_dialog_closed(&app, Some(&job_id), &ids);
     Ok(())
 }
 
@@ -353,12 +445,17 @@ mod tests {
         let mut short_ask = c.register_ask("job-1-ask-0", "job");
         let mut long_ask = c.register_ask("job-uuid-ask-0", "job-uuid");
         c.clear_pending_for_task("job");
-        assert!(short_confirm.try_recv().is_err(), "short task's confirm cleared");
+        assert!(
+            short_confirm.try_recv().is_err(),
+            "short task's confirm cleared"
+        );
         assert!(short_ask.try_recv().is_err(), "short task's ask cleared");
         // The other task's channels are still registered and resolvable.
         assert!(c.resolve("job-uuid-tab-1-click-0", true).is_ok());
         assert_eq!(long_confirm.try_recv(), Ok(true));
-        assert!(c.resolve_ask("job-uuid-ask-0", serde_json::json!([])).is_ok());
+        assert!(c
+            .resolve_ask("job-uuid-ask-0", serde_json::json!([]))
+            .is_ok());
         assert!(long_ask.try_recv().is_ok());
     }
 
@@ -408,26 +505,55 @@ mod tests {
         assert!(c.resolve_with_auto("r-missing", true, true).is_err());
         assert!(!c.take_auto_approved("r-missing"));
 
-        // Re-registering / dismissing / clearing by task drops stale flags.
+        // Re-registering / clearing by task drops stale flags.
         let _rx = c.register("r-clean", "task-b");
         c.resolve_with_auto("r-clean", true, true).unwrap();
         c.clear_pending_for_task("task-b");
-        assert!(!c.take_auto_approved("r-clean"), "task cleanup purges auto flags");
+        assert!(
+            !c.take_auto_approved("r-clean"),
+            "task cleanup purges auto flags"
+        );
 
+        // Dismissing a STILL-pending entry prevents a late verdict altogether.
         let _rx = c.register("r-clean2", "task-b");
-        c.resolve_with_auto("r-clean2", true, true).unwrap();
         c.dismiss("r-clean2");
-        assert!(!c.take_auto_approved("r-clean2"), "dismiss purges auto flags");
+        assert!(c.resolve_with_auto("r-clean2", true, true).is_err());
+        assert!(!c.take_auto_approved("r-clean2"));
 
-        // Cancel path: cancel_poll wakes confirm_wait -> dismiss cleans flag.
+        // Drop-guard cleanup AFTER a verdict already resolved the entry must NOT
+        // steal the verdict's unconsumed auto flag from `maybe_confirm_with_auto`.
+        let _rx = c.register("r-after-resolve", "task-b");
+        c.resolve_with_auto("r-after-resolve", true, true).unwrap();
+        c.dismiss("r-after-resolve");
+        assert!(c.take_auto_approved("r-after-resolve"));
+        assert!(!c.take_auto_approved("r-after-resolve"));
+
+        // Cancel path: dismiss removes pending -> late auto resolve fails.
         let c2 = std::sync::Arc::new(AgentController::new());
         let mut rx2 = c2.register("r-cancel", "task-c");
         c2.cancel("task-c");
-        // Simulate a late auto resolve racing the timeout/cancel branch: dismiss wins.
-        c2.resolve_with_auto("r-cancel", true, true).unwrap();
         c2.dismiss("r-cancel");
+        assert!(c2.resolve_with_auto("r-cancel", true, true).is_err());
         assert!(!c2.take_auto_approved("r-cancel"));
-        assert!(rx2.try_recv().is_ok());
+        assert!(
+            rx2.try_recv().is_err(),
+            "dismissed channel delivers no verdict"
+        );
+    }
+
+    #[test]
+    fn take_pending_for_task_removes_only_owner_entries_and_returns_ids() {
+        let c = AgentController::new();
+        let _c1 = c.register("r1", "job-a");
+        let _a1 = c.register_ask("a1", "job-a");
+        let _c2 = c.register("r2", "job-b");
+        let mut ids = c.take_pending_for_task("job-a");
+        ids.sort();
+        assert_eq!(ids, vec!["a1".to_string(), "r1".to_string()]);
+        // Remaining owner's dialogs are still resolvable.
+        assert!(c.resolve("r2", false).is_ok());
+        // Second sweep has nothing left to remove.
+        assert!(c.take_pending_for_task("job-a").is_empty());
     }
 }
 

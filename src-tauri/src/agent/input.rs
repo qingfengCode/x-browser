@@ -394,6 +394,203 @@ pub(crate) fn screen_point_in_physical_rect(
     Ok((px as i64) >= left && (px as i64) <= right && (py as i64) >= top && (py as i64) <= bottom)
 }
 
+// --- shared chord parsing & OS shortcut blocklist (pure, cross-platform) ----
+
+/// ONE shared chord parser used by BOTH `press_key` (real keyboard execution)
+/// and `key_press_is_blocked` (tool gate) so parsing can never diverge.
+/// Returns `(modifier_names_in_press_order, case_preserved_trimmed_main_key)`.
+/// Modifier names are canonical (`ctrl`, `shift`, `alt`, `meta` — `control`→`ctrl`,
+/// `win`/`cmd`→`meta`). Whitespace after each modifier `+` and around the main
+/// key is trimmed with full Unicode `trim` semantics (`\t`, `\n`, `\u{A0}`…).
+fn split_chord(key: &str) -> (Vec<&'static str>, String) {
+    let mut rest = key.trim();
+    let mut mods: Vec<&'static str> = Vec::new();
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let matched = [
+            ("control", "ctrl"),
+            ("ctrl", "ctrl"),
+            ("shift", "shift"),
+            ("alt", "alt"),
+            ("meta", "meta"),
+            ("win", "meta"),
+            ("cmd", "meta"),
+        ]
+        .into_iter()
+        .find_map(|(name, canon)| {
+            let after = lower.strip_prefix(name)?;
+            let ws_len = after.len() - after.trim_start().len();
+            let after_ws = &after[ws_len..];
+            after_ws
+                .starts_with('+')
+                .then_some((name.len() + ws_len + 1, canon))
+        });
+        let Some((consume, canon)) = matched else {
+            break;
+        };
+        mods.push(canon);
+        rest = rest[consume..].trim_start();
+        if rest.is_empty() {
+            // Dangling trailing '+' after modifiers (e.g. `"ctrl+"`): keep '+'
+            // itself as the main key rather than losing it (mirrors bridge).
+            return (mods, "+".to_string());
+        }
+        // Note: a literal "+" main key ("ctrl++") leaves rest == "+", which
+        // matches NO `<mod>+` prefix above, so the loop exits with main = "+".
+    }
+    (mods, rest.trim().to_string())
+}
+
+/// Sorted, deduped modifier names + lowercase main key (gate-facing view of
+/// [`split_chord`]).
+fn normalized_chord(key: &str) -> (Vec<&'static str>, String) {
+    let (mut mods, main) = split_chord(key);
+    mods.sort_unstable();
+    mods.dedup();
+    (mods, main.to_ascii_lowercase())
+}
+
+/// Whether a key chord is window/OS-level and must be refused by tools:
+/// bare Win/Meta/Cmd, any Win/Cmd/Meta combo, `alt+f4`, `ctrl+w`,
+/// `ctrl+shift+w`, `ctrl+esc`/`ctrl+escape` and their `ctrl+shift` variants.
+/// Tab/newline/Unicode-whitespace padding after modifiers cannot bypass it
+/// because it shares `press_key`'s parser.
+pub(crate) fn key_press_is_blocked(key: &str) -> bool {
+    let (mods, main) = normalized_chord(key);
+    if mods.contains(&"meta") {
+        return true;
+    }
+    if mods.is_empty() && matches!(main.as_str(), "win" | "meta" | "cmd") {
+        return true;
+    }
+    matches!(
+        (mods.as_slice(), main.as_str()),
+        (["alt"], "f4")
+            | (["ctrl"], "w")
+            | (["ctrl", "shift"], "w")
+            | (["ctrl"], "esc")
+            | (["ctrl"], "escape")
+            | (["ctrl", "shift"], "esc")
+            | (["ctrl", "shift"], "escape")
+    )
+}
+
+/// Decode `VkKeyScanW`'s `SHORT` return: low byte virtual-key, high-byte shift
+/// state (bit0 = Shift, bits 1|2 = Ctrl+Alt → AltGr). Returns
+/// `(vk, needs_shift, needs_altgr)`; `None` for -1 / zero VK.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn decode_vk_key_scan(scanned: i16) -> Option<(u16, bool, bool)> {
+    if scanned == -1 {
+        return None;
+    }
+    let vk = (scanned as u16) & 0xFF;
+    let state = ((scanned as u16) >> 8) & 0xFF;
+    if vk == 0 {
+        return None;
+    }
+    Some((vk, state & 1 != 0, state & 6 == 6))
+}
+
+/// Pure key-name → `(virtual_key, needs_shift)` mapping (no Win32 calls):
+/// named keys, F1..F12, ASCII letters (case-preserving Shift!), digits and
+/// explicit `+`/`=`/`_`/`-` mappings. Other single characters return `None`
+/// so Windows resolves them via the active layout's `VkKeyScanW`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn vk_of_key_pure(key: &str) -> Option<(u16, bool)> {
+    let k = key.trim().to_ascii_lowercase();
+    let named: Option<(u16, bool)> = match k.as_str() {
+        "enter" | "return" => Some((0x0D, false)),     // VK_RETURN
+        "escape" | "esc" => Some((0x1B, false)),       // VK_ESCAPE
+        "tab" => Some((0x09, false)),                  // VK_TAB
+        "backspace" => Some((0x08, false)),            // VK_BACK
+        "delete" | "del" => Some((0x2E, false)),       // VK_DELETE
+        "insert" => Some((0x2D, false)),               // VK_INSERT
+        "home" => Some((0x24, false)),                 // VK_HOME
+        "end" => Some((0x23, false)),                  // VK_END
+        "pageup" | "pgup" => Some((0x21, false)),      // VK_PRIOR
+        "pagedown" | "pgdn" => Some((0x22, false)),    // VK_NEXT
+        "up" | "arrowup" => Some((0x26, false)),       // VK_UP
+        "down" | "arrowdown" => Some((0x28, false)),   // VK_DOWN
+        "left" | "arrowleft" => Some((0x25, false)),   // VK_LEFT
+        "right" | "arrowright" => Some((0x27, false)), // VK_RIGHT
+        "space" => Some((0x20, false)),                // VK_SPACE
+        // Explicit minus/plus key mapping (layout-pinned VK_OEM_MINUS / PLUS).
+        "-" => Some((0xBD, false)),
+        "_" => Some((0xBD, true)),
+        "+" => Some((0xBB, true)),
+        "=" => Some((0xBB, false)),
+        "shift" => Some((0x10, false)),                // VK_SHIFT
+        "control" | "ctrl" => Some((0x11, false)),     // VK_CONTROL
+        "alt" => Some((0x12, false)),                  // VK_MENU
+        "capslock" | "caps" => Some((0x14, false)),    // VK_CAPITAL
+        "meta" | "win" | "cmd" => Some((0x5B, false)), // VK_LWIN
+        _ => None,
+    };
+    if let Some(n) = named {
+        return Some(n);
+    }
+    if let Some(num) = k.strip_prefix('f').and_then(|s| s.parse::<u16>().ok()) {
+        if (1..=12).contains(&num) {
+            return Some((0x70 + num - 1, false));
+        }
+    }
+    let trimmed = key.trim();
+    if trimmed.len() == 1 {
+        let c = trimmed.as_bytes()[0];
+        if c.is_ascii_alphabetic() {
+            return Some((c.to_ascii_uppercase() as u16, c.is_ascii_uppercase()));
+        }
+        if c.is_ascii_digit() {
+            return Some((c as u16, false));
+        }
+    }
+    None
+}
+
+/// Clamp a point into screen rectangle `(left, top, right, bottom)` shrunk
+/// inward by `margin` px on every side (`right`/`bottom` exclusive). Falls back
+/// to the rectangle midpoint if the rectangle is narrower than the margin.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn clamp_point_to_rect(
+    px: i32,
+    py: i32,
+    rect: (i32, i32, i32, i32),
+    margin: i32,
+) -> (i32, i32) {
+    let (left, top, right, bottom) = rect;
+    let m = margin.max(0) as i64;
+    let (l, r) = (left as i64 + m, right as i64 - m - 1);
+    let (t, b) = (top as i64 + m, bottom as i64 - m - 1);
+    let (lo_x, hi_x) = if l <= r {
+        (l, r)
+    } else {
+        let mid = (left as i64 + right as i64) / 2;
+        (mid, mid)
+    };
+    let (lo_y, hi_y) = if t <= b {
+        (t, b)
+    } else {
+        let mid = (top as i64 + bottom as i64) / 2;
+        (mid, mid)
+    };
+    let cx = (px as i64).clamp(lo_x, hi_x);
+    let cy = (py as i64).clamp(lo_y, hi_y);
+    (cx as i32, cy as i32)
+}
+
+/// Clamp every point of a mouse path/curve into the target page WebView rect.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn clamp_path_to_rect(
+    points: &[(i32, i32)],
+    rect: (i32, i32, i32, i32),
+    margin: i32,
+) -> Vec<(i32, i32)> {
+    points
+        .iter()
+        .map(|&(x, y)| clamp_point_to_rect(x, y, rect, margin))
+        .collect()
+}
+
 /// Non-Windows fallbacks: every entry point returns a clear error so the rest
 /// of the agent compiles unchanged on other platforms.
 #[cfg(not(windows))]
@@ -952,15 +1149,41 @@ mod windows_impl {
     }
 
     pub(crate) fn mouse_drag(x1: i32, y1: i32, x2: i32, y2: i32, steps: i32) -> Result<(), String> {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
         let steps = steps.clamp(2, 50);
         // Both endpoints must start inside the target page WebView.
         verify_current_watch(Some((x1, y1)), true)?;
         verify_current_watch(Some((x2, y2)), true)?;
-        for (px, py) in human_path(x1 + 24, y1 - 18, x1, y1, steps / 2) {
+
+        // Target page WebView screen rect (its container HWND placement):
+        // clamp the pre-approach offset `(x1+24, y1-18)` and every Bezier
+        // intermediate point inside it (2px margin), AND require strict
+        // page-target ownership on EVERY step. The left button never drags
+        // onto browser chrome, even near the viewport's top/side edges.
+        let page_rect = current_watch().and_then(|w| {
+            let mut r = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetWindowRect(w.host_hwnd as HWND, &mut r) } == 0 {
+                return None;
+            }
+            (r.right > r.left && r.bottom > r.top).then_some((r.left, r.top, r.right, r.bottom))
+        });
+        let constrain = |pts: Vec<(i32, i32)>| match page_rect {
+            Some(r) => clamp_path_to_rect(&pts, r, 2),
+            None => pts,
+        };
+
+        for (px, py) in constrain(human_path(x1 + 24, y1 - 18, x1, y1, steps / 2)) {
             if input_aborted() {
                 return Err("拖拽已中止（超时/取消）".into());
             }
-            verify_current_watch(Some((px, py)), false)?;
+            verify_current_watch(Some((px, py)), true)?;
             if unsafe { SetCursorPos(px, py) } == 0 {
                 return Err(format!("SetCursorPos({px}, {py}) 失败，已中止拖拽"));
             }
@@ -970,14 +1193,15 @@ mod windows_impl {
         verify_current_watch(Some((x1, y1)), true)?;
         let mut button = HeldMouseButton::default();
         button.press()?;
-        for (px, py) in human_path(x1, y1, x2, y2, steps) {
+        for (px, py) in constrain(human_path(x1, y1, x2, y2, steps)) {
             if input_aborted() {
                 return Err("拖拽已中止（超时/取消），已释放鼠标键".into());
             }
             // Per-step foreground / active tab / content_hidden / target focus
-            // and main-window landing verification. Mismatch drops `button`
-            // and releases LEFTUP before returning Err.
-            verify_current_watch(Some((px, py)), false)?;
+            // and STRICT page-WebView landing verification (points clamped to
+            // the WebView rect above). Mismatch drops `button` and releases
+            // LEFTUP before returning Err.
+            verify_current_watch(Some((px, py)), true)?;
             if unsafe { SetCursorPos(px, py) } == 0 {
                 return Err(format!(
                     "拖拽移动 SetCursorPos({px}, {py}) 失败，已中止并释放鼠标键"
@@ -1080,53 +1304,42 @@ mod windows_impl {
     }
 
     /// Press a key or modifier COMBO on the real keyboard. Accepts single keys
-    /// ("Enter", "a") and combos ("ctrl+shift+i", "alt+f4", "ctrl+a", "ctrl++").
+    /// ("Enter", "a", "A", "_") and combos ("ctrl+shift+i", "alt+f4", "ctrl+a",
+    /// "ctrl++", "ctrl + esc"). Uses the SAME chord parser as the tool gate's
+    /// `key_press_is_blocked`, and preserves Shift/AltGr required by the main
+    /// key itself (VkKeyScanW high byte / case-preserved single letters).
     pub(crate) fn press_key(key: &str) -> Result<(), String> {
         verify_current_watch(None, false)?;
-        // Strip leading modifiers instead of splitting on '+': the plus key
-        // itself is written "+" or "ctrl++", and the old split turned those
-        // into an empty main key ("empty key" / "only modifiers"). '-' stays a
-        // legitimate main key ("ctrl+-" zooms out). Normalize spaces around
-        // '+' first so models may write "ctrl + a".
-        let compact = key
-            .replace(" + ", "+")
-            .replace("+ ", "+")
-            .replace(" +", "+");
-        let mut rest = compact.trim();
-        let mut mods: Vec<u16> = Vec::new();
-        loop {
-            let lower = rest.to_ascii_lowercase();
-            let (vk, prefix_len) = if lower.starts_with("ctrl+") {
-                (VK_CONTROL, 5)
-            } else if lower.starts_with("control+") {
-                (VK_CONTROL, 8)
-            } else if lower.starts_with("shift+") {
-                (VK_SHIFT, 6)
-            } else if lower.starts_with("alt+") {
-                (VK_MENU, 4)
-            } else if lower.starts_with("meta+") {
-                (0x5B, 5) // VK_LWIN
-            } else if lower.starts_with("win+") || lower.starts_with("cmd+") {
-                (0x5B, 4)
-            } else {
-                break;
-            };
-            mods.push(vk);
-            rest = rest[prefix_len..].trim_start();
-        }
-        if rest.is_empty() {
+        let (mod_names, main_key) = super::split_chord(key);
+        if main_key.is_empty() {
             return Err("empty key".into());
         }
-        // '+' is Shift+'=' on the common layouts: VkKeyScan strips the
-        // modifier, so map it explicitly and hold Shift unless already down.
-        let (main, needs_shift) = if rest == "+" {
-            (0xBBu16, !mods.contains(&VK_SHIFT)) // VK_OEM_PLUS
-        } else {
-            let vk = vk_of_key(&rest.to_ascii_lowercase())
-                .ok_or_else(|| format!("无法识别的按键: {}", rest))?;
-            (vk, false)
-        };
-        if needs_shift {
+        let mut mods: Vec<u16> = Vec::new();
+        for m in mod_names {
+            let vk = match m {
+                "ctrl" => VK_CONTROL,
+                "shift" => VK_SHIFT,
+                "alt" => VK_MENU,
+                _ => 0x5B, // VK_LWIN (meta/win/cmd)
+            };
+            if !mods.contains(&vk) {
+                mods.push(vk);
+            }
+        }
+        let (main, needs_shift, needs_altgr) =
+            vk_and_mods_of_key(&main_key).ok_or_else(|| format!("无法识别的按键: {}", main_key))?;
+        // AltGr characters (VkKeyScanW state bits Ctrl+Alt) need Ctrl+Alt held
+        // unless the caller already holds them; dedup so Shift/AltGr never
+        // double-press an already-held modifier.
+        if needs_altgr {
+            if !mods.contains(&VK_CONTROL) {
+                mods.push(VK_CONTROL);
+            }
+            if !mods.contains(&VK_MENU) {
+                mods.push(VK_MENU);
+            }
+        }
+        if needs_shift && !mods.contains(&VK_SHIFT) {
             mods.push(VK_SHIFT);
         }
         // Modifier keys pressed first (in order) and released in reverse.
@@ -1524,60 +1737,32 @@ mod windows_impl {
         Ok(())
     }
 
-    /// Map a key name (or single character) to a Windows virtual-key code.
+    /// Map a key name (or single character, case preserved) to a Windows
+    /// virtual-key code. Kept for tests that only need the VK.
+    #[cfg(test)]
     fn vk_of_key(key: &str) -> Option<u16> {
-        let k = key.trim().to_ascii_lowercase();
-        let named = match k.as_str() {
-            "enter" | "return" => Some(0x0D),     // VK_RETURN
-            "escape" | "esc" => Some(0x1B),       // VK_ESCAPE
-            "tab" => Some(0x09),                  // VK_TAB
-            "backspace" => Some(0x08),            // VK_BACK
-            "delete" | "del" => Some(0x2E),       // VK_DELETE
-            "insert" => Some(0x2D),               // VK_INSERT
-            "home" => Some(0x24),                 // VK_HOME
-            "end" => Some(0x23),                  // VK_END
-            "pageup" | "pgup" => Some(0x21),      // VK_PRIOR
-            "pagedown" | "pgdn" => Some(0x22),    // VK_NEXT
-            "up" | "arrowup" => Some(0x26),       // VK_UP
-            "down" | "arrowdown" => Some(0x28),   // VK_DOWN
-            "left" | "arrowleft" => Some(0x25),   // VK_LEFT
-            "right" | "arrowright" => Some(0x27), // VK_RIGHT
-            "space" | " " => Some(0x20),          // VK_SPACE
-            // Explicit minus-key mapping: VkKeyScanW resolves '-' via the
-            // current keyboard layout (wrong on non-US layouts, e.g. DE) —
-            // pin it to VK_OEM_MINUS like the letters/digits above.
-            "-" | "_" => Some(0xBD),           // VK_OEM_MINUS
-            "shift" => Some(0x10),             // VK_SHIFT
-            "control" | "ctrl" => Some(0x11),  // VK_CONTROL
-            "alt" => Some(0x12),               // VK_MENU
-            "capslock" | "caps" => Some(0x14), // VK_CAPITAL
-            _ => None,
-        };
-        if let Some(vk) = named {
-            return Some(vk);
+        vk_and_mods_of_key(key).map(|(vk, _, _)| vk)
+    }
+
+    /// Map a key name (or single character) to `(virtual_key, needs_shift,
+    /// needs_altgr)`. Named keys / letters / digits / `-`/`_`/`+`/`=` use the
+    /// pure mapping (so `"A"` needs Shift and `"_"` maps to Shift+OEM_MINUS
+    /// regardless of layout); remaining punctuation resolves through
+    /// `VkKeyScanW`, reading BOTH the low-byte VK and the high-byte shift state
+    /// (Shift bit0, AltGr Ctrl+Alt bits 1|2) instead of discarding it.
+    fn vk_and_mods_of_key(key: &str) -> Option<(u16, bool, bool)> {
+        if let Some((vk, shift)) = super::vk_of_key_pure(key) {
+            return Some((vk, shift, false));
         }
-        // F1..F12
-        if let Some(num) = k.strip_prefix('f').and_then(|s| s.parse::<u16>().ok()) {
-            if (1..=12).contains(&num) {
-                return Some(0x70 + num - 1); // VK_F1 + n
-            }
+        let trimmed = key.trim();
+        let mut chars = trimmed.chars();
+        let ch = chars.next()?;
+        if chars.next().is_some() {
+            return None;
         }
-        // Single character: letters/digits use their ASCII VK codes; other
-        // punctuation resolves via VkKeyScanW.
-        if k.len() == 1 {
-            let c = k.as_bytes()[0];
-            if c.is_ascii_alphabetic() {
-                return Some(c.to_ascii_uppercase() as u16);
-            }
-            if c.is_ascii_digit() {
-                return Some(c as u16);
-            }
-            let vk = unsafe { VkKeyScanW(c as u16) };
-            if vk != -1 {
-                return Some((vk & 0xFF) as u16);
-            }
-        }
-        None
+        let code = u16::try_from(ch as u32).ok()?;
+        let scanned = unsafe { VkKeyScanW(code) };
+        super::decode_vk_key_scan(scanned)
     }
 
     #[cfg(test)]
@@ -1778,6 +1963,108 @@ mod windows_impl {
             assert!(press_key("ctrl+shift+i").is_err());
             assert_eq!(ATTEMPTS.with(|n| n.get()), 5);
         }
+
+        #[test]
+        fn press_key_sends_shift_for_uppercase_and_symbols_once() {
+            // Uppercase "A": Shift + VK_A without losing case.
+            {
+                let _rec = Recorder::new(&[]);
+                assert!(press_key("A").is_ok());
+                assert_eq!(
+                    Recorder::delivered(),
+                    vec![
+                        (VK_SHIFT, false),
+                        (0x41, false),
+                        (0x41, true),
+                        (VK_SHIFT, true)
+                    ]
+                );
+            }
+
+            // "_" → VK_OEM_MINUS (0xBD) WITH Shift.
+            {
+                let _rec = Recorder::new(&[]);
+                assert!(press_key("_").is_ok());
+                assert_eq!(
+                    Recorder::delivered(),
+                    vec![
+                        (VK_SHIFT, false),
+                        (0xBD, false),
+                        (0xBD, true),
+                        (VK_SHIFT, true)
+                    ]
+                );
+            }
+
+            // "-" → VK_OEM_MINUS without Shift.
+            {
+                let _rec = Recorder::new(&[]);
+                assert!(press_key("-").is_ok());
+                assert_eq!(Recorder::delivered(), vec![(0xBD, false), (0xBD, true)]);
+            }
+
+            // Shift already in chord modifiers: dedup, press Shift only once.
+            {
+                let _rec = Recorder::new(&[]);
+                assert!(press_key("shift+A").is_ok());
+                assert_eq!(
+                    Recorder::delivered(),
+                    vec![
+                        (VK_SHIFT, false),
+                        (0x41, false),
+                        (0x41, true),
+                        (VK_SHIFT, true)
+                    ]
+                );
+            }
+
+            // Plus key chord "ctrl++" still presses Ctrl + Shift + OEM_PLUS.
+            {
+                let _rec = Recorder::new(&[]);
+                assert!(press_key("ctrl++").is_ok());
+                assert_eq!(
+                    Recorder::delivered(),
+                    vec![
+                        (VK_CONTROL, false),
+                        (VK_SHIFT, false),
+                        (0xBB, false),
+                        (0xBB, true),
+                        (VK_SHIFT, true),
+                        (VK_CONTROL, true)
+                    ]
+                );
+            }
+        }
+
+        #[test]
+        fn named_keys_still_resolve() {
+            assert_eq!(vk_of_key("enter"), Some(0x0D));
+            assert_eq!(vk_of_key("Escape"), Some(0x1B));
+            assert_eq!(vk_of_key("ArrowUp"), Some(0x26));
+            assert_eq!(vk_of_key("f1"), Some(0x70));
+            assert_eq!(vk_of_key("F12"), Some(0x7B));
+            assert_eq!(vk_of_key("shift"), Some(VK_SHIFT));
+            assert_eq!(vk_of_key("ctrl"), Some(VK_CONTROL));
+            assert_eq!(vk_of_key("alt"), Some(VK_MENU));
+        }
+
+        #[test]
+        fn punctuation_uses_vk_key_scan_high_byte() {
+            // Compare against direct VkKeyScanW on this machine's layout so
+            // the test never assumes a US layout.
+            for ch in [':', '?', '!'] {
+                let scanned = unsafe { VkKeyScanW(ch as u16) };
+                assert_ne!(scanned, -1);
+                let (vk, shift, altgr) = vk_and_mods_of_key(&ch.to_string()).unwrap();
+                let s = scanned as u16;
+                let expected_vk = s & 0xFF;
+                let expected_shift = (s >> 8) & 1 != 0;
+                let expected_altgr = (s >> 8) & 6 == 6;
+                assert_eq!(vk, expected_vk);
+                assert_eq!(shift, expected_shift);
+                assert_eq!(altgr, expected_altgr);
+            }
+        }
     }
 }
 
@@ -1944,6 +2231,169 @@ mod coord_hardening_tests {
         assert!(
             screen_point_in_physical_rect(0, 0, (i32::MAX - 2, 0), (1e30, 0.0, 10.0, 10.0))
                 .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod chord_and_drag_tests {
+    use super::*;
+
+    #[test]
+    fn key_press_is_blocked_matches_press_key_whitespace_and_aliases() {
+        for blocked in [
+            "alt+f4",
+            "alt+\tf4",
+            "alt+\nf4",
+            "alt+\u{A0}f4",
+            "ALT + F4",
+            "ctrl+w",
+            "ctrl+\nw",
+            "ctrl+\tw",
+            "ctrl + w",
+            "control+w",
+            "shift+ctrl+w",
+            "shift+control+w",
+            "ctrl+shift+w",
+            "ctrl+esc",
+            "ctrl + esc",
+            "ctrl+\tesc",
+            "ctrl+\u{A0}escape",
+            "ctrl+escape",
+            "ctrl+shift+esc",
+            "ctrl+shift+escape",
+            "shift+control+escape",
+            "win+r",
+            "win+\tr",
+            "cmd+r",
+            "meta+r",
+            "meta+enter",
+            "win",
+            "meta",
+            "cmd",
+        ] {
+            assert!(key_press_is_blocked(blocked), "{blocked:?} must be blocked");
+        }
+
+        for allowed in [
+            "ctrl+a",
+            "Enter",
+            "enter",
+            "escape",
+            "esc",
+            "w",
+            "f4",
+            "alt+tab",
+            "shift+w",
+            "shift+esc",
+            "ctrl+s",
+            "+",
+            "ctrl++",
+            "-",
+        ] {
+            assert!(
+                !key_press_is_blocked(allowed),
+                "{allowed:?} must NOT be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn chord_normalizer_and_press_parser_agree() {
+        assert_eq!(
+            normalized_chord(" Shift + Control + W "),
+            (vec!["ctrl", "shift"], "w".to_string())
+        );
+        assert_eq!(normalized_chord("cmd+r"), (vec!["meta"], "r".to_string()));
+        // Plus key handling: literal "+" and "ctrl++" keep "+" as main key.
+        assert_eq!(split_chord("+"), (vec![], "+".to_string()));
+        assert_eq!(split_chord("ctrl++"), (vec!["ctrl"], "+".to_string()));
+        assert_eq!(normalized_chord("ctrl++"), (vec!["ctrl"], "+".to_string()));
+        assert_eq!(split_chord("ctrl+-"), (vec!["ctrl"], "-".to_string()));
+        // Case preserved for execution, lowercased only in normalized_chord.
+        assert_eq!(split_chord("ctrl+A"), (vec!["ctrl"], "A".to_string()));
+        assert_eq!(split_chord("control + a"), (vec!["ctrl"], "a".to_string()));
+        // Bare named modifiers remain main keys.
+        assert_eq!(split_chord("shift"), (vec![], "shift".to_string()));
+    }
+
+    #[test]
+    fn pure_key_mapping_preserves_shift_case_and_minus_underscore() {
+        assert_eq!(vk_of_key_pure("A"), Some((0x41, true)));
+        assert_eq!(vk_of_key_pure("a"), Some((0x41, false)));
+        assert_eq!(vk_of_key_pure("Z"), Some((0x5A, true)));
+        assert_eq!(vk_of_key_pure("_"), Some((0xBD, true)));
+        assert_eq!(vk_of_key_pure("-"), Some((0xBD, false)));
+        assert_eq!(vk_of_key_pure("+"), Some((0xBB, true)));
+        assert_eq!(vk_of_key_pure("5"), Some((0x35, false)));
+        assert_eq!(vk_of_key_pure("Enter"), Some((0x0D, false)));
+        assert_eq!(vk_of_key_pure("arrowleft"), Some((0x25, false)));
+        assert_eq!(vk_of_key_pure("F12"), Some((0x7B, false)));
+        // Non-explicit punctuation defers to layout-aware VkKeyScanW.
+        assert_eq!(vk_of_key_pure(":"), None);
+    }
+
+    #[test]
+    fn vk_key_scan_decoder_extracts_shift_and_altgr() {
+        // Low byte 0x3B (';'), high byte 0x01 (Shift).
+        assert_eq!(decode_vk_key_scan(0x013B), Some((0x3B, true, false)));
+        // High byte 0x06 (Ctrl|Alt = AltGr).
+        assert_eq!(decode_vk_key_scan(0x060E), Some((0x0E, false, true)));
+        // High byte 0x07 (Shift|Ctrl|Alt).
+        assert_eq!(decode_vk_key_scan(0x0745), Some((0x45, true, true)));
+        assert_eq!(decode_vk_key_scan(-1), None);
+    }
+
+    #[test]
+    fn drag_paths_and_preapproach_stay_inside_page_rect() {
+        // Page WebView screen rect just below address bar (y=90), near left edge.
+        let rect = (100, 90, 1300, 900);
+        // Pre-approach from (x1+24, y1-18) where y1 is near the top edge (92):
+        // unclamped start y = 74 would be ABOVE the viewport on browser chrome.
+        let pre = human_path(120 + 24, 92 - 18, 120, 92, 5);
+        assert!(
+            pre.iter().any(|&(_, y)| y < rect.1),
+            "test exercises out-of-rect point"
+        );
+        for (px, py) in clamp_path_to_rect(&pre, rect, 2) {
+            assert!(
+                (102..=1297).contains(&px) && (92..=897).contains(&py),
+                "({px},{py}) outside"
+            );
+        }
+
+        // Horizontal drag 1px from the top edge: Bezier bend must stay inside.
+        for _ in 0..50 {
+            let curve = human_path(102, 92, 1290, 92, 30);
+            let clamped = clamp_path_to_rect(&curve, rect, 2);
+            for &(px, py) in &clamped {
+                assert!((102..=1297).contains(&px) && (92..=897).contains(&py));
+                assert!(screen_point_in_physical_rect(
+                    px,
+                    py,
+                    (0, 0),
+                    (
+                        rect.0 as f64,
+                        rect.1 as f64,
+                        (rect.2 - rect.0) as f64,
+                        (rect.3 - rect.1) as f64
+                    )
+                )
+                .unwrap());
+            }
+        }
+
+        // Single clamp point & degenerate rect sanity (no panic, no overflow).
+        assert_eq!(clamp_point_to_rect(-100, 9999, rect, 2), (102, 897));
+        assert_eq!(clamp_point_to_rect(0, 0, (10, 10, 11, 11), 50), (10, 10));
+        assert_eq!(
+            clamp_point_to_rect(
+                i32::MIN,
+                i32::MAX,
+                (i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+                2
+            ),
+            (i32::MIN + 2, i32::MAX - 3)
         );
     }
 }

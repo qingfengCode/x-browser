@@ -396,30 +396,49 @@ async fn summarize_text(
         );
         return Err(SummaryFailure::PrecheckSkipped);
     }
-    let req = ChatRequest {
-        messages: vec![Message::system(&prompt)],
-        tools: vec![],
-        temperature: 0.2,
-    };
-    // Send the SAME realistic summary output cap we reserved in the precheck:
-    // provider's default 32k reserve on a 32k-window model would otherwise 400.
-    let mut summary_provider = provider.clone();
-    summary_provider.max_output_tokens = output as u32;
+    let (req, summary_provider) = summary_request_and_provider(provider, &prompt, output as u32);
     let resp = openai::chat(&summary_provider, &req).await;
     match resp {
         Ok(r) if !r.content.trim().is_empty() => Ok(r.content),
-        Ok(r) => {
-            eprintln!(
-                "[summarize_text] failed: empty summary from {:?}",
-                r.content
-            );
+        Ok(_) => {
+            eprintln!("[summarize_text] failed: model returned an empty summary");
             Err(SummaryFailure::EmptyContent)
         }
         Err(e) => {
-            eprintln!("[summarize_text] failed: {:?}", e);
+            // Condensed via AppError (extracts JSON message, ≤500 chars) — never
+            // `{:?}` or raw body, which printed up to 64 KiB to stderr.
+            eprintln!(
+                "[summarize_text] failed: {}",
+                crate::error::AppError::from(e.clone()).message
+            );
             Err(SummaryFailure::Llm(e))
         }
     }
+}
+
+/// Pure request/provider construction for one summary call: a `user` turn
+/// (strict templates reject system-only prompts with 400) and an explicitly
+/// enabled thinking mode turned OFF on the cloned provider so reasoning tokens
+/// cannot eat the summary's small output budget. `Auto` stays `Auto`: it sends
+/// no thinking parameters at all, which strict OpenAI-compatible endpoints
+/// reject when present (forcing `Off` there 400'd every summary). Sends the
+/// SAME cap reserved in the precheck.
+fn summary_request_and_provider(
+    provider: &crate::storage::ProviderConfig,
+    prompt: &str,
+    output_cap: u32,
+) -> (ChatRequest, crate::storage::ProviderConfig) {
+    let req = ChatRequest {
+        messages: vec![Message::user(prompt)],
+        tools: vec![],
+        temperature: 0.2,
+    };
+    let mut summary_provider = provider.clone();
+    if summary_provider.thinking == crate::storage::ThinkingMode::On {
+        summary_provider.thinking = crate::storage::ThinkingMode::Off;
+    }
+    summary_provider.max_output_tokens = output_cap;
+    (req, summary_provider)
 }
 
 /// Auto-summarize the oldest plain-text history into a single
@@ -662,6 +681,7 @@ mod tests {
             tool_calls: vec![],
             name: String::new(),
             tool_call_id: String::new(),
+            reasoning_content: None,
         }
     }
 
@@ -1427,5 +1447,45 @@ mod summary_cooldown_tests {
 
         SUMMARY_FAILURE_CACHE.lock().remove(&cache_key);
         SUMMARY_CACHE.lock().remove(&cache_key);
+    }
+
+    #[test]
+    fn summary_request_uses_user_turn_and_disables_thinking() {
+        let provider = crate::storage::ProviderConfig {
+            name: "p".into(),
+            format: crate::storage::ApiFormat::Openai,
+            base_url: "http://127.0.0.1:1/v1".into(),
+            api_key: String::new(),
+            model: "deepseek-reasoner".into(),
+            max_rounds: 0,
+            max_output_tokens: 8192,
+            context_length: 32768,
+            request_timeout: 0,
+            multimodal: false,
+            thinking: crate::storage::ThinkingMode::On,
+        };
+        let prompt = "总结这段对话\n\nuser: 你好";
+        let (req, sp) = summary_request_and_provider(&provider, prompt, 1024);
+        // User turn present (never a lone system message).
+        assert_eq!(req.messages.len(), 1);
+        assert_eq!(req.messages[0].role, Role::User);
+        assert!(matches!(
+            &req.messages[0].content,
+            Some(Content::Text(t)) if t == prompt
+        ));
+        assert!(req.tools.is_empty());
+        // Cloned provider disables thinking and carries the reserved cap only;
+        // original provider untouched.
+        assert_eq!(sp.thinking, crate::storage::ThinkingMode::Off);
+        assert_eq!(sp.max_output_tokens, 1024);
+        assert_eq!(provider.thinking, crate::storage::ThinkingMode::On);
+        assert_eq!(provider.max_output_tokens, 8192);
+
+        // Auto must stay Auto (sends no thinking fields; strict OpenAI
+        // endpoints reject unknown params).
+        let mut auto_provider = provider.clone();
+        auto_provider.thinking = crate::storage::ThinkingMode::Auto;
+        let (_, auto_sp) = summary_request_and_provider(&auto_provider, prompt, 1024);
+        assert_eq!(auto_sp.thinking, crate::storage::ThinkingMode::Auto);
     }
 }

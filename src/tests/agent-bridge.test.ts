@@ -862,8 +862,16 @@ describe("agent bridge (production file, jsdom)", () => {
     const win = dom.window as unknown as FreshWindow & {
       __xbr: EngineBridge;
     };
-    win.setTimeout = () => 0;
+    // Controllable timer queue so tests observe the deferred `arm` refill
+    // arriving in a LATER task than the synchronous `key` report (M26).
+    const timers: Array<{ id: number; run: () => void; ms: number }> = [];
+    let timerSeq = 0;
+    win.setTimeout = ((run: () => void, ms?: number) => {
+      timers.push({ id: ++timerSeq, run, ms: ms ?? 0 });
+      return timerSeq;
+    }) as unknown as typeof win.setTimeout;
     win.setInterval = () => 0;
+    let currentTask = 0;
     const pressers: Array<(e: FakeKeydown) => void> = [];
     const pointers: Array<(e: FakePointer) => void> = [];
     const listened: string[] = [];
@@ -884,12 +892,16 @@ describe("agent bridge (production file, jsdom)", () => {
       realAdd(type, fn, options);
     };
     const reports: Array<Record<string, unknown>> = [];
+    const reportTasks: number[] = [];
 
     const realEncode = win.encodeURIComponent;
 
     win.encodeURIComponent = (value) => {
 
-      if (value.startsWith("{")) reports.push(JSON.parse(value) as Record<string, unknown>);
+      if (value.startsWith("{")) {
+        reports.push(JSON.parse(value) as Record<string, unknown>);
+        reportTasks.push(currentTask);
+      }
 
       return realEncode(value);
 
@@ -902,7 +914,37 @@ describe("agent bridge (production file, jsdom)", () => {
       configurable: true,
       get: () => "complete",
     });
-    return { win, press: pressers[0], pointer: pointers, listened, reports };
+    return {
+      win,
+      press(e: FakeKeydown) {
+        currentTask++;
+        pressers[0](e);
+      },
+      /** Dispatch several keydowns inside ONE JS task (a burst). */
+      pressBurst(list: FakeKeydown[]) {
+        const task = ++currentTask;
+        for (const e of list) pressers[0](e);
+        return task;
+      },
+      pointer: pointers,
+      listened,
+      reports,
+      reportTasks,
+      runTimers(ms: number) {
+        for (let guard = 0; guard < 20; guard++) {
+          const due = timers.filter((t) => t.ms === ms);
+          if (!due.length) break;
+          for (const t of due) {
+            const idx = timers.findIndex((x) => x.id === t.id);
+            if (idx !== -1) timers.splice(idx, 1);
+          }
+          for (const t of due) {
+            currentTask++;
+            t.run();
+          }
+        }
+      },
+    };
   }
 
   it("reports a browser shortcut from the page — at the price of a ticket, and never without one", async () => {
@@ -917,15 +959,21 @@ describe("agent bridge (production file, jsdom)", () => {
       // handed one) — a page cannot talk the browser into anything.
       expect(page.reports).toEqual([]);
 
-      // A batch this small is already under the refill threshold, so every
-      // report is followed by a request for the next batch (`{}`).
+      // A batch this small is already under the refill threshold: the key
+      // report goes out NOW, and the refill (`{}`) is deferred to a later task
+      // so it never supersedes the key's location.href navigation (M26).
       page.win.__xbr.armShortcuts(["t1", "t2"]);
       page.press(keydown({ code: "KeyT", key: "t", ctrlKey: true }));
+      expect(page.reports).toEqual([{ c: "ctrl+t", t: "t1" }]);
+      page.runTimers(0);
       expect(page.reports).toEqual([{ c: "ctrl+t", t: "t1" }, {}]);
+      expect(page.reportTasks[1]).toBeGreaterThan(page.reportTasks[0]);
       page.reports.length = 0;
+      page.reportTasks.length = 0;
       // Every ticket dies with its one report: the next shortcut spends the
       // next one.
       page.press(keydown({ code: "KeyW", key: "w", ctrlKey: true }));
+      page.runTimers(0);
       expect(page.reports).toEqual([{ c: "ctrl+w", t: "t2" }, {}]);
     } finally {
       page.win.close();
@@ -964,6 +1012,8 @@ describe("agent bridge (production file, jsdom)", () => {
       // Nothing was spent: the ticket is still there for a real browser combo
       // (followed by the refill request a one-ticket batch always asks for).
       page.press(keydown({ code: "Tab", key: "Tab", ctrlKey: true, shiftKey: true }));
+      expect(page.reports).toEqual([{ c: "ctrl+shift+tab", t: "t1" }]);
+      page.runTimers(0);
       expect(page.reports).toEqual([{ c: "ctrl+shift+tab", t: "t1" }, {}]);
     } finally {
       page.win.close();
@@ -991,10 +1041,43 @@ describe("agent bridge (production file, jsdom)", () => {
     const page = await shortcutPage();
     try {
       // Five tickets against a refill threshold of four: the very first
-      // report already asks for more.
+      // report already asks for more (deferred into its own task, M26).
       page.win.__xbr.armShortcuts(["a", "b", "c", "d", "e"]);
       page.press(keydown({ code: "KeyL", key: "l", ctrlKey: true }));
+      expect(page.reports).toEqual([{ c: "ctrl+l", t: "a" }]);
+      page.runTimers(0);
       expect(page.reports).toEqual([{ c: "ctrl+l", t: "a" }, {}]);
+    } finally {
+      page.win.close();
+    }
+  });
+
+  it("never loses a key report at the refill boundary and coalesces burst refills into one later arm task (M26 bridge half)", async () => {
+    const page = await shortcutPage();
+    try {
+      const tickets = Array.from({ length: 16 }, (_, i) => `tk${i + 1}`);
+      page.win.__xbr.armShortcuts(tickets);
+
+      // Burst of 12 Ctrl+T presses in ONE JS task — the 12th ticket crosses
+      // SHORTCUT_REFILL_AT (= 4 remaining). Old bridge did `send("key")` then
+      // synchronous `send("arm")` in this task, so location.href coalesced them
+      // and the key navigation was superseded.
+      const presses: FakeKeydown[] = [];
+      for (let i = 0; i < 12; i++) presses.push(keydown({ code: "KeyT", key: "t", ctrlKey: true }));
+      const burstTask = page.pressBurst(presses);
+
+      const keyReports = page.reports.filter((r) => "c" in r);
+      const armReports = page.reports.filter((r) => Object.keys(r).length === 0);
+      expect(keyReports).toHaveLength(12);
+      expect(keyReports.map((r) => r.t)).toEqual(tickets.slice(0, 12));
+      // No arm report was sent synchronously inside the key task.
+      expect(armReports).toHaveLength(0);
+
+      page.runTimers(0);
+      const armAfter = page.reports.filter((r) => Object.keys(r).length === 0);
+      // Burst coalesced into a SINGLE arm refill, sent strictly AFTER the task.
+      expect(armAfter).toHaveLength(1);
+      expect(page.reportTasks[page.reportTasks.length - 1]).toBeGreaterThan(burstTask);
     } finally {
       page.win.close();
     }

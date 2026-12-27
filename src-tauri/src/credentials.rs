@@ -98,7 +98,11 @@ pub async fn save_credential(
         .map_err(crate::error::AppError::from)?
 }
 
-fn save_credential_sync(app: &AppHandle, name: String, secret: String) -> Result<String, crate::error::AppError> {
+fn save_credential_sync(
+    app: &AppHandle,
+    name: String,
+    secret: String,
+) -> Result<String, crate::error::AppError> {
     if secret.is_empty() {
         return Err(crate::error::AppError::invalid("secret is empty"));
     }
@@ -157,7 +161,12 @@ fn delete_credential_sync(app: &AppHandle, name: String) -> Result<(), crate::er
     let _guard = STORE_WRITE_LOCK.lock();
     match en.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => {}
-        Err(e) => return Err(crate::error::AppError::from(format!("delete credential: {}", e))),
+        Err(e) => {
+            return Err(crate::error::AppError::from(format!(
+                "delete credential: {}",
+                e
+            )))
+        }
     }
     let names = load_index(app).map_err(crate::error::AppError::io)?;
     // Case-insensitive to match Windows CredDelete's lookup semantics.
@@ -203,12 +212,10 @@ pub(crate) fn is_listed(app: &AppHandle, name: &str) -> Option<bool> {
 /// Read a credential's secret — used ONLY by the engine-side fill_secret
 /// (never exposed as an agent tool; the secret must not reach the model).
 pub(crate) fn get_secret(name: &str) -> Result<String, String> {
-    entry(name)?
-        .get_password()
-        .map_err(|e| match e {
-            keyring::Error::NoEntry => not_found(name),
-            other => format!("read credential: {}", other),
-        })
+    entry(name)?.get_password().map_err(|e| match e {
+        keyring::Error::NoEntry => not_found(name),
+        other => format!("read credential: {}", other),
+    })
 }
 
 #[cfg(test)]

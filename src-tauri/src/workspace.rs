@@ -210,12 +210,43 @@ pub async fn workspace_list(
         .map_err(crate::error::AppError::from)
 }
 
+/// Whether a `relDir` value names the workspace root itself (empty, `"."`,
+/// `"./"`, `"././"`, etc.). Only `workspace_list` treats these as root;
+/// `resolve_rel` keeps rejecting bare `"."` for file read/write/create.
+fn is_root_rel_dir(s: &str) -> bool {
+    let t = s.trim().replace('\\', "/");
+    if t.starts_with('/') {
+        return false;
+    }
+    t.split('/').all(|c| c.is_empty() || c == ".")
+}
+
 pub(crate) fn workspace_list_sync(
     app: AppHandle,
     rel_dir: Option<String>,
 ) -> Result<Vec<WorkspaceEntry>, String> {
+    workspace_list_sync_with(app, rel_dir, false)
+}
+
+/// Source-oriented listing for the agent's `list_files` tool: generated /
+/// vendored directories (`node_modules`, `.git`, `dist`…) are skipped DURING
+/// the traversal so they cannot consume the `MAX_LIST_ENTRIES` budget and hide
+/// real source files. The user-facing `workspace_list` still traverses them.
+pub(crate) fn workspace_list_sync_source(
+    app: AppHandle,
+    rel_dir: Option<String>,
+) -> Result<Vec<WorkspaceEntry>, String> {
+    workspace_list_sync_with(app, rel_dir, true)
+}
+
+fn workspace_list_sync_with(
+    app: AppHandle,
+    rel_dir: Option<String>,
+    skip_generated: bool,
+) -> Result<Vec<WorkspaceEntry>, String> {
     let root = workspace_root(&app)?;
     let dir = match rel_dir {
+        Some(d) if is_root_rel_dir(&d) => root.clone(),
         Some(d) => resolve_rel(&root, &d)?,
         None => root.clone(),
     };
@@ -223,17 +254,31 @@ pub(crate) fn workspace_list_sync(
     if !dir.starts_with(&root) {
         return Err("路径超出工作区".into());
     }
+    collect_root_listing_with(&root, &dir, skip_generated)
+}
+
+#[cfg(test)]
+fn collect_root_listing(root: &Path, dir: &Path) -> Result<Vec<WorkspaceEntry>, String> {
+    collect_root_listing_with(root, dir, false)
+}
+
+fn collect_root_listing_with(
+    root: &Path,
+    dir: &Path,
+    skip_generated: bool,
+) -> Result<Vec<WorkspaceEntry>, String> {
     let mut out = Vec::new();
-    collect(&root, &dir, &mut out, 0)?;
+    collect(root, dir, &mut out, 0, skip_generated)?;
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
 }
 
-/// Hard cap on entries returned by a recursive workspace listing. Generated /
-/// vendored directories are not descended into, but a huge normal tree
-/// (or a workspace pointed at the home directory) could still produce tens of
-/// thousands of entries — this keeps both the JSON IPC payload and the
-/// agent's `list_files` bounded.
+/// Hard cap on entries returned by a recursive workspace listing. User-facing
+/// `workspace_list` descends into ALL in-workspace directories (including
+/// `logs`/`out`/`build`/`dist` so user files there are not hidden in the UI);
+/// agent search keeps skipping generated dirs via its own `search_dir` filter
+/// and agent `list_files` filters separately. Canonicalize containment + depth
+/// cap still bound junction loops and large trees.
 pub(crate) const MAX_LIST_ENTRIES: usize = 5000;
 
 fn collect(
@@ -241,6 +286,7 @@ fn collect(
     dir: &Path,
     out: &mut Vec<WorkspaceEntry>,
     depth: u32,
+    skip_generated: bool,
 ) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Ok(());
@@ -267,8 +313,11 @@ fn collect(
         let Ok(ft) = entry.file_type() else { continue };
         let is_dir = ft.is_dir();
         let name = entry.file_name().to_string_lossy().into_owned();
+        if is_dir && skip_generated && is_generated_dir(&name) {
+            continue;
+        }
         out.push(WorkspaceEntry {
-            name: name.clone(),
+            name,
             path: rel,
             is_dir,
             size: if is_dir {
@@ -277,13 +326,15 @@ fn collect(
                 entry.metadata().map(|m| m.len()).unwrap_or(0)
             },
         });
-        if is_dir && !is_generated_dir(&name) {
+        if is_dir {
             // Windows junctions report as directories but may point anywhere:
             // canonicalize and only descend when the target stays inside the
             // root (outside → skip silently; self-referential loops are caught
             // by the depth cap above).
             match std::fs::canonicalize(&p) {
-                Ok(c) if c.starts_with(root) => collect(root, &c, out, depth + 1)?,
+                Ok(c) if c.starts_with(root) => {
+                    collect(root, &c, out, depth + 1, skip_generated)?
+                }
                 _ => {}
             }
         }
@@ -496,6 +547,11 @@ pub async fn workspace_write(
         .map_err(crate::error::AppError::from)
 }
 
+/// Serializes workspace writes across all threads/windows (M50): two writers
+/// to the same target must not interleave temp-write/rename phases.
+static WORKSPACE_WRITE_LOCK: std::sync::LazyLock<parking_lot::Mutex<()>> =
+    std::sync::LazyLock::new(|| parking_lot::Mutex::new(()));
+
 pub(crate) fn workspace_write_sync(
     app: &AppHandle,
     rel_path: String,
@@ -503,26 +559,97 @@ pub(crate) fn workspace_write_sync(
 ) -> Result<(), String> {
     ensure_write_size(content.len())?;
     let root = workspace_root(app)?;
-    let target = resolve_rel(&root, &rel_path)?;
+    write_workspace_file_in(&root, &rel_path, &content)
+}
+
+/// Atomic, symlink-checked workspace write (`root` is canonicalized workspace
+/// root): write a unique same-directory `.xbr-write-<uuid>.tmp` with
+/// `create_new(true)` + `write_all` + `sync_all`, re-check containment and
+/// `symlink_metadata` right before replacing, then atomically rename over the
+/// target (MoveFileExW REPLACE_EXISTING on Windows). On ANY error the temp file
+/// is removed and any previous target content stays byte-for-byte intact.
+fn write_workspace_file_in(root: &Path, rel_path: &str, content: &str) -> Result<(), String> {
+    ensure_write_size(content.len())?;
+    let _write_guard = WORKSPACE_WRITE_LOCK.lock();
+    write_workspace_file_locked(root, rel_path, content)
+}
+
+fn write_workspace_file_locked(root: &Path, rel_path: &str, content: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    let target = resolve_rel(root, rel_path)?;
     // Validate BEFORE creating anything: create_dir_all used to run first, so
     // a symlink pointing outside the workspace caused mkdir side-effects
     // outside it before the containment check rejected the write.
-    ensure_inside(&root, &target)?;
-    // The target itself must not be a symlink/junction: a DANGLING one passes
-    // ensure_inside (exists() is false, so the check falls back to the parent
-    // — which is legitimately inside) and `write` would then follow the link,
-    // creating the file OUTSIDE the workspace.
+    ensure_inside(root, &target)?;
     if let Ok(meta) = std::fs::symlink_metadata(&target) {
         if meta.file_type().is_symlink() {
             return Err("路径是符号链接，已拒绝写入".into());
         }
     }
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
-    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| "目标路径无父目录".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {}", e))?;
     // Re-check after mkdir — the new dirs could hide a swapped symlink.
-    ensure_inside(&root, &target)?;
-    std::fs::write(&target, content).map_err(|e| format!("写入失败: {}", e))
+    ensure_inside(root, &target)?;
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err("路径是符号链接，已拒绝写入".into());
+        }
+    }
+
+    for _ in 0..64 {
+        let tmp_name = format!(".xbr-write-{}.tmp", uuid::Uuid::new_v4().simple());
+        let tmp = parent.join(tmp_name);
+        let file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建临时写入文件失败: {e}")),
+        };
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = file;
+            f.write_all(content.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("写入临时文件失败: {e}"));
+        }
+
+        // Re-check right before rename: a swapped symlink/junction or parent
+        // escape must abort and clean up the temp file (never write through it).
+        let pre_rename_check = (|| -> Result<(), String> {
+            ensure_inside(root, &target)?;
+            match std::fs::symlink_metadata(&target) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    Err("路径是符号链接，已拒绝写入".into())
+                }
+                Ok(_) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!("写入前检查目标失败: {e}")),
+            }
+        })();
+        if let Err(msg) = pre_rename_check {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(msg);
+        }
+
+        if let Err(e) = crate::storage::config::replace_file(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("原子替换文件失败: {e}"));
+        }
+        #[cfg(not(windows))]
+        if let Ok(dir) = std::fs::File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        return Ok(());
+    }
+    Err("无法分配唯一的临时写入文件名".into())
 }
 
 /// Atomically create a NEW file in the workspace (`create_new(true)`), never
@@ -1140,5 +1267,123 @@ mod tests {
         let utf8_out = read_line_range(utf8_line.as_bytes(), 1, 1).unwrap();
         assert!(utf8_out.starts_with('中'));
         assert!(utf8_out.contains("…(line truncated)"));
+    }
+
+    #[test]
+    fn workspace_list_descends_generated_named_dirs_and_accepts_dot_root() {
+        for ok_root in ["", " ", ".", "./", ".\\", "./.", "././", " . "] {
+            assert!(is_root_rel_dir(ok_root), "{ok_root:?} names root");
+        }
+        for not_root in ["/", "/abs", "..", "../a", "a", "sub/.", "C:"] {
+            assert!(!is_root_rel_dir(not_root), "{not_root:?} is not root");
+        }
+        // `resolve_rel` still rejects bare "." for file read/write paths.
+        let probe = std::env::temp_dir();
+        assert!(resolve_rel(&probe, ".").is_err());
+
+        let root = std::fs::canonicalize(tmp_workspace()).unwrap();
+        for (dir_name, file_name, content) in [
+            ("out", "run.js", "console.log('xbrGeneratedOnlyHit');"),
+            ("logs", "test.js", "xbrGeneratedOnlyHit"),
+            ("build", "app.js", "xbrGeneratedOnlyHit"),
+            ("dist", "bundle.js", "xbrGeneratedOnlyHit"),
+        ] {
+            std::fs::create_dir_all(root.join(dir_name)).unwrap();
+            std::fs::write(root.join(dir_name).join(file_name), content).unwrap();
+        }
+
+        let listing = collect_root_listing(&root, &root).unwrap();
+        let paths: Vec<&str> = listing.iter().map(|e| e.path.as_str()).collect();
+        for expected in [
+            "out",
+            "out/run.js",
+            "logs",
+            "logs/test.js",
+            "build/app.js",
+            "dist/bundle.js",
+            "src/main.rs",
+        ] {
+            assert!(
+                paths.contains(&expected),
+                "{expected} missing from {paths:?}"
+            );
+        }
+        // Agent search still skips generated dirs via its own filter.
+        assert_eq!(
+            search_root(&root, "xbrGeneratedOnlyHit", 50).unwrap(),
+            "no matches"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_atomic_write_serializes_concurrent_writers_and_keeps_old_on_failure() {
+        let root = std::fs::canonicalize(tmp_workspace()).unwrap();
+        write_workspace_file_in(&root, "sub/note.txt", "old content").unwrap();
+        write_workspace_file_in(&root, "sub/note.txt", "replacement content").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("sub/note.txt")).unwrap(),
+            "replacement content"
+        );
+
+        // Oversized request is refused before touching the existing target.
+        let huge = "z".repeat(MAX_WORKSPACE_WRITE_BYTES + 1);
+        assert!(write_workspace_file_in(&root, "sub/note.txt", &huge).is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join("sub/note.txt")).unwrap(),
+            "replacement content"
+        );
+
+        // Concurrent writers to the SAME path: every write is complete and
+        // serialized; the final file is byte-for-byte ONE writer's full payload
+        // (never torn or partially interleaved), with zero temp leftovers.
+        let payloads: Vec<String> = (0..8u8)
+            .map(|w| {
+                let ch = char::from(b'A' + w);
+                format!("{ch}|{}", ch.to_string().repeat(40_000))
+            })
+            .collect();
+        let handles: Vec<_> = payloads
+            .iter()
+            .map(|p| {
+                let root = root.clone();
+                let p = p.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..5 {
+                        write_workspace_file_in(&root, "shared.txt", &p).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let final_content = std::fs::read_to_string(root.join("shared.txt")).unwrap();
+        assert!(
+            payloads.contains(&final_content),
+            "final file must be exactly one complete writer payload"
+        );
+
+        // Failure AFTER temp file is fully written: target is a non-empty
+        // directory so rename-over-target fails. Temp is cleaned up and the
+        // original target content is untouched.
+        std::fs::create_dir_all(root.join("nonempty-target")).unwrap();
+        std::fs::write(root.join("nonempty-target/child.txt"), "keep child").unwrap();
+        assert!(write_workspace_file_in(&root, "nonempty-target", "new file").is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join("nonempty-target/child.txt")).unwrap(),
+            "keep child"
+        );
+
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp") || n.starts_with(".xbr-write-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp leftovers: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

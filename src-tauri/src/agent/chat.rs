@@ -181,8 +181,25 @@ pub async fn agent_chat(
                 mode_note = Some("关键词识别".into());
             }
             None => {
-                mode = modes::classify_with_llm(&provider, &params.message).await;
-                mode_note = Some("模型分类".into());
+                // Same cancel-select as MCP connect / main model rounds below:
+                // Stop during a slow classification call must abort the wait
+                // and release the global Agent run slot (`RunGuard` Drop)
+                // immediately, not after a 300s non-streaming timeout.
+                let classified = tokio::select! {
+                    m = modes::classify_with_llm(&provider, &params.message) => Some(m),
+                    _ = controller.wait_cancelled(&task_id) => None,
+                };
+                match classified {
+                    Some(m) => {
+                        mode = m;
+                        mode_note = Some("模型分类".into());
+                    }
+                    None => {
+                        on_event.send(cancel_terminal_event()).ok();
+                        controller.clear_cancel(&task_id);
+                        return Ok(task_id);
+                    }
+                }
             }
         }
     }
@@ -458,16 +475,20 @@ pub async fn agent_chat(
             }
             Some(Ok(r)) => r,
             Some(Err(e)) => {
-                _status.finish(&format!("error: {}", e), "error");
+                // Condensed + URL-redacted via AppError (JSON `message` when
+                // present, ≤500 chars) — never a raw 64 KiB provider HTML body
+                // into UI events or job status.
+                let msg = crate::error::AppError::from(e).message;
+                _status.finish(&format!("error: {}", msg), "error");
                 on_event
                     .send(AgentChatEvent::Error {
-                        message: e.to_string(),
+                        message: msg.clone(),
                     })
                     .ok();
                 // Same leak fix as the other early returns: this turn is over,
                 // so its cancel flag must not survive into the next one.
                 controller.clear_cancel(&task_id);
-                return Err(e.to_string());
+                return Err(msg);
             }
         };
 
@@ -482,13 +503,15 @@ pub async fn agent_chat(
         // retry without them.
         if resp.truncated && !resp.tool_calls.is_empty() {
             // The partial text may be empty — the helper keeps the turn legal.
-            messages.push(truncated_turn_message(&resp.content));
+            messages
+                .push(truncated_turn_message(&resp.content).with_reasoning(resp.reasoning.clone()));
             messages.push(Message::user(TRUNCATED_TOOL_CALLS_NUDGE));
             continue;
         }
 
-        // No tool calls → the model is replying in plain text. Stream it out
-        // (as a single delta — non-streaming provider call) and finish.
+        // No tool calls → the model is replying in plain text (already streamed
+        // via `stream_chat_turn` Deltas — nothing re-sent except a truncation
+        // notice the stream itself never showed).
         if resp.tool_calls.is_empty() {
             if resp.content.is_empty() && !nudged && round < max_rounds {
                 // Empty round: neither text nor a tool call (truncated output,
@@ -502,23 +525,34 @@ pub async fn agent_chat(
                 continue;
             }
             final_text = resp.content.clone();
-            // The text already streamed out via Delta events — nothing to
-            // re-send here.
+            let notice = plain_truncation_notice(&final_text, resp.truncated);
+            if !notice.is_empty() {
+                on_event
+                    .send(AgentChatEvent::Delta {
+                        text: notice.clone(),
+                    })
+                    .ok();
+                final_text.push_str(&notice);
+            }
             rounds = round;
             break;
         }
 
-        // Record the assistant turn (text + tool calls) for the next round.
+        // Record the assistant turn (text + tool calls + reasoning for models
+        // that require `reasoning_content` passback) for the next round.
         // The visible text it produced alongside the calls was already
         // streamed out via Delta events.
-        messages.push(Message::assistant(
-            if resp.content.is_empty() {
-                None
-            } else {
-                Some(resp.content.clone())
-            },
-            resp.tool_calls.clone(),
-        ));
+        messages.push(
+            Message::assistant(
+                if resp.content.is_empty() {
+                    None
+                } else {
+                    Some(resp.content.clone())
+                },
+                resp.tool_calls.clone(),
+            )
+            .with_reasoning(resp.reasoning.clone()),
+        );
 
         // Execute each tool call, emitting Action/ActionResult events and
         // feeding results back as tool messages. Images any tool produced
@@ -530,11 +564,28 @@ pub async fn agent_chat(
         // text reply, but `done` is in every mode's whitelist and its schema
         // actively tells the model to call it — it used to fall through to
         // execute_tool's "unknown tool" error and could burn the whole turn).
-        // Its summary becomes the turn's final text.
+        // Its summary becomes the turn's final text, and it stops ALL further
+        // sibling tool execution in this batch.
         let mut done_summary: Option<String> = None;
+        // Text from `done` that has NOT been streamed to the UI yet (explicit
+        // `args.summary`, the empty-content fallback, or the `原因:` suffix of
+        // a failed report). `resp.content` fallback was already streamed via
+        // Delta — re-emitting it would duplicate the bubble.
+        let mut done_delta: Option<String> = None;
         for (tc_index, tc) in resp.tool_calls.iter().enumerate() {
             if controller.is_cancelled(&task_id) {
                 break;
+            }
+            if done_summary.is_some() {
+                // `done` already ended this turn: never execute real page
+                // mutations or update_plan after it. Push a local tool_result
+                // only for history pairing (never sent to another model round)
+                // and emit NO fake Action/ActionResult/step events.
+                messages.push(Message::tool_result(
+                    &tc.id,
+                    "skipped: task already marked done",
+                ));
+                continue;
             }
             // Unparseable arguments bounce back as an error result instead of
             // silently executing with defaults (see react_loop's per-call
@@ -606,12 +657,12 @@ pub async fn agent_chat(
                 continue;
             }
 
-            // `done` in chat mode ends the TURN: the summary the model packed
-            // into the call is its final answer. Sibling calls after it still
-            // execute so every tool_call keeps its tool_result (pairing is
-            // enforced by every OpenAI-compatible server).
+            // `done` in chat mode ends the TURN: its summary is the final
+            // answer. Remaining calls in the batch are skipped above (with
+            // local pairing-only tool_results, never executed).
             if tc.function.name == "done" {
                 let (summary, failed) = resolve_done_args(&args, &resp.content);
+                done_delta = done_delta_text(&args, &resp.content, &summary);
                 let success = !failed;
                 push_chat_step(
                     &mut steps,
@@ -631,9 +682,7 @@ pub async fn agent_chat(
                     &summary,
                     true,
                 );
-                // The LAST `done` call in the turn supplies both the final text
-                // (`done_summary` below) and the status — not a sticky failure
-                // flag left over from an earlier sibling `done`.
+                // First `done` wins (subsequent ones are skipped above).
                 done_failed = failed;
                 let ack = if success {
                     "已收到完成报告"
@@ -731,12 +780,11 @@ pub async fn agent_chat(
         // final answer; stop instead of burning another round.
         if let Some(summary) = done_summary {
             final_text = summary;
-            if !final_text.is_empty() {
-                on_event
-                    .send(AgentChatEvent::Delta {
-                        text: final_text.clone(),
-                    })
-                    .ok();
+            // Only emit the part of the final text the user hasn't seen yet.
+            if let Some(delta) = done_delta.take() {
+                if !delta.is_empty() {
+                    on_event.send(AgentChatEvent::Delta { text: delta }).ok();
+                }
             }
             break;
         }
@@ -837,6 +885,9 @@ async fn stream_chat_turn(
     // result travels through shared interior mutability.
     let delta_ch = on_event.clone();
     let thinking_ch = on_event.clone();
+    // Accumulate Thinking deltas as well as forwarding them to the UI, so
+    // assistant tool-call history can echo `reasoning_content` back on round 2.
+    let reasoning_buf = Arc::new(Mutex::new(String::new()));
     let done: Arc<Mutex<Option<Result<crate::llm::ChatResponse, String>>>> =
         Arc::new(Mutex::new(None));
     let done_slot = done.clone();
@@ -845,6 +896,7 @@ async fn stream_chat_turn(
             delta_ch.send(AgentChatEvent::Delta { text }).ok();
         }
         crate::llm::StreamEvent::Thinking { text } => {
+            reasoning_buf.lock().push_str(&text);
             thinking_ch.send(AgentChatEvent::Thinking { text }).ok();
         }
         crate::llm::StreamEvent::Done {
@@ -853,11 +905,17 @@ async fn stream_chat_turn(
             truncated,
             usage,
         } => {
+            let reasoning = {
+                let buf = reasoning_buf.lock();
+                if buf.trim().is_empty() {
+                    None
+                } else {
+                    Some(buf.clone())
+                }
+            };
             *done_slot.lock() = Some(Ok(crate::llm::ChatResponse {
                 content: full,
-                // The reasoning already went out incrementally as
-                // Thinking events.
-                reasoning: None,
+                reasoning,
                 tool_calls,
                 truncated,
                 usage,
@@ -956,6 +1014,47 @@ fn resolve_done_args(args: &serde_json::Value, content: &str) -> (String, bool) 
     (text, !success)
 }
 
+/// Whether `done`'s final text must be re-sent as a `Delta` event: true ONLY
+/// when it comes from non-empty `args.summary` (new text the user hasn't seen).
+/// When `summary` falls back to `resp.content`, that content already streamed
+/// via `Delta` in `stream_chat_turn` — re-sending doubled the reply.
+fn should_emit_done_delta(args: &serde_json::Value) -> bool {
+    args.get("summary")
+        .and_then(|s| s.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+/// The portion of `done`'s final text that has NOT been streamed to the UI.
+/// - explicit `args.summary`: nothing of it was streamed → emit all;
+/// - fallback when `resp.content` is empty: no stream happened → emit all
+///   (`"任务已完成。"` / the `原因:` failure report must reach the UI);
+/// - fallback from non-empty `resp.content`: content already streamed → only
+///   emit a newly appended `\n原因: ...` suffix, if any.
+fn done_delta_text(
+    args: &serde_json::Value,
+    content: &str,
+    final_text: &str,
+) -> Option<String> {
+    if final_text.is_empty() {
+        return None;
+    }
+    if should_emit_done_delta(args) {
+        return Some(final_text.to_string());
+    }
+    let streamed = content.trim();
+    if streamed.is_empty() {
+        return Some(final_text.to_string());
+    }
+    if let Some(suffix) = final_text.strip_prefix(streamed) {
+        if !suffix.is_empty() {
+            return Some(suffix.to_string());
+        }
+        return None;
+    }
+    // Content was transformed unexpectedly: better show it than drop it.
+    Some(final_text.to_string())
+}
+
 fn empty_reply_error(round_limit_hit: bool, max_rounds: u32) -> String {
     if round_limit_hit {
         format!(
@@ -965,6 +1064,20 @@ fn empty_reply_error(round_limit_hit: bool, max_rounds: u32) -> String {
     } else {
         "模型连续返回空回复（既无文本也未调用工具），本轮对话已结束。已执行的操作见上方记录。"
             .to_string()
+    }
+}
+
+/// Truncation notice matching the ReAct loop's wording, appended (via Delta +
+/// `final_text`) when a plain-text reply hit the output token limit. Pure.
+fn plain_truncation_notice(content: &str, truncated: bool) -> String {
+    const MARKER: &str = "回复因输出长度上限被截断";
+    if !truncated || content.contains(MARKER) {
+        return String::new();
+    }
+    if content.trim().is_empty() {
+        "（回复因输出长度上限被截断，未收到完整内容。）".to_string()
+    } else {
+        format!("\n\n（{MARKER}，以上为可见部分。）")
     }
 }
 
@@ -986,31 +1099,38 @@ fn cap_chars(s: &str, max_chars: usize) -> String {
     out
 }
 
-fn summarize_step_value(v: &serde_json::Value, depth: usize) -> serde_json::Value {
+/// Depth/width/string-bounded JSON shrinker shared by the default summary and
+/// every >16 KiB fallback tier. Depth AND per-container item counts are capped,
+/// so even a deeply nested structured `value` serializes to a bounded size.
+fn shrink_step_value_depth(
+    v: &serde_json::Value,
+    depth: usize,
+    max_str: usize,
+    max_items: usize,
+) -> serde_json::Value {
     use serde_json::Value;
     const MAX_DEPTH: usize = 4;
-    const MAX_ITEMS: usize = 32;
     if depth >= MAX_DEPTH {
         return match v {
-            Value::String(s) => Value::String(cap_chars(s, STEP_FIELD_MAX_CHARS)),
+            Value::String(s) => Value::String(cap_chars(s, max_str)),
             Value::Object(_) | Value::Array(_) => Value::String("…".into()),
             other => other.clone(),
         };
     }
     match v {
-        Value::String(s) => Value::String(cap_chars(s, STEP_FIELD_MAX_CHARS)),
+        Value::String(s) => Value::String(cap_chars(s, max_str)),
         Value::Array(arr) => Value::Array(
             arr.iter()
-                .take(MAX_ITEMS)
-                .map(|x| summarize_step_value(x, depth + 1))
+                .take(max_items)
+                .map(|x| shrink_step_value_depth(x, depth + 1, max_str, max_items))
                 .collect(),
         ),
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
-            for (k, val) in map.iter().take(MAX_ITEMS) {
+            for (k, val) in map.iter().take(max_items) {
                 out.insert(
-                    cap_chars(k, STEP_FIELD_MAX_CHARS),
-                    summarize_step_value(val, depth + 1),
+                    cap_chars(k, max_str.clamp(16, STEP_FIELD_MAX_CHARS)),
+                    shrink_step_value_depth(val, depth + 1, max_str, max_items),
                 );
             }
             Value::Object(out)
@@ -1019,18 +1139,124 @@ fn summarize_step_value(v: &serde_json::Value, depth: usize) -> serde_json::Valu
     }
 }
 
+fn summarize_step_value(v: &serde_json::Value, depth: usize) -> serde_json::Value {
+    shrink_step_value_depth(v, depth, STEP_FIELD_MAX_CHARS, 32)
+}
+
+fn step_json_size(v: &serde_json::Value) -> usize {
+    serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX)
+}
+
+/// Shrink non-protected leaves for the >16 KiB fallback while preserving keys
+/// and string types. Bounded in depth/width/string length so every tier is
+/// strictly smaller than the previous one.
+fn shrink_step_leaves(
+    v: &serde_json::Value,
+    max_str: usize,
+    max_items: usize,
+) -> serde_json::Value {
+    shrink_step_value_depth(v, 0, max_str, max_items)
+}
+
+/// One fallback candidate: keeps EVERY original top-level key from `args`
+/// (never flattened into a `summary` string) and keeps `value` at its
+/// `summarize_step_value` (≤500 chars, string-typed so `mask_args` masks it).
+fn shrink_step_args_once(
+    args: &serde_json::Value,
+    max_str: usize,
+    max_items: usize,
+) -> serde_json::Value {
+    match args {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, val) in map {
+                let v = if k == "value" {
+                    // Plain string values keep their ≤500-char secret-shaped
+                    // summary (so mask_args still recognizes them). Structured
+                    // values MUST respect the tier's bounds: expanding the full
+                    // summarize shape here ignored max_str/max_items and could
+                    // exceed STEP_ARGS_MAX_BYTES on every tier.
+                    match val {
+                        serde_json::Value::String(_) => summarize_step_value(val, 0),
+                        _ => shrink_step_value_depth(
+                            val,
+                            0,
+                            max_str.clamp(12, STEP_FIELD_MAX_CHARS),
+                            max_items.clamp(1, 32),
+                        ),
+                    }
+                } else if matches!(k.as_str(), "selector" | "element_id") {
+                    // Keep credential-field keywords (`password`, `otp`…)
+                    // intact so `mask_args`'s `fill_targets_credential_field`
+                    // still fires on this summarized step.
+                    match val {
+                        serde_json::Value::String(s) => {
+                            serde_json::Value::String(cap_chars(s, 200))
+                        }
+                        other => other.clone(),
+                    }
+                } else {
+                    shrink_step_leaves(val, max_str, max_items)
+                };
+                out.insert(k.clone(), v);
+            }
+            serde_json::Value::Object(out)
+        }
+        other => shrink_step_leaves(other, max_str, max_items),
+    }
+}
+
 /// Bounded `args` summary that keeps object shape (and therefore `mask_args`
-/// / `save_procedure` field semantics) for ordinary-sized arguments.
+/// / `save_procedure` field semantics) for ALL sizes — even the >16 KiB
+/// fallback preserves original top-level keys and `value` instead of folding
+/// into `{"summary": ...}` (which hid `value` from `mask_args` and leaked
+/// secrets into persisted/replayed procedures).
 fn summarize_step_args(args: &serde_json::Value) -> serde_json::Value {
     let v = summarize_step_value(args, 0);
-    let size = serde_json::to_string(&v)
-        .map(|s| s.len())
-        .unwrap_or(usize::MAX);
-    if size > STEP_ARGS_MAX_BYTES {
-        json!({ "summary": cap_chars(&args.to_string(), STEP_FIELD_MAX_CHARS) })
-    } else {
-        v
+    if step_json_size(&v) <= STEP_ARGS_MAX_BYTES {
+        return v;
     }
+    const TIERS: &[(usize, usize)] = &[(200, 16), (80, 8), (32, 4), (12, 2), (0, 1)];
+    for &(max_str, max_items) in TIERS {
+        let candidate = shrink_step_args_once(args, max_str, max_items);
+        if step_json_size(&candidate) <= STEP_ARGS_MAX_BYTES {
+            return candidate;
+        }
+    }
+    // Pathological input (thousands of top-level keys): keep `value` first
+    // plus as many original keys as fit — never synthesize a `summary` key.
+    if let Some(map) = args.as_object() {
+        let mut out = serde_json::Map::new();
+        if let Some(val) = map.get("value") {
+            let bounded_val = match val {
+                serde_json::Value::String(_) => summarize_step_value(val, 0),
+                _ => shrink_step_value_depth(val, 0, 12, 2),
+            };
+            out.insert("value".into(), bounded_val);
+            if step_json_size(&serde_json::Value::Object(out.clone())) > STEP_ARGS_MAX_BYTES {
+                out.clear();
+            }
+        }
+        for (k, val) in map {
+            if k == "value" {
+                continue;
+            }
+            let kc = cap_chars(k, 64);
+            let prev = out.get(&kc).cloned();
+            out.insert(kc.clone(), shrink_step_leaves(val, 16, 2));
+            if step_json_size(&serde_json::Value::Object(out.clone())) > STEP_ARGS_MAX_BYTES {
+                if let Some(prev) = prev {
+                    out.insert(kc, prev);
+                } else {
+                    out.remove(&kc);
+                }
+                break;
+            }
+        }
+        return serde_json::Value::Object(out);
+    }
+    // Non-object that still overflowed every tier: empty array is bounded.
+    serde_json::Value::Array(Vec::new())
 }
 
 /// Push one bounded step record into chat's `steps` Vec at the SOURCE.
@@ -1353,15 +1579,183 @@ mod l11_steps_tests {
         let s = summarize_step_args(&huge);
         assert!(s.is_object(), "args stays a JSON object for mask_args");
         assert!(serde_json::to_string(&s).unwrap().len() <= STEP_ARGS_MAX_BYTES);
+        // M46: original top-level keys survive; never collapsed to summary.
+        assert!(s.get("summary").is_none(), "never emit summary fallback");
+        for k in ["text", "list", "nested", "ctrl\nkey"] {
+            assert!(s.get(k).is_some(), "original key {k} preserved: {s}");
+        }
 
         let many_keys = json!({
             "map": (0..500).map(|i| (format!("k{i}"), serde_json::Value::String("值".repeat(10_000)))).collect::<serde_json::Map<String, serde_json::Value>>()
         });
         let s2 = summarize_step_args(&many_keys);
         assert!(serde_json::to_string(&s2).unwrap().len() <= STEP_ARGS_MAX_BYTES);
+        assert!(s2.get("map").is_some());
+        assert!(s2.get("summary").is_none());
 
         // Non-object args never panic.
         let s3 = summarize_step_args(&json!(vec!["x".repeat(100_000); 200]));
         assert!(serde_json::to_string(&s3).unwrap().len() <= STEP_ARGS_MAX_BYTES);
+
+        // Extreme: thousands of top-level huge keys, plus a `value` at the end.
+        let mut m = serde_json::Map::new();
+        for i in 0..3_000 {
+            m.insert(format!("extra_key_number_{i}"), json!("中".repeat(10_000)));
+        }
+        m.insert("value".into(), json!("v"));
+        let s4 = summarize_step_args(&serde_json::Value::Object(m));
+        assert!(serde_json::to_string(&s4).unwrap().len() <= STEP_ARGS_MAX_BYTES);
+        assert_eq!(s4["value"], json!("v"));
+        assert!(s4.get("summary").is_none());
+    }
+
+    #[test]
+    fn oversized_args_keep_value_maskable_by_procedures() {
+        // Credential selector + 80-char secret token + oversized siblings.
+        let token = format!("sk-live-{}", "AbC123xYz9".repeat(8)); // 88 chars, mixed
+        let mut huge_args = json!({
+            "selector": "form input#password-field",
+            "value": token,
+            "extra_text": "中".repeat(100_000),
+        });
+        for i in 0..40 {
+            huge_args[format!("pad_{i}")] = json!("x".repeat(50_000));
+        }
+        let summarized = summarize_step_args(&huge_args);
+        assert!(summarized.get("summary").is_none());
+        assert!(summarized.get("value").is_some());
+        assert!(summarized.get("selector").is_some());
+        for k in huge_args.as_object().unwrap().keys() {
+            assert!(summarized.get(k).is_some(), "top-level key {k} kept");
+        }
+        assert!(serde_json::to_string(&summarized).unwrap().len() <= STEP_ARGS_MAX_BYTES);
+
+        // From_run_steps runs procedures::mask_args on this summarized args:
+        // `value` MUST come out masked to "***" (credential selector).
+        let steps = vec![json!({
+            "action": "fill",
+            "args": summarized,
+            "result": "",
+            "done": false,
+        })];
+        let proc_steps = crate::storage::procedures::from_run_steps(&steps);
+        assert_eq!(proc_steps.len(), 1);
+        assert_eq!(
+            proc_steps[0].args["value"],
+            json!("***"),
+            "credential value masked"
+        );
+        assert_eq!(
+            proc_steps[0].args["selector"],
+            json!("form input#password-field")
+        );
+
+        // Non-credential selector but secret-shaped value (looks_like_secret)
+        // also stays string-typed so mask_value masks it after fallback.
+        let tok2 = "sk_Prod9TokenAbCdEf1234567890XYZ".to_string();
+        let a2 = json!({
+            "element_id": "42",
+            "value": tok2,
+            "blob1": "q".repeat(200_000),
+            "blob2": "中".repeat(200_000),
+            "api_key": "anotherSecretKey999",
+        });
+        let s2 = summarize_step_args(&a2);
+        assert!(s2.get("summary").is_none());
+        assert!(serde_json::to_string(&s2).unwrap().len() <= STEP_ARGS_MAX_BYTES);
+        let steps2 = vec![json!({
+            "action": "fill",
+            "args": s2,
+            "result": "",
+            "done": false,
+        })];
+        let out2 = crate::storage::procedures::from_run_steps(&steps2);
+        assert_eq!(
+            out2[0].args["value"],
+            json!("***"),
+            "secret-shaped value masked"
+        );
+        assert_eq!(
+            out2[0].args["api_key"],
+            json!("***"),
+            "secret-named key kept & masked"
+        );
+
+        // Structured `value` (array of long strings) must respect the tier
+        // bounds; the old fallback expanded it fully and exceeded the cap.
+        let structured = json!({
+            "value": (0..32).map(|_| "中".repeat(500)).collect::<Vec<_>>(),
+            "blob": "x".repeat(100_000),
+        });
+        let s3 = summarize_step_args(&structured);
+        assert!(s3.get("summary").is_none());
+        assert!(s3.get("value").is_some());
+        assert!(serde_json::to_string(&s3).unwrap().len() <= STEP_ARGS_MAX_BYTES);
+    }
+
+    #[test]
+    fn m22_done_delta_only_for_arg_summary_and_l02_truncation_notice() {
+        use super::{
+            done_delta_text, plain_truncation_notice, resolve_done_args, should_emit_done_delta,
+        };
+        // Non-empty summary arg → emit Delta (new text not yet shown).
+        assert!(should_emit_done_delta(&json!({ "summary": "完成总结" })));
+        // Missing/empty/whitespace summary → fallback to resp.content, which
+        // stream_chat_turn ALREADY streamed → do NOT re-send Delta.
+        for a in [
+            json!({}),
+            json!({ "summary": "" }),
+            json!({ "summary": "  \n" }),
+            json!({ "summary": null }),
+        ] {
+            assert!(!should_emit_done_delta(&a), "{a}");
+        }
+        let (text, failed) = resolve_done_args(&json!({ "summary": "" }), "已经流式展示的回答");
+        assert!(!failed);
+        assert_eq!(text, "已经流式展示的回答");
+        assert!(!should_emit_done_delta(&json!({ "summary": "" })));
+        assert_eq!(
+            done_delta_text(&json!({}), "已经流式展示的回答", &text),
+            None,
+            "streamed content fallback is not re-sent"
+        );
+
+        // Empty resp.content + `done({})`: the generated fallback text was
+        // never streamed and MUST reach the UI as a Delta.
+        let (empty_fallback, _) = resolve_done_args(&json!({}), "");
+        assert_eq!(empty_fallback, "任务已完成。");
+        assert_eq!(
+            done_delta_text(&json!({}), "", &empty_fallback),
+            Some("任务已完成。".to_string())
+        );
+        // Failed report with an `error` suffix: emit the un-streamed suffix
+        // (or the whole report when content was empty).
+        let fail_args = json!({ "success": false, "error": "网络失败" });
+        let (fail_text, failed) = resolve_done_args(&fail_args, "");
+        assert!(failed);
+        assert_eq!(fail_text, "任务已完成。\n原因: 网络失败");
+        assert_eq!(
+            done_delta_text(&fail_args, "", &fail_text),
+            Some(fail_text.clone())
+        );
+        let (suffix_text, _) = resolve_done_args(&fail_args, "已经流式展示的回答");
+        assert_eq!(suffix_text, "已经流式展示的回答\n原因: 网络失败");
+        assert_eq!(
+            done_delta_text(&fail_args, "已经流式展示的回答", &suffix_text),
+            Some("\n原因: 网络失败".to_string())
+        );
+
+        // L02: plain-text truncation notice added once, never when complete.
+        assert_eq!(plain_truncation_notice("完整回答", false), "");
+        let n1 = plain_truncation_notice("半句回答", true);
+        assert!(n1.contains("回复因输出长度上限被截断"), "{n1}");
+        assert!(n1.starts_with("\n\n"));
+        let combined = format!("半句回答{n1}");
+        assert_eq!(
+            plain_truncation_notice(&combined, true),
+            "",
+            "notice never duplicated"
+        );
+        assert!(plain_truncation_notice("", true).contains("截断"));
     }
 }

@@ -12,6 +12,15 @@
  * `runId` and strictly increasing message ids, and dispatches `method` through
  * a fixed whitelist of handlers with per-method parameter validation. Method
  * strings are NEVER forwarded to `invoke`.
+ *
+ * Security boundary (L07): Worker-realm `fetch`/`Function`/`eval` masking is
+ * DEFENSE-IN-DEPTH against accidental misuse only — user code in the Worker
+ * realm can reach prototype chains (`WorkerGlobalScope.prototype.fetch` or
+ * `({}).constructor.constructor`). Actual isolation comes from: (1) the Worker
+ * having no `__TAURI_INTERNALS__` / per-session Tauri invoke key and no DOM;
+ * (2) the host `script_action` action allowlist with per-run tombstones and
+ * backend parameter/timeout validation (src-tauri/src/script.rs); (3) Tauri IPC
+ * ACL and page CSP (`connect-src`, `script-src`) restricting native fetch / IPC.
  */
 
 export type ScriptLogLevel = "log" | "info" | "warn" | "error";
@@ -83,6 +92,10 @@ const MAX_RPC_ARGS = 64;
 const MAX_METHOD_CHARS = 64;
 const MAX_ERROR_CHARS = 4_096;
 const MAX_WAIT_MS = 2_147_000_000;
+// Backend MAX_WAIT_TIMEOUT_MS (src-tauri/src/webview_manager/interaction.rs).
+// Exposing a larger validator range made scripts think they waited N minutes
+// while the backend silently clamped to 120s (L04).
+const BACKEND_MAX_WAIT_TIMEOUT_MS = 120_000;
 const LIFECYCLE_IPC_GRACE_MS = 1_500;
 const MAX_FILE_CONTENT_CHARS = 32 * 1024 * 1024;
 
@@ -192,10 +205,12 @@ export function buildWorkerModuleSource(
     return s.length > max ? s.slice(0, max) : s;
   }
 
-  // Best-effort removal of direct network / nested-worker / self-close globals.
-  // Note: user code can still reach globalThis; the actual security boundary is
-  // that this realm owns NO Tauri IPC channel and the host only serves a fixed
-  // whitelist of xbr RPC methods.
+  // Defense-in-depth masking of direct network / nested-worker / eval globals.
+  // NOT a hard security sandbox boundary: user code can still recover natives
+  // via prototype chains (e.g. Object.getPrototypeOf on globals) or
+  // ({}).constructor.constructor. Real security relies on the host whitelist
+  // + backend script_action method/param allowlist and run tombstones, absence
+  // of __TAURI_INTERNALS__/invoke keys in this realm, Tauri IPC ACL, and CSP.
   const __maskedNames = [
     'fetch', 'WebSocket', 'EventSource', 'XMLHttpRequest', 'importScripts',
     'Worker', 'SharedWorker', 'BroadcastChannel', 'RTCPeerConnection',
@@ -287,7 +302,25 @@ export function buildWorkerModuleSource(
     try { return __String(__apply(__objToStr, v, [])); } catch (e) { return '[value]'; }
   }
 
+  // Producer-side log budget (M54): cap BEFORE postMessage so a synchronous
+  // console.log flood never queues 500,000 messages on the Worker->host channel
+  // ahead of xbr-done (host UI callback caps alone could not stop that queue).
+  const __MAX_LOG_LINES = ${MAX_LOG_LINES};
+  const __MAX_LOG_TOTAL_CHARS = 4194304; // 4M chars (~4M UTF-16 code units) total budget
+  let __logLines = 0;
+  let __logChars = 0;
+  let __logDropNoticeSent = false;
+
   function __sendLog(level, args) {
+    if (__logLines >= __MAX_LOG_LINES || __logChars >= __MAX_LOG_TOTAL_CHARS) {
+      if (!__logDropNoticeSent) {
+        __logDropNoticeSent = true;
+        try {
+          __post({ type: 'xbr-log', runId: __xbrRunId, level: 'warn', text: '日志超过上限，后续日志已丢弃' });
+        } catch (e) {}
+      }
+      return;
+    }
     let text = '';
     try {
       const parts = [];
@@ -297,6 +330,8 @@ export function buildWorkerModuleSource(
     } catch (e) {
       text = '[日志格式化失败]';
     }
+    __logLines++;
+    __logChars += text.length;
     try {
       __post({ type: 'xbr-log', runId: __xbrRunId, level: level, text: text });
     } catch (e) {}
@@ -567,7 +602,7 @@ const RPC_SPEC_ENTRIES: Array<[string, RpcSpec]> = [
         const o = optsArg(a[1]);
         return compact({
           selector: strArg(a[0], "selector", 8_192),
-          timeout: numArg(o.timeout, "timeout", { min: 0, max: 3_600_000, integer: true, optional: true }),
+          timeout: numArg(o.timeout, "timeout", { min: 0, max: BACKEND_MAX_WAIT_TIMEOUT_MS, integer: true, optional: true }),
           state: optStr(o.state, "state", 32, true),
           tabId: tabArg(a[2]),
         });
@@ -577,7 +612,7 @@ const RPC_SPEC_ENTRIES: Array<[string, RpcSpec]> = [
       "waitForLoad",
       actionSpec("waitForLoad", (a) =>
         compact({
-          timeout: numArg(a[0], "timeout", { min: 0, max: 3_600_000, integer: true, optional: true }),
+          timeout: numArg(a[0], "timeout", { min: 0, max: BACKEND_MAX_WAIT_TIMEOUT_MS, integer: true, optional: true }),
           tabId: tabArg(a[1]),
         })
       ),
@@ -587,7 +622,7 @@ const RPC_SPEC_ENTRIES: Array<[string, RpcSpec]> = [
       actionSpec("waitForText", (a) =>
         compact({
           text: strArg(a[0], "text", 16_384, { nonEmpty: false }),
-          timeout: numArg(a[1], "timeout", { min: 0, max: 3_600_000, integer: true, optional: true }),
+          timeout: numArg(a[1], "timeout", { min: 0, max: BACKEND_MAX_WAIT_TIMEOUT_MS, integer: true, optional: true }),
           tabId: tabArg(a[2]),
         })
       ),
@@ -597,7 +632,7 @@ const RPC_SPEC_ENTRIES: Array<[string, RpcSpec]> = [
       actionSpec("waitForNetworkIdle", (a) => {
         const o = optsArg(a[0]);
         return compact({
-          timeout: numArg(o.timeout, "timeout", { min: 0, max: 3_600_000, integer: true, optional: true }),
+          timeout: numArg(o.timeout, "timeout", { min: 0, max: BACKEND_MAX_WAIT_TIMEOUT_MS, integer: true, optional: true }),
           quietMs: numArg(o.quietMs, "quietMs", { min: 0, max: 3_600_000, integer: true, optional: true }),
           tabId: tabArg(a[1]),
         });
@@ -740,6 +775,9 @@ function hostRpcTimeout(
     const ms = typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.min(raw, MAX_WAIT_MS) : 0;
     return ms + 15_000;
   }
+  // Wait timeouts are validated at <= 120_000ms (BACKEND_MAX_WAIT_TIMEOUT_MS)
+  // before reaching here, so the backend's own timeout + poll grace finishes
+  // well inside the default 150s RPC ceiling.
   return rpcTimeoutMs;
 }
 
@@ -1015,6 +1053,12 @@ export function startScriptWorkerSession(
     if (m.runId !== runId) return;
 
     if (m.type === "xbr-log") {
+      // Once host log cap is reached, skip all per-message string/level work
+      // (emitLog only emits the one-time cap notice on the first capped hit).
+      if (logCount >= MAX_LOG_LINES) {
+        emitLog("warn", "");
+        return;
+      }
       if (typeof m.level !== "string" || typeof m.text !== "string") return;
       emitLog(m.level as ScriptLogLevel, m.text);
       return;

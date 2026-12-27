@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the main window and sidebar window (the browser chrome). Tab webviews must NEVER carry IPC: they render arbitrary remote pages and talk to the backend only through the xbr-internal injection bridge, so they are intentionally excluded here (no remote grants).",
-  "windows": ["main", "sidebar"],
+  "description": "Capability for the browser chrome webviews labeled 'main' and 'sidebar' — matched by WEBVIEW label (not window label). Child tab webviews use labels 'tab-*' and never match these webview patterns, even if a page navigates to a local origin; tab pages must talk to the backend only through the xbr-internal injection bridge.",
+  "webviews": ["main", "sidebar"],
   "permissions": [
     "core:default",
     "core:window:allow-set-size",

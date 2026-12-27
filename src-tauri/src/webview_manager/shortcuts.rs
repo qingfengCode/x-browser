@@ -25,6 +25,32 @@ use tauri::Emitter;
 /// out.
 const TICKETS_PER_BATCH: usize = 16;
 
+/// Upper bound on Rust's unspent-ticket ledger per tab (`arm_shortcuts` keeps
+/// old unspent tickets alongside each new batch so in-flight reports with an
+/// old ticket still match). Bounded so a page spamming forged `arm` requests
+/// cannot grow the ledger unboundedly.
+const MAX_LEDGER_TICKETS: usize = 64;
+
+/// Merge a freshly issued batch into Rust's unspent-ticket ledger WITHOUT
+/// dropping tickets from the previous batch that the bridge may already have
+/// used (or still be about to use) in reports not yet received by Rust (M26).
+///
+/// - appends `fresh` entries not already present (dedupe by value);
+/// - keeps old unspent entries first, new ones at the back;
+/// - if total exceeds `max`, drains oldest from the front — only old unspent
+///   tickets can age out (the fresh batch itself is `TICKETS_PER_BATCH` ≪ max).
+fn merge_ticket_batch(existing: &mut Vec<String>, fresh: Vec<String>, max: usize) {
+    for ticket in fresh {
+        existing.push(ticket);
+    }
+    let mut seen = std::collections::HashSet::new();
+    existing.retain(|t| seen.insert(t.clone()));
+    if existing.len() > max {
+        let excess = existing.len() - max;
+        existing.drain(..excess);
+    }
+}
+
 /// The combos the chrome answers. Anything else in a report is dropped here,
 /// whatever a page sends.
 const BROWSER_COMBOS: [&str; 23] = [
@@ -80,7 +106,12 @@ pub(crate) fn is_stale_doc_report(report_seq: u64, current_seq: u64) -> bool {
 }
 
 pub(crate) fn doc_seq_of(state: &WebviewManager, tab_id: &str) -> Option<u64> {
-    state.tabs.lock().iter().find(|t| t.id == tab_id).map(|t| t.doc_seq)
+    state
+        .tabs
+        .lock()
+        .iter()
+        .find(|t| t.id == tab_id)
+        .map(|t| t.doc_seq)
 }
 
 fn build_arm_script(tickets: &[String], seq: Option<u64>) -> String {
@@ -109,8 +140,14 @@ pub(crate) fn arm_shortcuts(state: &WebviewManager, tab_id: &str) {
         let Some(t) = tabs.iter_mut().find(|t| t.id == tab_id) else {
             return;
         };
-        t.shortcut_tickets = fresh_tickets();
-        build_arm_script(&t.shortcut_tickets, None)
+        let fresh = fresh_tickets();
+        // Retain old unspent tickets in Rust's ledger so late/in-flight reports
+        // carrying an old ticket still match after this refill (M26). The
+        // bridge receives the fresh batch (its `armShortcuts` consumes tickets
+        // from that array; Rust's ledger is a set lookup by value so Vec order
+        // never matters).
+        merge_ticket_batch(&mut t.shortcut_tickets, fresh.clone(), MAX_LEDGER_TICKETS);
+        build_arm_script(&fresh, None)
     };
     // Runs on the main thread — inline eval, made outside the tabs lock.
     if let Ok(wv) = state.tab_webview(tab_id) {
@@ -229,6 +266,66 @@ mod tests {
     }
 
     #[test]
+    fn ticket_merge_keeps_unspent_old_tickets_for_late_reports() {
+        // Rust ledger before refill: t1 spent on bridge but report still in
+        // flight, t2..t16 unspent on bridge.
+        let mut ledger: Vec<String> = (1..=16).map(|i| format!("old-{i}")).collect();
+        let fresh: Vec<String> = (1..=16).map(|i| format!("new-{i}")).collect();
+        merge_ticket_batch(&mut ledger, fresh.clone(), MAX_LEDGER_TICKETS);
+
+        // Late report with in-flight old ticket "old-1" still finds & spends it.
+        let pos = ledger.iter().position(|x| x == "old-1");
+        assert_eq!(pos, Some(0));
+        ledger.remove(pos.unwrap());
+        assert!(
+            !ledger.iter().any(|x| x == "old-1"),
+            "ticket dies with one use"
+        );
+
+        // Other old unspent tickets AND all new batch tickets are present.
+        for i in 2..=16 {
+            assert!(ledger.iter().any(|x| x == &format!("old-{i}")));
+        }
+        for t in &fresh {
+            assert!(ledger.iter().any(|x| x == t));
+        }
+    }
+
+    #[test]
+    fn ticket_merge_dedupes_and_caps_by_dropping_oldest_unspent() {
+        let mut ledger = vec!["a".to_string(), "b".to_string(), "a".to_string()];
+        merge_ticket_batch(
+            &mut ledger,
+            vec!["b".to_string(), "c".to_string(), "d".to_string()],
+            MAX_LEDGER_TICKETS,
+        );
+        assert_eq!(
+            ledger,
+            vec!["a", "b", "c", "d"],
+            "deduped, old first, new appended"
+        );
+
+        // Cap: old 60 + fresh 16 → 76 → over 64 drains 12 OLDEST (front), never
+        // dropping fresh tickets at the back.
+        let old: Vec<String> = (0..60).map(|i| format!("old-{i}")).collect();
+        let fresh: Vec<String> = (0..16).map(|i| format!("new-{i}")).collect();
+        merge_ticket_batch(&mut ledger, old.clone(), MAX_LEDGER_TICKETS);
+        merge_ticket_batch(&mut ledger, fresh.clone(), MAX_LEDGER_TICKETS);
+        assert_eq!(ledger.len(), MAX_LEDGER_TICKETS);
+        for t in &fresh {
+            assert!(ledger.contains(t), "fresh ticket {t} never evicted");
+        }
+        // 64 slots = 48 oldest of the 60 'old' + 16 fresh? 60+16=76 → drop 12 old
+        // → old-12..old-59 (48 old) + 16 fresh = 64.
+        assert_eq!(
+            &ledger[..48],
+            &old[12..],
+            "oldest 12 old tickets drained from front"
+        );
+        assert_eq!(&ledger[48..], &fresh[..]);
+    }
+
+    #[test]
     fn document_sequences_advance_only_for_fresh_activations() {
         // Initial document before its ContentLoading arm: sequence 0.
         let mut seq = 0;
@@ -242,11 +339,20 @@ mod tests {
         // Another document starts before the first ever reported: sequence 2.
         seq = next_doc_seq(seq, true);
         assert_eq!(seq, 2);
-        assert!(is_stale_doc_report(0, seq), "unseen older doc seq 0 rejected");
+        assert!(
+            is_stale_doc_report(0, seq),
+            "unseen older doc seq 0 rejected"
+        );
         assert!(is_stale_doc_report(1, seq), "older doc seq 1 rejected");
         assert!(!is_stale_doc_report(seq, seq), "current document accepted");
-        assert!(is_stale_doc_report(999, seq), "forged oversized doc seq rejected");
-        assert!(!is_stale_doc_report(0, 0), "unarmed initial document accepted");
+        assert!(
+            is_stale_doc_report(999, seq),
+            "forged oversized doc seq rejected"
+        );
+        assert!(
+            !is_stale_doc_report(0, 0),
+            "unarmed initial document accepted"
+        );
 
         // BFCache restores allocate a new sequence rather than reviving the
         // frozen document's pre-cache one.

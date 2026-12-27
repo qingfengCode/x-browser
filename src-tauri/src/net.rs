@@ -3,6 +3,8 @@
 //! Backend HTTP traffic (LLM, agent `curl`/`download`/`page_source`, external
 //! MCP client transports) follows the user's `Settings.proxy`:
 //! - `Manual`: explicit `reqwest::Proxy` for non-loopback URLs; loopback bypasses.
+//!   Invalid Manual config fails CLOSED (`try_client_for_request` /
+//!   `try_no_redirect_client_for_request` return `Err`, never direct proxy bypass).
 //! - `Off`: explicit `.no_proxy()` (ignores OS proxy AND `HTTP_PROXY` env vars).
 //! - `System`: reqwest system/env proxy for non-loopback; `.no_proxy()` for loopback
 //!   so local Ollama / vLLM prompts and auth headers never leave the machine.
@@ -166,32 +168,64 @@ fn proxy_from_app(app: &tauri::AppHandle) -> ProxySettings {
 ///   idle read timeout (`read_timeout` resets on received bytes, so streaming
 ///   responses are only cut when stalled, never mid-stream on a healthy reply).
 ///   Callers needing an overall non-streaming deadline also set `.timeout(...)`
-///   on their `RequestBuilder`. Never panics: build failure degrades to a direct
-///   client and logs a warning.
-pub fn client_for_request(
+///   on their `RequestBuilder`.
+///
+/// Fail-closed on Manual proxy errors: an invalid `manual_proxy_url`, a rejected
+/// `reqwest::Proxy::all`, or a `Client::build` error returns `Err(...)` instead
+/// of silently building a direct `.no_proxy()` client. Loopback targets still
+/// intentionally bypass the proxy (`Direct`).
+pub fn try_client_for_request(
     app: Option<&tauri::AppHandle>,
     url: &str,
     timeout: Duration,
-) -> Arc<reqwest::Client> {
-    client_for_request_opts(app, url, timeout, false)
+) -> Result<Arc<reqwest::Client>, String> {
+    try_client_for_request_opts(app, url, timeout, false)
 }
 
-/// `client_for_request` variant for callers that validate redirect hops by
-/// hand (`redirect::Policy::none()`, e.g. `page_source` SSRF redirect guard).
-pub(crate) fn no_redirect_client_for_request(
+/// Fail-closed `try_client_for_request` variant with `redirect::Policy::none()`
+/// for callers that validate redirect hops by hand (`page_source`, `curl`,
+/// `download`). Every hop calls this with its own URL so the proxy plan and
+/// loopback bypass are recomputed per hop.
+pub(crate) fn try_no_redirect_client_for_request(
     app: Option<&tauri::AppHandle>,
     url: &str,
     timeout: Duration,
-) -> Arc<reqwest::Client> {
-    client_for_request_opts(app, url, timeout, true)
+) -> Result<Arc<reqwest::Client>, String> {
+    try_client_for_request_opts(app, url, timeout, true)
 }
 
-fn client_for_request_opts(
+/// Per-hop no-redirect client that pins `host` to already-verified IP addresses
+/// via `resolve_to_addrs`, closing the DNS-rebinding TOCTOU window between an
+/// SSRF DNS check and connect. Built UNCACHED so per-target IP pins never
+/// pollute the shared connection pool's cached clients. Fails closed on invalid
+/// Manual proxy settings just like [`try_no_redirect_client_for_request`].
+pub(crate) fn try_no_redirect_client_pinned(
+    app: Option<&tauri::AppHandle>,
+    url: &str,
+    timeout: Duration,
+    host: &str,
+    addrs: &[std::net::SocketAddr],
+) -> Result<Arc<reqwest::Client>, String> {
+    if let Some(app) = app {
+        note_app_handle(app);
+    }
+    let proxy = app.map(proxy_from_app).unwrap_or_default();
+    let loopback = is_loopback_url(url);
+    let plan = backend_proxy_plan(&proxy, loopback)?;
+    let pin = if host.trim().is_empty() || addrs.is_empty() {
+        None
+    } else {
+        Some((host, addrs))
+    };
+    build_client_with_pin(&plan, timeout, true, pin)
+}
+
+fn try_client_for_request_opts(
     app: Option<&tauri::AppHandle>,
     url: &str,
     timeout: Duration,
     no_redirect: bool,
-) -> Arc<reqwest::Client> {
+) -> Result<Arc<reqwest::Client>, String> {
     if let Some(app) = app {
         note_app_handle(app);
     }
@@ -199,17 +233,18 @@ fn client_for_request_opts(
     client_for_proxy(&proxy, url, timeout, no_redirect)
 }
 
-/// Explicit-proxy-settings variant of `client_for_request`, also unit-testable
-/// without a running Tauri `AppHandle`.
+/// Explicit-proxy-settings variant of `try_client_for_request`, also
+/// unit-testable without a running Tauri `AppHandle`. Fails closed on invalid
+/// Manual proxy settings and never caches failed builds.
 fn client_for_proxy(
     proxy: &ProxySettings,
     url: &str,
     timeout: Duration,
     no_redirect: bool,
-) -> Arc<reqwest::Client> {
+) -> Result<Arc<reqwest::Client>, String> {
     ensure_crypto_provider();
     let loopback = is_loopback_url(url);
-    let plan = backend_proxy_plan(proxy, loopback);
+    let plan = backend_proxy_plan(proxy, loopback)?;
     let key = ClientKey {
         fingerprint: proxy_fingerprint(proxy),
         plan: plan.clone(),
@@ -230,7 +265,7 @@ fn client_for_proxy(
         let mut map = CLIENT_CACHE.lock();
         if let Some(entry) = map.get(&key) {
             if entry_fresh(entry.is_system, entry.created, now) {
-                return entry.client.clone();
+                return Ok(entry.client.clone());
             }
         }
         // Drop expired entries (bounded churn when `System` TTL lapses).
@@ -240,7 +275,7 @@ fn client_for_proxy(
     // Build outside the lock: `Client::build` resolves system proxy config and
     // allocates pools; holding the global lock across it is unnecessary. A
     // concurrent duplicate build is harmless (last insert wins, both work).
-    let client = build_client(&plan, timeout, no_redirect);
+    let client = build_client(&plan, timeout, no_redirect)?;
 
     let mut map = CLIENT_CACHE.lock();
     if map.len() >= MAX_CACHED_CLIENTS && !map.contains_key(&key) {
@@ -261,14 +296,23 @@ fn client_for_proxy(
             is_system: matches!(plan, BackendProxyPlan::System),
         },
     );
-    client
+    Ok(client)
 }
 
 fn build_client(
     plan: &BackendProxyPlan,
     timeout: Duration,
     no_redirect: bool,
-) -> Arc<reqwest::Client> {
+) -> Result<Arc<reqwest::Client>, String> {
+    build_client_with_pin(plan, timeout, no_redirect, None)
+}
+
+fn build_client_with_pin(
+    plan: &BackendProxyPlan,
+    timeout: Duration,
+    no_redirect: bool,
+    pin: Option<(&str, &[std::net::SocketAddr])>,
+) -> Result<Arc<reqwest::Client>, String> {
     ensure_crypto_provider();
     let timeout = if timeout.is_zero() {
         Duration::from_secs(15)
@@ -289,29 +333,28 @@ fn build_client(
         // Keep `auto_sys_proxy = true` so reqwest's `Matcher::from_system()`
         // applies OS proxy + env vars.
         BackendProxyPlan::System => {}
-        BackendProxyPlan::Manual(url) => match reqwest::Proxy::all(url.as_str()) {
+        BackendProxyPlan::Manual(url) => {
             // `.proxy(...)` also disables `auto_sys_proxy`, so ONLY this manual
             // proxy is used for non-loopback targets (loopback already routed
-            // to `Direct` by `backend_proxy_plan`).
-            Ok(p) => builder = builder.proxy(p),
-            Err(e) => {
-                log::warn!("invalid manual proxy URL ({e}) — using direct connection");
-                builder = builder.no_proxy();
-            }
-        },
-    }
-    match builder.build() {
-        Ok(c) => Arc::new(c),
-        Err(e) => {
-            log::warn!("HTTP client build failed ({e}) — falling back to direct client");
-            reqwest::Client::builder()
-                .no_proxy()
-                .connect_timeout(connect_timeout)
-                .build()
-                .map(Arc::new)
-                .unwrap_or_else(|_| Arc::new(reqwest::Client::new()))
+            // to `Direct` by `backend_proxy_plan`). Invalid proxy URL fails
+            // closed — NEVER degrades to `.no_proxy()` direct traffic.
+            let p = reqwest::Proxy::all(url.as_str()).map_err(|e| {
+                format!(
+                    "invalid manual proxy URL ({url}): {e}; refusing direct fallback (fail-closed)"
+                )
+            })?;
+            builder = builder.proxy(p);
         }
     }
+    if let Some((host, addrs)) = pin {
+        if !host.trim().is_empty() && !addrs.is_empty() {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+    }
+    builder
+        .build()
+        .map(Arc::new)
+        .map_err(|e| format!("failed to build HTTP client: {e} (fail-closed, no direct fallback)"))
 }
 
 #[cfg(test)]
@@ -373,8 +416,8 @@ mod tests {
         let p1 = proxy(ProxyMode::Manual, "http", "proxy-one.test", 7890);
         let p2 = proxy(ProxyMode::Manual, "http", "proxy-two.test", 7890);
 
-        let a1 = client_for_proxy(&p1, u, timeout, false);
-        let a2 = client_for_proxy(&p1, u, timeout, false);
+        let a1 = client_for_proxy(&p1, u, timeout, false).unwrap();
+        let a2 = client_for_proxy(&p1, u, timeout, false).unwrap();
         assert!(
             Arc::ptr_eq(&a1, &a2),
             "identical settings hit the same cached client"
@@ -382,44 +425,101 @@ mod tests {
 
         // Changing Manual host/port or switching to Off returns a NEW Arc on
         // the very next call (old Arc stays valid for in-flight users).
-        let b = client_for_proxy(&p2, u, timeout, false);
+        let b = client_for_proxy(&p2, u, timeout, false).unwrap();
         assert!(
             !Arc::ptr_eq(&a1, &b),
             "Manual host change must rebuild immediately"
         );
-        let off = client_for_proxy(&proxy(ProxyMode::Off, "http", "", 0), u, timeout, false);
+        let off =
+            client_for_proxy(&proxy(ProxyMode::Off, "http", "", 0), u, timeout, false).unwrap();
         assert!(!Arc::ptr_eq(&a1, &off));
 
         // Loopback gets the Direct plan (shared with Off) and a distinct cache
         // entry from non-loopback Manual.
-        let loop1 = client_for_proxy(&p1, "http://127.0.0.1:11434/v1", timeout, false);
-        let loop2 = client_for_proxy(&p1, "http://localhost:11434/v1", timeout, false);
+        let loop1 = client_for_proxy(&p1, "http://127.0.0.1:11434/v1", timeout, false).unwrap();
+        let loop2 = client_for_proxy(&p1, "http://localhost:11434/v1", timeout, false).unwrap();
         // loopback URL differs only in host text, cache key has plan+loopback not URL.
         assert!(Arc::ptr_eq(&loop1, &loop2));
 
         // `no_redirect` and `timeout` participate in the cache key.
-        let no_redir = client_for_proxy(&p1, u, timeout, true);
+        let no_redir = client_for_proxy(&p1, u, timeout, true).unwrap();
         assert!(!Arc::ptr_eq(&a1, &no_redir));
-        let other_timeout = client_for_proxy(&p1, u, Duration::from_secs(99), false);
+        let other_timeout = client_for_proxy(&p1, u, Duration::from_secs(99), false).unwrap();
         assert!(!Arc::ptr_eq(&a1, &other_timeout));
+    }
+
+    #[test]
+    fn try_clients_fail_closed_on_invalid_manual_proxy_without_direct_fallback() {
+        let u = "https://api.example.com/v1/chat/completions";
+        let t = Duration::from_secs(5);
+        for p in [
+            proxy(ProxyMode::Manual, "http", "bad host", 7890),
+            proxy(ProxyMode::Manual, "http", "127.0.0.1", 0),
+            proxy(ProxyMode::Manual, "ftp", "127.0.0.1", 2121),
+        ] {
+            assert!(client_for_proxy(&p, u, t, false).is_err());
+            assert!(client_for_proxy(&p, u, t, true).is_err());
+            // Explicit loopback target still bypasses by design.
+            assert!(client_for_proxy(&p, "http://127.0.0.1:11434/v1", t, true).is_ok());
+        }
+        // `reqwest::Proxy::all` failure inside build_client also returns Err.
+        assert!(build_client(
+            &BackendProxyPlan::Manual("http://[invalid".into()),
+            t,
+            false,
+        )
+        .is_err());
+        assert!(build_client(&BackendProxyPlan::Manual("".into()), t, true).is_err());
     }
 
     #[test]
     fn client_for_request_public_contract_handles_none_and_real_builder_paths() {
         // app = None uses ProxySettings::default() (System) and never panics,
-        // including loopback (bypasses proxy) and Manual URL parsing in builder.
-        let c1 = client_for_request(None, "http://127.0.0.1:9/probe", Duration::from_secs(5));
-        let c2 = client_for_request(None, "http://127.0.0.1:9/probe", Duration::from_secs(5));
+        // including loopback (bypasses proxy).
+        let c1 = try_client_for_request(None, "http://127.0.0.1:9/probe", Duration::from_secs(5))
+            .unwrap();
+        let c2 = try_client_for_request(None, "http://127.0.0.1:9/probe", Duration::from_secs(5))
+            .unwrap();
         assert!(Arc::ptr_eq(&c1, &c2));
+        assert!(try_no_redirect_client_for_request(
+            None,
+            "http://127.0.0.1:9/probe",
+            Duration::from_secs(5)
+        )
+        .is_ok());
+
+        // Pinned uncached clients build cleanly and never share pool cache Arc.
+        let sa: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let p1 = try_no_redirect_client_pinned(
+            None,
+            "https://example.com/a",
+            Duration::from_secs(5),
+            "example.com",
+            std::slice::from_ref(&sa),
+        )
+        .unwrap();
+        let p2 = try_no_redirect_client_pinned(
+            None,
+            "https://example.com/a",
+            Duration::from_secs(5),
+            "example.com",
+            std::slice::from_ref(&sa),
+        )
+        .unwrap();
+        assert!(
+            !Arc::ptr_eq(&p1, &p2),
+            "IP-pinned clients are per-hop uncached instances"
+        );
 
         // Directly build the three plans' clients (build-time correctness of
         // reqwest 0.13 builder API incl. rustls ring provider, no network I/O).
-        let _ = build_client(&BackendProxyPlan::Direct, Duration::from_secs(5), false);
-        let _ = build_client(&BackendProxyPlan::System, Duration::from_secs(5), false);
-        let _ = build_client(
+        assert!(build_client(&BackendProxyPlan::Direct, Duration::from_secs(5), false).is_ok());
+        assert!(build_client(&BackendProxyPlan::System, Duration::from_secs(5), false).is_ok());
+        assert!(build_client(
             &BackendProxyPlan::Manual("socks5://127.0.0.1:1080".into()),
             Duration::from_secs(5),
             true,
-        );
+        )
+        .is_ok());
     }
 }

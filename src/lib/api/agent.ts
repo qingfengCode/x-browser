@@ -145,6 +145,11 @@ export interface AgentConfirm {
   reason?: string;
   /** True when a danger keyword / blanket policy triggered this confirm. */
   dangerous?: boolean;
+  /** Standing danger that sessionAutoAllow must NEVER auto-answer and whose
+   *  dialog must not offer "本会话默认允许" (upload, secret fill, cookie
+   *  download/curl, site-data wipe, file: navigation, etc.). Optional so
+   *  older backends / tests without the field are treated as false. */
+  noAutoAllow?: boolean;
 }
 
 export const resolveAgentAction = (requestId: string, allow: boolean, auto?: boolean) =>
@@ -156,6 +161,17 @@ export const resolveAgentAction = (requestId: string, allow: boolean, auto?: boo
 
 export function onAgentConfirm(cb: (c: AgentConfirm) => void): Promise<UnlistenFn> {
   return listen<AgentConfirm>("xbr://agent-confirm", (e) => cb(e.payload));
+}
+
+/** Authoritative close notification for confirm/ask cards answered in
+ *  another window, timed out, cancelled, or unwound by task cancellation.
+ *  Listeners must remove matching cards locally WITHOUT resolving again. */
+export interface AgentDialogClosed {
+  taskId?: string | null;
+  requestIds?: string[];
+}
+export function onAgentDialogClosed(cb: (p: AgentDialogClosed) => void): Promise<UnlistenFn> {
+  return listen<AgentDialogClosed>("xbr://agent-dialog-closed", (e) => cb(e.payload));
 }
 
 // --- ask_user_question (the model asks the user; answer payload goes back) --

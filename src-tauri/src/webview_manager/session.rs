@@ -155,19 +155,56 @@ fn cookie_entry_from_win32(
     }
 }
 
-/// Delete every cookie for `url` via WebView2's `CookieManager` on the UI
-/// thread — no `cookies_for_url` blocking `recv().unwrap()` involved. Cookie
-/// deletion runs inside the `GetCookies` callback with the engine cookie
-/// objects themselves, and `oneshot` + timeout guarantees an `Err` instead of
-/// a panic or hang when the tab closes concurrently.
+/// Whether a cookie's `Domain` belongs to `target_host` when clearing a site's
+/// data (M30). Pure so domain-matching rules are unit-tested cross-platform:
+/// - compares case-insensitively and ignores surrounding whitespace;
+/// - exact host match always qualifies;
+/// - only a DOT-PREFIXED domain cookie (`".example.com"`) also matches
+///   subdomains (`"app.example.com"`); WebView2 reports host-only cookies
+///   without a leading dot (`"example.com"`), and such a cookie is NOT sent to
+///   subdomains, so clearing a subdomain must not delete it
+///   (`"evil-example.com"` / `"badexample.com"` NEVER match `"example.com"`);
+/// - IP literal hosts (`127.0.0.1`, IPv6) only match by exact equality.
+fn cookie_domain_matches_host(cookie_domain: &str, target_host: &str) -> bool {
+    let raw_domain = cookie_domain.trim();
+    let domain_cookie = raw_domain.starts_with('.');
+    let cd = raw_domain.trim_matches('.').to_ascii_lowercase();
+    let th = target_host.trim().trim_matches('.').to_ascii_lowercase();
+    if cd.is_empty() || th.is_empty() {
+        return false;
+    }
+    if cd == th {
+        return true;
+    }
+    if !domain_cookie {
+        return false;
+    }
+    if th.parse::<std::net::IpAddr>().is_ok() || cd.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    th.strip_suffix(&cd)
+        .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// Delete every cookie belonging to `url`'s HOST (not just cookies matching
+/// `url`'s path/scheme — M30). WebView2's `GetCookies(uri)` filters by RFC
+/// domain-match + PATH-match + SCHEME (`Secure` cookies excluded for `http:`
+/// URLs), which silently missed `Path=/app` and `Secure` cookies when clearing
+/// `http://host/` or a non-root path. Calling `GetCookies(null, ...)` fetches
+/// ALL cookies (no path or Secure filter), then the callback deletes only
+/// cookies whose `Domain` matches `url.host_str()` via
+/// [`cookie_domain_matches_host`].
 #[cfg(windows)]
 async fn delete_cookies_for_url(wv: &Webview, url: &url::Url) -> Result<usize, String> {
     use webview2_com::{
         GetCookiesCompletedHandler, Microsoft::Web::WebView2::Win32::ICoreWebView2_2,
     };
-    use windows_core::{Interface, HSTRING, PCWSTR};
+    use windows_core::{Interface, PCWSTR};
 
-    let uri_str = url.as_str().to_string();
+    let target_host = url.host_str().unwrap_or("").to_string();
+    if target_host.is_empty() {
+        return Ok(0);
+    }
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<usize, String>>();
     let tx = std::sync::Arc::new(parking_lot::Mutex::new(Some(tx)));
     let send_tx = tx.clone();
@@ -192,6 +229,7 @@ async fn delete_cookies_for_url(wv: &Webview, url: &url::Url) -> Result<usize, S
             }
         };
         let cm_in_cb = cm.clone();
+        let host_in_cb = target_host;
         let handler = GetCookiesCompletedHandler::create(Box::new(move |error_code, list| {
             let out = (|| -> Result<usize, String> {
                 error_code.map_err(|e| format!("GetCookies 回调错误：{e}"))?;
@@ -205,6 +243,12 @@ async fn delete_cookies_for_url(wv: &Webview, url: &url::Url) -> Result<usize, S
                     let Ok(c) = (unsafe { list.GetValueAtIndex(i) }) else {
                         continue;
                     };
+                    let Ok(domain) = read_pwstr(|p| unsafe { c.Domain(p) }) else {
+                        continue;
+                    };
+                    if !cookie_domain_matches_host(&domain, &host_in_cb) {
+                        continue;
+                    }
                     if unsafe { cm_in_cb.DeleteCookie(&c) }.is_ok() {
                         removed += 1;
                     }
@@ -216,9 +260,9 @@ async fn delete_cookies_for_url(wv: &Webview, url: &url::Url) -> Result<usize, S
             }
             Ok(())
         }));
-        let uri_h = HSTRING::from(uri_str.as_str());
-        let pcw = PCWSTR::from_raw(uri_h.as_ptr());
-        if let Err(e) = unsafe { cm.GetCookies(pcw, &handler) } {
+        // Null URI → all cookies (both Secure and non-Secure, every Path), then
+        // filtered client-side by cookie Domain in the callback above.
+        if let Err(e) = unsafe { cm.GetCookies(PCWSTR::null(), &handler) } {
             send(Err(format!("GetCookies 调用失败：{e}")));
         }
     })
@@ -273,12 +317,21 @@ async fn query_cookies_com(wv: &Webview, uri: Option<String>) -> Result<Vec<Cook
 #[cfg(not(windows))]
 async fn delete_cookies_for_url(wv: &Webview, url: &url::Url) -> Result<usize, String> {
     let wv = wv.clone();
-    let url = url.clone();
+    let target_host = url.host_str().unwrap_or("").to_string();
+    if target_host.is_empty() {
+        return Ok(0);
+    }
     let work = tauri::async_runtime::spawn_blocking(move || {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<usize, String> {
-            let cookies = wv.cookies_for_url(url).map_err(|e| e.to_string())?;
+            // All cookies filtered by host domain (same M30 semantics as COM
+            // path — never `cookies_for_url` which applies path/scheme filters).
+            let cookies = wv.cookies().map_err(|e| e.to_string())?;
             let mut removed = 0usize;
             for c in cookies {
+                let domain = c.domain().unwrap_or("").to_string();
+                if !cookie_domain_matches_host(&domain, &target_host) {
+                    continue;
+                }
                 if wv.delete_cookie(c).is_ok() {
                     removed += 1;
                 }
@@ -531,33 +584,70 @@ pub(crate) async fn clear_site_data_inner(
     let same_origin = is_same_origin(&page_origin, &target_origin, parsed.scheme());
 
     // 3. Clear the CURRENT origin's storage via JS (same-origin target only).
-    //    localStorage/sessionStorage are synchronous; IndexedDB/Cache
-    //    Storage/service workers are async so their delete calls are
-    //    dispatched (fire-and-forget) and reported as "scheduled".
-    let cleared = if same_origin {
-        // H03: return the native JS object directly instead of wrapping it in
-        // page-overwritable global `JSON.stringify(...)`; `wrap_script` returns
-        // `[0, (expr)]` and WebView2 serializes the native object itself, while
-        // `unwrap_json_string` still accepts a string if ever given one.
-        let js = r#"(function(){
-      var out = { origin: location.origin, localStorageCount: 0, async: [] };
-      try { out.localStorageCount = localStorage.length; localStorage.clear(); } catch (e) { out.error = e.message; }
-      try { sessionStorage.clear(); } catch (e) { out.sessionError = e.message; }
-      try { if (window.indexedDB && indexedDB.databases) indexedDB.databases().then(function(dbs){ dbs.forEach(function(db){ indexedDB.deleteDatabase(db.name); }); }); out.async.push("indexedDB"); } catch (e) {}
-      try { if (window.caches && caches.keys) caches.keys().then(function(ks){ ks.forEach(function(k){ caches.delete(k); }); }); out.async.push("cacheStorage"); } catch (e) {}
-      try { if (navigator.serviceWorker) navigator.serviceWorker.getRegistrations().then(function(rs){ rs.forEach(function(r){ r.unregister(); }); }); out.async.push("serviceWorkers"); } catch (e) {}
-      return out;
-    })()"#;
-        match eval_webview(wv, js).await {
+    //    localStorage/sessionStorage are synchronous (checked directly via
+    //    `eval_webview`); IndexedDB / Cache Storage / Service Workers are async
+    //    and MUST be awaited to completion via `eval_promise_poll_wait` before
+    //    we may claim they were cleared (M30 — no fire-and-forget + `ok:true`).
+    let (cleared_list, storage_errors, local_storage_count) = if same_origin {
+        // Expect the exact origin the page reported above: the script refuses
+        // to touch storage if the document changed in between, so a navigation
+        // to another origin can never wipe THAT origin's storage.
+        let sync_res = match eval_webview(wv, &storage_clear_sync_script(&page_origin)).await {
             Ok(v) => unwrap_json_string(v),
-            Err(_) => serde_json::json!({ "origin": "", "async": [] }),
+            Err(e) => serde_json::json!({ "evalError": e }),
+        };
+        let sync_origin = sync_res
+            .get("origin")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let local_storage_count = sync_res
+            .get("localStorageCount")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let sync_origin_ok = sync_res
+            .get("originMismatch")
+            .and_then(|v| v.as_bool())
+            != Some(true)
+            && !sync_origin.is_empty()
+            && is_same_origin(&sync_origin, &target_origin, parsed.scheme());
+
+        // Only run the awaited async wipe while the SAME origin document is
+        // still loaded. Inside the promise expression the origin is checked
+        // again before every deletion (Wait mode re-arms on a new document
+        // after navigation; without the guard it would wipe the new origin).
+        let async_res = if sync_origin_ok {
+            match eval_promise_poll_wait(
+                wv,
+                &storage_clear_async_promise_expr(&sync_origin),
+                STORAGE_ASYNC_CLEAR_TIMEOUT_MS,
+                || false,
+            )
+            .await
+            {
+                Ok(v) => unwrap_json_string(v),
+                Err(e) => serde_json::json!({ "error": e }),
+            }
+        } else {
+            serde_json::json!({})
+        };
+        let (cleared_names, mut errs) = collect_storage_outcome(&sync_res, &async_res);
+        // Page navigated mid-clear (or origin eval fell back to an unexpected
+        // document): never claim the target origin's storage was cleared.
+        if sync_origin.is_empty() {
+            errs.push("storage clear returned no origin".to_string());
+        } else if !is_same_origin(&sync_origin, &target_origin, parsed.scheme()) {
+            errs.push(format!(
+                "page origin changed during storage clear (now {sync_origin}, expected {target_origin})"
+            ));
         }
+        (cleared_names, errs, local_storage_count)
     } else {
-        serde_json::json!({ "origin": page_origin, "async": [] })
+        (Vec::new(), Vec::new(), serde_json::Value::Null)
     };
 
-    // 4. Clear the site's cookies (HttpOnly/Secure included) via the cookie
-    //    manager on the UI thread (non-blocking COM callback + oneshot + timeout).
+    // 4. Clear the site's cookies (HttpOnly/Secure included, all Paths) via the
+    //    cookie manager on the UI thread (non-blocking COM + oneshot + timeout).
     let removed_cookies = delete_cookies_for_url(wv, &parsed).await?;
 
     // Foreign-origin partial path: cookies above ARE already removed, local
@@ -571,44 +661,179 @@ pub(crate) async fn clear_site_data_inner(
         ));
     }
 
-    let mut cleared_list: Vec<String> = if same_origin {
-        let mut list: Vec<String> = Vec::new();
-        if cleared.get("error").is_none() {
-            list.push("localStorage".into());
-        }
-        if cleared.get("sessionError").is_none() {
-            list.push("sessionStorage".into());
-        }
-        list
-    } else {
-        Vec::new()
-    };
-    if let Some(arr) = cleared.get("async").and_then(|v| v.as_array()) {
-        for v in arr {
-            if let Some(s) = v.as_str() {
-                cleared_list.push(s.to_string());
-            }
-        }
+    // Storage had any failure (eval Err, localStorage/sessionStorage throw,
+    // IndexedDB/Cache/SW rejection or blocked timeout, origin change): report
+    // `Err` naming what DID and did NOT get cleared — NEVER top-level `ok:true`
+    // over failed storage (M30).
+    if !storage_errors.is_empty() {
+        return Err(format!(
+            "clear_site_data incomplete (storageCleared=false, partial result — NOT a full site reset): \
+             removed {removed_cookies} cookie(s) for {target_origin} and cleared storage [{}], \
+             but these storage items FAILED to clear: {}. The site may STILL BE LOGGED IN via the uncleared storage.",
+            cleared_list.join(", "),
+            storage_errors.join("; ")
+        ));
     }
+
     Ok(serde_json::json!({
         "ok": true,
         "scope": "origin",
-        "origin": if same_origin {
-            cleared.get("origin").and_then(|v| v.as_str()).unwrap_or("").to_string()
-        } else {
-            target_origin.clone()
-        },
-        "storageOrigin": if same_origin { page_origin.clone() } else { String::new() },
-        "localStorageItems": if same_origin {
-            cleared.get("localStorageCount").cloned().unwrap_or(serde_json::Value::Null)
-        } else {
-            serde_json::Value::Null
-        },
+        "origin": target_origin,
+        "storageOrigin": page_origin,
+        "localStorageItems": local_storage_count,
         "cleared": cleared_list,
         "removedCookies": removed_cookies,
         "cookieUrl": target,
-        "storageError": cleared.get("error").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        "storageError": serde_json::Value::Null,
     }))
+}
+
+/// Bounded wait for IndexedDB / Cache Storage / Service Worker deletions
+/// before treating them as failed rather than silently still running.
+const STORAGE_ASYNC_CLEAR_TIMEOUT_MS: u64 = 8_000;
+
+/// Synchronous part of the storage wipe: `localStorage` + `sessionStorage`,
+/// reporting actual exception messages in `error` / `sessionError` instead of
+/// swallowing them (M30). `expected_origin` is checked against the live
+/// document BEFORE clearing so a document swap can never wipe a different
+/// origin's storage.
+fn storage_clear_sync_script(expected_origin: &str) -> String {
+    const TEMPLATE: &str = r#"(function(){
+      var expected = __EXPECTED__;
+      var out = { origin: location.origin, localStorageCount: 0 };
+      if (location.origin !== expected) { out.originMismatch = true; return out; }
+      try { out.localStorageCount = localStorage.length; localStorage.clear(); } catch (e) { out.error = (e && e.message) || String(e); }
+      try { sessionStorage.clear(); } catch (e) { out.sessionError = (e && e.message) || String(e); }
+      return out;
+    })()"#;
+    TEMPLATE.replacen(
+        "__EXPECTED__",
+        &serde_json::to_string(expected_origin).unwrap_or_else(|_| "\"\"".into()),
+        1,
+    )
+}
+
+/// Async part of the storage wipe, returned as an `async` IIFE Promise expression
+/// for `eval_promise_poll_wait`. Each category pushes its name into `cleared`
+/// ONLY after every underlying async deletion has RESOLVED; rejections/errors
+/// land in `failed` (and `onsuccess`/`onerror` wrap every IDB request so
+/// `deleteDatabase` completion — not request dispatch — is what resolves; a
+/// blocked IDB delete stays pending until timeout and is reported as failed).
+/// Re-checks the expected origin on EVERY arm: Wait mode re-evaluates this
+/// expression in a new document after a navigation mid-wait.
+fn storage_clear_async_promise_expr(expected_origin: &str) -> String {
+    const TEMPLATE: &str = r#"(async function(){
+      var out = { cleared: [], failed: [] };
+      if (location.origin !== __EXPECTED__) {
+        out.failed.push("origin changed during storage clear");
+        return out;
+      }
+      try {
+        if (window.indexedDB) {
+          var dbs = indexedDB.databases ? await indexedDB.databases() : [];
+          var names = [];
+          for (var i = 0; i < dbs.length; i++) {
+            if (dbs[i] && dbs[i].name) { names.push(dbs[i].name); }
+          }
+          await Promise.all(names.map(function(n){
+            return new Promise(function(resolve, reject){
+              var req = indexedDB.deleteDatabase(n);
+              req.onsuccess = function(){ resolve(true); };
+              req.onerror = function(){ reject(req.error || new Error("deleteDatabase failed")); };
+            });
+          }));
+          out.cleared.push("indexedDB");
+        }
+      } catch (e) { out.failed.push("indexedDB: " + ((e && e.message) || e)); }
+      try {
+        if (window.caches && caches.keys) {
+          var keys = await caches.keys();
+          await Promise.all(keys.map(function(k){ return caches.delete(k); }));
+          out.cleared.push("cacheStorage");
+        }
+      } catch (e) { out.failed.push("cacheStorage: " + ((e && e.message) || e)); }
+      try {
+        if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+          var regs = await navigator.serviceWorker.getRegistrations();
+          await Promise.all(regs.map(function(r){ return r.unregister(); }));
+          out.cleared.push("serviceWorkers");
+        }
+      } catch (e) { out.failed.push("serviceWorkers: " + ((e && e.message) || e)); }
+      return out;
+    })()"#;
+    TEMPLATE.replacen(
+        "__EXPECTED__",
+        &serde_json::to_string(expected_origin).unwrap_or_else(|_| "\"\"".into()),
+        1,
+    )
+}
+
+/// Pure reduction of the sync clear result and the awaited async clear result
+/// (`eval_promise_poll_wait` resolved value — its own `{cleared, failed}` object,
+/// or a `{error}` timeout/rejection envelope) into `(cleared_names, errors)`.
+/// Only names with zero errors for that category enter `cleared_names`.
+fn collect_storage_outcome(
+    sync_res: &serde_json::Value,
+    async_res: &serde_json::Value,
+) -> (Vec<String>, Vec<String>) {
+    let mut cleared: Vec<String> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let non_empty_str = |v: &serde_json::Value, key: &str| {
+        v.get(key)
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+
+    if let Some(e) = non_empty_str(sync_res, "evalError") {
+        errors.push(format!("storage eval: {e}"));
+    } else if sync_res.get("originMismatch").and_then(|v| v.as_bool()) == Some(true) {
+        errors.push("page origin changed during storage clear (localStorage/sessionStorage not cleared)".to_string());
+    } else {
+        match non_empty_str(sync_res, "error") {
+            Some(e) => errors.push(format!("localStorage: {e}")),
+            None => cleared.push("localStorage".to_string()),
+        }
+        match non_empty_str(sync_res, "sessionError") {
+            Some(e) => errors.push(format!("sessionStorage: {e}")),
+            None => cleared.push("sessionStorage".to_string()),
+        }
+    }
+
+    let mut async_errs: Vec<String> = Vec::new();
+    let mut async_failed_names: Vec<&'static str> = Vec::new();
+    if let Some(e) = non_empty_str(async_res, "error") {
+        async_errs.push(format!("async storage clear: {e}"));
+        // Whole awaited promise failed/timed out: no async category is proven
+        // cleared (collect_storage_outcome simply never adds them below).
+        async_failed_names.extend(["indexedDB", "cacheStorage", "serviceWorkers"]);
+    } else {
+        if let Some(arr) = async_res.get("failed").and_then(|v| v.as_array()) {
+            for s in arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                for name in ["indexedDB", "cacheStorage", "serviceWorkers"] {
+                    if s.starts_with(name) && !async_failed_names.contains(&name) {
+                        async_failed_names.push(name);
+                    }
+                }
+                async_errs.push(s.to_string());
+            }
+        }
+        if let Some(arr) = async_res.get("cleared").and_then(|v| v.as_array()) {
+            for name in ["indexedDB", "cacheStorage", "serviceWorkers"] {
+                let reported_cleared = arr.iter().any(|v| v.as_str() == Some(name));
+                if reported_cleared && !async_failed_names.contains(&name) {
+                    cleared.push(name.to_string());
+                }
+            }
+        }
+    }
+    errors.extend(async_errs);
+    (cleared, errors)
 }
 
 /// Tauri command wrapper for [`clear_site_data_inner`].
@@ -1288,7 +1513,11 @@ pub async fn insert_to_page(
 
 #[cfg(test)]
 mod tests {
-    use super::{foreign_origin_storage_error, is_same_origin, page_origin_from_value, step_zoom};
+    use super::{
+        collect_storage_outcome, cookie_domain_matches_host, foreign_origin_storage_error,
+        is_same_origin, page_origin_from_value, step_zoom, storage_clear_async_promise_expr,
+        storage_clear_sync_script,
+    };
     use serde_json::json;
 
     #[test]
@@ -1346,6 +1575,147 @@ mod tests {
         // Unknown current page origin is stated explicitly, not blank.
         let unknown = foreign_origin_storage_error("https://other.example", "", 0);
         assert!(unknown.contains("unknown (origin eval failed)"));
+    }
+
+    #[test]
+    fn cookie_domain_match_covers_subdomains_and_rejects_lookalikes() {
+        // Dot-prefixed domain cookies cover their subdomains.
+        assert!(cookie_domain_matches_host(
+            ".example.com",
+            "app.example.com"
+        ));
+        assert!(cookie_domain_matches_host(".example.com", "example.com"));
+        assert!(cookie_domain_matches_host(
+            ".Example.COM",
+            "APP.example.com"
+        ));
+        assert!(cookie_domain_matches_host(
+            ".example.com.",
+            "app.example.com"
+        ));
+        // Host-only cookies (WebView2 reports them WITHOUT a leading dot)
+        // match their own host only — never a parent/child domain.
+        assert!(cookie_domain_matches_host("example.com", "example.com"));
+        assert!(!cookie_domain_matches_host(
+            "example.com",
+            "a.b.example.com"
+        ));
+        assert!(!cookie_domain_matches_host(
+            "example.com",
+            "app.example.com"
+        ));
+        // Suffix lookalikes must NEVER match.
+        assert!(!cookie_domain_matches_host(
+            ".example.com",
+            "evil-example.com"
+        ));
+        assert!(!cookie_domain_matches_host(
+            "example.com",
+            "evil-example.com"
+        ));
+        assert!(!cookie_domain_matches_host("example.com", "badexample.com"));
+        assert!(!cookie_domain_matches_host(
+            "sub.example.com",
+            "example.com"
+        ));
+        assert!(!cookie_domain_matches_host(
+            "example.com",
+            "example.com.evil.net"
+        ));
+        // IP literals only match exactly (never as a subdomain suffix).
+        assert!(cookie_domain_matches_host("127.0.0.1", "127.0.0.1"));
+        assert!(!cookie_domain_matches_host("127.0.0.1", "x.127.0.0.1"));
+        assert!(!cookie_domain_matches_host("127.0.0.1", "127.0.0.2"));
+        assert!(!cookie_domain_matches_host("", "example.com"));
+        assert!(!cookie_domain_matches_host(".", "example.com"));
+        assert!(!cookie_domain_matches_host("example.com", ""));
+    }
+
+    #[test]
+    fn storage_clear_scripts_await_real_async_deletions() {
+        let sync = storage_clear_sync_script("https://a.example");
+        assert!(sync.contains("localStorage.clear()") && sync.contains("sessionStorage.clear()"));
+        assert!(sync.contains("out.error") && sync.contains("out.sessionError"));
+        assert!(sync.contains("\"https://a.example\""));
+        assert!(sync.contains("originMismatch"));
+
+        let js = storage_clear_async_promise_expr("https://a.example");
+        assert!(js.trim_start().starts_with("(async function()"));
+        assert!(js.contains("\"https://a.example\""));
+        assert!(js.contains("origin changed during storage clear"));
+        for needed in [
+            "indexedDB.deleteDatabase",
+            "req.onsuccess",
+            "req.onerror",
+            "caches.delete(k)",
+            "r.unregister()",
+            "Promise.all(",
+            "out.cleared.push(\"indexedDB\")",
+            "out.failed.push(\"indexedDB:",
+        ] {
+            assert!(
+                js.contains(needed),
+                "missing {needed} in async script: {js}"
+            );
+        }
+    }
+
+    #[test]
+    fn storage_outcome_never_reports_failed_categories_as_cleared() {
+        use serde_json::json;
+        // All succeed → all six names in `cleared`, no errors.
+        let (cleared, errs) = collect_storage_outcome(
+            &json!({ "origin": "https://a.example", "localStorageCount": 3 }),
+            &json!({ "cleared": ["indexedDB", "cacheStorage", "serviceWorkers"], "failed": [] }),
+        );
+        assert!(errs.is_empty(), "{errs:?}");
+        assert_eq!(
+            cleared,
+            vec![
+                "localStorage",
+                "sessionStorage",
+                "indexedDB",
+                "cacheStorage",
+                "serviceWorkers"
+            ]
+        );
+
+        // localStorage threw + IndexedDB rejected (cacheStorage & SW succeeded
+        // per JS report): neither localStorage nor indexedDB listed as cleared.
+        let (c2, e2) = collect_storage_outcome(
+            &json!({ "error": "SecurityError", "localStorageCount": 0 }),
+            &json!({ "cleared": ["cacheStorage", "serviceWorkers"], "failed": ["indexedDB: VersionError"] }),
+        );
+        assert_eq!(c2, vec!["sessionStorage", "cacheStorage", "serviceWorkers"]);
+        assert!(e2.iter().any(|e| e.contains("SecurityError")));
+        assert!(e2.iter().any(|e| e.contains("VersionError")));
+
+        // Promise timeout / rejection envelope `{error: ...}` → zero async names
+        // claimed as cleared, error surfaced.
+        let (c3, e3) = collect_storage_outcome(
+            &json!({ "origin": "https://a.example" }),
+            &json!({ "error": "timed out waiting for async result" }),
+        );
+        assert_eq!(c3, vec!["localStorage", "sessionStorage"]);
+        assert!(e3.iter().any(|e| e.contains("timed out")));
+
+        // Sync `eval_webview` Err mapped into `evalError` → localStorage AND
+        // sessionStorage both unproven → neither claimed cleared.
+        let (c4, e4) = collect_storage_outcome(
+            &json!({ "evalError": "页面正在跳转" }),
+            &json!({ "cleared": ["cacheStorage"], "failed": [] }),
+        );
+        assert_eq!(c4, vec!["cacheStorage"]);
+        assert!(e4.iter().any(|e| e.contains("页面正在跳转")));
+
+        // Origin changed before the sync script ran: nothing was cleared and
+        // no storage category may be claimed.
+        let (c5, e5) = collect_storage_outcome(
+            &json!({ "origin": "https://b.example", "originMismatch": true }),
+            &json!({}),
+        );
+        assert!(c5.is_empty(), "{c5:?}");
+        assert!(e5.iter().any(|e| e.contains("origin changed")));
     }
 
     #[test]

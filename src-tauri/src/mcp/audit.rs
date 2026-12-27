@@ -47,6 +47,8 @@ pub const MAX_AUDIT_MAX_ENTRIES: u32 = 5000;
 const AUDIT_FILE: &str = "mcp-audit-log.jsonl";
 const MAX_ARG_CHARS: usize = 2000;
 const MAX_ERROR_CHARS: usize = 500;
+const MAX_CLIENT_CHARS: usize = 200;
+const MAX_TOOL_CHARS: usize = 128;
 
 /// Coalesce appended lines for up to this long before hitting the disk.
 const BATCH_WINDOW: Duration = Duration::from_millis(150);
@@ -65,6 +67,8 @@ const SECURITY_WINDOW_MS: u64 = 1_000;
 const SECURITY_GLOBAL_MAX_PER_WINDOW: usize = 5;
 /// Bound on tracked (kind, source) buckets before stale ones are dropped.
 const SECURITY_TRACK_MAX: usize = 256;
+/// Idle window after which an untouched security bucket can be dropped (60s).
+const SECURITY_BUCKET_RETAIN_MS: u64 = SECURITY_WINDOW_MS * 60;
 
 /// One audited MCP tool call (or a security summary row for `<auth>` / `<rate_limit>`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -147,6 +151,10 @@ struct MemoryState {
     /// superseded by a compaction rewrite or initial-load merge are skipped
     /// idempotently instead of duplicated.
     unflushed: BTreeMap<u64, AuditEntry>,
+    /// Entry ids that Append flushed to disk BEFORE the initial load
+    /// succeeded (transient read failure). The retried LoadInitial parses them
+    /// from disk; these ring copies must be dropped instead of appended again.
+    preload_flushed_ids: std::collections::HashSet<u64>,
     since_compact: u32,
 }
 
@@ -211,6 +219,7 @@ impl McpAuditLog {
             load_queued: false,
             load_waiters: Vec::new(),
             unflushed: BTreeMap::new(),
+            preload_flushed_ids: std::collections::HashSet::new(),
             since_compact: 0,
         }));
         let io_lock = Arc::new(Mutex::new(()));
@@ -286,13 +295,10 @@ impl McpAuditLog {
         Some(reply_rx)
     }
 
-    fn record_inner(
-        &self,
-        mut entry: AuditEntry,
-        max: usize,
-        persist: bool,
-        path: Option<PathBuf>,
-    ) {
+    fn record_inner(&self, entry: AuditEntry, max: usize, persist: bool, path: Option<PathBuf>) {
+        // Central choke point: cap every string field BEFORE it is cloned into
+        // ring / unflushed / disk batches (and on JSONL load below).
+        let mut entry = sanitize_entry(entry);
         let mut state = self.inner.lock();
         state.max_entries = max;
         state.persist_desired = persist;
@@ -417,6 +423,7 @@ impl McpAuditLog {
             let mut state = self.inner.lock();
             state.ring.clear();
             state.unflushed.clear();
+            state.preload_flushed_ids.clear();
             state.since_compact = 0;
             // Never reload the just-cleared file on a later read, and invalidate
             // any queued/in-flight LoadInitial merge.
@@ -484,8 +491,23 @@ impl McpAuditLog {
         let source = sanitize_source_ip(client_ip);
         let emit_total: Option<u64> = {
             let mut st = self.auth_state.lock();
-            if st.buckets.len() > SECURITY_TRACK_MAX {
-                st.buckets.clear();
+            // Drop idle (>60s) buckets first (clock-jump safe via saturating_sub,
+            // so a backwards NTP step never wipes active buckets), then if still
+            // at/over cap evict the OLDEST half — never `clear()` all buckets
+            // (an IP spray must not reset active sources' suppressed counts).
+            st.buckets
+                .retain(|_, b| now.saturating_sub(b.window_start_ms) < SECURITY_BUCKET_RETAIN_MS);
+            if st.buckets.len() >= SECURITY_TRACK_MAX {
+                let mut by_age: Vec<((SecurityEventKind, String), u64)> = st
+                    .buckets
+                    .iter()
+                    .map(|(k, b)| (k.clone(), b.window_start_ms))
+                    .collect();
+                by_age.sort_by_key(|(_, start)| *start);
+                let evict = by_age.len().div_ceil(2).max(1);
+                for (k, _) in by_age.into_iter().take(evict) {
+                    st.buckets.remove(&k);
+                }
             }
             if now < st.global_window_start_ms
                 || now.saturating_sub(st.global_window_start_ms) >= SECURITY_WINDOW_MS
@@ -560,6 +582,30 @@ impl McpAuditLog {
     }
 }
 
+fn cap_entry_string(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        s.to_string()
+    } else {
+        format!("{}…", crate::truncate_utf8(s, max_bytes))
+    }
+}
+
+/// Enforce bounded lengths on every string field of an `AuditEntry` (cut on a
+/// UTF-8 char boundary via `crate::truncate_utf8`), so neither a huge
+/// client-reported `clientInfo` nor a hostile/corrupt persisted JSONL line can
+/// bloat the ring, `unflushed`/`retry` backlogs, disk batches or IPC snapshots.
+fn sanitize_entry(mut entry: AuditEntry) -> AuditEntry {
+    entry.tool = cap_entry_string(&entry.tool, MAX_TOOL_CHARS);
+    entry.arguments = cap_entry_string(&entry.arguments, MAX_ARG_CHARS);
+    if let Some(err) = entry.error.take() {
+        entry.error = Some(cap_entry_string(&err, MAX_ERROR_CHARS));
+    }
+    if let Some(client) = entry.client.take() {
+        entry.client = Some(cap_entry_string(&client, MAX_CLIENT_CHARS));
+    }
+    entry
+}
+
 fn trim_ring(entries: &mut VecDeque<AuditEntry>, max: usize) {
     let max = max.max(1);
     let excess = entries.len().saturating_sub(max);
@@ -621,7 +667,7 @@ fn flush_appends(
     io_lock: &Arc<Mutex<()>>,
     retry: &mut BTreeMap<u64, AuditEntry>,
 ) {
-    let (path, to_write): (Option<PathBuf>, Vec<AuditEntry>) = {
+    let (path, to_write, preload_ids): (Option<PathBuf>, Vec<AuditEntry>, Vec<u64>) = {
         let mut state = inner.lock();
         for q in qseqs {
             if let Some(e) = state.unflushed.remove(q) {
@@ -629,11 +675,17 @@ fn flush_appends(
             }
         }
         if retry.is_empty() {
-            (None, Vec::new())
+            (None, Vec::new(), Vec::new())
         } else {
+            let ids = if state.persisted_loaded {
+                Vec::new()
+            } else {
+                retry.values().map(|e| e.id).collect()
+            };
             (
                 state.persist_path.clone(),
                 retry.values().cloned().collect(),
+                ids,
             )
         }
     };
@@ -655,7 +707,16 @@ fn flush_appends(
     }
     let written = {
         let _io = io_lock.lock();
-        append_lines(&path, buf.as_bytes())
+        let res = append_lines(&path, buf.as_bytes());
+        if res.is_ok() && !preload_ids.is_empty() {
+            // Record under io_lock (lock order io_lock -> inner) so a retried
+            // LoadInitial cannot read these lines before their ids are marked.
+            let mut state = inner.lock();
+            if !state.persisted_loaded {
+                state.preload_flushed_ids.extend(preload_ids);
+            }
+        }
+        res
     };
     match written {
         Ok(()) => retry.clear(),
@@ -682,22 +743,46 @@ fn handle_load_initial(
     // operation can interleave with initial history loading. Lock order is
     // strictly `io_lock` → `inner` (never `inner` → `io_lock`).
     let _io = io_lock.lock();
-    let raw_text = match std::fs::read_to_string(path) {
-        Ok(t) => Some(t),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+    // Read BYTES and decode lossily: a crash/power loss mid-line can leave a
+    // torn multi-byte UTF-8 tail. `from_utf8_lossy` + per-line JSON parsing drops
+    // ONLY the broken trailing line; `read_to_string` rejected the WHOLE file on
+    // InvalidData and the compaction write then overwrote all disk history.
+    let (mut loaded, had_disk_content): (Vec<AuditEntry>, bool) = match std::fs::read(path) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            let has_content = !text.trim().is_empty();
+            let parsed = text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<AuditEntry>(line.trim()).ok())
+                .map(sanitize_entry)
+                .collect();
+            (parsed, has_content)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), false),
         Err(e) => {
-            log::warn!("MCP audit log: failed to read persisted log: {}", e);
-            None
+            // Non-NotFound read failure (AV/sharing lock, permissions, IO): never
+            // overwrite the on-disk file with a merge missing its history. Leave
+            // `persisted_loaded = false` (and `load_queued = false`) so a later
+            // record/snapshot retries `LoadInitial`, leave `ring` and `unflushed`
+            // intact so already-queued `Append(qseq)` commands still persist via
+            // `flush_appends`, and notify waiters so UI callers do not stall.
+            log::warn!(
+                "MCP audit log: failed to read persisted log (file left untouched, will retry): {}",
+                e
+            );
+            let waiters = {
+                let mut state = inner.lock();
+                if !state.persisted_loaded {
+                    state.load_queued = false;
+                }
+                std::mem::take(&mut state.load_waiters)
+            };
+            for w in waiters {
+                let _ = w.send(());
+            }
+            return;
         }
     };
-    let mut loaded: Vec<AuditEntry> = raw_text
-        .as_deref()
-        .map(|text| {
-            text.lines()
-                .filter_map(|line| serde_json::from_str::<AuditEntry>(line.trim()).ok())
-                .collect()
-        })
-        .unwrap_or_default();
 
     let (disk_snapshot, waiters): (Option<Vec<AuditEntry>>, Vec<Sender<()>>) = {
         let mut state = inner.lock();
@@ -714,6 +799,14 @@ fn handle_load_initial(
             }
             let max_loaded_id = loaded.iter().map(|e| e.id).max().unwrap_or(0);
             let mut next_id = state.next_id.max(max_loaded_id.saturating_add(1));
+
+            // Entries that a queued Append already flushed to disk while the
+            // first load attempt was failing are now parsed back in `loaded`.
+            // Drop their in-memory ring copies instead of appending duplicates.
+            let preload_flushed = std::mem::take(&mut state.preload_flushed_ids);
+            if !preload_flushed.is_empty() {
+                state.ring.retain(|e| !preload_flushed.contains(&e.id));
+            }
 
             // Entries recorded during startup before this load completed were
             // given provisional ids 1..k which may overlap disk ids. Reassign
@@ -747,10 +840,26 @@ fn handle_load_initial(
             state.persisted_loaded = true;
             let waiters = std::mem::take(&mut state.load_waiters);
             if state.persist_desired {
-                // The full snapshot being written now subsumes all pending
-                // appends so far; their queued `Append(qseq)` messages become
-                // idempotent no-ops via `unflushed`.
-                state.unflushed.clear();
+                // Hand ONLY the qseqs covered by this snapshot to `retry` BEFORE
+                // writing (never a blanket `unflushed.clear()`):
+                // - removing them from `unflushed` makes their already-queued
+                //   `Append(qseq)` messages idempotent no-ops, while entries
+                //   concurrent producers insert during `write_entries` stay in
+                //   `unflushed` for their own later `Append`s;
+                // - on `write_entries` success `retry` is cleared below, so
+                //   those covered entries are never appended a second time;
+                // - on `write_entries` failure they REMAIN in `retry`, and the
+                //   next `Append`/`Flush` retries them via `append_lines` onto
+                //   the original (atomic-rename: untouched) file.
+                let covered: Vec<(u64, AuditEntry)> = state
+                    .unflushed
+                    .iter()
+                    .map(|(q, e)| (*q, e.clone()))
+                    .collect();
+                for (q, e) in covered {
+                    state.unflushed.remove(&q);
+                    retry.insert(q, e);
+                }
                 (Some(snapshot), waiters)
             } else {
                 (None, waiters)
@@ -762,7 +871,7 @@ fn handle_load_initial(
         let wrote = if snap.is_empty() {
             // Nothing to persist and nothing on disk — do not create an
             // empty file unless compaction had something to clean up.
-            if raw_text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            if had_disk_content {
                 write_entries(path, snap)
             } else {
                 Ok(())
@@ -772,7 +881,11 @@ fn handle_load_initial(
         };
         match wrote {
             Ok(()) => retry.clear(),
-            Err(e) => log::warn!("MCP audit log: initial compact write failed: {}", e),
+            Err(e) => log::warn!(
+                "MCP audit log: initial compact write failed ({} entries retained in retry): {}",
+                retry.len(),
+                e
+            ),
         }
     }
     for w in waiters {
@@ -1603,5 +1716,350 @@ mod tests {
         assert_eq!(mem.len(), 400);
         drop(log);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn bare_memory_state(
+        mut ring: Vec<AuditEntry>,
+        qseqs: &[u64],
+        persist_desired: bool,
+        path: &Path,
+    ) -> Arc<Mutex<MemoryState>> {
+        // Mirror `record_inner`: ring[i] and unflushed[qseqs[i]] share the SAME id.
+        assert_eq!(ring.len(), qseqs.len());
+        let mut unflushed = BTreeMap::new();
+        for (i, e) in ring.iter_mut().enumerate() {
+            e.id = (i as u64) + 1;
+            unflushed.insert(qseqs[i], e.clone());
+        }
+        let max_id = ring.iter().map(|e| e.id).max().unwrap_or(0);
+        let next_qseq = qseqs.iter().copied().max().unwrap_or(0) + 1;
+        Arc::new(Mutex::new(MemoryState {
+            ring: ring.into_iter().collect(),
+            next_id: max_id + 1,
+            next_qseq,
+            max_entries: 500,
+            persist_desired,
+            persist_path: Some(path.to_path_buf()),
+            persisted_loaded: false,
+            load_queued: true,
+            load_waiters: Vec::new(),
+            unflushed,
+            preload_flushed_ids: std::collections::HashSet::new(),
+            since_compact: 0,
+        }))
+    }
+
+    #[test]
+    fn load_initial_tolerates_partial_utf8_cjk_tail_and_preserves_history() {
+        let dir = temp_dir("utf8-tail");
+        let path = dir.join("audit.jsonl");
+        let mut bytes = Vec::new();
+        for i in 1..=3u64 {
+            let mut e = entry(i, "navigate", true);
+            e.arguments = serde_json::json!({"hist": i, "note": "历史记录中文"}).to_string();
+            bytes.extend_from_slice(serde_json::to_string(&e).unwrap().as_bytes());
+            bytes.push(b'\n');
+        }
+        // Simulate a crash writing the 4th line mid-way through a 3-byte CJK char.
+        let mut torn = entry(4, "navigate", true);
+        torn.arguments = serde_json::json!({"note": "中文参数结尾测试"}).to_string();
+        let full_line = serde_json::to_string(&torn).unwrap().into_bytes();
+        let pos = full_line
+            .windows(3)
+            .position(|w| w == "中".as_bytes())
+            .expect("contains CJK char");
+        bytes.extend_from_slice(&full_line[..pos + 1]); // only 1st byte of 3
+        assert!(
+            std::str::from_utf8(&bytes).is_err(),
+            "fixture must be invalid UTF-8"
+        );
+        std::fs::write(&path, &bytes).unwrap();
+
+        let sess = marked_entry("sess-1");
+        let inner = bare_memory_state(vec![sess], &[1], true, &path);
+        let (wtx, wrx) = channel();
+        inner.lock().load_waiters.push(wtx);
+
+        let io_lock = Arc::new(Mutex::new(()));
+        let mut retry = BTreeMap::new();
+        handle_load_initial(&path, &inner, &io_lock, &mut retry);
+
+        assert!(
+            wrx.recv_timeout(Duration::from_millis(200)).is_ok(),
+            "waiter notified"
+        );
+        assert!(inner.lock().persisted_loaded);
+        assert!(retry.is_empty());
+        assert!(inner.lock().unflushed.is_empty());
+        assert_eq!(inner.lock().ring.len(), 4, "ring merged disk + session");
+
+        let on_disk = read_jsonl(&path);
+        assert_eq!(
+            on_disk.len(),
+            4,
+            "3 valid historical lines + 1 session entry; torn CJK line skipped"
+        );
+        let hist_ids: Vec<u64> = on_disk
+            .iter()
+            .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.arguments).ok())
+            .filter_map(|v| v.get("hist").and_then(|x| x.as_u64()))
+            .collect();
+        assert_eq!(
+            hist_ids.len(),
+            3,
+            "all 3 historical entries survived: {hist_ids:?}"
+        );
+        assert_eq!(
+            on_disk.iter().filter(|e| marker_of(e) == "sess-1").count(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_initial_non_not_found_read_error_never_overwrites_and_recovers() {
+        let dir = temp_dir("read-err");
+        let path = dir.join("audit.jsonl");
+        // A directory at `path` makes `std::fs::read(path)` fail with a non-NotFound
+        // error on every OS (PermissionDenied / IsADirectory) without chmod tricks.
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("sentinel.txt"), b"keep").unwrap();
+
+        let e1 = marked_entry("keep-s1");
+        let e2 = marked_entry("keep-s2");
+        let inner = bare_memory_state(vec![e1, e2], &[1, 2], true, &path);
+        let (wtx, wrx) = channel();
+        inner.lock().load_waiters.push(wtx);
+
+        let io_lock = Arc::new(Mutex::new(()));
+        let mut retry = BTreeMap::new();
+        handle_load_initial(&path, &inner, &io_lock, &mut retry);
+
+        assert!(
+            wrx.recv_timeout(Duration::from_millis(200)).is_ok(),
+            "waiter notified"
+        );
+        {
+            let st = inner.lock();
+            assert!(
+                !st.persisted_loaded,
+                "persisted_loaded stays false for retry"
+            );
+            assert!(!st.load_queued, "load_queued reset so retry can enqueue");
+            assert_eq!(st.ring.len(), 2, "in-memory ring kept for UI");
+            assert_eq!(
+                st.unflushed.len(),
+                2,
+                "unflushed kept so Appends still write"
+            );
+        }
+        assert!(retry.is_empty());
+        assert!(path.is_dir(), "path never overwritten");
+        assert_eq!(std::fs::read(path.join("sentinel.txt")).unwrap(), b"keep");
+        assert!(!path.with_extension("jsonl.tmp").exists());
+
+        // Subsequent Append(qseq) processing still works normally against unflushed
+        // (here disk append to a directory fails, retaining entries in `retry`).
+        flush_appends(&[1, 2], &inner, &io_lock, &mut retry);
+        assert_eq!(retry.len(), 2, "failed appends retained in retry");
+        assert!(inner.lock().unflushed.is_empty());
+
+        // Heal the path with real history; a later LoadInitial retry merges memory
+        // + disk cleanly, and `retry` leftovers never double-write on top.
+        std::fs::remove_dir_all(&path).unwrap();
+        write_entries(&path, &[entry(50, "navigate", true)]).unwrap();
+        handle_load_initial(&path, &inner, &io_lock, &mut retry);
+        assert!(inner.lock().persisted_loaded);
+        assert!(retry.is_empty());
+        flush_appends(&[], &inner, &io_lock, &mut retry);
+
+        let disk = read_jsonl(&path);
+        assert_eq!(
+            disk.len(),
+            3,
+            "1 disk history + 2 session entries, no duplicates"
+        );
+        assert_eq!(disk.iter().filter(|e| e.id == 50).count(), 1);
+        assert_eq!(disk.iter().filter(|e| marker_of(e) == "keep-s1").count(), 1);
+        assert_eq!(disk.iter().filter(|e| marker_of(e) == "keep-s2").count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_initial_failed_write_retries_covered_entries_without_duplicates() {
+        let dir = temp_dir("write-fail");
+        let path = dir.join("audit.jsonl");
+        write_entries(
+            &path,
+            &[entry(1, "navigate", true), entry(2, "navigate", true)],
+        )
+        .unwrap();
+
+        // Block the atomic write's `.jsonl.tmp` file with a non-empty directory:
+        // `write_entries` fails before touching the real `path`.
+        let tmp = path.with_extension("jsonl.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        std::fs::write(tmp.join("blocker"), b"x").unwrap();
+
+        // Helper gives ids 1 and 2, overlapping disk ids 1, 2 to exercise remap.
+        let e10 = marked_entry("sess-10");
+        let e11 = marked_entry("sess-11");
+        let inner = bare_memory_state(vec![e10, e11], &[10, 11], true, &path);
+        let (wtx, wrx) = channel();
+        inner.lock().load_waiters.push(wtx);
+
+        let io_lock = Arc::new(Mutex::new(()));
+        let mut retry = BTreeMap::new();
+        handle_load_initial(&path, &inner, &io_lock, &mut retry);
+
+        assert!(
+            wrx.recv_timeout(Duration::from_millis(200)).is_ok(),
+            "waiter notified"
+        );
+        let on_disk = read_jsonl(&path);
+        assert_eq!(
+            on_disk.len(),
+            2,
+            "original disk file NOT overwritten on failed write"
+        );
+        assert_eq!(on_disk[0].id, 1);
+        assert_eq!(on_disk[1].id, 2);
+        assert_eq!(
+            retry.len(),
+            2,
+            "covered entries retained in retry: {retry:?}"
+        );
+        assert!(retry.contains_key(&10) && retry.contains_key(&11));
+        assert!(
+            inner.lock().unflushed.is_empty(),
+            "covered qseqs moved out of unflushed"
+        );
+        assert_eq!(inner.lock().ring.len(), 4, "UI memory has merged entries");
+
+        // Unblock disk and run the queued Append(10), Append(11), Flush sequence.
+        std::fs::remove_dir_all(&tmp).unwrap();
+        flush_appends(&[10], &inner, &io_lock, &mut retry);
+        flush_appends(&[11], &inner, &io_lock, &mut retry);
+        flush_appends(&[], &inner, &io_lock, &mut retry);
+
+        assert!(retry.is_empty(), "retry flushed to disk");
+        assert!(inner.lock().unflushed.is_empty());
+        let disk = read_jsonl(&path);
+        assert_eq!(
+            disk.len(),
+            4,
+            "2 original disk lines + 2 retried session lines, written ONCE each"
+        );
+        assert_eq!(disk.iter().filter(|e| marker_of(e) == "sess-10").count(), 1);
+        assert_eq!(disk.iter().filter(|e| marker_of(e) == "sess-11").count(), 1);
+        assert!(disk.iter().any(|e| e.id == 1) && disk.iter().any(|e| e.id == 2));
+        let mut ids: Vec<u64> = disk.iter().map(|e| e.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), disk.len(), "no duplicate ids after retry flush");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_string_fields_are_capped_on_record_and_disk_load() {
+        let log = McpAuditLog::new();
+        for i in 0..30 {
+            let mut e = entry(i + 1, &"t".repeat(10_000), false);
+            e.client = Some("客".repeat(10_000));
+            e.arguments = "参".repeat(10_000);
+            e.error = Some("误".repeat(10_000));
+            log.record_inner(e, 100, false, None);
+        }
+        let snap = log.snapshot_inner(100, false, None);
+        assert_eq!(snap.len(), 30);
+        for e in &snap {
+            assert!(e.client.as_ref().unwrap().chars().count() <= 201);
+            assert!(e.tool.chars().count() <= MAX_TOOL_CHARS + 1);
+            assert!(
+                e.arguments.len() <= MAX_ARG_CHARS + 3,
+                "arg bytes {}",
+                e.arguments.len()
+            );
+            assert!(e.error.as_ref().unwrap().len() <= MAX_ERROR_CHARS + 3);
+        }
+        drop(log);
+
+        // Legacy/corrupt JSONL rows already on disk are capped on load too.
+        let dir = temp_dir("load-cap");
+        let path = dir.join("audit.jsonl");
+        let mut huge1 = entry(1, &"x".repeat(5_000), true);
+        huge1.client = Some("c".repeat(10_000));
+        let mut huge2 = entry(2, "ok_tool", true);
+        huge2.client = Some("y".repeat(10_000));
+        write_entries(&path, &[huge1, huge2]).unwrap();
+
+        let reopened = McpAuditLog::new();
+        let loaded = reopened.snapshot_inner(100, true, Some(path.clone()));
+        assert_eq!(loaded.len(), 2);
+        for e in &loaded {
+            assert!(e.client.as_ref().unwrap().chars().count() <= 201);
+            assert!(e.tool.chars().count() <= MAX_TOOL_CHARS + 1);
+        }
+        reopened.flush_blocking_inner();
+        for e in read_jsonl(&path) {
+            assert!(e.client.as_ref().unwrap().chars().count() <= 201);
+            assert!(e.tool.chars().count() <= MAX_TOOL_CHARS + 1);
+        }
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn security_buckets_evict_oldest_instead_of_clearing_all() {
+        let log = McpAuditLog::new();
+        let base = 10_000_000u64;
+        // Spray 3x bucket cap across distinct IPs with monotonic timestamps
+        // within a few ms (none expire by age during the spray itself).
+        for i in 0..(3 * SECURITY_TRACK_MAX) as u64 {
+            let ip = format!("10.{}.{}.{}", (i / 65536) % 250, (i / 256) % 256, i % 256);
+            log.record_auth_failure_inner(
+                SecurityEventKind::AuthFailed,
+                &ip,
+                base + i / 100,
+                500,
+                false,
+                None,
+            );
+        }
+        {
+            let st = log.auth_state.lock();
+            assert!(
+                st.buckets.len() <= SECURITY_TRACK_MAX,
+                "buckets bounded: {}",
+                st.buckets.len()
+            );
+            assert!(
+                st.buckets.len() > SECURITY_TRACK_MAX / 3,
+                "evicts oldest half rather than clear()-ing everything (got {})",
+                st.buckets.len()
+            );
+        }
+        // Once time advances past retention, stale buckets are dropped by retain
+        // and only the fresh source's bucket remains.
+        let later = base + SECURITY_BUCKET_RETAIN_MS * 10;
+        for i in 0..5u64 {
+            log.record_auth_failure_inner(
+                SecurityEventKind::RateLimited,
+                "203.0.113.7",
+                later + i,
+                500,
+                false,
+                None,
+            );
+        }
+        {
+            let st = log.auth_state.lock();
+            assert!(
+                st.buckets.len() <= 5,
+                "stale buckets retained-dropped once expired (got {})",
+                st.buckets.len()
+            );
+            assert!(st.buckets.keys().any(|(_, src)| src == "203.0.113.7"));
+        }
     }
 }

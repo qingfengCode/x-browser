@@ -735,7 +735,6 @@ pub(crate) async fn run_agent_loop(
             }
             Some(Ok(r)) => r,
             Some(Err(e)) => {
-                let msg = format!("LLM error: {}", e);
                 // Context-window overflow (deepseek-harness 'context-overflow'
                 // trigger): the provider refused the request because the
                 // conversation exceeds the window. Force-compact the history
@@ -747,6 +746,7 @@ pub(crate) async fn run_agent_loop(
                 // output-cap reductions (`min(current/2, window - input - margin)`)
                 // internally first: reaching here means lowering output alone
                 // did not fit, so compacting input is the remaining remedy.
+                // Checked on `e` BEFORE consuming it for the condensed message.
                 if crate::llm::llm_error_is_context_overflow(&e)
                     && overflow_retries < MAX_OVERFLOW_RETRIES
                     && force_compact(&mut messages, context_window, tools_tokens)
@@ -766,6 +766,10 @@ pub(crate) async fn run_agent_loop(
                     );
                     continue;
                 }
+                // Condensed + redacted via AppError (≤500 chars of JSON error
+                // message, URL credentials/query stripped) — never raw
+                // `LlmError` body into steps, UI events, or SQLite `Job.summary`.
+                let msg = format!("LLM error: {}", crate::error::AppError::from(e).message);
                 emit_step(app, Some(&task_id), step_index, &page_state, &msg, "", true);
                 return Err(msg);
             }
@@ -810,18 +814,25 @@ pub(crate) async fn run_agent_loop(
                 false,
             );
             // The partial text may be empty — the helper keeps the turn legal.
-            messages.push(truncated_turn_message(&resp.content));
+            messages
+                .push(truncated_turn_message(&resp.content).with_reasoning(resp.reasoning.clone()));
             messages.push(Message::user(truncated_calls_nudge(goal_paused)));
             continue;
         }
-        messages.push(Message::assistant(
-            if resp.content.is_empty() {
-                None
-            } else {
-                Some(resp.content.clone())
-            },
-            resp.tool_calls.clone(),
-        ));
+        // Keep `reasoning_content` on assistant tool-call history: thinking
+        // models like Kimi/Moonshot require it echoed back on turn 2+ (and the
+        // wire serializer strips it for providers that don't).
+        messages.push(
+            Message::assistant(
+                if resp.content.is_empty() {
+                    None
+                } else {
+                    Some(resp.content.clone())
+                },
+                resp.tool_calls.clone(),
+            )
+            .with_reasoning(resp.reasoning.clone()),
+        );
 
         if resp.tool_calls.is_empty() {
             // No tool call: the model's plain text IS the final result — unless
@@ -874,17 +885,21 @@ pub(crate) async fn run_agent_loop(
         }
 
         // 3. Execute EVERY tool call the model returned (models may emit several
-        //    parallel calls in one turn). `done` finishes the run immediately.
+        //    parallel calls in one turn). `done` ends the turn/run — for an
+        //    ACTIVE goal, the goal round-driver runs ONCE per model turn AFTER
+        //    all sibling tool calls have their results.
         // Images any tool produced this turn attach AFTER the per-call loop as
         // ONE user message (see upsert_image_attachment) — the OpenAI chat
         // protocol only allows image parts in user messages, and inserting one
         // between sibling tool results is rejected by stricter servers.
         let mut round_images: Vec<String> = Vec::new();
-        // Set when the goal round-driver consumed a `done` and injected the
-        // next round's prompt — deferred until the sibling calls of the same
-        // assistant turn have their results (a tool_call without a matching
-        // tool_result is a hard 400 on the next request).
-        let mut goal_round_prompt: Option<String> = None;
+        // Coalesces this turn's `done` calls: only the first `done` supplies
+        // `(success, summary)` to `goal::round_driver` after the tool loop;
+        // duplicate `done` calls get `"duplicate done ignored"` tool_results.
+        // Prompt injection is deferred until all sibling tool_results (and
+        // screenshots) are in `messages` — a tool_call without its matching
+        // tool_result is a hard 400 on the next request.
+        let mut goal_done = crate::agent::goal::TurnDoneTracker::default();
 
         // Parallel fast path: when the model batches ONLY independent reads
         // (the prompts encourage it — get_state + extract + waits…), run them
@@ -1043,87 +1058,42 @@ pub(crate) async fn run_agent_loop(
                         .and_then(|s| s.as_bool())
                         .unwrap_or(true);
                     let error = args.get("error").and_then(|e| e.as_str()).unwrap_or("");
-                    let mut summary = if !success && !error.is_empty() {
+                    let summary = if !success && !error.is_empty() {
                         format!("{}\n原因: {}", summary, error)
                     } else {
                         summary
                     };
-                    // Goal round-driver (deepseek-harness goal-round-driver):
-                    // while a goal is ACTIVE, done() ends the ROUND instead of the
-                    // run — inject the next round's prompt and continue the loop
-                    // automatically, until the goal completes, is blocked (3
-                    // consecutive failed rounds, or the round budget exhausted —
-                    // both surface as a <goal_blocked> wrap-up), or the goal is
-                    // paused/cleared.
-                    if let crate::agent::goal::GoalDecision::Continue { prompt } =
-                        crate::agent::goal::round_driver(&task_id, success)
-                    {
-                        steps.push(json!({
-                            "index": step_index,
-                            "action": "goal_round",
-                            "args": json!({}),
-                            "result": prompt,
-                            "thought": resp.content,
-                            "done": false,
-                        }));
-                        emit_step(
-                            app,
-                            Some(&task_id),
-                            step_index,
-                            &page_state,
-                            "goal_round",
-                            &prompt,
-                            false,
-                        );
-                        // Close done()'s tool_call with its result (the assistant
-                        // turn is already recorded). The round prompt itself is
-                        // deferred: sibling calls AFTER done in the same turn still
-                        // execute below and push their own results, keeping the
-                        // call↔result pairing every OpenAI-compatible server
-                        // enforces.
+                    // Do NOT call `goal::round_driver` per `done` inside the
+                    // loop: N parallel `done`s in ONE model turn would advance
+                    // `rounds_started` / `consecutive_blocked` N times (jumping
+                    // straight to Blocked on turn 1). Record first `done` only
+                    // and evaluate `round_driver` once after the tool loop.
+                    let active_goal = crate::agent::goal::is_active(&task_id);
+                    if goal_done.record(crate::agent::goal::DoneOutcome {
+                        success,
+                        summary,
+                        args,
+                    }) {
                         messages.push(Message::tool_result(
                             &tc.id,
-                            "Round complete — the goal continues; see the next message.",
+                            if active_goal {
+                                "done received — goal round outcome evaluated after sibling tool calls."
+                            } else {
+                                "done received."
+                            },
                         ));
-                        goal_round_prompt = Some(prompt);
+                    } else {
+                        messages.push(Message::tool_result(&tc.id, "duplicate done ignored"));
                         continue;
                     }
-                    // A goal that was auto-blocked (consecutive failures / round
-                    // budget) or explicitly blocked still ends the run unfinished
-                    // even when the model calls done() with its default success=true.
-                    // A PAUSED goal is intentional and finishes cleanly here.
-                    let goal_unfinished = crate::agent::goal::unfinished_reason(&task_id);
-                    if let Some(reason) = &goal_unfinished {
-                        summary.push_str(&format!("\n\n注意：目标未完成（{}）。", reason));
+                    if active_goal {
+                        continue;
                     }
-                    steps.push(json!({
-                        "index": step_index,
-                        "action": "done",
-                        "args": args,
-                        "result": summary,
-                        "thought": resp.content,
-                        "done": true,
-                    }));
-                    emit_step(
-                        app,
-                        Some(&task_id),
-                        step_index,
-                        &page_state,
-                        "done",
-                        &resp.content,
-                        true,
-                    );
-                    // A self-reported failure IS a failure. `success` used to be
-                    // dropped here, so `done(success=false)` was persisted as
-                    // JobStatus::Done, announced as outcome "completed" and
-                    // returned to MCP clients with isError:false — every
-                    // consumer read a run the model itself declared failed as a
-                    // success. The reason is already folded into `summary`.
-                    return Ok(if success && goal_unfinished.is_none() {
-                        AgentRunResult::completed(summary, step_index)
-                    } else {
-                        AgentRunResult::error(summary, step_index)
-                    });
+                    // Plain non-goal run: `done` ends the run NOW without running
+                    // sibling page-mutating tools after completion. The post-loop
+                    // block sees `round_driver` -> Finish (no active goal) and
+                    // returns the recorded result.
+                    break;
                 }
 
                 // Emit the action being attempted (nicer than a page snapshot).
@@ -1196,10 +1166,80 @@ pub(crate) async fn run_agent_loop(
         if !round_images.is_empty() {
             upsert_image_attachment(&mut messages, &mut image_slot, round_images);
         }
-        // The goal round-driver's next-round prompt lands after ALL sibling
-        // results of the turn (pairing-safe position).
-        if let Some(prompt) = goal_round_prompt {
-            push_goal_round_prompt(&mut messages, &prompt);
+
+        // Goal round-driver (deepseek-harness goal-round-driver): while a goal
+        // is ACTIVE, this turn's `done` ends the ROUND instead of the run.
+        // Called AT MOST ONCE per model turn, after ALL sibling tool_results
+        // are in place. On block transition `round_driver` itself returns
+        // `Continue { prompt: wrapup_blocked }`, so the `<goal_blocked>` wrap-up
+        // turn always gets to run once and its next `done` sees `Finish`.
+        let turn_done = if controller.is_cancelled(&task_id) {
+            None
+        } else {
+            goal_done.take()
+        };
+        if let Some(crate::agent::goal::DoneOutcome {
+            success,
+            mut summary,
+            args,
+        }) = turn_done
+        {
+            match crate::agent::goal::round_driver(&task_id, success) {
+                crate::agent::goal::GoalDecision::Continue { prompt } => {
+                    steps.push(json!({
+                        "index": step_index,
+                        "action": "goal_round",
+                        "args": json!({}),
+                        "result": prompt,
+                        "thought": resp.content,
+                        "done": false,
+                    }));
+                    emit_step(
+                        app,
+                        Some(&task_id),
+                        step_index,
+                        &page_state,
+                        "goal_round",
+                        &prompt,
+                        false,
+                    );
+                    // Lands once at the tail after all sibling results.
+                    push_goal_round_prompt(&mut messages, &prompt);
+                }
+                crate::agent::goal::GoalDecision::Finish => {
+                    // A goal that was auto-blocked or explicitly blocked
+                    // still ends the run unfinished even when the model
+                    // calls done(success=true). A PAUSED goal finishes cleanly.
+                    let goal_unfinished = crate::agent::goal::unfinished_reason(&task_id);
+                    if let Some(reason) = &goal_unfinished {
+                        summary.push_str(&format!("\n\n注意：目标未完成（{}）。", reason));
+                    }
+                    steps.push(json!({
+                        "index": step_index,
+                        "action": "done",
+                        "args": args,
+                        "result": summary,
+                        "thought": resp.content,
+                        "done": true,
+                    }));
+                    emit_step(
+                        app,
+                        Some(&task_id),
+                        step_index,
+                        &page_state,
+                        "done",
+                        &resp.content,
+                        true,
+                    );
+                    // A self-reported failure IS a failure (`success=false`
+                    // never persists as JobStatus::Done).
+                    return Ok(if success && goal_unfinished.is_none() {
+                        AgentRunResult::completed(summary, step_index)
+                    } else {
+                        AgentRunResult::error(summary, step_index)
+                    });
+                }
+            }
         }
     }
 
@@ -1445,10 +1485,14 @@ mod tests {
             batch_call("read_procedure", "{}"),
         ];
         assert!(readonly_batch_allowed(&procs, &offered, false));
-        assert!(
-            !readonly_batch_allowed(&procs, &offered, true),
-            "plan mode refuses these two — also when they arrive as a batch"
-        );
+        // `list_procedures`/`read_procedure` are pure reads (`plan_readonly: true`),
+        // so plan mode admits them as a batch too; non-read persistent writes
+        // like `remember_site` stay excluded from the plan read-only allowlist.
+        assert!(readonly_batch_allowed(&procs, &offered, true));
+        assert!(crate::agent::tools::is_plan_readonly_tool(
+            "list_procedures"
+        ));
+        assert!(!crate::agent::tools::is_plan_readonly_tool("remember_site"));
         // …while the reads it allows still batch.
         let reads = [batch_call("get_state", ""), batch_call("extract", "{}")];
         assert!(readonly_batch_allowed(&reads, &offered, true));

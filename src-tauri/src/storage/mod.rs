@@ -74,7 +74,9 @@ pub(crate) fn load_collection<T: serde::de::DeserializeOwned>(
 /// What a command reports for an unreadable collection: where the original
 /// content now lives, and that it was not replaced.
 pub(crate) fn unreadable_data_message(key: &str, reason: &str) -> String {
-    format!("本地存储的「{key}」数据无法解析（{reason}）；原始内容已备份到「{key}.corrupt」，未被覆盖")
+    format!(
+        "本地存储的「{key}」数据无法解析（{reason}）；原始内容已备份到「{key}.corrupt」，未被覆盖"
+    )
 }
 
 pub mod bookmarks;
@@ -108,7 +110,10 @@ mod tests {
         // Nothing stored yet, and the `null` an older build could leave
         // behind: both are "no entries", not corruption.
         assert_eq!(parse_collection::<String>(None).unwrap(), None);
-        assert_eq!(parse_collection::<String>(Some(&json!(null))).unwrap(), None);
+        assert_eq!(
+            parse_collection::<String>(Some(&json!(null))).unwrap(),
+            None
+        );
         assert_eq!(
             parse_collection::<String>(Some(&json!(["a", "b"]))).unwrap(),
             Some(vec!["a".to_string(), "b".to_string()])

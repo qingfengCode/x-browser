@@ -43,8 +43,20 @@ async function refresh() {
   }
 }
 
-function toggle(id: string) {
-  openId.value = openId.value === id ? null : id;
+async function toggle(id: string) {
+  if (openId.value === id) {
+    openId.value = null;
+    return;
+  }
+  openId.value = id;
+  // list_jobs carries only a bounded preview of `data` — load the full job
+  // detail on expansion so older steps/summary are not permanently missing.
+  try {
+    await jobs.loadDetail(id);
+  } catch (err) {
+    console.error("[jobs] load detail failed:", err);
+    toast.error("加载任务详情失败", err);
+  }
 }
 
 async function remove(id: string, e: Event) {

@@ -41,16 +41,72 @@ pub struct AppStore {
     /// a reference to a missing vault entry resolves to "" on the next launch,
     /// so scrubbing there would silently destroy the key.
     scrub_secrets: AtomicBool,
+    /// Set when an EXISTING `settings.json` could not be read or parsed on
+    /// open. Until a full recovery read succeeds, `update_map` refuses to
+    /// write so a transient read failure can never overwrite a healthy file
+    /// (and every other top-level key) with an empty cached map (H09).
+    load_failed: AtomicBool,
+    /// True until `SettingsState` has been populated from a readable store.
+    /// Starts as `load_failed`; cleared once startup secret pass ran on the
+    /// recovered map so a later write/get never uses the stale default mirror.
+    settings_mirror_stale: AtomicBool,
 }
 
 impl AppStore {
     pub fn new(path: PathBuf, initial: Map<String, Value>) -> Arc<Self> {
+        Self::new_with_load_state(path, initial, false)
+    }
+
+    pub(crate) fn new_with_load_state(
+        path: PathBuf,
+        initial: Map<String, Value>,
+        load_failed: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             path,
             io_lock: Mutex::new(()),
             cache: Mutex::new(initial),
             scrub_secrets: AtomicBool::new(true),
+            load_failed: AtomicBool::new(load_failed),
+            settings_mirror_stale: AtomicBool::new(load_failed),
         })
+    }
+
+    /// True while the in-memory `SettingsState` mirror has not been built from
+    /// a readable disk map (startup read failed and was not recovered yet).
+    pub(crate) fn settings_mirror_stale(&self) -> bool {
+        self.settings_mirror_stale.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn mark_settings_mirror_synced(&self) {
+        self.settings_mirror_stale.store(false, Ordering::SeqCst);
+    }
+
+    /// Retry an initial read failure without writing: re-read + adopt the whole
+    /// disk map under `io_lock` and clear `load_failed`. Returns true when the
+    /// cache is now readable (already was, or the retry succeeded).
+    pub(crate) fn try_heal_initial_load(&self) -> bool {
+        if !self.load_failed.load(Ordering::SeqCst) {
+            return true;
+        }
+        let _io_guard = self.io_lock.lock();
+        if !self.load_failed.load(Ordering::SeqCst) {
+            return true;
+        }
+        let Ok(bytes) = std::fs::read(&self.path) else {
+            return false;
+        };
+        let Ok(fresh_map) = serde_json::from_slice::<Map<String, Value>>(&bytes) else {
+            return false;
+        };
+        // Recovered legacy plaintext keys were never migrated into the vault:
+        // keep them verbatim until the settings sync pass migrates them.
+        if super::config::llm_value_has_plaintext_secret(&fresh_map) {
+            self.hold_secret_scrub();
+        }
+        *self.cache.lock() = fresh_map;
+        self.load_failed.store(false, Ordering::SeqCst);
+        true
     }
 
     /// Keep the `llm` entry's secrets exactly as cached (see
@@ -74,17 +130,32 @@ impl AppStore {
     }
 
     /// Open an `AppStore` at `path` reading the current on-disk JSON object
-    /// into the cache (missing file → empty map). Used directly by unit tests.
+    /// into the cache (missing file → empty map, `load_failed = false`; an
+    /// existing file that fails to read or parse → `load_failed = true`).
     pub(crate) fn open_at_path(path: PathBuf) -> Arc<Self> {
-        let initial = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Map<String, Value>>(&b).ok())
-            .unwrap_or_default();
-        Self::new(path, initial)
+        let (initial, load_failed) = match std::fs::read(&path) {
+            Ok(bytes) => match serde_json::from_slice::<Map<String, Value>>(&bytes) {
+                Ok(map) => (map, false),
+                Err(_) => (Map::new(), true),
+            },
+            Err(e) => {
+                let missing = e.kind() == std::io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(&path).is_err();
+                (Map::new(), !missing)
+            }
+        };
+        Self::new_with_load_state(path, initial, load_failed)
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// True while an initial read failure has NOT yet been healed by a
+    /// successful full read. SQLite migration refuses to conclude "nothing to
+    /// import" from such an empty cache (H09/M49).
+    pub(crate) fn is_load_failed(&self) -> bool {
+        self.load_failed.load(Ordering::SeqCst)
     }
 
     pub fn get(&self, key: impl AsRef<str>) -> Option<Value> {
@@ -138,7 +209,30 @@ impl AppStore {
         F: FnOnce(&mut Map<String, Value>) -> Result<T, String>,
     {
         let _io_guard = self.io_lock.lock();
-        let mut candidate = self.cache.lock().clone();
+        let base = if self.load_failed.load(Ordering::SeqCst) {
+            // H09: never build a write on a stale/empty cache produced by a
+            // failed startup read. Re-read the WHOLE file under `io_lock`;
+            // while it is still unreadable/unparseable refuse without touching
+            // disk or cache. Once readable again, adopt it as the base map so
+            // the mutation merges onto every on-disk key and self-heals.
+            let unreadable =
+                || "settings.json 当前无法读取，已拒绝覆盖磁盘文件（请稍后重试）".to_string();
+            let bytes = std::fs::read(&self.path).map_err(|_| unreadable())?;
+            let fresh_map: Map<String, Value> =
+                serde_json::from_slice(&bytes).map_err(|_| unreadable())?;
+            // Legacy plaintext secrets recovered from disk have NOT been
+            // migrated to the keyring: never scrub them into references that
+            // resolve to nothing before the settings sync pass migrates them.
+            if super::config::llm_value_has_plaintext_secret(&fresh_map) {
+                self.hold_secret_scrub();
+            }
+            *self.cache.lock() = fresh_map.clone();
+            self.load_failed.store(false, Ordering::SeqCst);
+            fresh_map
+        } else {
+            self.cache.lock().clone()
+        };
+        let mut candidate = base;
         let out = mutate(&mut candidate)?;
         let scrub = self.scrub_secrets.load(Ordering::SeqCst);
         let clean = if scrub {
@@ -284,19 +378,138 @@ mod tests {
         let disk_text = std::fs::read_to_string(&path).unwrap();
         assert!(!disk_text.contains("sk-plain-text-secret"), "{disk_text}");
         assert!(!disk_text.contains("local-tok"), "{disk_text}");
-        assert!(disk_text.contains("keyring:provider:p1"));
-        assert!(disk_text.contains("keyring:mcp-server:local"));
-        // Cache synced to the exact disk (reference) form too.
-        assert_eq!(
-            store.get("llm").unwrap()["providers"]["p1"]["apiKey"],
-            "keyring:provider:p1"
+        assert!(disk_text.contains("keyring:provider:p1-"));
+        assert!(disk_text.contains("keyring:mcp-server:local-"));
+        // Cache synced to the exact disk (versioned reference) form too.
+        let cached_key = store.get("llm").unwrap()["providers"]["p1"]["apiKey"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            cached_key.starts_with("keyring:provider:p1-"),
+            "{cached_key}"
         );
+        assert!(disk_text.contains(&cached_key));
         assert!(!dir.join(format!("{STORE_FILE}.tmp")).exists());
 
         // Exercise `#[cfg(test)]` delete helper so test builds never warn.
         store.set("scratch", serde_json::json!(1));
         assert!(store.delete("scratch"));
         assert!(!store.delete("scratch"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poisoned_initial_load_refuses_unreadable_disk_then_self_heals_full_map() {
+        let dir = temp_test_dir("appstore-h09");
+        let path = dir.join(STORE_FILE);
+        let original = serde_json::json!({
+            "llm": { "active": "p1", "providers": {} },
+            "credential_names": ["github"],
+            "bookmarks": [{ "url": "https://keep.test", "title": "Keep" }]
+        });
+        let original_bytes = serde_json::to_vec_pretty(&original).unwrap();
+        std::fs::write(&path, &original_bytes).unwrap();
+
+        // Simulate a store whose initial read failed transiently: its cache
+        // holds an empty map, while disk holds every key.
+        let store = AppStore::new_with_load_state(path.clone(), Map::new(), true);
+        assert!(store.get("llm").is_none());
+
+        // Disk still unreadable / unparseable: every write is refused and the
+        // exact file bytes remain untouched.
+        std::fs::write(&path, b"{transiently-truncated").unwrap();
+        let err = store
+            .update_map(|m| {
+                m.insert("bookmarks".into(), serde_json::json!([]));
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(err.contains("无法读取"), "{err}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"{transiently-truncated".to_vec(),
+            "refused write must not alter file bytes"
+        );
+        assert!(
+            store.get("llm").is_none(),
+            "cache not polluted by failed write"
+        );
+
+        // Lock clears / disk readable again: a small single-key write reloads
+        // the full map first and preserves llm + credential_names + bookmarks.
+        std::fs::write(&path, &original_bytes).unwrap();
+        store
+            .update_map(|m| {
+                m.insert("linkage_enabled".into(), serde_json::json!(true));
+                Ok(())
+            })
+            .unwrap();
+
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk["llm"], original["llm"]);
+        assert_eq!(on_disk["credential_names"], original["credential_names"]);
+        assert_eq!(on_disk["bookmarks"], original["bookmarks"]);
+        assert_eq!(on_disk["linkage_enabled"], serde_json::json!(true));
+
+        // Also prove `open_at_path` itself flags an existing unreadable file.
+        std::fs::write(&path, b"not json").unwrap();
+        let reopened = AppStore::open_at_path(path.clone());
+        assert!(reopened.update_map(|_| Ok(())).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"not json");
+
+        // Missing file is NOT a failed load: fresh creation writes normally.
+        let missing_path = dir.join("fresh.json");
+        let fresh = AppStore::open_at_path(missing_path.clone());
+        fresh
+            .update_map(|m| {
+                m.insert("a".into(), serde_json::json!(1));
+                Ok(())
+            })
+            .unwrap();
+        assert!(missing_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poisoned_initial_load_heal_keeps_legacy_plaintext_secrets_until_migrated() {
+        let dir = temp_test_dir("appstore-h09-secrets");
+        let path = dir.join(STORE_FILE);
+        let original = serde_json::json!({
+            "llm": {
+                "active": "p1",
+                "providers": {
+                    "p1": { "name": "p", "apiKey": "sk-legacy-plain", "baseUrl": "https://x.test/v1" }
+                }
+            },
+            "bookmarks": []
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&original).unwrap()).unwrap();
+
+        // Transient startup read failure, then the file becomes readable and
+        // an unrelated write heals the cache.
+        let store = AppStore::new_with_load_state(path.clone(), Map::new(), true);
+        store
+            .update_map(|m| {
+                m.insert("linkage_enabled".into(), serde_json::json!(true));
+                Ok(())
+            })
+            .unwrap();
+
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            on_disk["llm"]["providers"]["p1"]["apiKey"], "sk-legacy-plain",
+            "heal must not scrub plaintext into a reference the vault never received"
+        );
+        assert_eq!(on_disk["bookmarks"], original["bookmarks"]);
+        assert!(
+            store.secret_scrub_held(),
+            "scrub stays off until the settings sync migrates the recovered keys"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

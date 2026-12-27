@@ -3,9 +3,11 @@ import { createPinia, setActivePinia } from "pinia";
 import { nextTick, watch } from "vue";
 import { flushPromises, mount } from "@vue/test-utils";
 
-const { confirmHandlers, askHandlers, resolveAction, resolveAsk, contentAppliedMock, isContentHiddenMock } = vi.hoisted(() => ({
+const { confirmHandlers, askHandlers, closedHandlers, doneHandlers, resolveAction, resolveAsk, contentAppliedMock, isContentHiddenMock } = vi.hoisted(() => ({
   confirmHandlers: [] as ((c: unknown) => void)[],
   askHandlers: [] as ((a: unknown) => void)[],
+  closedHandlers: [] as ((p: unknown) => void)[],
+  doneHandlers: [] as ((d: unknown) => void)[],
   resolveAction: vi.fn().mockResolvedValue(undefined),
   resolveAsk: vi.fn().mockResolvedValue(undefined),
   contentAppliedMock: vi.fn().mockResolvedValue(undefined),
@@ -24,6 +26,14 @@ vi.mock("../lib/tauri", async (importOriginal) => {
       askHandlers.push(h);
       return Promise.resolve(() => {});
     },
+    onAgentDialogClosed: (h: (p: unknown) => void) => {
+      closedHandlers.push(h);
+      return Promise.resolve(() => {});
+    },
+    onAgentDone: (h: (d: unknown) => void) => {
+      doneHandlers.push(h);
+      return Promise.resolve(() => {});
+    },
     resolveAgentAction: resolveAction,
     resolveAgentAsk: resolveAsk,
   };
@@ -35,7 +45,7 @@ vi.mock("../lib/contentHidden", () => ({
 }));
 
 import McpConfirmHost from "./McpConfirmHost.vue";
-import { mcpDialogOpen, mcpPendingQueueCount, openNextMcpDialog } from "../lib/mcpDialog";
+import { isGlobalDialogTask, mcpDialogOpen, mcpPendingQueueCount, openNextMcpDialog } from "../lib/mcpDialog";
 
 const confirm = (requestId: string, taskId = "mcp") => ({
   requestId,
@@ -73,6 +83,8 @@ describe("McpConfirmHost", () => {
     setActivePinia(createPinia());
     confirmHandlers.length = 0;
     askHandlers.length = 0;
+    closedHandlers.length = 0;
+    doneHandlers.length = 0;
     resolveAction.mockClear();
     resolveAsk.mockClear();
     contentAppliedMock.mockReset();
@@ -88,6 +100,7 @@ describe("McpConfirmHost", () => {
     document.body.innerHTML = "";
     mcpPendingQueueCount.value = 0;
     mcpDialogOpen.value = false;
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -224,5 +237,112 @@ describe("McpConfirmHost", () => {
     expect(sibling).not.toHaveBeenCalled();
     expect(mcpDialogOpen.value).toBe(false);
     document.removeEventListener("keydown", sibling, true);
+  });
+
+  it("M07: isGlobalDialogTask covers mcp/script-/task- and global host claims script-/task- cards while SceneRunner predicate rejects them", async () => {
+    expect(isGlobalDialogTask("mcp")).toBe(true);
+    expect(isGlobalDialogTask("mcp-123")).toBe(true);
+    expect(isGlobalDialogTask("script-abc")).toBe(true);
+    expect(isGlobalDialogTask("task-uuid-1")).toBe(true);
+    expect(isGlobalDialogTask("chat-1")).toBe(false);
+    expect(isGlobalDialogTask("job-1")).toBe(false);
+    expect(isGlobalDialogTask("script-")).toBe(false);
+    expect(isGlobalDialogTask("task-")).toBe(false);
+    expect(isGlobalDialogTask("")).toBe(false);
+    expect(isGlobalDialogTask(undefined)).toBe(false);
+    expect(isGlobalDialogTask(null)).toBe(false);
+
+    wrapper = await mountHost();
+    confirmHandlers[0](confirm("s1", "script-run-1"));
+    await nextTick();
+    expect(wrapper.find(".title").text()).toBe("后台 / 脚本智能体请求确认");
+    // SceneRunner-style predicate rejects global task ids so no double host.
+    const sceneRunnerClaims = (taskId?: string) => !isGlobalDialogTask(taskId);
+    expect(sceneRunnerClaims("script-run-1")).toBe(false);
+
+    await wrapper.find("button.ghost").trigger("click");
+    await flushPromises();
+    expect(resolveAction).toHaveBeenCalledWith("s1", false);
+
+    confirmHandlers[0](confirm("t1", "task-9f8e"));
+    await nextTick();
+    expect(wrapper.find(".title").text()).toBe("后台 / 脚本智能体请求确认");
+    await wrapper.find("button.ghost").trigger("click");
+    await flushPromises();
+
+    // MCP title stays exact for MCP ids.
+    confirmHandlers[0](confirm("m1", "mcp"));
+    await nextTick();
+    expect(wrapper.find(".title").text()).toBe("外部 MCP 客户端请求确认");
+  });
+
+  it("M06: hides 本会话默认允许 checkbox on noAutoAllow cards and never arms from them", async () => {
+    wrapper = await mountHost();
+    confirmHandlers[0]({ ...confirm("up-1", "mcp-up"), action: "upload", noAutoAllow: true });
+    await nextTick();
+    expect(wrapper.find('input[type="checkbox"]').exists()).toBe(false);
+    expect(wrapper.find(".remember").exists()).toBe(false);
+    expect(wrapper.text()).toContain("此类高风险操作每次都需要人工确认");
+
+    await wrapper.find("button.primary").trigger("click");
+    await flushPromises();
+    expect(resolveAction).toHaveBeenCalledWith("up-1", true);
+
+    // Ordinary card shows the checkbox again.
+    confirmHandlers[0](confirm("ok-1", "mcp-ok"));
+    await nextTick();
+    expect(wrapper.find(".remember").exists()).toBe(true);
+  });
+
+  it("M06: 10-minute disarm timer is renewed by human allows only, never by silent auto-approvals", async () => {
+    vi.useFakeTimers();
+    wrapper = await mountHost();
+    confirmHandlers[0](confirm("c0", "mcp"));
+    await nextTick();
+
+    // Arm session auto-allow by checking the box and clicking Allow.
+    await wrapper.find('.remember input[type="checkbox"]').setValue(true);
+    await wrapper.find("button.primary").trigger("click");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(resolveAction).toHaveBeenCalledWith("c0", true);
+
+    // 9 minutes of silent traffic (each silent approval used to reset the timer).
+    for (let i = 0; i < 9; i++) {
+      await vi.advanceTimersByTimeAsync(60_000);
+      confirmHandlers[0](confirm(`auto-${i}`, "mcp"));
+      expect(resolveAction).toHaveBeenCalledWith(`auto-${i}`, true, true);
+    }
+    resolveAction.mockClear();
+
+    // 61s later (>10 min since last human allow) sessionAutoAllow has disarmed:
+    // an ordinary confirm now shows a card instead of silently auto-approving.
+    await vi.advanceTimersByTimeAsync(61_000);
+    confirmHandlers[0](confirm("after-idle", "mcp"));
+    await nextTick();
+    expect(wrapper.text()).toContain("按钮");
+    expect(resolveAction).not.toHaveBeenCalledWith("after-idle", true, true);
+  });
+
+  it("M09: closed event and agent-done clear cards locally without calling resolve (no error toast on second window)", async () => {
+    wrapper = await mountHost();
+    confirmHandlers[0](confirm("c-remote", "mcp-remote"));
+    await nextTick();
+    expect(wrapper.find(".modal-overlay").exists()).toBe(true);
+
+    closedHandlers[0]({ taskId: "mcp-remote", requestIds: ["c-remote"] });
+    await nextTick();
+    expect(wrapper.find(".modal-overlay").exists()).toBe(false);
+    expect(resolveAction).not.toHaveBeenCalled();
+
+    confirmHandlers[0](confirm("c-done", "task-abc"));
+    askHandlers[0](ask("a-other", "mcp-other"));
+    await nextTick();
+    doneHandlers[0]({ taskId: "task-abc", running: false, outcome: "completed", summary: "" });
+    await nextTick();
+    // Only c-done belonged to task-abc; a-other remains queued.
+    expect(mcpDialogOpen.value).toBe(true);
+    expect(wrapper.text()).toContain("选哪个");
+    expect(resolveAction).not.toHaveBeenCalled();
+    expect(resolveAsk).not.toHaveBeenCalled();
   });
 });

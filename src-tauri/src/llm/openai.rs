@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::provider::{
     assemble_stream_tool_calls, est_tools_tokens, request_timeout_secs, ChatRequest, ChatResponse,
-    FunctionCall, LlmError, Message, SseFramer, StreamEvent, Tool, ToolCall, Usage,
+    FunctionCall, LlmError, Message, Role, SseFramer, StreamEvent, Tool, ToolCall, Usage,
 };
 use crate::storage::{ProviderConfig, ThinkingMode};
 
@@ -684,6 +684,24 @@ fn wrapped_error(body: &serde_json::Value) -> Option<String> {
     })
 }
 
+/// Max length of an error body stored on `LlmError` (and thus carried into
+/// logs / error chains before `AppError` condensation). Retry classifiers in
+/// `send` read the full fetched body BEFORE constructing `LlmError`.
+const LLM_ERROR_STORED_MAX_CHARS: usize = 4096;
+
+/// Redact URL query strings / userinfo and cap stored error text so raw
+/// provider HTML / echoed API keys never leak into persisted errors or logs.
+fn sanitize_error_body(text: &str) -> String {
+    let redacted = redact_urls(text);
+    if redacted.chars().count() <= LLM_ERROR_STORED_MAX_CHARS {
+        redacted
+    } else {
+        let mut out: String = redacted.chars().take(LLM_ERROR_STORED_MAX_CHARS).collect();
+        out.push('…');
+        out
+    }
+}
+
 /// What a body that arrived with a success status turned out to be — the
 /// status alone doesn't say (see [`wrapped_error`]).
 #[derive(Debug)]
@@ -692,7 +710,10 @@ enum BodyVerdict {
     Completion(RespBody),
     /// The provider's own error.
     Error(String),
-    /// Anything else: an empty body, an HTML page, JSON of an unknown shape.
+    /// JSON object shaped like a response attempt but failing `RespBody`
+    /// deserialization; carries the concrete serde field/type error.
+    SchemaMismatch(String),
+    /// Anything else: an empty body, an HTML page, non-object JSON.
     Unusable,
 }
 
@@ -704,8 +725,10 @@ fn classify_body(body: &str) -> BodyVerdict {
     if let Some(message) = wrapped_error(&value) {
         return BodyVerdict::Error(message);
     }
+    let is_object = value.is_object();
     match serde_json::from_value(value) {
         Ok(parsed) => BodyVerdict::Completion(parsed),
+        Err(e) if is_object => BodyVerdict::SchemaMismatch(redact_urls(&e.to_string())),
         Err(_) => BodyVerdict::Unusable,
     }
 }
@@ -713,34 +736,40 @@ fn classify_body(body: &str) -> BodyVerdict {
 /// The error message for a success-status body that is neither what the
 /// request asked for (`expected`) nor a provider error. Quoted, because the
 /// body is the only thing that can tell an HTML block page from a JSON of
-/// an unexpected shape.
+/// an unexpected shape. `schema_error` adds the concrete serde mismatch cause.
 fn unusable_body(
     expected: &str,
     status: u16,
     content_type: &str,
     body: &str,
     len: usize,
+    schema_error: Option<&str>,
 ) -> String {
     let kind = if content_type.is_empty() {
         "未声明 Content-Type"
     } else {
         content_type
     };
-    if body.trim().is_empty() {
-        return format!("模型服务返回了空响应（HTTP {status}，{kind}），期望的是「{expected}」");
-    }
-    let size = if len >= NON_STREAM_BODY_MAX_BYTES {
-        format!(
-            "超过 {} MB，仅显示开头部分",
-            NON_STREAM_BODY_MAX_BYTES / (1024 * 1024)
-        )
+    let base = if body.trim().is_empty() {
+        format!("模型服务返回了空响应（HTTP {status}，{kind}），期望的是「{expected}」")
     } else {
-        format!("{len} 字节")
+        let size = if len >= NON_STREAM_BODY_MAX_BYTES {
+            format!(
+                "超过 {} MB，仅显示开头部分",
+                NON_STREAM_BODY_MAX_BYTES / (1024 * 1024)
+            )
+        } else {
+            format!("{len} 字节")
+        };
+        format!(
+            "模型服务返回的不是「{expected}」（HTTP {status}，{kind}，{size}）：{}",
+            body_excerpt(body)
+        )
     };
-    format!(
-        "模型服务返回的不是「{expected}」（HTTP {status}，{kind}，{size}）：{}",
-        body_excerpt(body)
-    )
+    match schema_error.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(detail) => format!("{base}（字段解析错误：{}）", body_excerpt(detail)),
+        None => base,
+    }
 }
 
 /// A parsed completion body as the canonical response. Shared by the
@@ -805,7 +834,11 @@ fn completion_response(parsed: RespBody) -> Result<ChatResponse, LlmError> {
             }
             ToolCall {
                 id,
-                kind: t.kind,
+                kind: if t.kind.trim().is_empty() {
+                    "function".to_string()
+                } else {
+                    t.kind
+                },
                 function: FunctionCall {
                     name: t.function.name,
                     arguments: t.function.arguments,
@@ -814,11 +847,17 @@ fn completion_response(parsed: RespBody) -> Result<ChatResponse, LlmError> {
         })
         .collect();
 
-    let reasoning = msg.reasoning_content.clone().or(msg.reasoning.clone());
+    // Empty-string `reasoning_content` must not shadow a non-empty `reasoning`
+    // (gateways sometimes send both).
+    let reasoning = msg
+        .reasoning_content
+        .filter(|s| !s.trim().is_empty())
+        .or(msg.reasoning)
+        .filter(|r| !r.trim().is_empty());
 
     Ok(ChatResponse {
         content: msg.content.unwrap_or_default(),
-        reasoning: reasoning.filter(|r| !r.trim().is_empty()),
+        reasoning,
         tool_calls,
         truncated: choice.finish_reason.as_deref().is_some_and(is_output_limit),
         usage,
@@ -852,11 +891,45 @@ fn is_failed_finish(reason: &str) -> bool {
     )
 }
 
+/// Whether this provider expects `reasoning_content` echoed back on assistant
+/// tool-call history (Moonshot/Kimi thinking models). Everyone else gets the
+/// field omitted — strict OpenAI-compatible endpoints reject unknown fields.
+fn wants_reasoning_content(provider: &ProviderConfig) -> bool {
+    let host = url::Url::parse(&provider.base_url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_else(|| provider.base_url.to_ascii_lowercase());
+    let model = provider.model.trim().to_ascii_lowercase();
+    host.contains("moonshot") || host.contains("kimi") || model.starts_with("kimi")
+}
+
+/// Owned messages for the wire body: keep `reasoning_content` only for
+/// assistant turns of providers that expect it, drop it (and blank strings)
+/// everywhere else so serde's `skip_serializing_if` omits the key entirely.
+fn wire_messages(messages: &[Message], provider: &ProviderConfig) -> Vec<Message> {
+    let pass_reasoning = wants_reasoning_content(provider);
+    messages
+        .iter()
+        .cloned()
+        .map(|mut m| {
+            let keep = pass_reasoning
+                && m.role == Role::Assistant
+                && m.reasoning_content
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+            if !keep {
+                m.reasoning_content = None;
+            }
+            m
+        })
+        .collect()
+}
+
 /// Wire request body (OpenAI shape). Our canonical `Message` already matches.
 #[derive(Debug, Serialize)]
 struct ReqBody<'a> {
     model: &'a str,
-    messages: &'a [Message],
+    messages: Vec<Message>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     tools: &'a [Tool],
     /// Omitted entirely for reasoning models (they only accept temperature=1,
@@ -915,11 +988,12 @@ impl<'a> ReqBody<'a> {
             ThinkingMode::On => (Some(ThinkingParam { kind: "enabled" }), Some(true)),
             ThinkingMode::Off => (Some(ThinkingParam { kind: "disabled" }), Some(false)),
         };
+        let wire_msgs = wire_messages(&req.messages, provider);
         if is_openai_reasoning_model(&provider.model) {
             (
                 ReqBody {
                     model: &provider.model,
-                    messages: &req.messages,
+                    messages: wire_msgs,
                     tools: &req.tools,
                     temperature: None,
                     max_tokens: None,
@@ -934,7 +1008,7 @@ impl<'a> ReqBody<'a> {
             (
                 ReqBody {
                     model: &provider.model,
-                    messages: &req.messages,
+                    messages: wire_msgs,
                     tools: &req.tools,
                     temperature: Some(req.temperature),
                     max_tokens: Some(cap),
@@ -964,6 +1038,7 @@ where
 
 #[derive(Debug, Deserialize)]
 struct RespBody {
+    #[serde(default, deserialize_with = "default_when_null")]
     choices: Vec<Choice>,
     /// Token usage (present on non-streaming responses of every
     /// OpenAI-compatible server).
@@ -1040,13 +1115,16 @@ struct RespToolCall {
     /// id used to fail deserialization of an otherwise complete answer).
     #[serde(default, deserialize_with = "default_when_null")]
     id: String,
-    #[serde(rename = "type")]
+    /// Missing/null normalized to empty here and `"function"` in
+    /// `completion_response` (llama.cpp-style servers omit `type`).
+    #[serde(rename = "type", default, deserialize_with = "default_when_null")]
     kind: String,
     function: RespFunction,
 }
 
 #[derive(Debug, Deserialize)]
 struct RespFunction {
+    #[serde(default, deserialize_with = "default_when_null")]
     name: String,
     #[serde(default, deserialize_with = "default_when_null")]
     arguments: String,
@@ -1071,14 +1149,16 @@ async fn send(
     crate::net::ensure_crypto_provider();
     let url = chat_completions_url(&provider.base_url)?;
     // Both streaming and non-streaming clients come from the proxy-aware,
-    // bounded pool (`client_for_request`): `Manual`/`Off`/`System` and loopback
-    // rules all apply, proxy edits take effect on the next request, and
-    // `System` mode re-reads OS proxy settings after a short TTL. Streaming
-    // relies on the client's idle `read_timeout` (no overall request timeout),
-    // non-streaming adds the overall deadline on the request builder below.
+    // bounded pool (`try_client_for_request`, fail-closed on invalid Manual
+    // proxy settings): `Manual`/`Off`/`System` and loopback rules all apply,
+    // proxy edits take effect on the next request, and `System` mode re-reads
+    // OS proxy settings after a short TTL. Streaming relies on the client's
+    // idle `read_timeout` (no overall request timeout), non-streaming adds the
+    // overall deadline on the request builder below.
     let timeout = std::time::Duration::from_secs(request_timeout_secs(provider, 300));
     let app = crate::net::current_app_handle();
-    let client = crate::net::client_for_request(app.as_ref(), url.as_str(), timeout);
+    let client = crate::net::try_client_for_request(app.as_ref(), url.as_str(), timeout)
+        .map_err(|e| LlmError::InvalidRequest(redact_urls(&e)))?;
     let window = super::provider::effective_context_length(provider.context_length) as usize;
     let input_tokens = est_request_input_tokens(req);
     let mut override_cap: Option<u32> = None;
@@ -1137,7 +1217,7 @@ async fn send(
         }
         return Err(LlmError::Api {
             status: status.as_u16(),
-            body: text,
+            body: sanitize_error_body(&text),
         });
     }
 }
@@ -1156,14 +1236,23 @@ pub async fn chat(provider: &ProviderConfig, req: &ChatRequest) -> Result<ChatRe
         BodyVerdict::Completion(parsed) => completion_response(parsed),
         BodyVerdict::Error(message) => Err(LlmError::Api {
             status,
-            body: message,
+            body: sanitize_error_body(&message),
         }),
+        BodyVerdict::SchemaMismatch(detail) => Err(LlmError::Parse(unusable_body(
+            "对话补全结果",
+            status,
+            &content_type,
+            &body,
+            bytes.len(),
+            Some(&detail),
+        ))),
         BodyVerdict::Unusable => Err(LlmError::Parse(unusable_body(
             "对话补全结果",
             status,
             &content_type,
             &body,
             bytes.len(),
+            None,
         ))),
     }
 }
@@ -1208,12 +1297,12 @@ fn is_stream_error_value(error: &serde_json::Value) -> bool {
 /// Best-effort message from an OpenAI-style error payload. Handles both
 /// `{"message": "...", ...}` objects and bare strings.
 fn stream_error_message(error: &serde_json::Value) -> String {
-    error
+    let raw = error
         .get("message")
         .and_then(|m| m.as_str())
         .or_else(|| error.as_str())
-        .unwrap_or("unknown stream error")
-        .to_string()
+        .unwrap_or("unknown stream error");
+    sanitize_error_body(raw)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1248,14 +1337,122 @@ struct StreamDelta {
     tool_calls: Vec<StreamToolCall>,
 }
 
+/// Tool-call fragment `index`: lenient `Option<usize>` accepting integers,
+/// integer-valued floats (`0.0`) and numeric strings, with `null`/missing or
+/// non-integer values mapping to `None` (merge then falls back to array
+/// position). Never fails a whole SSE chunk over a malformed index.
+fn opt_usize_lenient<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .or_else(|| {
+                let f = n.as_f64()?;
+                if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= usize::MAX as f64 {
+                    Some(f as usize)
+                } else {
+                    None
+                }
+            }),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<usize>().ok(),
+        _ => None,
+    })
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct StreamToolCall {
-    #[serde(default, deserialize_with = "default_when_null")]
-    index: usize,
+    #[serde(default, deserialize_with = "opt_usize_lenient")]
+    index: Option<usize>,
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
     function: Option<StreamToolCallFunction>,
+}
+
+/// Next unused slot above every existing/in-chunk slot so a collision in the
+/// current chunk gets a fresh key (and keeps its array order via BTreeMap).
+fn next_free_tool_call_key(
+    pending: &std::collections::BTreeMap<usize, (String, String, String)>,
+    used_this_chunk: &std::collections::HashSet<usize>,
+    hint: usize,
+) -> usize {
+    let floor = pending
+        .keys()
+        .next_back()
+        .copied()
+        .unwrap_or(0)
+        .max(used_this_chunk.iter().copied().max().unwrap_or(0))
+        .max(hint);
+    let mut k = floor.saturating_add(1);
+    while pending.contains_key(&k) || used_this_chunk.contains(&k) {
+        k = k.saturating_add(1);
+    }
+    k
+}
+
+/// Merge one `delta.tool_calls` array into the stream's pending slots.
+/// Key is `index` (when present) else position in this array. Within ONE
+/// `delta.tool_calls` array two distinct non-empty `id`s (or two entries at
+/// an already-claimed key) are NEVER merged into the same slot — Ollama-style
+/// all-index-0 parallel calls get separate slots in array order.
+fn merge_stream_tool_call_deltas(
+    pending: &mut std::collections::BTreeMap<usize, (String, String, String)>,
+    tool_calls: Vec<StreamToolCall>,
+) {
+    let mut used_this_chunk: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut key_by_id: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (pos, tc) in tool_calls.into_iter().enumerate() {
+        let mut key = tc.index.unwrap_or(pos);
+        let explicit_id = tc.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let Some(id) = explicit_id {
+            // Same explicit id (same chunk or an earlier chunk) = same call.
+            let known_key = key_by_id.get(id).copied().or_else(|| {
+                pending
+                    .iter()
+                    .find_map(|(k, (eid, _, _))| (eid == id).then_some(*k))
+            });
+            if let Some(existing) = known_key {
+                key = existing;
+            } else if used_this_chunk.contains(&key)
+                || pending
+                    .get(&key)
+                    .is_some_and(|(eid, _, _)| !eid.is_empty() && eid != id)
+            {
+                // A DIFFERENT explicit id already owns this key (Ollama-style
+                // all-index-0 calls streamed across chunks): never overwrite
+                // and concatenate into the previous call.
+                key = next_free_tool_call_key(pending, &used_this_chunk, key);
+            }
+            key_by_id.insert(id.to_string(), key);
+        }
+        // No explicit id: a fragment continuation. It MUST merge into the
+        // pending slot for this key even when an id-bearing fragment already
+        // claimed the key earlier in the same chunk (a gateway batching two
+        // fragments of one call); allocating a fresh slot here lost its args.
+        used_this_chunk.insert(key);
+        let entry = pending
+            .entry(key)
+            .or_insert_with(|| (String::new(), String::new(), String::new()));
+        if let Some(id) = explicit_id {
+            entry.0 = id.to_string();
+        }
+        if let Some(f) = tc.function {
+            if let Some(name) = f.name.filter(|s| !s.is_empty()) {
+                // Most providers send the name once, a few stream it in
+                // fragments — append unless this repeats the full name.
+                if entry.1 != name {
+                    entry.1.push_str(&name);
+                }
+            }
+            if let Some(arguments) = f.arguments {
+                entry.2.push_str(&arguments);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1451,36 +1648,13 @@ pub async fn chat_stream(
                     // as `Thinking` so the UI can show the chain of thought.
                     if let Some(r) = delta
                         .reasoning_content
+                        .filter(|s| !s.is_empty())
                         .or(delta.reasoning)
                         .filter(|r| !r.is_empty())
                     {
                         on_event(StreamEvent::Thinking { text: r });
                     }
-                    for tc in delta.tool_calls {
-                        let entry = pending_tool_calls
-                            .entry(tc.index)
-                            .or_insert_with(|| (String::new(), String::new(), String::new()));
-                        if let Some(id) = tc.id.filter(|s| !s.is_empty()) {
-                            entry.0 = id;
-                        }
-                        if let Some(f) = tc.function {
-                            if let Some(name) = f.name.filter(|s| !s.is_empty()) {
-                                // Most providers send the name once, but a
-                                // few stream it in fragments — overwriting
-                                // kept only the LAST fragment ("na" + "me"
-                                // → "me"), which dispatched as an unknown
-                                // tool while `arguments` (appended below)
-                                // was fine. Append unless this is a repeat
-                                // of the name already accumulated.
-                                if entry.1 != name {
-                                    entry.1.push_str(&name);
-                                }
-                            }
-                            if let Some(arguments) = f.arguments {
-                                entry.2.push_str(&arguments);
-                            }
-                        }
-                    }
+                    merge_stream_tool_call_deltas(&mut pending_tool_calls, delta.tool_calls);
                 }
                 DataHandle::Handled
             }
@@ -1715,14 +1889,23 @@ pub async fn chat_stream(
             // (rate limit wording only) cannot re-bill an answer.
             BodyVerdict::Error(message) => Err(LlmError::Api {
                 status: status.as_u16(),
-                body: message,
+                body: sanitize_error_body(&message),
             }),
+            BodyVerdict::SchemaMismatch(detail) => Err(LlmError::Parse(unusable_body(
+                "SSE 事件流或对话补全结果",
+                status.as_u16(),
+                &content_type,
+                &body,
+                raw.len(),
+                Some(&detail),
+            ))),
             BodyVerdict::Unusable => Err(LlmError::Parse(unusable_body(
                 "SSE 事件流或对话补全结果",
                 status.as_u16(),
                 &content_type,
                 &body,
                 raw.len(),
+                None,
             ))),
         };
     }
@@ -2098,12 +2281,53 @@ mod body_verdict_tests {
             classify_body(r#"{"error":{},"choices":[]}"#),
             BodyVerdict::Completion(_)
         ));
-        // `code: 0` says success: an envelope this doesn't unwrap — reported
-        // with its content, not passed off as an error.
-        assert!(matches!(
-            classify_body(r#"{"code":0,"message":"success","data":{"choices":[]}}"#),
-            BodyVerdict::Unusable
-        ));
+        // `choices` defaults when missing: non-error JSON objects deserialize
+        // as an empty-choices completion, then `completion_response` rejects
+        // the missing choices with a clear `no choices` error (not an error
+        // envelope and not a schema mismatch).
+        for body in [
+            r#"{"code":0,"message":"success","data":{"choices":[]}}"#,
+            r#"{"object":"list"}"#,
+            r#"{"choices":null}"#,
+        ] {
+            let BodyVerdict::Completion(p) = classify_body(body) else {
+                panic!("expected empty-choices completion shape for {body}");
+            };
+            assert!(p.choices.is_empty());
+            assert!(completion_response(p).is_err());
+        }
+    }
+
+    #[test]
+    fn schema_mismatch_carries_serde_detail_into_parse_error() {
+        let BodyVerdict::SchemaMismatch(detail) = classify_body(r#"{"choices":"not-an-array"}"#)
+        else {
+            panic!("non-array choices is a schema mismatch");
+        };
+        assert!(
+            detail.contains("sequence") || detail.contains("invalid type"),
+            "{detail}"
+        );
+        let msg = unusable_body(
+            "对话补全结果",
+            200,
+            "application/json",
+            r#"{"choices":"x"}"#,
+            16,
+            Some(&detail),
+        );
+        assert!(msg.contains("字段解析错误"), "{msg}");
+        assert!(
+            msg.contains("choices") || msg.contains("invalid type"),
+            "{msg}"
+        );
+
+        let BodyVerdict::SchemaMismatch(msg_err) =
+            classify_body(r#"{"choices":[{"message":"string-not-object"}]}"#)
+        else {
+            panic!("string message is a schema mismatch");
+        };
+        assert!(!msg_err.is_empty());
     }
 
     #[test]
@@ -2113,13 +2337,49 @@ mod body_verdict_tests {
             "   ",
             "<html><head><title>403 Forbidden</title></head><body>blocked</body></html>",
             "[1,2,3]",
-            r#"{"object":"list"}"#,
             "\u{feff}",
         ] {
             assert!(
                 matches!(classify_body(body), BodyVerdict::Unusable),
                 "{body:?}"
             );
+        }
+    }
+
+    #[test]
+    fn non_stream_lenient_defaults_accept_missing_and_null_tool_fields() {
+        // Missing choices → empty choices (handled by completion_response),
+        // null choices → empty choices too.
+        for body in [r#"{}"#, r#"{"choices":null}"#] {
+            let parsed: RespBody = serde_json::from_str(body).unwrap();
+            assert!(parsed.choices.is_empty());
+        }
+        // Omitted/null `type` on tool calls and null `name` parse cleanly;
+        // empty `kind` becomes `"function"` in completion_response.
+        for kind_mode in ["missing", "null", "empty", "function"] {
+            let mut tc = serde_json::json!({
+                "id": "c1",
+                "function": { "name": null, "arguments": "{\"x\":1}" }
+            });
+            match kind_mode {
+                "null" => tc["type"] = serde_json::json!(null),
+                "empty" => tc["type"] = serde_json::json!(""),
+                "function" => tc["type"] = serde_json::json!("function"),
+                _ => {}
+            }
+            let body = serde_json::json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": null, "tool_calls": [tc] },
+                    "finish_reason": "tool_calls"
+                }]
+            });
+            let parsed = serde_json::from_value::<RespBody>(body).unwrap();
+            let resp = completion_response(parsed).unwrap();
+            assert_eq!(resp.tool_calls.len(), 1);
+            assert_eq!(resp.tool_calls[0].kind, "function");
+            assert_eq!(resp.tool_calls[0].id, "c1");
+            assert_eq!(resp.tool_calls[0].function.name, "");
+            assert_eq!(resp.tool_calls[0].function.arguments, r#"{"x":1}"#);
         }
     }
 
@@ -2132,16 +2392,17 @@ mod body_verdict_tests {
                 "text/html",
                 "<html>\n  <head><title>Blocked</title></head>\n</html>",
                 48,
+                None,
             ),
             "模型服务返回的不是「SSE 事件流或对话补全结果」（HTTP 200，text/html，48 字节）：\
              <html> <head><title>Blocked</title></head> </html>"
         );
         assert_eq!(
-            unusable_body("对话补全结果", 200, "text/event-stream", "", 0),
+            unusable_body("对话补全结果", 200, "text/event-stream", "", 0, None),
             "模型服务返回了空响应（HTTP 200，text/event-stream），期望的是「对话补全结果」"
         );
         assert_eq!(
-            unusable_body("对话补全结果", 200, "", "{}", 2),
+            unusable_body("对话补全结果", 200, "", "{}", 2, None),
             "模型服务返回的不是「对话补全结果」（HTTP 200，未声明 Content-Type，2 字节）：{}"
         );
     }
@@ -2779,7 +3040,7 @@ mod null_field_tests {
         )
         .unwrap();
         let call = &fragment.choices[0].delta.tool_calls[0];
-        assert_eq!(call.index, 0);
+        assert_eq!(call.index, None);
         assert!(call.id.is_none());
     }
 
@@ -3533,5 +3794,289 @@ mod h17_budget_tests {
                 "history NOT compacted"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod m15_m18_m24_l01_tests {
+    use super::wire_tests::{provider, serve, stream};
+    use super::*;
+
+    fn tc_json(v: serde_json::Value) -> StreamToolCall {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn m15_stream_index_deserializer_accepts_float_int_null_and_missing() {
+        let missing = tc_json(serde_json::json!({"id":"a"}));
+        assert_eq!(missing.index, None);
+        let null = tc_json(serde_json::json!({"index": null, "id":"a"}));
+        assert_eq!(null.index, None);
+        let float = tc_json(serde_json::json!({"index": 0.0, "id":"a"}));
+        assert_eq!(float.index, Some(0));
+        let float2 = tc_json(serde_json::json!({"index": 2.0}));
+        assert_eq!(float2.index, Some(2));
+        let int = tc_json(serde_json::json!({"index": 3}));
+        assert_eq!(int.index, Some(3));
+    }
+
+    #[test]
+    fn m15_parallel_calls_with_missing_or_null_index_stay_separate() {
+        let mut pending = std::collections::BTreeMap::new();
+        merge_stream_tool_call_deltas(
+            &mut pending,
+            vec![
+                tc_json(
+                    serde_json::json!({"id":"call_a","function":{"name":"extract","arguments":"{\"a\":"}}),
+                ),
+                tc_json(
+                    serde_json::json!({"index":null,"id":"call_b","function":{"name":"get_state","arguments":"{}"}}),
+                ),
+            ],
+        );
+        // Fragment continuation for both (index omitted again → position key).
+        merge_stream_tool_call_deltas(
+            &mut pending,
+            vec![
+                tc_json(serde_json::json!({"function":{"arguments":"1}"}})),
+                tc_json(serde_json::json!({"function":{"arguments":""}})),
+            ],
+        );
+        let calls = assemble_stream_tool_calls(pending);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0].id, "call_a");
+        assert_eq!(calls[0].function.name, "extract");
+        assert_eq!(calls[0].function.arguments, r#"{"a":1}"#);
+        assert_eq!(calls[1].id, "call_b");
+        assert_eq!(calls[1].function.name, "get_state");
+        assert_eq!(calls[1].function.arguments, "{}");
+    }
+
+    #[test]
+    fn m15_ollama_all_zero_index_with_distinct_ids_are_not_merged() {
+        let mut pending = std::collections::BTreeMap::new();
+        merge_stream_tool_call_deltas(
+            &mut pending,
+            vec![
+                tc_json(
+                    serde_json::json!({"index":0.0,"id":"call_1","function":{"name":"extract","arguments":"{\"url\":\"https://a.test\"}"}}),
+                ),
+                tc_json(
+                    serde_json::json!({"index":0,"id":"call_2","function":{"name":"get_state","arguments":"{}"}}),
+                ),
+                tc_json(
+                    serde_json::json!({"index":0,"id":"call_3","function":{"name":"click","arguments":"{\"id\":7}"}}),
+                ),
+            ],
+        );
+        let calls = assemble_stream_tool_calls(pending);
+        assert_eq!(calls.len(), 3, "3 distinct calls, not 1 monster: {calls:?}");
+        assert_eq!(calls[0].function.name, "extract");
+        assert_eq!(calls[0].function.arguments, r#"{"url":"https://a.test"}"#);
+        assert_eq!(calls[1].function.name, "get_state");
+        assert_eq!(calls[1].function.arguments, "{}");
+        assert_eq!(calls[2].function.name, "click");
+        assert_eq!(calls[2].function.arguments, r#"{"id":7}"#);
+        let ids: std::collections::HashSet<_> = calls.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids.len(), 3);
+
+        // Same explicit id repeated in one chunk merges fragments instead.
+        let mut pending2 = std::collections::BTreeMap::new();
+        merge_stream_tool_call_deltas(
+            &mut pending2,
+            vec![
+                tc_json(
+                    serde_json::json!({"index":0,"id":"same","function":{"name":"cl","arguments":"{\"x\":"}}),
+                ),
+                tc_json(
+                    serde_json::json!({"index":0,"id":"same","function":{"name":"ick","arguments":"1}"}}),
+                ),
+            ],
+        );
+        let c2 = assemble_stream_tool_calls(pending2);
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].function.name, "click");
+        assert_eq!(c2[0].function.arguments, "{\"x\":1}");
+    }
+
+    #[test]
+    fn m15_distinct_ids_at_same_index_across_chunks_stay_separate() {
+        // Ollama-style: one separate call per chunk, all with index 0.
+        let mut pending = std::collections::BTreeMap::new();
+        merge_stream_tool_call_deltas(
+            &mut pending,
+            vec![tc_json(
+                serde_json::json!({"index":0,"id":"call_1","function":{"name":"extract","arguments":"{\"a\":1}"}}),
+            )],
+        );
+        merge_stream_tool_call_deltas(
+            &mut pending,
+            vec![tc_json(
+                serde_json::json!({"index":0,"id":"call_2","function":{"name":"get_state","arguments":"{}"}}),
+            )],
+        );
+        let calls = assemble_stream_tool_calls(pending);
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].function.name, "extract");
+        assert_eq!(calls[1].id, "call_2");
+        assert_eq!(calls[1].function.name, "get_state");
+    }
+
+    #[test]
+    fn m15_same_chunk_idless_fragment_merges_into_its_call() {
+        // A gateway batching the id-bearing first fragment and an id-less
+        // continuation in the SAME delta tool_calls array.
+        let mut pending = std::collections::BTreeMap::new();
+        merge_stream_tool_call_deltas(
+            &mut pending,
+            vec![
+                tc_json(
+                    serde_json::json!({"index":0,"id":"call_a","function":{"name":"extract","arguments":"{\"a\":"}}),
+                ),
+                tc_json(serde_json::json!({"index":0,"function":{"arguments":"1}"}})),
+            ],
+        );
+        let calls = assemble_stream_tool_calls(pending);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].id, "call_a");
+        assert_eq!(calls[0].function.arguments, "{\"a\":1}");
+    }
+
+    #[tokio::test]
+    async fn m15_stream_wire_handles_float_index_and_missing_index() {
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0.0,\"id\":\"call_a\",\"function\":{\"name\":\"alpha\",\"arguments\":\"{}\"}},{\"index\":0.0,\"id\":\"call_b\",\"function\":{\"name\":\"beta\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        let (result, events) = stream(&base, 5).await;
+        assert!(result.is_ok(), "{result:?}");
+        let done = events
+            .iter()
+            .find(|e| e.starts_with("Done {"))
+            .cloned()
+            .unwrap_or_default();
+        assert!(done.contains("alpha") && done.contains("beta"), "{done}");
+        assert!(
+            !done.contains("alphabeta"),
+            "names not concatenated: {done}"
+        );
+    }
+
+    #[test]
+    fn m18_reasoning_content_only_on_wire_for_kimi_and_moonshot() {
+        let mut p = provider("http://127.0.0.1:9", 5);
+        p.base_url = "https://api.moonshot.cn/v1".into();
+        p.model = "kimi-k2-thinking".into();
+        assert!(wants_reasoning_content(&p));
+
+        let msgs = vec![
+            Message::user("hi"),
+            Message::assistant(Some("answer".into()), vec![]).with_reasoning(Some("chain".into())),
+            Message::tool_result("c1", "out"),
+        ];
+
+        for (base_url, model, keep) in [
+            ("https://api.moonshot.cn/v1", "moonshot-v1-8k", true),
+            ("https://api.kimi.com/coding/v1", "custom-name", true),
+            ("https://gateway.internal/v1", "kimi-k2-0905-preview", true),
+            ("https://api.moonshot.ai/v1", "other", true),
+            ("https://api.openai.com/v1", "gpt-4o", false),
+            ("https://api.deepseek.com/v1", "deepseek-reasoner", false),
+            ("https://open.bigmodel.cn/api/paas/v4", "glm-4.6", false),
+        ] {
+            p.base_url = base_url.into();
+            p.model = model.into();
+            let req = ChatRequest {
+                messages: msgs.clone(),
+                tools: vec![],
+                temperature: 0.7,
+            };
+            let cap = effective_output_cap(&p, est_request_input_tokens(&req));
+            let body =
+                serde_json::to_value(ReqBody::build_with_cap(&p, &req, false, cap).0).unwrap();
+            let arr = body["messages"].as_array().unwrap();
+            if keep {
+                assert_eq!(arr[1]["reasoning_content"], "chain", "{base_url} {model}");
+            } else {
+                assert!(
+                    arr[1].get("reasoning_content").is_none(),
+                    "must omit reasoning_content for {base_url}: {body}"
+                );
+            }
+            assert!(arr[0].get("reasoning_content").is_none());
+            assert!(arr[2].get("reasoning_content").is_none());
+            // Original request history is never mutated.
+            assert_eq!(req.messages[1].reasoning_content.as_deref(), Some("chain"));
+        }
+    }
+
+    #[test]
+    fn m24_error_bodies_are_url_redacted_and_capped() {
+        let body = format!(
+            "upstream https://user:pw@api.example.test/v1/chat?api_key=sk-secret-123 returned fail {}",
+            "x".repeat(20_000)
+        );
+        let clean = sanitize_error_body(&body);
+        assert!(!clean.contains("sk-secret-123"), "{clean}");
+        assert!(!clean.contains("user:pw"), "{clean}");
+        assert!(
+            clean.contains("https://***@api.example.test/v1/chat?<redacted>"),
+            "{clean}"
+        );
+        assert!(clean.chars().count() <= LLM_ERROR_STORED_MAX_CHARS + 1);
+        assert!(clean.ends_with('…'));
+
+        let s = stream_error_message(&serde_json::json!({
+            "message": "rate limit at https://host.test/v1?token=tok-secret"
+        }));
+        assert_eq!(s, "rate limit at https://host.test/v1?<redacted>");
+    }
+
+    #[test]
+    fn l01_empty_reasoning_content_does_not_shadow_reasoning() {
+        let parsed: RespBody = serde_json::from_str(
+            r#"{"choices":[{"message":{"content":"ok","reasoning_content":"","reasoning":"deep thought"},"finish_reason":"stop"}]}"#,
+        )
+        .unwrap();
+        let resp = completion_response(parsed).unwrap();
+        assert_eq!(resp.reasoning.as_deref(), Some("deep thought"));
+
+        let ws: RespBody = serde_json::from_str(
+            r#"{"choices":[{"message":{"content":"ok","reasoning_content":"   ","reasoning":"fallback"},"finish_reason":"stop"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            completion_response(ws).unwrap().reasoning.as_deref(),
+            Some("fallback")
+        );
+    }
+
+    #[tokio::test]
+    async fn l01_stream_empty_reasoning_content_falls_back_to_reasoning() {
+        let base = serve(
+            "HTTP/1.1 200 OK",
+            "text/event-stream",
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"\",\"reasoning\":\"think-xyz\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        )
+        .await;
+        let (result, events) = stream(&base, 5).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(
+            events
+                .iter()
+                .any(|e| e.contains("Thinking") && e.contains("think-xyz")),
+            "{events:?}"
+        );
     }
 }

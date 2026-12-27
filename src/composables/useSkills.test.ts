@@ -10,14 +10,36 @@ vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: listenMock }));
 
 let backendItems: Array<Record<string, unknown>> = [];
+let backendRevision = 1;
+let backendInitialized = true;
 let failSaveLibrary = false;
+let failLoadLibrary = false;
 
-function defaultBackendMock(cmd: string, args?: Record<string, unknown>) {
-  if (cmd === "get_skill_library") return Promise.resolve(backendItems);
+function defaultBackendMock(cmd: string, args?: Record<string, unknown>): Promise<unknown> {
+  if (cmd === "get_skill_library_state") {
+    if (failLoadLibrary) return Promise.reject(new Error("disk read failed"));
+    return Promise.resolve({
+      items: JSON.parse(JSON.stringify(backendItems)) as Array<Record<string, unknown>>,
+      revision: backendRevision,
+      initialized: backendInitialized,
+    });
+  }
+  if (cmd === "get_skill_library") {
+    if (failLoadLibrary) return Promise.reject(new Error("disk read failed"));
+    return Promise.resolve(backendItems);
+  }
   if (cmd === "save_skill_library") {
     if (failSaveLibrary) return Promise.reject(new Error("disk full on skill library"));
+    const expected = args?.expectedRevision;
+    if (typeof expected === "number" && expected !== backendRevision) {
+      return Promise.reject(
+        new Error(`SKILL_REVISION_CONFLICT: expected ${expected}, current ${backendRevision}`),
+      );
+    }
     backendItems = (args?.items as Array<Record<string, unknown>>) ?? [];
-    return Promise.resolve(undefined);
+    backendRevision += 1;
+    backendInitialized = true;
+    return Promise.resolve(backendRevision);
   }
   return Promise.resolve(undefined);
 }
@@ -28,7 +50,7 @@ async function importFresh() {
 }
 
 async function flushAsync() {
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 8; i++) {
     await new Promise((r) => setTimeout(r, 0));
   }
 }
@@ -67,7 +89,7 @@ describe("parseSkill", () => {
   });
 });
 
-describe("useSkills pure helpers (L05)", () => {
+describe("useSkills pure helpers (L05, M42)", () => {
   beforeEach(() => {
     localStorage.clear();
   });
@@ -112,23 +134,56 @@ describe("useSkills pure helpers (L05)", () => {
       { id: "missing-1", name: "旧名", description: "旧描述", content: "" },
     ]);
   });
+
+  it("M42: normalizeLibrarySkills never truncates valid long content on read", async () => {
+    const { normalizeLibrarySkills } = await importFresh();
+    const text = "x".repeat(40_000) + "中文结尾";
+    const norm = normalizeLibrarySkills([
+      { id: "big-1", name: "长".repeat(120), description: "d".repeat(500), content: text, source: "s", ts: 5 },
+    ]);
+    expect(norm).toHaveLength(1);
+    expect(norm[0].content).toBe(text);
+    expect(norm[0].content.length).toBe(40_004);
+    expect(norm[0].name).toHaveLength(120);
+    expect(norm[0].description).toHaveLength(500);
+  });
+
+  it("M42: capUtf8Bytes never alters <=64KiB content and cuts >64KiB only on char boundaries", async () => {
+    const { capUtf8Bytes, MAX_SKILL_CONTENT_BYTES } = await importFresh();
+    const enc = new TextEncoder();
+    const valid = "步骤内容🚀".repeat(4000); // 5 chars: 3+3+3+4+1 = 14 bytes? check via encode
+    expect(enc.encode(valid).length).toBeLessThanOrEqual(MAX_SKILL_CONTENT_BYTES);
+    expect(capUtf8Bytes(valid, MAX_SKILL_CONTENT_BYTES)).toBe(valid);
+
+    const over = "汉🚀".repeat(40_000); // way over 64 KiB
+    const capped = capUtf8Bytes(over, MAX_SKILL_CONTENT_BYTES);
+    expect(enc.encode(capped).length).toBeLessThanOrEqual(MAX_SKILL_CONTENT_BYTES);
+    expect(capped.length).toBeGreaterThan(0);
+    // Starts with over's prefix (no partial surrogate / replacement char introduced)
+    expect(over.startsWith(capped)).toBe(true);
+    expect(capped).not.toContain("�");
+  });
 });
 
-describe("useSkills backend persistence (L05)", () => {
+describe("useSkills backend persistence (L05, M42–M45)", () => {
   beforeEach(() => {
     localStorage.clear();
     backendItems = [];
+    backendRevision = 1;
+    backendInitialized = true;
     failSaveLibrary = false;
+    failLoadLibrary = false;
     invokeMock.mockReset();
     invokeMock.mockImplementation(defaultBackendMock);
     listenMock.mockReset();
     listenMock.mockResolvedValue(() => undefined);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
   });
 
   it("addSkill prepends and persists to backend + localStorage; removeSkill drops", async () => {
     const { useSkills } = await importFresh();
     const { skills, addSkill, removeSkill } = useSkills();
-    await flushAsync(); // initial hydration (empty backend, empty local)
+    await flushAsync();
 
     expect(await addSkill({ name: "a", description: "", content: "c" }, "来源")).toBe(true);
     expect(await addSkill({ name: "b", description: "", content: "c2" }, "来源")).toBe(true);
@@ -147,8 +202,29 @@ describe("useSkills backend persistence (L05)", () => {
     expect(persisted.map((s) => s.name)).toEqual(["a"]);
   });
 
-  it("updateSkill edits in place, persists, and rolls back on backend failure", async () => {
+  it("M42: backend-valid 64KiB-sized content survives load + unrelated removeSkill without truncation", async () => {
+    // 21,800 Chinese chars * 3 bytes = 65,400 bytes (<= 65,536 backend limit, > old 8,000 cap).
+    const bigBody = "正".repeat(21_800);
+    backendItems = [
+      { id: "big", name: "大技能", description: "d", content: bigBody, source: "", ts: 1 },
+      { id: "drop", name: "待删", description: "", content: "c", source: "", ts: 2 },
+    ];
     const { useSkills } = await importFresh();
+    const { skills, removeSkill } = useSkills();
+    await flushAsync();
+
+    expect(skills.value.find((s) => s.id === "big")?.content).toBe(bigBody);
+    expect(await removeSkill("drop")).toBe(true);
+
+    // Whole-library save after unrelated removeSkill still carries FULL body.
+    const savedBig = backendItems.find((s) => s.id === "big") as { content: string };
+    expect(savedBig.content).toBe(bigBody);
+    expect(savedBig.content.length).toBe(21_800);
+    expect(backendItems.map((s) => s.id)).toEqual(["big"]);
+  });
+
+  it("updateSkill edits in place, persists, and applies write-time backend caps only", async () => {
+    const { useSkills, MAX_SKILL_CONTENT_BYTES } = await importFresh();
     const { skills, addSkill, updateSkill } = useSkills();
     await flushAsync();
     await addSkill({ name: "旧名", description: "旧描述", content: "旧内容" }, "来源");
@@ -158,32 +234,40 @@ describe("useSkills backend persistence (L05)", () => {
     expect(skills.value[0]).toMatchObject({ name: "新名", description: "新描述", content: "新内容" });
     expect(backendItems[0]).toMatchObject({ name: "新名", content: "新内容" });
 
-    // Partial patch only touches the given fields; caps match parseSkill.
+    // Partial patch only touches the given fields; 9000 chars fit well under 64 KiB now.
     await updateSkill(id, { content: "仅改内容" });
     await updateSkill(id, { name: "   " });
     expect(skills.value[0].name).toBe("新名");
-    await updateSkill(id, { name: "长".repeat(60), description: "d".repeat(300), content: "c".repeat(9000) });
-    expect(skills.value[0].name.length).toBe(40);
-    expect(skills.value[0].description.length).toBe(200);
-    expect(skills.value[0].content.length).toBe(8000);
+    await updateSkill(id, { name: "长".repeat(250), description: "d".repeat(2100), content: "c".repeat(9000) });
+    expect(skills.value[0].name.length).toBe(200);
+    expect(skills.value[0].description.length).toBe(2000);
+    expect(skills.value[0].content.length).toBe(9000);
+
+    // Over-64KiB-byte content is capped on UTF-8 byte budget without splitting chars.
+    await updateSkill(id, { content: "汉".repeat(30_000) }); // 90,000 bytes > 64 KiB
+    const capLen = new TextEncoder().encode(skills.value[0].content).length;
+    expect(capLen).toBeLessThanOrEqual(MAX_SKILL_CONTENT_BYTES);
+    expect(capLen).toBeGreaterThan(65_000);
 
     // Unknown id ignored (no persistence call, resolves true).
     const callsBefore = invokeMock.mock.calls.length;
     expect(await updateSkill("skill-nope", { name: "x" })).toBe(true);
     expect(invokeMock.mock.calls.length).toBe(callsBefore);
 
-    // Backend save fails -> optimistic ref + localStorage rolled back to prev.
+    // Backend save fails -> UI ref + localStorage drop only failed edit, keep committed state.
     failSaveLibrary = true;
     const ok = await updateSkill(id, { name: "不会生效" });
     expect(ok).toBe(false);
-    expect(skills.value[0].name).toHaveLength(40); // previous capped name, not "不会生效"
+    expect(skills.value[0].name).toHaveLength(200);
     expect(skills.value[0].name).not.toBe("不会生效");
     const cache = JSON.parse(localStorage.getItem("xbr-skills")!) as { name: string }[];
     expect(cache[0].name).not.toBe("不会生效");
-    expect(backendItems[0].name).toHaveLength(40); // backend unchanged too
+    expect(backendItems[0].name).toHaveLength(200);
   });
 
   it("addSkill rolls back on save_skill_library failure", async () => {
+    backendInitialized = false;
+    backendItems = [];
     localStorage.setItem(
       "xbr-skills",
       JSON.stringify([{ id: "keep-1", name: "原有", description: "", content: "c", source: "", ts: 1 }]),
@@ -191,6 +275,7 @@ describe("useSkills backend persistence (L05)", () => {
     const { useSkills } = await importFresh();
     const { skills, addSkill } = useSkills();
     await flushAsync();
+    expect(backendItems.map((s) => s.name)).toEqual(["原有"]); // migrated
 
     failSaveLibrary = true;
     const ok = await addSkill({ name: "新增失败", description: "", content: "x" }, "s");
@@ -198,18 +283,51 @@ describe("useSkills backend persistence (L05)", () => {
     expect(skills.value.map((s) => s.name)).toEqual(["原有"]);
   });
 
-  it("migrates localStorage skills to empty backend on first load, then prefers backend", async () => {
+  it("M43: hydration failure aborts add/remove/update (no overwrite from localStorage seed) and later retry works", async () => {
+    const original = [{ id: "srv-1", name: "服务端原有", description: "", content: "重要正文", source: "", ts: 1 }];
+    backendItems = original.map((x) => ({ ...x }));
+    localStorage.setItem(
+      "xbr-skills",
+      JSON.stringify([{ id: "stale-local", name: "陈旧缓存", description: "", content: "c", source: "", ts: 1 }]),
+    );
+    failLoadLibrary = true;
+
+    const { useSkills } = await importFresh();
+    const { skills, addSkill, removeSkill, updateSkill } = useSkills();
+    await flushAsync();
+
+    expect(await addSkill({ name: "不应写入", description: "", content: "x" }, "s")).toBe(false);
+    expect(await removeSkill("stale-local")).toBe(false);
+    expect(await updateSkill("stale-local", { name: "改" })).toBe(false);
+
+    const saves = invokeMock.mock.calls.filter(([cmd]) => cmd === "save_skill_library");
+    expect(saves).toHaveLength(0);
+    expect(backendItems).toEqual(original);
+    // UI still shows local seed (pre-hydration placeholder), never overwrote backend.
+    expect(skills.value.every((s) => s.id !== "srv-1" || s.content === "重要正文")).toBe(true);
+
+    // Recover: next mutation retries hydration and succeeds on real backend list.
+    failLoadLibrary = false;
+    expect(await addSkill({ name: "恢复后新增", description: "", content: "n" }, "s")).toBe(true);
+    expect(backendItems.map((s) => s.id)).toContain("srv-1");
+    expect(backendItems.some((s) => s.id === "stale-local")).toBe(false);
+  });
+
+  it("migrates localStorage skills to uninitialized empty backend once, then prefers backend", async () => {
     const localSkills: SavedSkill[] = [
       { id: "local-1", name: "本地技能", description: "d", content: "正文", source: "s", ts: 123 },
     ];
     localStorage.setItem("xbr-skills", JSON.stringify(localSkills));
+    backendInitialized = false;
+    backendItems = [];
 
     const { useSkills } = await importFresh();
     const { skills } = useSkills();
     await flushAsync();
 
     const saveCalls = invokeMock.mock.calls.filter(([cmd]) => cmd === "save_skill_library");
-    expect(saveCalls.length).toBeGreaterThanOrEqual(1);
+    expect(saveCalls.length).toBe(1);
+    expect(saveCalls[0][1]).not.toHaveProperty("expectedRevision"); // initial migration omits CAS
     expect(backendItems.map((s) => s.id)).toEqual(["local-1"]);
     expect(skills.value.map((s) => s.id)).toEqual(["local-1"]);
 
@@ -224,20 +342,40 @@ describe("useSkills backend persistence (L05)", () => {
     expect(second.skills.value[0]).toMatchObject({ content: "最新正文", source: "srv", ts: 456 });
   });
 
+  it("M45: initialized=true with empty items [] is authoritative — deleted skills are NEVER re-seeded from localStorage", async () => {
+    localStorage.setItem(
+      "xbr-skills",
+      JSON.stringify([{ id: "deleted-1", name: "已删除技能", description: "", content: "c", source: "", ts: 1 }]),
+    );
+    backendInitialized = true;
+    backendItems = [];
+
+    const { useSkills } = await importFresh();
+    const { skills } = useSkills();
+    await flushAsync();
+
+    expect(skills.value).toEqual([]);
+    expect(backendItems).toEqual([]);
+    const saves = invokeMock.mock.calls.filter(([cmd]) => cmd === "save_skill_library");
+    expect(saves).toHaveLength(0);
+  });
+
   it("keeps optimistic edits made before slow initial hydration from being overwritten", async () => {
-    let releaseGet!: (items: unknown[]) => void;
+    let releaseGet!: (st: unknown) => void;
     invokeMock.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
-      if (cmd === "get_skill_library") {
+      if (cmd === "get_skill_library_state") {
         return new Promise((res) => {
-          releaseGet = res as (items: unknown[]) => void;
+          releaseGet = res;
         });
       }
       if (cmd === "save_skill_library") {
         backendItems = (args?.items as Array<Record<string, unknown>>) ?? [];
-        return Promise.resolve(undefined);
+        backendInitialized = true;
+        return Promise.resolve(++backendRevision);
       }
       return Promise.resolve(undefined);
     });
+    backendInitialized = false;
     localStorage.setItem(
       "xbr-skills",
       JSON.stringify([{ id: "old-local", name: "旧缓存", description: "", content: "c", source: "", ts: 1 }]),
@@ -245,33 +383,29 @@ describe("useSkills backend persistence (L05)", () => {
 
     const { useSkills } = await importFresh();
     const { skills, addSkill } = useSkills();
-    // User adds while get_skill_library is still pending.
     const addPromise = addSkill({ name: "新编辑", description: "", content: "n" }, "s");
-    releaseGet([]);
+    releaseGet({ items: [], revision: 0, initialized: false });
     await addPromise;
     await flushAsync();
 
-    // Neither the slow `get` resolving [] nor hydration clobbers local state;
-    // existing local cache item is preserved alongside the new optimistic one.
     expect(skills.value.map((s) => s.name)).toEqual(["新编辑", "旧缓存"]);
     expect(backendItems.map((s) => s.name)).toEqual(["新编辑", "旧缓存"]);
   });
 
   it("a mutation during slow hydration waits for the backend list, so backend-only skills survive", async () => {
-    let releaseGet!: (items: unknown[]) => void;
+    let releaseGet!: (st: unknown) => void;
     invokeMock.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
-      if (cmd === "get_skill_library") {
+      if (cmd === "get_skill_library_state") {
         return new Promise((res) => {
-          releaseGet = res as (items: unknown[]) => void;
+          releaseGet = res;
         });
       }
       if (cmd === "save_skill_library") {
         backendItems = (args?.items as Array<Record<string, unknown>>) ?? [];
-        return Promise.resolve(undefined);
+        return Promise.resolve(++backendRevision);
       }
       return Promise.resolve(undefined);
     });
-    // A stale local cache: the backend holds a skill this window never saw.
     localStorage.setItem(
       "xbr-skills",
       JSON.stringify([{ id: "old-local", name: "旧缓存", description: "", content: "c", source: "", ts: 1 }]),
@@ -279,19 +413,121 @@ describe("useSkills backend persistence (L05)", () => {
 
     const { useSkills } = await importFresh();
     const { skills, addSkill } = useSkills();
-    // The user adds a skill while the first backend read is still pending.
     const addPromise = addSkill({ name: "新编辑", description: "", content: "n" }, "s");
-    releaseGet([
-      { id: "backend-only", name: "仅后端", description: "", content: "c", source: "", ts: 2 },
-    ]);
+    releaseGet({
+      items: [{ id: "backend-only", name: "仅后端", description: "", content: "c", source: "", ts: 2 }],
+      revision: 1,
+      initialized: true,
+    });
     expect(await addPromise).toBe(true);
     await flushAsync();
 
-    // The save was built on the backend list, not on the stale seed: the
-    // skill this window never had locally is still there.
     expect(backendItems.map((s) => s.id)).toContain("backend-only");
     expect(backendItems.map((s) => s.name)).toContain("新编辑");
     expect(skills.value.map((s) => s.id)).toContain("backend-only");
+  });
+
+  it("M44: two failed sequential adds leave backend items [A] in UI (no failed leftovers or resurrection)", async () => {
+    backendItems = [{ id: "a", name: "A", description: "", content: "c", source: "", ts: 1 }];
+    const { useSkills } = await importFresh();
+    const { skills, addSkill } = useSkills();
+    await flushAsync();
+    expect(skills.value.map((s) => s.name)).toEqual(["A"]);
+
+    failSaveLibrary = true;
+    const p1 = addSkill({ name: "B", description: "", content: "c" }, "s");
+    const p2 = addSkill({ name: "C", description: "", content: "c" }, "s");
+    const [r1, r2] = await Promise.all([p1, p2]);
+    await flushAsync();
+
+    expect(r1).toBe(false);
+    expect(r2).toBe(false);
+    expect(skills.value.map((s) => s.name)).toEqual(["A"]);
+    expect(backendItems.map((s) => s.name)).toEqual(["A"]);
+  });
+
+  it("M44: first add fails + second succeeds -> backend and UI contain only A and C (NOT failed B)", async () => {
+    backendItems = [{ id: "a", name: "A", description: "", content: "c", source: "", ts: 1 }];
+    invokeMock.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_skill_library_state") {
+        return Promise.resolve({
+          items: JSON.parse(JSON.stringify(backendItems)),
+          revision: backendRevision,
+          initialized: true,
+        });
+      }
+      if (cmd === "save_skill_library") {
+        const items = (args?.items as Array<{ name: string }>) ?? [];
+        if (items.some((i) => i.name === "B")) {
+          return Promise.reject(new Error("transient failure on B batch"));
+        }
+        backendItems = items as unknown as Array<Record<string, unknown>>;
+        return Promise.resolve(++backendRevision);
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const { useSkills } = await importFresh();
+    const { skills, addSkill } = useSkills();
+    await flushAsync();
+
+    const pB = addSkill({ name: "B", description: "", content: "c" }, "s");
+    const pC = addSkill({ name: "C", description: "", content: "c" }, "s");
+    expect(await pB).toBe(false);
+    expect(await pC).toBe(true);
+    await flushAsync();
+
+    expect(backendItems.map((s) => s.name)).toEqual(["C", "A"]);
+    expect(skills.value.map((s) => s.name)).toEqual(["C", "A"]);
+  });
+
+  it("M45: cross-window revision conflict refetches fresh state and rebases the op so both edits survive", async () => {
+    backendItems = [{ id: "a", name: "A", description: "", content: "c", source: "", ts: 1 }];
+    backendRevision = 1;
+    let conflictOnce = true;
+    invokeMock.mockImplementation((cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "get_skill_library_state") {
+        return Promise.resolve({
+          items: JSON.parse(JSON.stringify(backendItems)),
+          revision: backendRevision,
+          initialized: true,
+        });
+      }
+      if (cmd === "save_skill_library") {
+        if (conflictOnce) {
+          conflictOnce = false;
+          // Another window committed X just before our write landed.
+          backendItems = [
+            { id: "x", name: "X", description: "", content: "cx", source: "", ts: 9 },
+            { id: "a", name: "A", description: "", content: "c", source: "", ts: 1 },
+          ];
+          backendRevision = 2;
+          return Promise.reject(new Error("SKILL_REVISION_CONFLICT: stale expectedRevision"));
+        }
+        const expected = args?.expectedRevision as number;
+        if (expected !== backendRevision) {
+          return Promise.reject(new Error("SKILL_REVISION_CONFLICT: still stale"));
+        }
+        backendItems = (args?.items as Array<Record<string, unknown>>) ?? [];
+        backendRevision += 1;
+        return Promise.resolve(backendRevision);
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const { useSkills } = await importFresh();
+    const { skills, addSkill } = useSkills();
+    await flushAsync();
+
+    expect(await addSkill({ name: "B", description: "", content: "c" }, "s")).toBe(true);
+    await flushAsync();
+
+    expect(skills.value.map((s) => s.name)).toEqual(["B", "X", "A"]);
+    expect(backendItems.map((s) => s.name)).toEqual(["B", "X", "A"]);
+    const saveCalls = invokeMock.mock.calls.filter(([cmd]) => cmd === "save_skill_library");
+    expect(saveCalls).toHaveLength(2);
+    expect(saveCalls[0][1]).toMatchObject({ expectedRevision: 1 });
+    expect(saveCalls[1][1]).toMatchObject({ expectedRevision: 2 });
   });
 
   it("re-reads the backend after a change event that arrived while a save was in flight", async () => {
@@ -300,15 +536,20 @@ describe("useSkills backend persistence (L05)", () => {
     ];
     let releaseSave!: () => void;
     let getCalls = 0;
+    let rev = 1;
     invokeMock.mockImplementation((cmd: string) => {
-      if (cmd === "get_skill_library") {
+      if (cmd === "get_skill_library_state") {
         getCalls += 1;
-        return Promise.resolve(backend);
+        return Promise.resolve({
+          items: backend,
+          revision: rev,
+          initialized: true,
+        });
       }
       if (cmd === "save_skill_library") {
         // This save lands BEFORE the other window's change.
         return new Promise((res) => {
-          releaseSave = () => res(undefined);
+          releaseSave = () => res(++rev);
         });
       }
       return Promise.resolve(undefined);
@@ -327,19 +568,16 @@ describe("useSkills backend persistence (L05)", () => {
     const saving = addSkill({ name: "B", description: "", content: "c" }, "s");
     await flushAsync();
     expect(typeof releaseSave).toBe("function");
-    // Another window deletes "a"; the event reaches this window mid-save and
-    // must not be forgotten.
+    // Another window replaces the library; event arrives mid-save and must not be forgotten.
     backend = [{ id: "b", name: "B", description: "", content: "c", source: "", ts: 2 }];
+    rev = 5;
     handler?.({});
     const callsAtEvent = getCalls;
     releaseSave();
     expect(await saving).toBe(true);
     await flushAsync();
 
-    expect(
-      getCalls,
-      "the dropped event is retried after the save settles",
-    ).toBeGreaterThan(callsAtEvent);
+    expect(getCalls, "the dropped event is retried after the save settles").toBeGreaterThan(callsAtEvent);
     expect(skills.value.map((s) => s.id)).toEqual(["b"]);
   });
 });

@@ -22,3 +22,18 @@ export function openNextMcpDialog() {
 export function isMcpTask(taskId: string | undefined | null): boolean {
   return taskId === "mcp" || (!!taskId && taskId.startsWith("mcp-"));
 }
+
+/** Task ids whose confirm/ask dialogs are owned by the always-mounted global
+ *  host (McpConfirmHost.vue) rather than AgentPanel / SceneRunner:
+ *  - MCP runs: `"mcp"` / `"mcp-..."`
+ *  - script runs: `"script-..."` (ScriptPanel runs in the sidebar window, so
+ *    their cards surface in the main window's global host)
+ *  - background agent runs without a panel job id: `"task-..."` */
+export function isGlobalDialogTask(taskId: string | undefined | null): boolean {
+  if (isMcpTask(taskId)) return true;
+  if (!taskId) return false;
+  return (
+    (taskId.startsWith("script-") && taskId.length > "script-".length) ||
+    (taskId.startsWith("task-") && taskId.length > "task-".length)
+  );
+}

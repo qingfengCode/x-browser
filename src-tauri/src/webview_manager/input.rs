@@ -1,5 +1,46 @@
 //! Address-bar input resolution: typed URLs vs search queries.
 
+/// Whether `u` is one of the browser's OWN application origins (`tauri:` /
+/// `asset:` / `ipc:` schemes or `tauri.localhost` / `asset.localhost` /
+/// `ipc.localhost` hosts).
+///
+/// Tab webviews must NEVER load these as a document: `tauri.localhost` (and
+/// `tauri://localhost`) serves the browser chrome itself, where wry injects
+/// `__TAURI_INTERNALS__` and a valid IPC key. Subresource requests (e.g. an
+/// `<img src="asset://...">` icon) do not fire `on_navigation`, so blocking
+/// these schemes/hosts on document navigations does not break asset icons.
+/// Ordinary `localhost` / `127.0.0.1` dev servers on other ports are NOT
+/// matched — only the exact app-internal hosts.
+pub(crate) fn is_app_local_url(u: &url::Url) -> bool {
+    if matches!(u.scheme(), "tauri" | "asset" | "ipc") {
+        return true;
+    }
+    let host = u
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    matches!(
+        host.as_str(),
+        "tauri.localhost" | "asset.localhost" | "ipc.localhost"
+    )
+}
+
+/// [`is_app_local_url`] plus the configured dev-server origin (`build.devUrl`,
+/// which also serves the privileged chrome UI under `tauri dev`).
+pub(crate) fn is_app_local_url_for_app(app: &tauri::AppHandle, u: &url::Url) -> bool {
+    if is_app_local_url(u) {
+        return true;
+    }
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    app.config()
+        .build
+        .dev_url
+        .as_ref()
+        .is_some_and(|dev| dev.origin() == u.origin())
+}
 
 /// Resolve a typed URL for navigation. Inputs with a scheme we can actually
 /// navigate to (`http`/`https`/`about`/`file`) are used verbatim; bare terms
@@ -145,7 +186,9 @@ fn looks_like_host(trimmed: &str) -> bool {
         return false;
     };
     let host_part = trimmed.split(['/', ':']).next().unwrap_or(trimmed);
-    host_part.trim_end_matches('.').eq_ignore_ascii_case(host.trim_end_matches('.'))
+    host_part
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case(host.trim_end_matches('.'))
 }
 
 fn search_query(trimmed: &str, search_url: &str) -> String {
@@ -185,7 +228,44 @@ mod urlencoding {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_input;
+    use super::{is_app_local_url, resolve_input};
+
+    #[test]
+    fn app_local_origins_are_recognized_and_normal_web_urls_are_not() {
+        for raw in [
+            "tauri://localhost/",
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/index.html",
+            "http://TAURI.LOCALHOST/",
+            "http://tauri.localhost.:1234/",
+            "asset://localhost/C:/x.png",
+            "http://asset.localhost/C:/x.png",
+            "http://ipc.localhost/",
+            "ipc://localhost/",
+        ] {
+            let u: url::Url = raw.parse().unwrap();
+            assert!(is_app_local_url(&u), "{raw} must be app-local");
+        }
+        for raw in [
+            "https://example.com/",
+            "http://localhost:1612/",
+            "http://localhost:3000/",
+            "http://tauri.localhost.evil.com/",
+            "http://evil-tauri.localhost/",
+            "http://127.0.0.1:8080/",
+            "about:blank",
+            "file:///C:/Users/u/a.html",
+        ] {
+            let u: url::Url = raw.parse().unwrap();
+            assert!(!is_app_local_url(&u), "{raw} must NOT be app-local");
+        }
+        // resolve_input itself stays a pure resolver (does NOT turn app-local
+        // http URLs into a search query); callers reject via is_app_local_url*.
+        let resolved = resolve_input("http://tauri.localhost/", "");
+        assert_eq!(resolved, "http://tauri.localhost/");
+        assert!(is_app_local_url(&resolved.parse().unwrap()));
+    }
 
     #[test]
     fn host_port_with_path_navigates() {
@@ -258,7 +338,10 @@ mod tests {
             resolve_input("https://example.com:8080/path", ""),
             "https://example.com:8080/path"
         );
-        assert_eq!(resolve_input("http://example.com", ""), "http://example.com");
+        assert_eq!(
+            resolve_input("http://example.com", ""),
+            "http://example.com"
+        );
     }
 
     #[test]

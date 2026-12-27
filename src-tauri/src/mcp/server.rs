@@ -46,7 +46,21 @@ pub fn spawn_mcp_server(app: AppHandle) {
         }
     }
     tauri::async_runtime::spawn(async move {
-        match start_server(app.clone(), cfg).await {
+        let server_state = app.try_state::<McpServerState>();
+        let _life_guard = match server_state.as_ref() {
+            Some(s) => Some(s.lifecycle_lock.lock().await),
+            None => None,
+        };
+        // Re-read live settings after acquiring the lifecycle lock: an apply
+        // that won the lock while startup waited already applied its config.
+        let live_cfg = app
+            .try_state::<SettingsState>()
+            .map(|s| s.0.lock().mcp_server.clone())
+            .unwrap_or(cfg);
+        if !live_cfg.enabled || running_flag(&app) {
+            return;
+        }
+        match start_server(app.clone(), live_cfg).await {
             Ok(_) => *LAST_START_ERROR.lock() = None,
             Err(e) => {
                 log::error!("MCP server failed to start: {}", e);
@@ -164,6 +178,16 @@ pub struct McpServerState {
     /// handle without `JoinHandle::is_finished` (not exposed by
     /// `tauri::async_runtime`).
     pub alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Monotonic listener generation, bumped by each new `start_server` (and
+    /// read on `stop_listener`). A serve task only clears `alive` on exit if
+    /// `server_gen` still equals its own generation, so an old task exiting
+    /// after a new server started can never clobber the new `alive = true`.
+    pub server_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Global listener lifecycle mutex (async — held across `.await`s).
+    /// Serializes `apply_mcp_server_inner` (direct, `apply_if_changed`, and
+    /// their internal rollback/recovery) and startup `spawn_mcp_server`.
+    /// Non-reentrant: `start_server` and `stop_listener` never lock it.
+    pub lifecycle_lock: tokio::sync::Mutex<()>,
 }
 
 impl Default for McpServerState {
@@ -177,7 +201,20 @@ impl McpServerState {
         Self {
             handle: parking_lot::Mutex::new(None),
             alive: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            server_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            lifecycle_lock: tokio::sync::Mutex::new(()),
         }
+    }
+}
+
+/// Clear `alive` only when `current_gen` has not advanced past `my_gen`.
+fn clear_alive_if_current(
+    alive: &std::sync::atomic::AtomicBool,
+    current_gen: &std::sync::atomic::AtomicU64,
+    my_gen: u64,
+) {
+    if current_gen.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
+        alive.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -194,9 +231,49 @@ static AUTH_FAILURES: std::sync::LazyLock<
 /// Wrong attempts a client may make before the backoff starts (a stale client
 /// config is a common, harmless cause).
 const AUTH_FREE_ATTEMPTS: u32 = 5;
-/// Cap on tracked clients — stale entries from long-gone clients are dropped
-/// wholesale; the throttle only needs recent history.
+/// Cap on tracked clients — when full, stale entries are dropped and the oldest
+/// half evicted rather than wiping active offenders wholesale.
 const AUTH_FAILURE_TRACK_MAX: usize = 256;
+/// How long an idle failure entry is kept before being forgotten (15 minutes).
+const AUTH_FAILURE_RETAIN: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Throttle key for a source IP: IPv4 (and IPv4-mapped IPv6) by exact address,
+/// IPv6 by `/64` prefix so rotating interface addresses within one allocation
+/// does not mint unlimited fresh 5-attempt budgets.
+fn auth_client_key(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return v4.to_string();
+            }
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+    }
+}
+
+/// Drop expired throttle entries, and if still at/over `AUTH_FAILURE_TRACK_MAX`
+/// evict the oldest half by last failure time — never `clear()` the whole table
+/// (an IP spray must not erase active offenders' lockouts).
+fn prune_auth_failures(
+    map: &mut std::collections::HashMap<String, (u32, std::time::Instant)>,
+    now: std::time::Instant,
+) {
+    map.retain(|_, (_, last)| now.saturating_duration_since(*last) < AUTH_FAILURE_RETAIN);
+    if map.len() < AUTH_FAILURE_TRACK_MAX {
+        return;
+    }
+    let mut by_age: Vec<(String, std::time::Instant)> = map
+        .iter()
+        .map(|(k, (_, last))| (k.clone(), *last))
+        .collect();
+    by_age.sort_by_key(|(_, last)| *last);
+    let evict = by_age.len().div_ceil(2);
+    for (k, _) in by_age.into_iter().take(evict.max(1)) {
+        map.remove(&k);
+    }
+}
 
 /// How long a client with `failures` wrong attempts must wait before the next
 /// one: free for the first [`AUTH_FREE_ATTEMPTS`], then 1s, 2s, 4s … capped at
@@ -219,10 +296,17 @@ async fn auth_middleware(
 ) -> axum::response::Response {
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
-    let client = req
+    let source_ip = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|c| c.0.ip().to_string())
+        .map(|c| c.0.ip());
+    let client = source_ip
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    // Throttle map key aggregates IPv6 by /64 while `client` (audit source)
+    // stays a parseable IP address.
+    let auth_key = source_ip
+        .map(auth_client_key)
         .unwrap_or_else(|| "unknown".to_string());
     // Compute lockout state but STILL compare the token: a client presenting
     // the CORRECT token must never be locked out by unrelated failed attempts
@@ -230,7 +314,7 @@ async fn auth_middleware(
     // local process could otherwise keep every legitimate client at 429).
     let locked = {
         let map = AUTH_FAILURES.lock();
-        map.get(&client)
+        map.get(&auth_key)
             .map(|(failures, last)| {
                 let wait = auth_backoff(*failures);
                 !wait.is_zero() && last.elapsed() < wait
@@ -266,7 +350,7 @@ async fn auth_middleware(
         .map(|v| constant_time_bearer_eq(v, &token))
         .unwrap_or(false);
     if valid {
-        AUTH_FAILURES.lock().remove(&client);
+        AUTH_FAILURES.lock().remove(&auth_key);
         next.run(req).await
     } else {
         if locked {
@@ -283,11 +367,9 @@ async fn auth_middleware(
         }
         {
             let mut map = AUTH_FAILURES.lock();
-            if map.len() > AUTH_FAILURE_TRACK_MAX {
-                map.clear();
-            }
+            prune_auth_failures(&mut map, std::time::Instant::now());
             let entry = map
-                .entry(client.clone())
+                .entry(auth_key)
                 .or_insert((0, std::time::Instant::now()));
             entry.0 = entry.0.saturating_add(1);
             entry.1 = std::time::Instant::now();
@@ -402,26 +484,33 @@ async fn start_server(app: AppHandle, cfg: McpServerSettings) -> Result<McpServe
             bind
         );
     }
-    if let Some(state) = app.try_state::<McpServerState>() {
-        // Not running yet: never leave a stale `alive = true` behind if bind fails.
-        state
-            .alive
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-    }
+    // Bind BEFORE mutating shared state: a failed bind leaves any still-running
+    // listener's handle/alive intact, and a listener already stopped by
+    // `stop_listener` is already `alive = false`.
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .map_err(|e| format!("无法监听 {}: {}", bind, e))?;
     log::info!("MCP server listening on {}/mcp", bind);
 
-    // Mark alive before spawning; the task clears the flag when it exits.
-    let alive = app
-        .try_state::<McpServerState>()
+    // Allocate this server's generation BEFORE spawning; the task clears
+    // `alive` on exit ONLY if `server_gen` is still its own generation.
+    let state = app.try_state::<McpServerState>();
+    let alive = state
+        .as_ref()
         .map(|s| s.alive.clone())
         .unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let current_gen = state
+        .as_ref()
+        .map(|s| s.server_gen.clone())
+        .unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)));
+    let my_gen = current_gen
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .wrapping_add(1);
     alive.store(true, std::sync::atomic::Ordering::SeqCst);
 
     let app2 = app.clone();
     let task_alive = alive.clone();
+    let task_gen = current_gen.clone();
     let handle = tauri::async_runtime::spawn(async move {
         let router = mcp_router(app2);
         if let Err(e) = axum::serve(
@@ -430,12 +519,14 @@ async fn start_server(app: AppHandle, cfg: McpServerSettings) -> Result<McpServe
         )
         .await
         {
-            log::error!("MCP server error: {}", e);
-            *LAST_START_ERROR.lock() = Some(format!("MCP server error: {}", e));
+            if task_gen.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
+                log::error!("MCP server error: {}", e);
+                *LAST_START_ERROR.lock() = Some(format!("MCP server error: {}", e));
+            }
         }
-        task_alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        clear_alive_if_current(&task_alive, &task_gen, my_gen);
     });
-    if let Some(state) = app.try_state::<McpServerState>() {
+    if let Some(state) = state.as_ref() {
         let old = state.handle.lock().replace(handle);
         if let Some(old) = old {
             old.abort();
@@ -498,6 +589,11 @@ fn needs_restart(before: &McpServerSettings, after: &McpServerSettings) -> bool 
 /// running (status said "running" on a port nothing listens on) — and the
 /// token the running server enforces is read live, so the UI's token and the
 /// enforced one could differ too.
+///
+/// The pre-check here is only a lock-free fast path for the common no-change
+/// case; the actual apply delegates to [`apply_mcp_server_inner`], which holds
+/// the global `lifecycle_lock` and re-reads live `SettingsState` (`after`) and
+/// `running_flag` inside the lock so queued callers serialize cleanly.
 pub async fn apply_if_changed(
     app: AppHandle,
     before: McpServerSettings,
@@ -572,20 +668,28 @@ async fn persist_mcp_with(
 
 /// Stop any current listener handle and await task teardown so its socket is
 /// released before a rebind. Lock on the handle mutex is dropped before await.
+/// Does NOT lock `lifecycle_lock` itself (callers hold it; never re-acquire).
 async fn stop_listener(app: &AppHandle) {
-    let old = {
-        let state = app.state::<McpServerState>();
-        let mut guard = state.handle.lock();
-        guard.take()
+    let (old, gen_at_stop) = match app.try_state::<McpServerState>() {
+        Some(state) => {
+            let old = state.handle.lock().take();
+            let g = state.server_gen.load(std::sync::atomic::Ordering::SeqCst);
+            (old, Some(g))
+        }
+        None => (None, None),
     };
     if let Some(h) = old {
         h.abort();
         let _ = h.await;
     }
     if let Some(state) = app.try_state::<McpServerState>() {
-        state
-            .alive
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        if gen_at_stop
+            .is_none_or(|g| state.server_gen.load(std::sync::atomic::Ordering::SeqCst) == g)
+        {
+            state
+                .alive
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 }
 
@@ -614,6 +718,11 @@ async fn apply_mcp_server_with_before(
 ///   settings are ALREADY persisted; never write them a second time. On
 ///   failure leave `alive=false` and return `Err` so `save_settings` runs its
 ///   single compensation rollback (disk/mirror + `apply_if_changed` old).
+///
+/// Holds `lifecycle_lock` for the entire stop → start → rollback/compensation
+/// transaction (and reads `before`/`after`/`running` after acquiring it). All
+/// recovery below calls lock-free helpers (`persist_mcp_with`, `stop_listener`,
+/// `start_server`) directly so nothing re-locks the non-reentrant mutex.
 async fn apply_mcp_server_inner(
     app: AppHandle,
     settings: McpServerSettings,
@@ -621,6 +730,11 @@ async fn apply_mcp_server_inner(
     before_override: Option<McpServerSettings>,
     persist: PersistMcpFn,
 ) -> Result<McpServerStatus, crate::error::AppError> {
+    let server_state = app.try_state::<McpServerState>();
+    let _life_guard = match server_state.as_ref() {
+        Some(s) => Some(s.lifecycle_lock.lock().await),
+        None => None,
+    };
     let direct_command = before_override.is_none();
     let before = before_override.unwrap_or_else(|| {
         app.try_state::<SettingsState>()
@@ -1479,6 +1593,194 @@ mod tests {
         assert!(running_flag(&handle), "healthy listener kept alive");
 
         stop_listener(&handle).await;
+        drop(app);
+    }
+
+    #[test]
+    fn clear_alive_if_current_ignores_stale_generations() {
+        let alive = std::sync::atomic::AtomicBool::new(true);
+        let gen = std::sync::atomic::AtomicU64::new(2);
+        // Old generation 1 task exiting late must NOT clear generation 2's flag.
+        clear_alive_if_current(&alive, &gen, 1);
+        assert!(alive.load(std::sync::atomic::Ordering::SeqCst));
+        // Current generation exiting DOES clear it.
+        clear_alive_if_current(&alive, &gen, 2);
+        assert!(!alive.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn auth_client_key_groups_ipv6_by_64_and_maps_ipv4_mapped() {
+        let v4: std::net::IpAddr = "192.168.1.10".parse().unwrap();
+        assert_eq!(auth_client_key(v4), "192.168.1.10");
+        let mapped: std::net::IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert_eq!(auth_client_key(mapped), "127.0.0.1");
+        let a: std::net::IpAddr = "2001:db8:1234:5678::1".parse().unwrap();
+        let b: std::net::IpAddr = "2001:db8:1234:5678:abcd::99".parse().unwrap();
+        let c: std::net::IpAddr = "2001:db8:1234:5679::1".parse().unwrap();
+        assert_eq!(auth_client_key(a), auth_client_key(b));
+        assert_ne!(auth_client_key(a), auth_client_key(c));
+        assert_eq!(auth_client_key(a), "2001:db8:1234:5678::/64");
+    }
+
+    #[test]
+    fn prune_auth_failures_keeps_active_offenders_across_ip_spray() {
+        use std::time::{Duration, Instant};
+        // Case 1: stale entries are dropped by retain while a recent offender stays.
+        let now = Instant::now();
+        let mut map = std::collections::HashMap::new();
+        map.insert("9.9.9.9".to_string(), (12u32, now));
+        for i in 0..AUTH_FAILURE_TRACK_MAX + 20 {
+            map.insert(
+                format!("10.0.{}.{}", (i / 256) % 250, i % 256),
+                (1, now - Duration::from_secs(16 * 60)),
+            );
+        }
+        prune_auth_failures(&mut map, now);
+        assert_eq!(
+            map.len(),
+            1,
+            "stale entries dropped without wiping active one"
+        );
+        assert!(map.contains_key("9.9.9.9"));
+
+        // Case 2: repeated >cap sprays of RECENT IPs never wipe an active
+        // locked-out offender (last failure just happened, max backoff 60s).
+        for round in 0..8 {
+            for i in 0..(AUTH_FAILURE_TRACK_MAX + 50) {
+                let ip = format!("10.{}.{}.{}", (i / 256) % 250, i % 256, (i % 250) + 1);
+                let last = now - Duration::from_secs(5 + ((i + round) % 100) as u64);
+                map.entry(ip).or_insert((3, last));
+            }
+            map.insert("9.9.9.9".to_string(), (20, now));
+            prune_auth_failures(&mut map, now);
+            assert!(
+                map.contains_key("9.9.9.9"),
+                "round {round}: active offender must survive eviction"
+            );
+            assert!(
+                map.len() < AUTH_FAILURE_TRACK_MAX + 50,
+                "round {round}: table stays bounded (got {})",
+                map.len()
+            );
+        }
+    }
+
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "tao EventLoop requires the process main thread on macOS"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_apply_inner_serializes_and_leaves_matching_listener() {
+        let initial = test_mcp_cfg(free_port(), false);
+        let app = build_test_app(initial.clone());
+        let handle = app.handle().clone();
+
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let persist_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (active_c, max_c, count_c) =
+            (active.clone(), max_active.clone(), persist_count.clone());
+        let persist: PersistMcpFn = std::sync::Arc::new(move |app, cfg| {
+            let now_active = active_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            max_c.fetch_max(now_active, std::sync::atomic::Ordering::SeqCst);
+            count_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // Hold the critical section long enough that an un-serialized
+            // caller would overlap inside persist.
+            std::thread::sleep(Duration::from_millis(60));
+            app.state::<SettingsState>().0.lock().mcp_server = cfg;
+            active_c.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+
+        let mut tasks = Vec::new();
+        let mut ports = Vec::new();
+        for _ in 0..3 {
+            let mut cfg = initial.clone();
+            cfg.enabled = true;
+            cfg.port = free_port();
+            ports.push(cfg.port);
+            let h = handle.clone();
+            let p = persist.clone();
+            tasks.push(tokio::spawn(async move {
+                apply_mcp_server_inner(h, cfg, false, None, p).await
+            }));
+        }
+        for t in tasks {
+            t.await
+                .expect("apply task joined")
+                .expect("serialized apply succeeds");
+        }
+
+        assert_eq!(persist_count.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(
+            max_active.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "lifecycle_lock must serialize concurrent apply transactions"
+        );
+        assert!(running_flag(&handle), "final listener running");
+        let live_port = handle.state::<SettingsState>().0.lock().mcp_server.port;
+        assert!(
+            ports.contains(&live_port),
+            "live config port {live_port} must be one of the applied ports {ports:?}"
+        );
+        assert_eq!(get_mcp_server_status(handle.clone()).port, live_port);
+        assert!(
+            tokio::net::TcpStream::connect(("127.0.0.1", live_port))
+                .await
+                .is_ok(),
+            "listener actually bound on live config port {live_port}"
+        );
+
+        let server_state = handle.state::<McpServerState>();
+        let _life = server_state.lifecycle_lock.lock().await;
+        stop_listener(&handle).await;
+        drop(_life);
+        drop(app);
+    }
+
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "tao EventLoop requires the process main thread on macOS"
+    )]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn old_generation_exit_cannot_clear_new_listener_alive_flag() {
+        let port1 = free_port();
+        let cfg1 = test_mcp_cfg(port1, true);
+        let app = build_test_app(cfg1.clone());
+        let handle = app.handle().clone();
+
+        start_server(handle.clone(), cfg1)
+            .await
+            .expect("first listener starts");
+        let state = handle.state::<McpServerState>();
+        let gen1 = state.server_gen.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(get_mcp_server_status(handle.clone()).running);
+
+        let port2 = free_port();
+        let cfg2 = test_mcp_cfg(port2, true);
+        start_server(handle.clone(), cfg2)
+            .await
+            .expect("second listener starts");
+        let gen2 = state.server_gen.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(gen2 > gen1, "server_gen advances per start");
+        assert!(get_mcp_server_status(handle.clone()).running);
+
+        // Simulate gen1's background task finishing AFTER gen2 started.
+        clear_alive_if_current(&state.alive, &state.server_gen, gen1);
+        assert!(
+            get_mcp_server_status(handle.clone()).running,
+            "stale generation exit must not clear alive"
+        );
+        // Simulate gen2's own task exiting: now alive flips to false.
+        clear_alive_if_current(&state.alive, &state.server_gen, gen2);
+        assert!(!get_mcp_server_status(handle.clone()).running);
+        handle
+            .state::<McpServerState>()
+            .alive
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        stop_listener(&handle).await;
+        assert!(!get_mcp_server_status(handle).running);
         drop(app);
     }
 }

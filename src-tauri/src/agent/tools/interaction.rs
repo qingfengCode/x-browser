@@ -12,17 +12,42 @@ use super::util::{
     with_probe, with_timeout, ConfirmOutcome, TargetGate, INPUT_TOOL_TIMEOUT_SECS,
 };
 use super::ToolCtx;
+use crate::agent::input::key_press_is_blocked;
 use crate::llm::ToolCall;
+
+/// Build the single-eval upload script: when `expected_origin` is non-empty,
+/// the origin equality check and `uploadFile` execute in ONE script context so
+/// a navigation between confirm and upload can never deliver bytes to a new
+/// origin. Pure so the guard placement and escaping are unit-tested.
+fn upload_eval_expr(eid: &str, name: &str, b64: &str, mime: &str, expected_origin: &str) -> String {
+    let upload_call = format!(
+        "window.__xbr.uploadFile({}, {}, {}, {})",
+        eid_safe(eid),
+        serde_json::to_string(name).unwrap_or_else(|_| "\"upload.bin\"".into()),
+        serde_json::to_string(b64).unwrap_or_else(|_| "\"\"".into()),
+        serde_json::to_string(mime).unwrap_or_else(|_| "\"\"".into()),
+    );
+    if expected_origin.is_empty() {
+        return upload_call;
+    }
+    let origin_lit = serde_json::to_string(expected_origin).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "(function(){{if (location.origin !== {origin_lit}) {{ return {{ok:false, error:'page_changed_after_confirm'}}; }} return {upload_call}; }})()"
+    )
+}
 
 /// Read a local file and deliver it to an `<input type=file>` element as a
 /// real `File` selection. Shared by the agent's `upload_file` tool and the
 /// local MCP server's `upload_file` tool (the caller owns the confirmation
 /// dialog — uploading ships local file bytes to the page and must always ask).
+/// `expected_origin` is the `location.origin` shown in the confirmation
+/// dialog; inside the upload script itself the page must still be on it.
 pub(crate) async fn perform_upload_file(
     state: &crate::webview_manager::WebviewManager,
     tab_id: &str,
     eid: &str,
     path: &str,
+    expected_origin: &str,
 ) -> Result<String, String> {
     // Check the size BEFORE reading: metadata is cheap, and reading a
     // multi-GB file whole would exhaust memory / block the executor.
@@ -46,19 +71,19 @@ pub(crate) async fn perform_upload_file(
         .unwrap_or("upload.bin");
     let mime = mime_for_name(name);
     let wv = state.tab_webview(tab_id)?;
-    let expr = format!(
-        "window.__xbr.uploadFile({}, {}, {}, {})",
-        eid_safe(eid),
-        serde_json::to_string(name).unwrap_or_else(|_| "\"upload.bin\"".into()),
-        serde_json::to_string(&b64).unwrap_or_else(|_| "\"\"".into()),
-        serde_json::to_string(mime).unwrap_or_else(|_| "\"\"".into()),
-    );
+    let expr = upload_eval_expr(eid, name, &b64, mime, expected_origin);
     flash_highlight(state, tab_id, &[eid]).await;
     let eval = crate::webview_manager::eval_webview(&wv, &expr).await;
     // Clear the highlight even when the bridge call fails, or it would stay
     // painted on the page after an error.
     clear_highlight(state, tab_id).await;
     let r = crate::webview_manager::unwrap_json_string(eval?);
+    if r.get("error").and_then(|v| v.as_str()) == Some("page_changed_after_confirm") {
+        return Err(format!(
+            "upload {} refused (page_changed_after_confirm): 确认后页面来源已变化（预期 {}），已取消上传，文件未发送给新页面",
+            path, expected_origin
+        ));
+    }
     format_upload_result(path, &r, name, data.len())
 }
 
@@ -129,62 +154,6 @@ pub(crate) fn ensure_action_allowed(label: &str, r: &serde_json::Value) -> Resul
     } else {
         Ok(())
     }
-}
-
-/// Pure chord normalizer matching `agent::input::press_key`'s modifier-prefix
-/// parsing: aliases folded (`control`→`ctrl`, `cmd`/`win`/`meta`→`meta` since
-/// all map to VK_LWIN there), modifier order canonicalized (sorted, deduped),
-/// spaces ignored. Returns `(sorted_modifiers, main_key_lowercase)`.
-fn normalize_key_chord(key: &str) -> (Vec<&'static str>, String) {
-    let mut rest = key.trim().to_ascii_lowercase().replace(' ', "");
-    let mut mods: Vec<&'static str> = Vec::new();
-    loop {
-        let (m, plen) = if rest.starts_with("control+") {
-            ("ctrl", 8)
-        } else if rest.starts_with("ctrl+") {
-            ("ctrl", 5)
-        } else if rest.starts_with("shift+") {
-            ("shift", 6)
-        } else if rest.starts_with("alt+") {
-            ("alt", 4)
-        } else if rest.starts_with("meta+") {
-            ("meta", 5)
-        } else if rest.starts_with("win+") || rest.starts_with("cmd+") {
-            ("meta", 4)
-        } else {
-            break;
-        };
-        mods.push(m);
-        rest = rest[plen..].to_string();
-    }
-    mods.sort_unstable();
-    mods.dedup();
-    (mods, rest)
-}
-
-/// Whether a `key_press` chord is window/OS-level and must be refused:
-/// bare Win/Meta/Cmd (opens Start menu), any Win/Cmd/Meta combo (`win+r`,
-/// `win+l`…), `alt+f4`, `ctrl+w`, `ctrl+shift+w` (closes window), `ctrl+esc` /
-/// `ctrl+shift+esc` (Start menu / Task Manager). Benign combos like `ctrl+s`
-/// are NOT blocked. Pure so alias/order variants are unit-tested.
-fn key_press_is_blocked(key: &str) -> bool {
-    let (mods, main) = normalize_key_chord(key);
-    if mods.contains(&"meta") {
-        return true;
-    }
-    if mods.is_empty() && matches!(main.as_str(), "win" | "meta" | "cmd") {
-        return true;
-    }
-    matches!(
-        (mods.as_slice(), main.as_str()),
-        (["alt"], "f4")
-            | (["ctrl"], "w")
-            | (["ctrl", "shift"], "w")
-            | (["ctrl"], "esc")
-            | (["ctrl"], "escape")
-            | (["ctrl", "shift"], "esc")
-            | (["ctrl", "shift"], "escape")
-    )
 }
 
 /// Format the `press_key` (synthetic key + probe) success-branch result.
@@ -581,25 +550,48 @@ pub(super) async fn run(
             if path.trim().is_empty() {
                 return Err("upload_file: path is required".into());
             }
+            let wv = state.tab_webview(tab_id)?;
+            // Capture the receiving origin BEFORE the dialog: it must be shown
+            // to the user and re-checked inside the upload script afterwards.
+            // If we cannot even read the origin, refuse without prompting.
+            let origin_val = crate::webview_manager::eval_webview(&wv, "location.origin")
+                .await
+                .map_err(|e| format!("upload_file: cannot read the page origin: {}", e))?;
+            let page_origin = match origin_val {
+                serde_json::Value::String(s) => s,
+                other => other.to_string().trim_matches('"').to_string(),
+            };
+            if page_origin.trim().is_empty() {
+                return Err("upload_file: page origin is empty; upload refused".into());
+            }
             // Uploading ships LOCAL FILE BYTES to whatever page the tab is on:
             // a prompt-injected or compromised page can point the agent at
             // credentials/config files. Always gate behind the same user
             // confirmation as dangerous clicks/navigation, regardless of the
-            // scene's confirmation policy.
+            // scene's confirmation policy — and never sessionAutoAllow-skipped.
+            controller.cache_app_handle(app);
             let req_id = format!("{}-{}-{}-up-{}", task_id, tab_id, step, tc_index);
             let rx = controller.register(&req_id, task_id);
             AgentConfirmEvent {
                 request_id: req_id.clone(),
                 task_id: task_id.to_string(),
                 element_id: eid.trim_matches('"').to_string(),
-                label: path.clone(),
+                label: format!("{} → {}", path, page_origin),
                 action: "upload".into(),
-                reason: "读取本地文件并上传到当前页面".into(),
+                reason: format!("读取本地文件并上传到 {}（仅上传到该来源）", page_origin),
                 dangerous: true,
+                no_auto_allow: true,
             }
             .emit(app);
             match confirm_wait(controller, task_id, &req_id, rx, 120).await {
-                ConfirmOutcome::Allowed => { /* user allowed — proceed */ }
+                ConfirmOutcome::Allowed => {
+                    if controller.take_auto_approved(&req_id) {
+                        return Ok(
+                            "upload_file refused: 上传本地文件必须人工确认，不能使用「本会话默认允许」自动放行；本次已取消上传。"
+                                .into(),
+                        );
+                    }
+                }
                 ConfirmOutcome::Declined => {
                     return Ok("User declined this action. Choose a different one.".into());
                 }
@@ -610,8 +602,14 @@ pub(super) async fn run(
                     return Ok("Confirmation timed out; action skipped.".into());
                 }
             }
-            let out = perform_upload_file(state, tab_id, &eid, &path).await?;
-            Ok(refresh_on_stale(state, tab_id, out).await)
+            match perform_upload_file(state, tab_id, &eid, &path, &page_origin).await {
+                Ok(out) => Ok(refresh_on_stale(state, tab_id, out).await),
+                Err(e) if e.contains("page_changed_after_confirm") => Ok(format!(
+                    "upload_file refused: the page origin changed after confirmation (expected {}, now different) — file was NOT uploaded. Call upload_file again to review the new origin.",
+                    page_origin
+                )),
+                Err(e) => Err(e),
+            }
         }
         "fill_secret" => {
             // Credential-safe fill: the secret is fetched from the OS vault
@@ -674,10 +672,9 @@ pub(super) async fn run(
                 .next()
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let host_is_loopback = page_host.eq_ignore_ascii_case("localhost")
-                || page_host.starts_with("127.")
-                || page_host == "::1"
-                || page_host.eq_ignore_ascii_case("[::1]");
+            // Real IP parsing (`is_loopback()` + `localhost`), never string
+            // prefix matching: `127.attacker.com` is a public domain.
+            let host_is_loopback = crate::net::is_loopback_host(&page_host);
             if page_protocol != "https" && !(page_protocol == "http" && host_is_loopback) {
                 return Ok(format!(
                     "fill_secret refused: the current page is not served over HTTPS (origin: {}). \
@@ -714,6 +711,7 @@ pub(super) async fn run(
             // local bytes outward). The target stays highlighted while the user
             // decides.
             highlight_on(state, tab_id, &[&eid]).await;
+            controller.cache_app_handle(app);
             let req_id = format!("{}-{}-{}-secret-{}", task_id, tab_id, step, tc_index);
             let rx = controller.register(&req_id, task_id);
             AgentConfirmEvent {
@@ -729,12 +727,20 @@ pub(super) async fn run(
                         .into()
                 },
                 dangerous: true,
+                no_auto_allow: true,
             }
             .emit(app);
             let verdict = confirm_wait(controller, task_id, &req_id, rx, 120).await;
             clear_highlight(state, tab_id).await;
             match verdict {
-                ConfirmOutcome::Allowed => { /* user allowed — proceed */ }
+                ConfirmOutcome::Allowed => {
+                    if controller.take_auto_approved(&req_id) {
+                        return Ok(
+                            "fill_secret refused: 写入系统凭据必须人工确认，不能使用「本会话默认允许」自动放行；本次已取消填入。"
+                                .into(),
+                        );
+                    }
+                }
                 ConfirmOutcome::Declined => {
                     return Ok("User declined this action. Choose a different one.".into());
                 }
@@ -1085,13 +1091,67 @@ pub(super) async fn run(
     }
 }
 
+/// Non-Clone RAII wrapper: `InputSeq` itself is `Clone`, so implementing `Drop`
+/// on it would abort a running sequence whenever a temporary clone dropped.
+/// One guard lives on `input_or_cancel`'s stack for the whole await and aborts
+/// on branch completion, outer-future drop, or panic unwind alike.
+struct InputSeqAbortGuard(crate::agent::input::InputSeq);
+
+impl Drop for InputSeqAbortGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// MCP real-input focus gate (`key_press` / `type_text` in `mcp/tools.rs`): run
+/// AFTER `exec_gate` and `activate_for_real_input`, BEFORE injecting real OS
+/// input. `exec_gate` already applied the MCP execution-mode policy, so the
+/// `RunConfig` here has `require_confirmation: false` (no second blanket
+/// prompt); `gate_dangerous_point` still checks the FOCUSED element and always
+/// asks on danger keywords in every exec mode.
+///
+/// Each call uses a fresh `mcp-input-<uuid>` owner task id so it matches the
+/// frontend's `isMcpTask` host AND concurrent MCP input calls never collide on
+/// pending entries, `clear_pending_for_task`, or cancel polling.
+pub(crate) async fn gate_real_input_focus_for_mcp(
+    app: &tauri::AppHandle,
+    state: &crate::webview_manager::WebviewManager,
+    controller: &crate::agent::AgentController,
+    tab_id: &str,
+    action_desc: &str,
+) -> Result<(), String> {
+    let owner_task_id = format!("mcp-input-{}", uuid::Uuid::new_v4());
+    // RunConfig::default() has `require_confirmation: false` and no
+    // `auto_approve`: generic_gate_asks is false, so danger keywords prompt
+    // here while non-dangerous targets pass without an extra dialog.
+    let cfg = crate::agent::scenes::RunConfig::default();
+    match gate_dangerous_point(
+        app,
+        state,
+        controller,
+        &owner_task_id,
+        tab_id,
+        0,
+        0,
+        action_desc,
+        None,
+        &cfg,
+    )
+    .await
+    {
+        TargetGate::Proceed { .. } => Ok(()),
+        TargetGate::Refuse(msg) => Err(msg),
+    }
+}
+
 /// Race a REAL OS-input sequence against both the tool timeout and a user stop.
 ///
 /// The sequence runs on the blocking pool, which cannot be aborted from here —
 /// its own [`InputSeq::abort`] is what stops the injection (within one
 /// character / one mouse step). Before this, only the 30s timeout called
 /// `abort()`: pressing "stop" left real keystrokes and mouse events going into
-/// the user's machine for up to half a minute.
+/// the user's machine for up to half a minute. The guard is created BEFORE
+/// `tokio::select!` so dropping this future also aborts the blocking thread.
 async fn input_or_cancel<T>(
     controller: &crate::agent::AgentController,
     task_id: &str,
@@ -1100,6 +1160,7 @@ async fn input_or_cancel<T>(
     fut: impl std::future::Future<Output = Result<T, String>>,
     seq: &crate::agent::input::InputSeq,
 ) -> Result<T, String> {
+    let _abort_guard = InputSeqAbortGuard(seq.clone());
     tokio::select! {
         res = with_timeout(timeout_secs, label, fut) => {
             if res.is_err() {
@@ -1160,9 +1221,39 @@ fn require_active_tab(
 mod tests {
     use super::{
         ensure_action_allowed, ensure_action_success, format_upload_result, host_matches,
-        key_press_is_blocked, normalize_key_chord, press_key_reaction_text,
-        serialize_evaluate_value, site_scope,
+        key_press_is_blocked, press_key_reaction_text, serialize_evaluate_value, site_scope,
+        upload_eval_expr,
     };
+
+    #[test]
+    fn upload_script_checks_expected_origin_in_same_eval() {
+        let guarded = upload_eval_expr("7", "a.txt", "QUJD", "text/plain", "https://example.com");
+        assert!(guarded.contains("location.origin !== \"https://example.com\""));
+        assert!(guarded.contains("page_changed_after_confirm"));
+        // The guard must precede the upload call in the same script.
+        let check_pos = guarded.find("location.origin").unwrap();
+        let call_pos = guarded.find("window.__xbr.uploadFile").unwrap();
+        assert!(
+            check_pos < call_pos,
+            "origin check precedes uploadFile: {guarded}"
+        );
+        assert!(guarded.contains("\"QUJD\"") && guarded.contains("7"));
+
+        // Empty expected_origin leaves legacy unguarded script shape.
+        let plain = upload_eval_expr("7", "a.txt", "QUJD", "text/plain", "");
+        assert!(!plain.contains("location.origin"));
+        assert!(plain.starts_with("window.__xbr.uploadFile("));
+    }
+
+    #[test]
+    fn loopback_check_rejects_127_prefix_domains() {
+        assert!(!crate::net::is_loopback_host("127.attacker.com"));
+        assert!(!crate::net::is_loopback_host("127.0.0.1.evil.example"));
+        assert!(crate::net::is_loopback_host("127.0.0.1"));
+        assert!(crate::net::is_loopback_host("127.255.255.254"));
+        assert!(crate::net::is_loopback_host("localhost"));
+        assert!(crate::net::is_loopback_host("::1"));
+    }
 
     #[test]
     fn upload_result_errors_on_not_ok_and_keeps_fields_on_success() {
@@ -1302,6 +1393,8 @@ mod tests {
             "win",
             "meta",
             "cmd",
+            "alt+\tf4",
+            "ctrl+\tw",
         ] {
             assert!(key_press_is_blocked(blocked), "{blocked} must be blocked");
         }
@@ -1331,16 +1424,6 @@ mod tests {
                 "{allowed} must NOT be blocked"
             );
         }
-
-        // Normalizer sanity.
-        assert_eq!(
-            normalize_key_chord(" Shift + Control + W "),
-            (vec!["ctrl", "shift"], "w".to_string())
-        );
-        assert_eq!(
-            normalize_key_chord("cmd+r"),
-            (vec!["meta"], "r".to_string())
-        );
     }
 
     #[test]

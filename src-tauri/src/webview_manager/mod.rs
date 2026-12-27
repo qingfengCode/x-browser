@@ -78,12 +78,19 @@ struct Tab {
     /// were almost always wrong.
     history_pos: i64,
     history_len: i64,
-    /// A back/forward command decremented/incremented `history_pos` and asked
-    /// the webview to navigate; the resulting REAL navigation then arrives via
-    /// `on_navigation`. This field tells `record_real_navigation` to apply the
-    /// already-counted move instead of counting it as a NEW entry (which used
-    /// to re-add the step and systematically break both flags).
-    pending_history_move: Option<(i8, std::time::Instant, u64)>,
+    /// FIFO queue of back/forward commands that already adjusted `history_pos`
+    /// and dispatched `history.back()`/`history.forward()`: each real arrival
+    /// pops ONE live marker (in dispatch order) so `record_real_navigation`
+    /// treats it as `AppliedMove` rather than a NEW entry. A queue (not a single
+    /// `Option`) keeps rapid/concurrent back/forward moves from overwriting each
+    /// other (M27). Entries are `(delta, created_instant, created_epoch_ms)`.
+    pending_history_moves: std::collections::VecDeque<HistoryMoveMarker>,
+    /// Host moves whose ledger delta is ALREADY reflected in `history_pos` and
+    /// whose bridge `popstate` numeric op is still expected in a later meta
+    /// report (`(delta, doc_seq_at_issue, epoch_ms)`). `report_meta_inner`
+    /// consumes matching numeric `history_ops` without applying the step twice
+    /// (M25), then drops entries on document change or TTL.
+    unreported_host_moves: std::collections::VecDeque<UnreportedHostMove>,
     /// Monotonic per-tab navigation generation: bumped on every navigate/
     /// real navigation/reload. The loading safety-net timer only clears
     /// `loading` when the generation still matches, so a stale timer from an
@@ -154,13 +161,19 @@ struct Tab {
 /// The ledger fields a top-level navigation overwrites, as they were before
 /// it began. [`Tab::snapshot`] takes one; `restore_after_download` puts it
 /// back.
+/// One host `go_back`/`go_forward` marker: `(delta, created_instant, epoch_ms)`.
+type HistoryMoveMarker = (i8, std::time::Instant, u64);
+/// One host-adjusted move awaiting its bridge op: `(delta, doc_seq, epoch_ms)`.
+type UnreportedHostMove = (i8, u64, u64);
+
 #[derive(Debug, Clone)]
 struct NavSnapshot {
     url: String,
     title: String,
     history_pos: i64,
     history_len: i64,
-    pending_history_move: Option<(i8, std::time::Instant, u64)>,
+    pending_history_moves: std::collections::VecDeque<HistoryMoveMarker>,
+    unreported_host_moves: std::collections::VecDeque<UnreportedHostMove>,
     loading: bool,
     is_newtab: bool,
     trusted_origin: Option<String>,
@@ -176,7 +189,8 @@ impl Tab {
             title: self.title.clone(),
             history_pos: self.history_pos,
             history_len: self.history_len,
-            pending_history_move: self.pending_history_move,
+            pending_history_moves: self.pending_history_moves.clone(),
+            unreported_host_moves: self.unreported_host_moves.clone(),
             loading: self.loading,
             is_newtab: self.is_newtab,
             trusted_origin: self.trusted_origin.clone(),
@@ -191,7 +205,8 @@ impl Tab {
         self.title = s.title.clone();
         self.history_pos = s.history_pos;
         self.history_len = s.history_len;
-        self.pending_history_move = s.pending_history_move;
+        self.pending_history_moves = s.pending_history_moves.clone();
+        self.unreported_host_moves = s.unreported_host_moves.clone();
         self.loading = s.loading;
         self.is_newtab = s.is_newtab;
         self.trusted_origin = s.trusted_origin.clone();
@@ -293,35 +308,58 @@ pub struct WebviewManager {
 
 /// Automation held for the script panel (`xbr.setAutomation({on:true})`).
 ///
-/// Scripts have no run identity on the Rust side — the panel only forwards
-/// individual `script_action` calls — so a script that enabled capture and
-/// then stopped, crashed or simply forgot the matching `off` used to pin the
-/// process-wide reference count above zero for the rest of the session
-/// (wrappers + MutationObserver left installed on every tab). The lease
-/// therefore has three properties:
+/// Each script RUN holds its own membership in `held_by` (`run_id` set):
 ///
-/// - **idempotent `on`**: repeated `true` takes ONE reference, never a stack;
-/// - **released by an explicit `off`** (the well-behaved script);
-/// - **released when the script goes idle**: no `script_action` in flight and
-///   none finished for `SCRIPT_LEASE_IDLE` — a stopped or crashed script stops
-///   issuing actions, which is the only end-of-run signal that reaches Rust.
-///   A long action (an `agentTask` can run for many minutes) counts as active
-///   for its whole duration, so it can never look like an abandoned script.
+/// - **per-run idempotent**: a run turning automation on twice adds ONE set
+///   entry; one run switching off (`release_for_run`) never tears down
+///   automation while ANOTHER run still holds it;
+/// - **released at run finish/cancel**: `script.rs` calls
+///   `script_automation_release_for_run(&run_id)` on every exit path, which
+///   drops the process-wide `automation_depth` reference as soon as the LAST
+///   run releases (instead of leaving native `alert`/`confirm` swallowed for
+///   120s after the script ended);
+/// - **active runs never idle-expire**: during `xbr.wait(180s)` no `script_action`
+///   RPC happens (`inflight == 0`, `last_active` ages), so the idle sweeper asks
+///   `crate::script::is_active_script_run` and NEVER expires a `run_id` that is
+///   still an active run;
+/// - **abandoned owners expire**: only when a `run_id` is no longer an active
+///   script run AND no action is in flight AND nothing ran for `SCRIPT_LEASE_IDLE`
+///   is it dropped from `held_by`. `held` is kept in sync with
+///   `!held_by.is_empty()` and is the ONLY time `automation_depth` is touched —
+///   exactly one `set_automation(true)` when `held_by` goes `∅ → non-∅`, one
+///   `set_automation(false)` when `non-∅ → ∅` (both called OUTSIDE `script_lease`).
 #[derive(Debug, Default)]
 pub(crate) struct ScriptLease {
     /// `script_action` calls currently executing.
     inflight: u32,
     /// When the last `script_action` started or finished.
     last_active: Option<tokio::time::Instant>,
-    /// Whether the lease currently holds an automation reference.
+    /// Whether the lease currently holds an automation reference. Kept synced
+    /// to `!held_by.is_empty()` so existing readers of `.held` stay correct.
     held: bool,
+    /// `run_id`s currently holding the automation lease.
+    held_by: std::collections::BTreeSet<String>,
+}
+
+/// Pure helper for idle expiry: remove `stale` owners from `held_by` and
+/// return whether `held_by` became EMPTY (i.e. the whole shared lease released).
+/// Partial removal leaves `held_by` non-empty → returns `false` so the sweeper
+/// does NOT exit while other runs still hold the lease.
+fn apply_stale_lease_removals(
+    held_by: &mut std::collections::BTreeSet<String>,
+    stale: &[String],
+) -> bool {
+    for run_id in stale {
+        held_by.remove(run_id);
+    }
+    held_by.is_empty()
 }
 
 /// How long a script may stay without any `script_action` before its
 /// automation lease counts as abandoned.
 const SCRIPT_LEASE_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// What a call to [`WebviewManager::script_automation_set`] changed.
+/// What a call to [`WebviewManager::script_automation_set_for_run`] changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScriptLeaseChange {
     /// Nothing to do: the lease was already in the requested state.
@@ -396,23 +434,30 @@ impl WebviewManager {
         lease.last_active = Some(tokio::time::Instant::now());
     }
 
-    /// `xbr.setAutomation({on})` from the script panel. Idempotent in both
-    /// directions and scoped to scripts: it takes / releases exactly one
-    /// reference of the process-wide automation count, independent of agent
-    /// and MCP runs holding their own.
-    pub(crate) fn script_automation_set(&self, on: bool) -> ScriptLeaseChange {
+    /// `xbr.setAutomation({on})` from script run `run_id`. Per-`run_id`
+    /// idempotent: `run_id` owns at most ONE membership in `held_by`. The
+    /// process-wide automation reference (`set_automation`) is taken only when
+    /// the set transitions `∅ → non-∅` (`Taken`) and released only when it
+    /// transitions `non-∅ → ∅` (`Released`), always OUTSIDE `script_lease`.
+    pub(crate) fn script_automation_set_for_run(
+        &self,
+        run_id: &str,
+        on: bool,
+    ) -> ScriptLeaseChange {
         let change = {
             let mut lease = self.script_lease.lock();
-            match (on, lease.held) {
-                (true, true) | (false, false) => ScriptLeaseChange::Unchanged,
-                (true, false) => {
-                    lease.held = true;
-                    ScriptLeaseChange::Taken
-                }
-                (false, true) => {
-                    lease.held = false;
-                    ScriptLeaseChange::Released
-                }
+            let was_empty = lease.held_by.is_empty();
+            if on {
+                lease.held_by.insert(run_id.to_string());
+            } else {
+                lease.held_by.remove(run_id);
+            }
+            let is_empty = lease.held_by.is_empty();
+            lease.held = !is_empty;
+            match (was_empty, is_empty) {
+                (true, false) => ScriptLeaseChange::Taken,
+                (false, true) => ScriptLeaseChange::Released,
+                _ => ScriptLeaseChange::Unchanged,
             }
         };
         // The page-side flip dispatches to the main thread — outside the lock.
@@ -424,37 +469,84 @@ impl WebviewManager {
         change
     }
 
+    /// Unconditional release of `run_id`'s script automation lease (called by
+    /// `finish_script_run` / `cancel_script_run`). Never disturbs other runs'
+    /// memberships; only releases automation when the last owner leaves.
+    pub(crate) fn script_automation_release_for_run(&self, run_id: &str) {
+        let _ = self.script_automation_set_for_run(run_id, false);
+    }
+
     /// Whether the script lease is currently held.
     pub(crate) fn script_automation_held(&self) -> bool {
         self.script_lease.lock().held
     }
 
-    /// Release an ABANDONED script lease: held, nothing in flight, and no
-    /// script activity for [`SCRIPT_LEASE_IDLE`]. Returns true when it
-    /// released one.
+    /// Idle-expire abandoned script-lease owners: owners that are no longer
+    /// active script runs (`crate::script::is_active_script_run` is false),
+    /// provided no `script_action` is in flight and no action ran for
+    /// [`SCRIPT_LEASE_IDLE`]. Active runs are NEVER expired even during long
+    /// `xbr.wait(...)` periods with zero backend RPCs (M36).
+    ///
+    /// Lock order: snapshots under `script_lease` and DROPS the lock BEFORE
+    /// calling `is_active_script_run` (which locks `SCRIPT_RUNS`), then re-locks
+    /// `script_lease` to apply removals only if still idle and `inflight == 0`.
+    ///
+    /// Returns `true` iff the WHOLE shared automation lease is NOT held after
+    /// this pass (`!script_automation_held()`), so `sweep_script_lease`'s
+    /// `if expire() || !held() { return; }` stops only once the last owner is
+    /// gone — never early on a partial expiry.
     pub(crate) fn script_automation_expire(&self) -> bool {
-        let expired = {
-            let mut lease = self.script_lease.lock();
-            let abandoned = lease.held
-                && lease.inflight == 0
+        let candidates: Vec<String> = {
+            let lease = self.script_lease.lock();
+            if !lease.held {
+                return true;
+            }
+            let idle = lease.inflight == 0
                 && lease
                     .last_active
                     .is_some_and(|t| t.elapsed() >= SCRIPT_LEASE_IDLE);
-            if abandoned {
-                lease.held = false;
+            if !idle {
+                return false;
             }
-            abandoned
+            lease.held_by.iter().cloned().collect()
+        }; // `script_lease` guard dropped HERE — never hold across is_active_script_run.
+
+        let stale: Vec<String> = candidates
+            .into_iter()
+            .filter(|run_id| !crate::script::is_active_script_run(run_id))
+            .collect();
+        if stale.is_empty() {
+            return !self.script_automation_held();
+        }
+
+        let released_all = {
+            let mut lease = self.script_lease.lock();
+            let was_held = lease.held;
+            let still_idle = lease.inflight == 0
+                && lease
+                    .last_active
+                    .is_some_and(|t| t.elapsed() >= SCRIPT_LEASE_IDLE);
+            if still_idle {
+                apply_stale_lease_removals(&mut lease.held_by, &stale);
+            }
+            lease.held = !lease.held_by.is_empty();
+            // Only the call that performs the held -> unheld transition may
+            // release the automation reference. Computing from the post-state
+            // alone double-decremented when an explicit finish/cancel (or a
+            // second sweeper) had already released it between our two locks.
+            was_held && !lease.held
         };
-        if expired {
+        if released_all {
             self.set_automation(false);
         }
-        expired
+        !self.script_automation_held()
     }
 
-    /// Watch a freshly taken script lease and release it once the script goes
-    /// idle. Nothing else would ever call [`Self::script_automation_expire`]:
-    /// the only end-of-run signal that reaches Rust is the ABSENCE of further
-    /// `script_action` calls, so the expiry has to be driven by a timer.
+    /// Watch a freshly taken script lease and release it once its owners are
+    /// gone and idle. Explicit `finish`/`cancel` paths release immediately via
+    /// [`Self::script_automation_release_for_run`]; this sweeper is the backstop
+    /// for crashed/escaped runs and calls [`Self::script_automation_expire`] on
+    /// a timer until the WHOLE shared lease is no longer held.
     pub(crate) fn watch_script_lease(&self, app: &AppHandle) {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -821,17 +913,70 @@ fn history_effect(pending_move: bool, previous_still_loading: bool) -> HistoryEf
     }
 }
 
+// --- history-move marker FIFO (M27) ------------------------------------------
+
+const HISTORY_MOVE_MARKER_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+const MAX_PENDING_HISTORY_MOVES: usize = 16;
+
+fn prune_history_move_markers(
+    q: &mut std::collections::VecDeque<HistoryMoveMarker>,
+    now: std::time::Instant,
+) {
+    q.retain(|(_, at, _)| now.saturating_duration_since(*at) < HISTORY_MOVE_MARKER_TTL);
+}
+
+/// Push a back/forward marker in FIFO order: browser `history.back()` /
+/// `history.forward()` calls execute in the order issued, so arrivals consume
+/// them front-to-back without overwriting earlier pending moves (M27).
+/// Unexpired markers are retained even across concurrent commands; TTL is 3s.
+fn push_history_move_marker(
+    q: &mut std::collections::VecDeque<HistoryMoveMarker>,
+    delta: i8,
+    now: std::time::Instant,
+) {
+    prune_history_move_markers(q, now);
+    while q.len() >= MAX_PENDING_HISTORY_MOVES {
+        q.pop_front();
+    }
+    q.push_back((delta, now, epoch_ms()));
+}
+
+fn pop_history_move_marker(
+    q: &mut std::collections::VecDeque<HistoryMoveMarker>,
+    now: std::time::Instant,
+) -> Option<i8> {
+    prune_history_move_markers(q, now);
+    q.pop_front().map(|(d, _, _)| d)
+}
+
+/// Whether changing ledger `old` to `new` changes ONLY the `#fragment` (same
+/// scheme/host/port/path/query, different fragment). Computed from the two
+/// URLs directly (not from racy `webview.url()` during `NavigationStarting`)
+/// so fragment-only arrivals never book a cross-document `NewEntry` on top of
+/// bridge `hashchange`/`popstate` ops (M25).
+fn url_differs_only_by_fragment(old: &str, new: &url::Url) -> bool {
+    let Ok(mut o) = url::Url::parse(old) else {
+        return false;
+    };
+    if &o == new {
+        return false;
+    }
+    let mut n = new.clone();
+    o.set_fragment(None);
+    n.set_fragment(None);
+    o == n
+}
+
 /// Record a REAL (non-xbr-internal) navigation — page-driven link clicks,
 /// form submits, redirects. Called from the per-webview `on_navigation`
 /// handler. This is the ground truth the bridge meta reports are validated
 /// against, and drives the approximate back/forward flags.
 ///
-/// A back/forward command sets `pending_history_move` BEFORE asking the
-/// webview to navigate; when that navigation lands here the move is APPLIED
-/// (it was already counted by the command) instead of counting as a new
-/// entry — the old code added a step on top of the command's own adjustment,
-/// which re-advanced the position on every back() and systematically broke
-/// both flags.
+/// A back/forward command pushes a marker onto `pending_history_moves` BEFORE
+/// dispatching `history.back()`/`history.forward()` (while holding `tabs`, so
+/// this function cannot run in between); when the arrival lands here the oldest
+/// live marker is popped and the move is APPLIED (`history_pos` was already
+/// adjusted by the command) instead of counted as a new entry.
 fn record_real_navigation(
     app: &AppHandle,
     state: &WebviewManager,
@@ -872,62 +1017,69 @@ fn record_real_navigation(
             }
             t.trusted_origin = Some(url_origin(&s));
             if s != t.url {
-                // Position bookkeeping is a pure decision (see `history_effect`).
-                // A back/forward the engine never performed (nothing to move
-                // through, so no navigation lands) left the marker behind
-                // FOREVER, and the next page-driven navigation was then booked
-                // as that move: the forward stack was no longer truncated and
-                // can_go_back / can_go_forward stayed wrong until a reload.
-                // Expire it — a real back()/forward() lands within a moment.
-                let pending = t
-                    .pending_history_move
-                    .take()
-                    .is_some_and(|(_, at, _)| at.elapsed() < std::time::Duration::from_secs(3));
-                match history_effect(pending, t.loading) {
+                // Pop ONE live marker from the FIFO (expired >3s markers are
+                // pruned first). Concurrent `go_back` calls each keep their own
+                // marker instead of overwriting one shared slot (M27).
+                let now = std::time::Instant::now();
+                let moved_delta = pop_history_move_marker(&mut t.pending_history_moves, now);
+                if let Some(d) = moved_delta {
+                    // `go_history_inner` already applied `d` to `history_pos`.
+                    // If this turns out to be a SAME-document traversal, the
+                    // surviving bridge will also report a `popstate` numeric op
+                    // for it — remember `d` so `report_meta_inner` skips that op
+                    // instead of applying the step a second time (M25).
+                    t.unreported_host_moves
+                        .push_back((d, t.doc_seq, epoch_ms()));
+                }
+                let pending = moved_delta.is_some();
+                // Fragment-only transition: bridge `hashchange` ("push") or
+                // `popstate` (numeric delta) is the single source of truth for
+                // `history_pos`/`history_len` here — never count a `NewEntry`
+                // on top of it (M25).
+                let fragment_transition = url_differs_only_by_fragment(&t.url, url);
+                let effect = if fragment_transition {
+                    if pending {
+                        HistoryEffect::AppliedMove
+                    } else {
+                        HistoryEffect::SameNavigation
+                    }
+                } else {
+                    history_effect(pending, t.loading)
+                };
+                match effect {
                     HistoryEffect::AppliedMove => {
                         // The back/forward command already adjusted history_pos
-                        // when it set the pending flag — consuming the marker
-                        // here must NOT apply the delta a second time. The old
-                        // double-application left can_go_back wrong after one
-                        // back() and, on the next, truncated the forward ledger
-                        // (a boundary back() with no pending flag left drove the
-                        // engine while the bookkeeping counted a NEW entry).
-                        // Don't touch history_len: back/forward moves WITHIN the
-                        // existing history; truncating here would kill the
-                        // forward stack the flags rely on.
+                        // when it queued the marker — consuming it here must
+                        // NOT apply the delta a second time. Don't touch
+                        // history_len: back/forward moves WITHIN history.
                     }
                     HistoryEffect::SameNavigation => {
-                        // A redirect hop. WebView2 raises NavigationStarting
-                        // for EVERY URI of a redirect chain (later ones carry
-                        // IsRedirect), and the first one already counted the
-                        // entry — so the tab is still `loading`. Counting each
-                        // hop again left the ledger longer than the engine's
-                        // real history: after one bare-domain → www → https
-                        // chain the Back button needed several dead presses
-                        // (each a no-op `history.back()`), and the pending
-                        // marker those left behind corrupted the next real
-                        // navigation's bookkeeping. The residual error is the
-                        // opposite one and harmless: a second navigation
-                        // started before the previous one finished loading
-                        // undercounts by one.
+                        // A redirect hop (or a fragment-only hash change whose
+                        // op the bridge reports via hashchange): already counted.
                     }
                     HistoryEffect::NewEntry => {
-                        // Approximation: every distinct URL counts as one
-                        // entry (WebView2 exposes no real history API — but the
-                        // flags now track movement instead of never updating).
+                        // Approximation: every distinct cross-document URL
+                        // counts as one entry. A genuinely new entry supersedes
+                        // any unconsumed bridge-side host ops from the prior
+                        // page — clear them so they can't skip a later op.
                         t.history_pos += 1;
                         t.history_len = t.history_pos + 1;
+                        t.unreported_host_moves.clear();
                     }
                 }
                 t.url = s;
                 t.loading = true;
                 t.nav_gen += 1;
             } else {
-                // Same-URL navigation (a page-driven `location.reload()`, or
-                // back() onto an identical entry): a pending move wasn't
-                // consumed by a URL change — drop it so it can't corrupt the
-                // next real navigation's history bookkeeping.
-                t.pending_history_move = None;
+                // Same-URL arrival (reload or back() onto an identical URL):
+                // consume ONE matching host marker (if any) so bridge popstate
+                // is still deduped, and prune expired markers — never wipe
+                // other live queued moves (M27).
+                let now = std::time::Instant::now();
+                if let Some(d) = pop_history_move_marker(&mut t.pending_history_moves, now) {
+                    t.unreported_host_moves
+                        .push_back((d, t.doc_seq, epoch_ms()));
+                }
             }
             // Either way a NEW document is loading and the bridge re-installs
             // on it: automation capture and the linkage bubble must be
@@ -1104,7 +1256,8 @@ fn restore_after_download(app: &AppHandle, state: &WebviewManager, tab_id: &str)
                 t.title = "新标签页".into();
                 t.history_pos = 0;
                 t.history_len = 1;
-                t.pending_history_move = None;
+                t.pending_history_moves.clear();
+                t.unreported_host_moves.clear();
                 t.loading = false;
                 t.is_newtab = true;
                 t.trusted_origin = None;
@@ -1319,13 +1472,14 @@ pub use shortcuts::*;
 pub(crate) use geometry::activate_tab_inner;
 pub(crate) use navigation::{go_back_inner, go_forward_inner};
 pub(crate) use probe::{
-    as_number_or_string, click_with_probe, content_hidden_blocker, double_click_with_probe,
-    eval_promise_poll, eval_promise_poll_submit, eval_promise_poll_wait, eval_user_code,
-    eval_webview, hover_with_probe, press_key_with_probe, real_input_blocker, unwrap_json_string,
+    as_number_or_string, click_with_probe, click_with_probe_cancellable, content_hidden_blocker,
+    double_click_with_probe, eval_promise_poll, eval_promise_poll_submit, eval_promise_poll_wait,
+    eval_user_code, eval_webview, hover_with_probe, press_key_with_probe, real_input_blocker,
+    unwrap_json_string,
 };
+pub(crate) use session::fetch_cookies_for_url;
 pub(crate) use session::set_viewport_report;
 pub(crate) use session::{clear_site_data_inner, set_pinned_inner, set_tab_ua_inner};
-pub(crate) use session::fetch_cookies_for_url;
 
 #[cfg(test)]
 mod tests {
@@ -1427,35 +1581,89 @@ mod tests {
     #[test]
     fn script_automation_is_idempotent_in_both_directions() {
         let state = WebviewManager::new();
-        // Repeated `on: true` takes ONE reference — the old refcount grew with
-        // every call and leaked each one when the script ended.
-        assert_eq!(state.script_automation_set(true), ScriptLeaseChange::Taken);
+        // Repeated `on: true` from the SAME run takes ONE reference.
         assert_eq!(
-            state.script_automation_set(true),
+            state.script_automation_set_for_run("r1", true),
+            ScriptLeaseChange::Taken
+        );
+        assert_eq!(
+            state.script_automation_set_for_run("r1", true),
             ScriptLeaseChange::Unchanged
         );
         assert_eq!(
-            state.script_automation_set(true),
+            state.script_automation_set_for_run("r1", true),
             ScriptLeaseChange::Unchanged
         );
         assert_eq!(*state.automation_depth.lock(), 1);
         assert_eq!(
-            state.script_automation_set(false),
+            state.script_automation_set_for_run("r1", false),
             ScriptLeaseChange::Released
         );
         assert_eq!(
-            state.script_automation_set(false),
+            state.script_automation_set_for_run("r1", false),
             ScriptLeaseChange::Unchanged
         );
         assert_eq!(*state.automation_depth.lock(), 0);
     }
 
     #[test]
+    fn concurrent_script_runs_do_not_turn_automation_off_for_each_other() {
+        let state = WebviewManager::new();
+        assert_eq!(
+            state.script_automation_set_for_run("run-a", true),
+            ScriptLeaseChange::Taken
+        );
+        assert_eq!(
+            state.script_automation_set_for_run("run-b", true),
+            ScriptLeaseChange::Unchanged
+        );
+        assert_eq!(*state.automation_depth.lock(), 1);
+        assert!(state.script_automation_held());
+
+        // Run A turns automation off (or finishes) while run B still holds it.
+        assert_eq!(
+            state.script_automation_set_for_run("run-a", false),
+            ScriptLeaseChange::Unchanged
+        );
+        state.script_automation_release_for_run("run-a"); // idempotent on cleanup
+        assert!(state.script_automation_held());
+        assert_eq!(*state.automation_depth.lock(), 1);
+
+        // B's explicit release drops the last owner → full release.
+        state.script_automation_release_for_run("run-b");
+        assert!(!state.script_automation_held());
+        assert_eq!(*state.automation_depth.lock(), 0);
+        // A late cleanup for A after both are gone is a harmless no-op.
+        state.script_automation_release_for_run("run-a");
+        assert_eq!(*state.automation_depth.lock(), 0);
+
+        // Re-take works cleanly afterwards (sweeper can be restarted on Taken).
+        assert_eq!(
+            state.script_automation_set_for_run("run-c", true),
+            ScriptLeaseChange::Taken
+        );
+        state.script_automation_release_for_run("run-c");
+        assert_eq!(*state.automation_depth.lock(), 0);
+    }
+
+    #[test]
+    fn partial_stale_removal_keeps_lease_held_only_full_release_returns_empty() {
+        let mut held: std::collections::BTreeSet<String> =
+            ["a".to_string(), "b".to_string()].into_iter().collect();
+        // Removing only stale "a" leaves "b" — must NOT report empty lease.
+        assert!(!apply_stale_lease_removals(&mut held, &["a".to_string()]));
+        assert!(held.contains("b"));
+        // Removing last owner reports empty lease (sweeper exits).
+        assert!(apply_stale_lease_removals(&mut held, &["b".to_string()]));
+        assert!(held.is_empty());
+    }
+
+    #[test]
     fn script_lease_is_independent_of_agent_runs() {
         let state = WebviewManager::new();
         state.set_automation(true); // an agent run starts
-        state.script_automation_set(true);
-        state.script_automation_set(false); // the script ends cleanly
+        state.script_automation_set_for_run("r1", true);
+        state.script_automation_release_for_run("r1"); // the script ends cleanly
         assert_eq!(
             *state.automation_depth.lock(),
             1,
@@ -1468,7 +1676,10 @@ mod tests {
     async fn abandoned_script_lease_expires_once_the_script_goes_idle() {
         let state = WebviewManager::new();
         state.script_action_started();
-        assert_eq!(state.script_automation_set(true), ScriptLeaseChange::Taken);
+        assert_eq!(
+            state.script_automation_set_for_run("abandoned-run", true),
+            ScriptLeaseChange::Taken
+        );
         state.script_action_finished();
 
         tokio::time::advance(SCRIPT_LEASE_IDLE - std::time::Duration::from_secs(1)).await;
@@ -1477,21 +1688,24 @@ mod tests {
             "not idle long enough yet"
         );
         tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        // "abandoned-run" is not in `SCRIPT_RUNS` (`is_active_script_run` false).
         assert!(
             state.script_automation_expire(),
             "idle past the limit → released"
         );
         assert!(!state.script_automation_held());
         assert_eq!(*state.automation_depth.lock(), 0);
-        // Nothing left to release.
-        assert!(!state.script_automation_expire());
+        // Already released: not held → returns true so sweeper stops (and never
+        // touches automation_depth again).
+        assert!(state.script_automation_expire());
+        assert_eq!(*state.automation_depth.lock(), 0);
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_long_running_action_keeps_the_script_lease_alive() {
         let state = WebviewManager::new();
         state.script_action_started();
-        state.script_automation_set(true);
+        state.script_automation_set_for_run("r1", true);
         // An `agentTask` runs for a long time: the action is still in flight.
         tokio::time::advance(SCRIPT_LEASE_IDLE * 10).await;
         assert!(
@@ -1507,7 +1721,10 @@ mod tests {
     async fn the_lease_sweeper_releases_an_abandoned_script_and_then_stops() {
         let state = WebviewManager::new();
         state.script_action_started();
-        assert_eq!(state.script_automation_set(true), ScriptLeaseChange::Taken);
+        assert_eq!(
+            state.script_automation_set_for_run("r1", true),
+            ScriptLeaseChange::Taken
+        );
         state.script_action_finished();
         let ticks = std::cell::Cell::new(0u32);
         let mut sweeper = Box::pin(sweep_script_lease(
@@ -1537,7 +1754,7 @@ mod tests {
 
         // Switched off by the script before the first tick: the sweeper stops
         // at that tick without expiring anything.
-        state.script_automation_set(true);
+        state.script_automation_set_for_run("r2", true);
         state.set_automation(true); // an agent run starts meanwhile
         let mut sweeper = Box::pin(sweep_script_lease(
             || state.script_automation_expire(),
@@ -1545,7 +1762,7 @@ mod tests {
         ));
         assert!(futures_util::poll!(sweeper.as_mut()).is_pending());
         assert_eq!(
-            state.script_automation_set(false),
+            state.script_automation_set_for_run("r2", false),
             ScriptLeaseChange::Released
         );
         tokio::time::advance(SCRIPT_LEASE_IDLE * 4).await;
@@ -1557,6 +1774,72 @@ mod tests {
         );
     }
 
+    // --- back/forward marker queue & fragment-only detection (M25 / M27) ------
+
+    #[test]
+    fn history_move_markers_are_fifo_expire_and_never_overwrite_each_other() {
+        let t0 = std::time::Instant::now();
+        let mut q = std::collections::VecDeque::new();
+        // Two rapid back moves then one forward: FIFO preserves all three.
+        push_history_move_marker(&mut q, -1, t0);
+        push_history_move_marker(&mut q, -1, t0 + std::time::Duration::from_millis(20));
+        push_history_move_marker(&mut q, 1, t0 + std::time::Duration::from_millis(40));
+        assert_eq!(q.len(), 3);
+        assert_eq!(
+            pop_history_move_marker(&mut q, t0 + std::time::Duration::from_millis(100)),
+            Some(-1)
+        );
+        assert_eq!(
+            pop_history_move_marker(&mut q, t0 + std::time::Duration::from_millis(200)),
+            Some(-1)
+        );
+        assert_eq!(
+            pop_history_move_marker(&mut q, t0 + std::time::Duration::from_millis(300)),
+            Some(1)
+        );
+        assert_eq!(pop_history_move_marker(&mut q, t0), None);
+
+        // Expired markers (>3s) are pruned and never consumed by a new nav.
+        push_history_move_marker(&mut q, -1, t0);
+        assert_eq!(
+            pop_history_move_marker(
+                &mut q,
+                t0 + HISTORY_MOVE_MARKER_TTL + std::time::Duration::from_millis(1)
+            ),
+            None
+        );
+        assert!(q.is_empty());
+
+        // Bounded queue drops oldest past cap rather than growing unboundedly.
+        for i in 0..(MAX_PENDING_HISTORY_MOVES + 5) {
+            push_history_move_marker(&mut q, (i % 2) as i8 * 2 - 1, t0);
+        }
+        assert_eq!(q.len(), MAX_PENDING_HISTORY_MOVES);
+    }
+
+    #[test]
+    fn fragment_only_ledger_transition_is_distinguished_from_path_change() {
+        let next: url::Url = "https://a.example/p#two".parse().unwrap();
+        assert!(url_differs_only_by_fragment(
+            "https://a.example/p#one",
+            &next
+        ));
+        assert!(url_differs_only_by_fragment("https://a.example/p", &next));
+        assert!(!url_differs_only_by_fragment(
+            "https://a.example/p#two",
+            &next
+        ));
+        assert!(!url_differs_only_by_fragment(
+            "https://a.example/q#one",
+            &next
+        ));
+        assert!(!url_differs_only_by_fragment(
+            "https://a.example/p?x=1#one",
+            &next
+        ));
+        assert!(!url_differs_only_by_fragment("not a url", &next));
+    }
+
     // --- downloads vs. the tab ledger -----------------------------------------
 
     fn snap(url: &str) -> NavSnapshot {
@@ -1565,7 +1848,8 @@ mod tests {
             title: String::new(),
             history_pos: 0,
             history_len: 1,
-            pending_history_move: None,
+            pending_history_moves: std::collections::VecDeque::new(),
+            unreported_host_moves: std::collections::VecDeque::new(),
             loading: false,
             is_newtab: false,
             trusted_origin: None,

@@ -86,13 +86,13 @@ Keyboard input, three tiers:
 
 - Named key to the focused element on the page (Enter, Tab, Escape) → `press_key`
 - OS-level real typing (CJK/emoji go via clipboard) → `type_text` — the window auto-focuses; warn the user not to touch mouse/keyboard while it types
-- OS-level key combo (`ctrl+a`, `alt+f4`) → `key_press`
+- OS-level key combo (`ctrl+a`, `shift+home`) → `key_press` — window/OS-level chords (`win+...`, `alt+f4`, `ctrl+w`, `ctrl+esc`) are refused; destructive focused targets still confirm
 
 For input fields, `fill_element` beats all of these.
 
 ## Debugging a page
 
-`get_console_messages` and `get_network_requests` require automation capture to be on: `set_automation` (reference-counted — `run_agent_task` enables it automatically; turn it OFF when the session ends so manual browsing stays unaffected). For one request's full detail (method, url, status, request body, response body), take its `rid` from `get_network_requests` into `get_request_detail` — the definitive way to debug API-driven pages. `check_accessibility` for axe-style violations; `resize_viewport` + `screenshot` (crops to the emulated viewport) for responsive checks.
+`get_console_messages` and `get_network_requests` require automation capture to be on: `set_automation` is a plain external on/off switch (capture is active when either your external switch is on OR an agent run's own capture count is non-zero — `run_agent_task` enables capture for its own run automatically, and `set_automation(false)` turns off only your external switch without stopping an active agent run's capture). Turn your manual switch off when your session ends so manual browsing isn't left with extra capture on. For one request's full detail (method, url, status, request body, response body), take its `rid` from `get_network_requests` into `get_request_detail` — the definitive way to debug API-driven pages. `check_accessibility` for axe-style violations; `resize_viewport` + `screenshot` (crops to the emulated viewport) for responsive checks.
 
 ## When to delegate to the built-in agent
 

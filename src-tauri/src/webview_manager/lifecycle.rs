@@ -36,6 +36,15 @@ pub fn create_tab_inner(
         &url.unwrap_or_default(),
         &crate::storage::search_template(app),
     );
+    // H01: never create a tab loading the browser's own chrome origins
+    // (`tauri.localhost`, `tauri:`, `asset.localhost`, configured `devUrl`).
+    // Checked BEFORE `add_child` so no untracked native webview is ever made.
+    if url::Url::parse(&target)
+        .ok()
+        .is_some_and(|parsed| is_app_local_url_for_app(app, &parsed))
+    {
+        return Err("标签页不能加载浏览器自身的内部界面地址".into());
+    }
     let display_title = if is_newtab {
         "新标签页".to_string()
     } else {
@@ -86,6 +95,16 @@ pub fn create_tab_inner(
                 handle_bridge_report(&app_for_nav, &nav_label, url);
                 return false;
             }
+            // H01: cancel main-frame navigation to any app-local origin (wry's
+            // navigation_handler is bound to WebView2 NavigationStarting, which
+            // does not cover iframe navigations; release builds additionally
+            // send CSP frame-ancestors 'none' on the app origin). Do NOT record
+            // it into trusted_origin / history / session state, or a rejected
+            // URL would still poison the address bar and `session.json`.
+            if is_app_local_url_for_app(&app_for_nav, url) {
+                log::debug!("blocked app-local tab navigation on {}: {}", nav_label, url);
+                return false;
+            }
             // Real navigation — record it as the trusted baseline for bridge
             // meta validation and the back/forward flags (see helpers above).
             if let Some(state) = app_for_nav.try_state::<WebviewManager>() {
@@ -96,25 +115,47 @@ pub fn create_tab_inner(
         .on_new_window(move |url, _features| {
             // Route window.open / target=_blank into an in-app tab instead of a
             // raw external window. External protocols (mailto/tel) go to the OS.
+            //
+            // Why `Deny` (and `window.open` returning `null` to page JS): under
+            // this browser's in-app tab model, tab pages are child `Webview`s on
+            // the shared main window. Tauri 2.13's `NewWindowResponse::Create`
+            // variant requires supplying a top-level `WebviewWindow` (a separate
+            // OS window with native `window.opener`), which cannot be re-parented
+            // into a child tab webview without breaking bounds/z-order. We keep
+            // `Deny` and create an in-app tab ourselves — a known limitation for
+            // OAuth/SSO patterns that rely on the returned popup handle
+            // (`w.location = ...`, `w.closed`, `w.postMessage`), documented
+            // rather than hidden. Allowing `about:` (M28) at least makes
+            // `window.open("about:blank")` open a blank in-app tab instead of
+            // being dropped as an unknown external protocol.
             let scheme = url.scheme();
-            if scheme == "http" || scheme == "https" {
-                let app_ = app_for_new.clone();
-                // This callback runs on the main thread, where add_child would
-                // deadlock — so spawn the tab creation onto a worker thread.
-                if app_.try_state::<WebviewManager>().is_some() {
-                    tauri::async_runtime::spawn(async move {
-                        let st = app_.state::<WebviewManager>();
-                        // Remember the tab as PAGE-opened (not user-opened):
-                        // the agent loop may follow it (the system prompt
-                        // promises that a click opening a new tab is followed
-                        // automatically), while tabs the user opened manually
-                        // stay off-limits to the run.
-                        if let Ok(res) =
-                            create_tab_inner(&app_, &st, Some(url.to_string()), Some(true))
-                        {
-                            st.mark_page_opened(&res.id);
-                        }
-                    });
+            if scheme == "http" || scheme == "https" || scheme == "about" {
+                if !is_app_local_url_for_app(&app_for_new, &url) {
+                    let app_ = app_for_new.clone();
+                    // This callback runs on the main thread, where add_child would
+                    // deadlock — so spawn the tab creation onto a worker thread.
+                    if app_.try_state::<WebviewManager>().is_some() {
+                        // WebView2 rewrites about:newtab to an error page; open
+                        // about:blank (the start document `resolve_input` uses).
+                        let target_url = if url.as_str().eq_ignore_ascii_case("about:newtab") {
+                            "about:blank".to_string()
+                        } else {
+                            url.to_string()
+                        };
+                        tauri::async_runtime::spawn(async move {
+                            let st = app_.state::<WebviewManager>();
+                            // Remember the tab as PAGE-opened (not user-opened):
+                            // the agent loop may follow it, while tabs the user
+                            // opened manually stay off-limits to the run.
+                            if let Ok(res) =
+                                create_tab_inner(&app_, &st, Some(target_url), Some(true))
+                            {
+                                st.mark_page_opened(&res.id);
+                            }
+                        });
+                    }
+                } else {
+                    log::debug!("blocked app-local window.open target");
                 }
             } else {
                 // External app handler. A page can call
@@ -216,7 +257,8 @@ pub fn create_tab_inner(
         title: display_title,
         history_pos: 0,
         history_len: 1,
-        pending_history_move: None,
+        pending_history_moves: std::collections::VecDeque::new(),
+        unreported_host_moves: std::collections::VecDeque::new(),
         nav_gen: 0,
         loading,
         is_newtab,
@@ -235,17 +277,16 @@ pub fn create_tab_inner(
         pre_nav: None,
         shortcut_tickets: Vec::new(),
     };
-    // The transition can FAIL from here on (post failure, or the main thread
-    // stalled past the 15 s wait) while the webview already exists. A ledger
-    // entry nobody is waiting for must not appear later, and an untracked
-    // webview would never be closed by anything — so a failed transition
-    // abandons the pending closure and closes the webview it created.
-    let abandoned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let abandoned_in = std::sync::Arc::clone(&abandoned);
+    // The transition can FAIL from here on (post failure, or main-thread stall
+    // past the wait) while the webview already exists. `run_on_main_transition`
+    // now carries the atomic gate itself (M58): if it returns "not executed"
+    // Err, the closure is guaranteed never to run; if it timed out AFTER the
+    // closure already started on the main thread, it waits a grace period for
+    // the real result. As belt-and-suspenders on outer Err, verify the ledger
+    // itself: close the orphan webview ONLY when no ledger entry exists — never
+    // close a webview that was committed into `tabs`, and never leave an
+    // uncommitted native webview unclosed.
     let inserted = geometry::run_on_main_transition(state, move |tr, st| {
-        if abandoned_in.load(std::sync::atomic::Ordering::SeqCst) {
-            return (false, Vec::new());
-        }
         st.tabs.lock().push(entry);
         let mut notices = vec![geometry::TransitionNotice::TabsUpdated];
         if make_active {
@@ -259,8 +300,11 @@ pub fn create_tab_inner(
         geometry::apply_all_bounds_now(st);
         (true, notices)
     });
-    if !matches!(inserted, Ok(true)) {
-        abandoned.store(true, std::sync::atomic::Ordering::SeqCst);
+    let committed = match &inserted {
+        Ok(true) => true,
+        _ => state.tabs.lock().iter().any(|t| t.id == id),
+    };
+    if !committed {
         downloads::tab_closing(app, state, &id);
         // Off the calling thread: `close()` dispatches to the main thread.
         let orphan = webview.clone();
@@ -273,6 +317,11 @@ pub fn create_tab_inner(
             Err(e) => Err(e),
             Ok(_) => Err("标签页状态迁移未完成，已放弃创建".into()),
         };
+    }
+    if inserted.is_err() {
+        // Committed on main thread despite outer wait/grace failure: push the
+        // real mirror to the frontend so UI and ledger agree.
+        state.emit_tabs(app);
     }
 
     // The webview starts navigating the moment `add_child` returns, so an
@@ -330,8 +379,11 @@ pub async fn close_tab(
     close_tab_inner(&app, &state, &id).await
 }
 
-/// Inner form for the agent/MCP layers (callers run on the async worker
-/// thread, so `webview.close()`'s main-thread dispatch is safe).
+/// Inner form for the agent/MCP layers. Ledger removal, offscreen parking of
+/// the removed HWND, new `active_id` placement AND native `close()` all run in
+/// ONE main-thread transition closure (M29 + M58), so `Ok(())` means the old
+/// HWND has already left the content rect and native close has been issued on
+/// the main thread — never left covering the newly active tab as a "ghost".
 pub(crate) async fn close_tab_inner(
     app: &AppHandle,
     state: &WebviewManager,
@@ -339,60 +391,89 @@ pub(crate) async fn close_tab_inner(
 ) -> Result<(), String> {
     state.cache_app_handle(app);
     let closed_id = id.to_string();
-    // Remove from ledger + choose AND write new active_id + place all remaining
-    // tabs in ONE main-thread `transition` critical section (H22). There is no
-    // intermediate moment where a removed tab is still `active_id` or placement
-    // belongs to two different closes.
-    let closed_wv = geometry::run_on_main_transition(state, move |tr, st| {
-        let (removed_wv, closed_pos, remaining_ids) = {
-            let mut tabs = st.tabs.lock();
-            // Never close the LAST tab: the browser would be left with no
-            // webviews and no active id (and the agent's close_tab tool must
-            // not wipe every tab via prompt injection).
-            if tabs.len() <= 1 {
-                return (Err("不能关闭最后一个标签页".to_string()), Vec::new());
-            }
-            let Some(pos) = tabs.iter().position(|t| t.id == closed_id) else {
-                // Unknown ids fail explicitly rather than reporting a fake close.
-                return (Err(format!("tab {} not found", closed_id)), Vec::new());
+    let did_remove = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let did_remove_in = did_remove.clone();
+    let res: Result<Result<(), String>, String> =
+        geometry::run_on_main_transition(state, move |tr, st| {
+            let (removed_wv, closed_pos, remaining_ids) = {
+                let mut tabs = st.tabs.lock();
+                // Never close the LAST tab: the browser would be left with no
+                // webviews and no active id (and the agent's close_tab tool must
+                // not wipe every tab via prompt injection).
+                if tabs.len() <= 1 {
+                    return (Err("不能关闭最后一个标签页".to_string()), Vec::new());
+                }
+                let Some(pos) = tabs.iter().position(|t| t.id == closed_id) else {
+                    // Unknown ids fail explicitly rather than reporting a fake close.
+                    return (Err(format!("tab {} not found", closed_id)), Vec::new());
+                };
+                let removed = tabs.remove(pos);
+                let ids: Vec<String> = tabs.iter().map(|t| t.id.clone()).collect();
+                (removed.webview, pos, ids)
             };
-            let removed = tabs.remove(pos);
-            let ids: Vec<String> = tabs.iter().map(|t| t.id.clone()).collect();
-            (removed.webview, pos, ids)
-        };
-        let new_active = {
-            let mut active = st.active_id.lock();
-            let next = geometry::next_active_after_close(
-                active.as_deref(),
-                &closed_id,
-                closed_pos,
-                &remaining_ids,
+            did_remove_in.store(true, std::sync::atomic::Ordering::SeqCst);
+            let new_active = {
+                let mut active = st.active_id.lock();
+                let next = geometry::next_active_after_close(
+                    active.as_deref(),
+                    &closed_id,
+                    closed_pos,
+                    &remaining_ids,
+                );
+                *active = next.clone();
+                next
+            };
+            tr.active_rev = tr.active_rev.saturating_add(1);
+            let rev = tr.active_rev;
+            // Park the REMOVED webview off-screen BEFORE placing remaining tabs
+            // (M29): `apply_all_bounds_now` only places webviews still in `tabs`,
+            // so without this the removed HWND would keep sitting on top of the
+            // new active tab until `Close` happened to be processed.
+            let raw_rect = *st.content_rect.lock();
+            geometry::place(
+                &removed_wv,
+                OFFSCREEN_X,
+                raw_rect.y,
+                raw_rect.width.max(1.0),
+                raw_rect.height.max(1.0),
             );
-            *active = next.clone();
-            next
-        };
-        tr.active_rev = tr.active_rev.saturating_add(1);
-        let rev = tr.active_rev;
-        geometry::apply_all_bounds_now(st);
-        let notices = vec![
-            geometry::TransitionNotice::TabsUpdated,
-            geometry::TransitionNotice::ActiveChanged {
-                id: new_active,
-                rev,
-            },
-        ];
-        (Ok(removed_wv), notices)
-    })??;
+            geometry::apply_all_bounds_now(st);
+            // Close native webview ON THE MAIN THREAD while still inside the
+            // transition closure: in `tauri-runtime-wry`, `send_user_message`
+            // on the main thread executes `WebviewMessage::Close` INLINE (and
+            // even if ever queued, the HWND is already parked at OFFSCREEN_X).
+            // `close()` touches neither `tabs` nor `transition`, so no re-lock.
+            if let Err(e) = removed_wv.close() {
+                log::warn!("failed to close webview for tab {closed_id}: {e}; retrying");
+                if let Err(e2) = removed_wv.close() {
+                    log::warn!("retry close failed for tab {closed_id}: {e2}");
+                }
+            }
+            st.page_opened.lock().remove(&closed_id);
+            let notices = vec![
+                geometry::TransitionNotice::TabsUpdated,
+                geometry::TransitionNotice::ActiveChanged {
+                    id: new_active,
+                    rev,
+                },
+            ];
+            (Ok(()), notices)
+        });
 
-    // Close the native webview OUTSIDE all locks (and after all remaining tabs
-    // were already placed on the main thread, so nothing depends on relative
-    // queue order with our placement).
-    downloads::tab_closing(app, state, id);
-    if let Err(e) = closed_wv.close() {
-        log::warn!("failed to close webview for tab {}: {}", id, e);
+    // Download cleanup OUTSIDE `transition` (it emits `xbr://downloads` and
+    // posts `forget_operations` to the main thread) and `page_opened` cleanup:
+    // BOTH run whenever the ledger removal actually executed — EVEN IF the
+    // worker's channel wait timed out after the main-thread closure committed
+    // (M58: never lose native close / download cleanup on a late timeout).
+    if did_remove.load(std::sync::atomic::Ordering::SeqCst) {
+        downloads::tab_closing(app, state, id);
+        state.page_opened.lock().remove(id);
+        return Ok(());
     }
-    state.page_opened.lock().remove(id);
-    Ok(())
+    match res {
+        Ok(inner) => inner,
+        Err(e) => Err(e),
+    }
 }
 
 /// Activate (show) the given tab; push all others off-screen. Returns only after

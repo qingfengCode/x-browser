@@ -230,4 +230,104 @@ describe("useSessionHistory", () => {
       text: expect.stringContaining("会话归档保存失败："),
     });
   });
+
+  it("an oversized script archive never evicts chat/agent sessions from localStorage (M54 compact path)", () => {
+    const { sessions, upsertSession, archiveScriptRun } = useSessionHistory();
+    upsertSession({
+      id: "chat-important",
+      mode: "ask",
+      title: "重要问答",
+      ts: 10,
+      messages: [{ role: "user", content: "用户的重要问题内容" }],
+    });
+    upsertSession({
+      id: "agent-important",
+      mode: "agent",
+      title: "Agent 任务",
+      ts: 11,
+      messages: [{ role: "assistant", content: "Agent 结论" }],
+    });
+    enforceQuota(120_000);
+
+    archiveScriptRun({
+      file: "noisy.js",
+      code: "// " + "c".repeat(200_000),
+      output: Array.from({ length: 2_000 }, (_, i) => ({ kind: "log" as const, text: `log ${i} ` + "x".repeat(5_000) })),
+      ts: 20,
+    });
+
+    const persisted = JSON.parse(localStorage.getItem("xbr-sidebar-sessions")!) as SavedSession[];
+    const ids = persisted.map((s) => s.id);
+    expect(ids).toContain("chat-important");
+    expect(ids).toContain("agent-important");
+    expect(ids).toContain(persisted.find((s) => s.mode === "script")!.id);
+    // Chat contents are untouched; script fields were compacted so all fit.
+    expect(persisted.find((s) => s.id === "chat-important")?.messages?.[0].content).toBe("用户的重要问题内容");
+    const scriptSess = persisted.find((s) => s.mode === "script")!;
+    expect(scriptSess.script!.code.length).toBeLessThanOrEqual(32_000);
+    const scriptOutChars = scriptSess.script!.output.reduce((sum, l) => sum + l.text.length, 0);
+    expect(scriptOutChars).toBeLessThanOrEqual(8_000);
+    // In-memory sessions mirror what was persisted for these entries.
+    const byId = new Map(persisted.map((s) => [s.id, s]));
+    for (const s of sessions.value) {
+      if (byId.has(s.id)) expect(s).toEqual(byId.get(s.id));
+    }
+    expect(useToastStore().current?.kind).toBe("info");
+  });
+
+  it("when script output alone cannot fit, drops only script sessions and never chat/agent sessions (M54)", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { sessions, upsertSession, archiveScriptRun } = useSessionHistory();
+    upsertSession(snap("chat-a", "chat A"));
+    upsertSession({
+      id: "agent-a",
+      mode: "agent",
+      title: "agent A",
+      ts: 2,
+      messages: [{ role: "user", content: "hi agent" }],
+    });
+    // Even compacted script code (32k) exceeds this tiny quota, while chat fits.
+    enforceQuota(2_500);
+
+    archiveScriptRun({
+      file: "huge.js",
+      code: "z".repeat(50_000),
+      output: [{ kind: "done", text: "done" }],
+      ts: 3,
+    });
+
+    const ids = persistedIds();
+    expect(ids).toContain("chat-a");
+    expect(ids).toContain("agent-a");
+    expect(persistedIds()).not.toContain("huge.js");
+    const persisted = JSON.parse(localStorage.getItem("xbr-sidebar-sessions")!) as SavedSession[];
+    expect(persisted.every((s) => s.mode !== "script")).toBe(true);
+    // Memory matches disk.
+    expect(sessions.value.map((s) => s.id)).toEqual(ids);
+    expect(useToastStore().current?.kind).toBe("info");
+  });
+
+  it("total quota failure on script overflow keeps memory consistent with persisted storage", () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const seed: SavedSession[] = [snap("seed", "seed")];
+    localStorage.setItem("xbr-sidebar-sessions", JSON.stringify(seed));
+    const { sessions, archiveScriptRun } = useSessionHistory();
+    expect(sessions.value.map((s) => s.id)).toEqual(["seed"]);
+
+    // Quota smaller than even one chat record -> nothing new can be written.
+    enforceQuota(40);
+    archiveScriptRun({
+      file: "too-big.js",
+      code: "q".repeat(80_000),
+      output: [{ kind: "log", text: "x".repeat(50_000) }],
+      ts: 5,
+    });
+
+    expect(persistedIds()).toEqual(["seed"]);
+    expect(sessions.value.map((s) => s.id)).toEqual(["seed"]);
+    expect(useToastStore().current).toMatchObject({
+      kind: "error",
+      text: expect.stringContaining("会话归档保存失败："),
+    });
+  });
 });

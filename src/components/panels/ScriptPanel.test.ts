@@ -7,6 +7,8 @@ const {
   workspaceWrite,
   workspaceCreateFile,
   workspaceRead,
+  workspaceDelete,
+  setWorkspaceDir,
   scriptAction,
   cancelScriptRun,
   finishScriptRun,
@@ -16,6 +18,8 @@ const {
   workspaceWrite: vi.fn(),
   workspaceCreateFile: vi.fn(),
   workspaceRead: vi.fn(),
+  workspaceDelete: vi.fn(),
+  setWorkspaceDir: vi.fn(),
   scriptAction: vi.fn(),
   cancelScriptRun: vi.fn(),
   finishScriptRun: vi.fn(),
@@ -27,8 +31,8 @@ vi.mock("../../lib/tauri", () => ({
   workspaceWrite,
   workspaceCreateFile,
   workspaceRead,
-  workspaceDelete: vi.fn(),
-  setWorkspaceDir: vi.fn(),
+  workspaceDelete,
+  setWorkspaceDir,
   scriptAction,
   cancelScriptRun,
   finishScriptRun,
@@ -236,6 +240,8 @@ describe("ScriptPanel component guards and run lifecycle", () => {
     workspaceWrite.mockResolvedValue(undefined);
     workspaceCreateFile.mockResolvedValue(undefined);
     workspaceRead.mockResolvedValue("// existing\n");
+    workspaceDelete.mockResolvedValue(undefined);
+    setWorkspaceDir.mockResolvedValue(undefined);
     scriptAction.mockResolvedValue({ active: "t1", tabs: [] });
     cancelScriptRun.mockResolvedValue(undefined);
     finishScriptRun.mockResolvedValue(undefined);
@@ -397,5 +403,158 @@ describe("ScriptPanel component guards and run lifecycle", () => {
     expect(worker.terminate).toHaveBeenCalledTimes(1);
     expect(cancelScriptRun).toHaveBeenCalledWith(runId);
     await vi.waitFor(() => expect(finishScriptRun).toHaveBeenCalledWith(runId));
+  });
+
+  it("switching workspace during a slow loadFile invalidates the late read so it cannot overwrite bootstrapped demo.js (M52)", async () => {
+    let dir = "D:/w1";
+    let list = [{ path: "a.js", name: "a.js", isDir: false, size: 5 }];
+    getWorkspaceDir.mockImplementation(async () => dir);
+    workspaceList.mockImplementation(async () => list.map((f) => ({ ...f })));
+    workspaceWrite.mockImplementation(async (p: string) => {
+      if (p === "demo.js" && !list.some((f) => f.path === "demo.js")) {
+        list.push({ path: "demo.js", name: "demo.js", isDir: false, size: 10 });
+      }
+    });
+    let releaseRead!: (content: string) => void;
+    const slowRead = new Promise<string>((resolve) => {
+      releaseRead = resolve;
+    });
+    workspaceRead.mockImplementationOnce(() => slowRead);
+
+    const wrapper = await mountPanel();
+    await wrapper.find("select.file-select").setValue("a.js");
+    expect(workspaceRead).toHaveBeenCalledWith("a.js");
+
+    // Switch to a different (empty) workspace W2 while W1's read is pending.
+    dir = "D:/w2";
+    list = [];
+    await wrapper.find('button[title="更改工作区"]').trigger("click");
+    await wrapper.find("input.ws-input[placeholder]").setValue("D:/w2");
+    await wrapper.find(".ws-row button.primary").trigger("click");
+    await flushPromises();
+
+    const editor = wrapper.find("textarea.editor").element as HTMLTextAreaElement;
+    expect(editor.value).toContain("演示脚本");
+
+    // Late W1 read resolves AFTER demo.js was bootstrapped in W2.
+    releaseRead("// OLD WORKSPACE A CODE — MUST NEVER LAND IN W2");
+    await flushPromises();
+    expect(editor.value).toContain("演示脚本");
+    expect(editor.value).not.toContain("OLD WORKSPACE A CODE");
+
+    // Saving writes demo.js with demo content, never old a.js code.
+    workspaceWrite.mockClear();
+    const saveBtn = wrapper
+      .findAll("button")
+      .find((b) => b.text().trim() === "保存" && !b.attributes("disabled"));
+    expect(saveBtn).toBeDefined();
+    await saveBtn!.trigger("click");
+    await flushPromises();
+    expect(workspaceWrite).toHaveBeenCalledTimes(1);
+    expect(workspaceWrite.mock.calls[0][0]).toBe("demo.js");
+    expect(String(workspaceWrite.mock.calls[0][1])).toContain("演示脚本");
+    expect(String(workspaceWrite.mock.calls[0][1])).not.toContain("OLD WORKSPACE A CODE");
+    wrapper.unmount();
+  });
+
+  it("deleteFile invalidates an in-flight loadFile so the deleted file never resurrects (M52)", async () => {
+    let list = [{ path: "a.js", name: "a.js", isDir: false, size: 5 }];
+    workspaceList.mockImplementation(async () => list.map((f) => ({ ...f })));
+    let releaseRead!: (content: string) => void;
+    const slowRead = new Promise<string>((resolve) => {
+      releaseRead = resolve;
+    });
+    workspaceRead.mockImplementationOnce(() => slowRead);
+
+    const wrapper = await mountPanel();
+    await wrapper.find("select.file-select").setValue("a.js");
+    expect(workspaceRead).toHaveBeenCalledWith("a.js");
+
+    list = [];
+    const delBtn = wrapper.find('button[title="删除文件"]');
+    await delBtn.trigger("click"); // arm confirmation
+    await wrapper.find('button[title="删除文件"]').trigger("click"); // execute
+    await flushPromises();
+    expect(workspaceDelete).toHaveBeenCalledWith("a.js");
+
+    releaseRead("// RESURRECTED CONTENT FROM DELETED FILE");
+    await flushPromises();
+    expect((wrapper.find("textarea.editor").element as HTMLTextAreaElement).value).toBe("");
+    wrapper.unmount();
+  });
+
+  it("loadSnapshot supersedes a running script: late output never pollutes restored view or emits run-finished (M53)", async () => {
+    scriptAction.mockImplementation(() => new Promise(() => {}));
+    let releaseCancel!: () => void;
+    cancelScriptRun.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          releaseCancel = resolve;
+        })
+    );
+
+    const wrapper = await mountPanel();
+    await wrapper.find("textarea.editor").setValue("await xbr.listTabs();");
+    await wrapper.find("button.btn.run").trigger("click");
+    await vi.waitFor(() => expect(scriptAction).toHaveBeenCalledTimes(1));
+
+    // User / sidebar stops the old run; backend cancel IPC is still in flight.
+    await wrapper.find("button.btn.stop").trigger("click");
+    expect(PanelTestWorker.instances[0].terminate).toHaveBeenCalledTimes(1);
+
+    // History snapshot B loads before the old run's session.done settles.
+    await (
+      wrapper.vm as unknown as {
+        loadSnapshot: (s: {
+          file: string | null;
+          code: string;
+          output: Array<{ kind: "log" | "info" | "warn" | "error" | "done"; text: string }>;
+          ts: number;
+        }) => Promise<void>;
+      }
+    ).loadSnapshot({
+      file: null,
+      code: "// snapshot B code",
+      output: [{ kind: "log", text: "snapshot B output" }],
+      ts: 123,
+    });
+    await flushPromises();
+
+    releaseCancel();
+    await vi.waitFor(() => expect(finishScriptRun).toHaveBeenCalledTimes(1));
+    await flushPromises();
+    await new Promise((r) => setTimeout(r, 20));
+    await flushPromises();
+
+    // No mixed archive for old run A's code; view stays exactly snapshot B.
+    expect(wrapper.emitted("run-finished") ?? []).toHaveLength(0);
+    const lines = wrapper.findAll(".out-line").map((el) => el.text());
+    expect(lines).toEqual(["snapshot B output"]);
+    expect(wrapper.text()).not.toContain("脚本已停止");
+    expect((wrapper.find("textarea.editor").element as HTMLTextAreaElement).value).toBe(
+      "// snapshot B code"
+    );
+    // Running state cleanly reset and not stuck.
+    expect(wrapper.find("button.btn.run").attributes("disabled")).toBeUndefined();
+    wrapper.unmount();
+  });
+
+  it("archives a completed run from its own output with byte-bounded snapshot sizes (M53/M54)", async () => {
+    const code = 'for (let i = 0; i < 100; i++) console.log("line" + i + "-" + "x".repeat(4000));';
+    const wrapper = await mountPanel();
+    await wrapper.find("textarea.editor").setValue(code);
+    await wrapper.find("button.btn.run").trigger("click");
+    await vi.waitFor(() => expect(wrapper.emitted("run-finished")?.length).toBe(1));
+
+    const snap = wrapper.emitted("run-finished")![0][0] as {
+      code: string;
+      output: Array<{ kind: string; text: string }>;
+    };
+    expect(snap.code).toBe(code);
+    const totalChars = snap.output.reduce((s, l) => s + l.text.length, 0);
+    expect(totalChars).toBeLessThanOrEqual(64_000);
+    expect(totalChars).toBeGreaterThan(0);
+    expect(snap.output.some((l) => l.text.startsWith("line99-"))).toBe(true);
+    wrapper.unmount();
   });
 });

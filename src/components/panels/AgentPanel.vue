@@ -483,6 +483,9 @@ async function send() {
     // Only release the slots if this turn still owns them (a stop may have
     // already released them, or a newer send may have taken over).
     if (activeTurn.value === turn) {
+      // Turn ended: drop any local confirm/ask cards of this turn locally
+      // ONLY (never deny/empty-answer the backend on normal completion).
+      clearPendingLocal();
       activeTurn.value = null;
       currentJob.value = null;
     }
@@ -967,10 +970,15 @@ defineExpose({
       <div v-if="pendingConfirm.reason" class="confirm-reason">
         <Icon name="search" :size="12" />{{ pendingConfirm.reason }}
       </div>
-      <label class="confirm-remember" title="勾选后点击「允许」，本次会话后续的确认请求将自动通过，不再逐条询问">
+      <label
+        v-if="!pendingConfirm.noAutoAllow"
+        class="confirm-remember"
+        title="勾选后点击「允许」，本次会话后续的确认请求将自动通过，不再逐条询问"
+      >
         <input v-model="rememberAllow" type="checkbox" />
         <span>本会话默认允许</span>
       </label>
+      <div v-else class="confirm-reason">此类高风险操作每次都需要人工确认，不支持本会话默认允许</div>
       <div class="confirm-actions">
         <button class="danger" @click="answerConfirm(true)">允许</button>
         <button class="ghost" @click="answerConfirm(false)">拒绝</button>

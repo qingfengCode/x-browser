@@ -12,6 +12,14 @@ use tauri::AppHandle;
 const KEY: &str = "procedures";
 const CAP: usize = 100;
 const STEPS_CAP: usize = 80;
+/// M47 storage budgets: `procedures` lives inside shared `settings.json` and is
+/// parsed under the global settings lock on every read/write, so one procedure
+/// (and its fields/args) must be strictly bounded BEFORE persistence.
+const NAME_MAX_CHARS: usize = 100;
+const HOST_MAX_CHARS: usize = 255;
+const DESC_MAX_CHARS: usize = 500;
+const STEP_ARGS_MAX_BYTES: usize = 4096;
+const PROC_MAX_BYTES: usize = 64 * 1024;
 use super::STORE_WRITE_LOCK;
 
 /// One recorded action: tool name + its arguments (element ids are recorded
@@ -76,11 +84,18 @@ fn replaced_by(stored: &Procedure, next: &Procedure) -> bool {
 /// Put `next` at the front of `items`, replacing the same-named procedure of
 /// the same host. Names are stored trimmed for the lookups above.
 fn upsert_into(items: &mut Vec<Procedure>, mut next: Procedure) -> Result<(), String> {
-    next.name = next.name.trim().to_string();
-    next.host = next.host.trim().to_string();
+    next.name = next.name.trim().chars().take(NAME_MAX_CHARS).collect();
+    next.host = next.host.trim().chars().take(HOST_MAX_CHARS).collect();
+    next.description = next
+        .description
+        .trim()
+        .chars()
+        .take(DESC_MAX_CHARS)
+        .collect();
     if next.name.is_empty() {
         return Err("procedure name is required".into());
     }
+    cap_procedure_size(&mut next, PROC_MAX_BYTES);
     items.retain(|p| !replaced_by(p, &next));
     items.insert(0, next);
     items.truncate(CAP);
@@ -219,6 +234,8 @@ fn mask_value(v: &serde_json::Value, force: bool) -> Option<serde_json::Value> {
                 None
             }
         }
+        // Numeric / boolean PINs on credential fields are secrets too.
+        _ if force && !v.is_null() => Some(serde_json::json!("***")),
         _ => None,
     }
 }
@@ -254,6 +271,33 @@ fn fill_targets_credential_field(obj: &serde_json::Map<String, serde_json::Value
     })
 }
 
+/// Result of masking step args: `hidden` holds safe global-replacement
+/// needles; `mask_value_echo` requests targeted masking of the `值=…` echo
+/// segment in the result line (set ONLY for `fill`/`type` values that were
+/// masked, so plain non-secret fills like `"hello"` keep `"值=hello"`).
+struct MaskOutcome {
+    hidden: Vec<String>,
+    mask_value_echo: bool,
+    /// Character length of the masked string `value` (when it was a string),
+    /// so the `值=…` echo can be masked by exact length even if the secret
+    /// itself contains a delimiter such as `，` or `)`.
+    mask_value_echo_chars: Option<usize>,
+}
+
+/// Append a secret value as a global needle, plus a 57-char prefix needle for
+/// secrets longer than 57 chars (a prefix cut mid-token by `valueNow` or the
+/// line limit must never leave a recognizable plaintext head behind). Never
+/// adds strings shorter than `MIN_HIDDEN_CHARS`.
+fn push_secret_needles(s: &str, hidden: &mut Vec<String>) {
+    if let Some(full) = secret_needle(s) {
+        if s.chars().count() > 57 {
+            let prefix: String = s.chars().take(57).collect();
+            hidden.push(prefix);
+        }
+        hidden.push(full);
+    }
+}
+
 /// Mask secret-bearing argument maps in place, RECURSIVELY:
 /// - `fill`/`type` values are masked when the action targets a credential
 ///   field (element id/selector names one) or the value looks like a secret;
@@ -261,34 +305,51 @@ fn fill_targets_credential_field(obj: &serde_json::Map<String, serde_json::Value
 ///   shape or type;
 /// - `url`/`href` values lose query params that name secrets (magic-login
 ///   links like `.../reset?token=abc123` persisted verbatim leak the token).
-///
-/// Returns the secret string values it replaced wholesale with `***` that are
-/// safe to scrub from other text derived from the same args (see
-/// [`secret_needle`]) — the step result echoes what was typed (see
-/// `from_run_steps`). Never contains short generic labels from nested objects.
-fn mask_args(action: &str, args: &mut serde_json::Value) -> Vec<String> {
-    let mut hidden = Vec::new();
-    let Some(obj) = args.as_object_mut() else {
-        return hidden;
+fn mask_args(action: &str, args: &mut serde_json::Value) -> MaskOutcome {
+    let mut out = MaskOutcome {
+        hidden: Vec::new(),
+        mask_value_echo: false,
+        mask_value_echo_chars: None,
     };
-    if matches!(action, "fill" | "type") {
-        let credential_field = fill_targets_credential_field(obj);
-        if let Some(masked) = obj
-            .get("value")
-            .and_then(|v| mask_value(v, credential_field))
-        {
-            hidden.extend(
-                obj.get("value")
-                    .and_then(|v| v.as_str())
-                    .and_then(secret_needle),
-            );
-            obj.insert("value".into(), masked);
+    if !args.is_object() {
+        // Non-object summary payloads on fill/type could be raw JSON carrying
+        // the typed secret — never persist them verbatim.
+        if matches!(action, "fill" | "type") && args.is_string() {
+            *args = serde_json::json!("***");
+        }
+        return out;
+    }
+    if let Some(obj) = args.as_object_mut() {
+        if let Some(summary) = obj.get("summary").and_then(|v| v.as_str()) {
+            // Defense in depth for legacy summarized args (`{"summary": ...}`):
+            // newer summarizers keep `value` and object keys instead. Never
+            // persist raw summary JSON for fill/type.
+            let replacement = if matches!(action, "fill" | "type") {
+                serde_json::json!("***")
+            } else {
+                serde_json::Value::String(scrub_url_secrets(summary))
+            };
+            obj.insert("summary".into(), replacement);
+        }
+        if matches!(action, "fill" | "type") {
+            let credential_field = fill_targets_credential_field(obj);
+            if let Some(masked) = obj
+                .get("value")
+                .and_then(|v| mask_value(v, credential_field))
+            {
+                if let Some(orig) = obj.get("value").and_then(|v| v.as_str()) {
+                    push_secret_needles(orig, &mut out.hidden);
+                    out.mask_value_echo_chars = Some(orig.chars().count());
+                }
+                out.mask_value_echo = true;
+                obj.insert("value".into(), masked);
+            }
         }
     }
     // Defensive RECURSIVE sweep (nested objects included) for any secret-named
     // key a tool introduces, plus URL query-param scrubbing.
-    mask_secret_keys(args, &mut hidden);
-    hidden
+    mask_secret_keys(args, &mut out.hidden);
+    out
 }
 
 /// Walk a JSON value: keys that name a secret are replaced WHOLE with ***
@@ -310,22 +371,15 @@ fn mask_secret_keys_inner(v: &mut serde_json::Value, hidden: &mut Vec<String>, i
                 let sensitive = in_sensitive || key_secret;
                 if sensitive && !val.is_object() && !val.is_array() {
                     if let Some(s) = val.as_str() {
-                        let needle = if key_secret {
-                            // This field's own key names a secret: its string
-                            // value IS a secret value (subject to min length).
-                            secret_needle(s)
-                        } else if in_sensitive {
-                            // Only a non-secret-named leaf inside a sensitive
-                            // container (e.g. `auth.type`, `auth.user`): mask
-                            // it in args above, but only scrub it out of the
-                            // result text when the value itself looks like a
-                            // real token/password, never for labels like
-                            // "basic", "bearer", or short user names.
-                            looks_like_secret(s).then(|| s.to_string())
-                        } else {
-                            None
-                        };
-                        hidden.extend(needle);
+                        // A secret-named key's string value IS a secret
+                        // (subject to min length for global replacement).
+                        // A non-secret-named leaf inside a sensitive container
+                        // (e.g. `auth.type`, `auth.user`) is masked in args but
+                        // only scrubbed from result text when it looks like a
+                        // real token — never labels like "basic" or `"u"`.
+                        if key_secret || (in_sensitive && looks_like_secret(s)) {
+                            push_secret_needles(s, hidden);
+                        }
                     }
                     *val = serde_json::json!("***");
                 } else if !sensitive && (k == "url" || k == "href") {
@@ -344,7 +398,9 @@ fn mask_secret_keys_inner(v: &mut serde_json::Value, hidden: &mut Vec<String>, i
                 // scalar arm and left it in clear text, where the whole value
                 // used to be replaced.
                 if in_sensitive && !it.is_object() && !it.is_array() {
-                    hidden.extend(it.as_str().and_then(secret_needle));
+                    if let Some(s) = it.as_str() {
+                        push_secret_needles(s, hidden);
+                    }
                     *it = serde_json::json!("***");
                 } else {
                     mask_secret_keys_inner(it, hidden, in_sensitive);
@@ -451,8 +507,51 @@ pub(super) fn scrub_url_secrets(url: &str) -> String {
 /// replayed into the model's context exactly like the args are. Scrubbed
 /// BEFORE the line is cut, so a value longer than the cut cannot survive as
 /// a visible prefix.
-fn scrub_result(result: &str, hidden: &[String]) -> String {
+/// Replace a NON-EMPTY `值=<segment>` echo in `line` with `值=***` without
+/// touching text outside the segment (and without global needle replacement,
+/// which would mangle short PINs like `"12"`). Delimiters are the structural
+/// separators emitted by the fill/type result formatter. Empty segment left
+/// as-is (`"ok（值="` / `"ok（值=）"` leaks nothing).
+fn mask_value_echo_segment(line: &str, value_chars: Option<usize>) -> String {
+    const MARK: &str = "值=";
+    let Some(pos) = line.find(MARK) else {
+        return line.to_string();
+    };
+    let start = pos + MARK.len();
+    let rest = &line[start..];
+    let seg_len = match value_chars {
+        // Known string length: mask exactly that many chars so delimiters
+        // inside the secret (`Pass)word`, `a，b`) cannot cut the mask short
+        // and leave a suffix behind. If the line is shorter, mask the rest.
+        Some(n) if n > 0 => rest
+            .char_indices()
+            .nth(n)
+            .map(|(i, _)| i)
+            .unwrap_or(rest.len()),
+        _ => rest
+            .find(['，', '）', ')', '\n', '\r'])
+            .unwrap_or(rest.len()),
+    };
+    if seg_len == 0 {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len());
+    out.push_str(&line[..start]);
+    out.push_str("***");
+    out.push_str(&rest[seg_len..]);
+    out
+}
+
+fn scrub_result(
+    result: &str,
+    hidden: &[String],
+    mask_value_echo: bool,
+    mask_value_echo_chars: Option<usize>,
+) -> String {
     let mut line = result.lines().next().unwrap_or("").to_string();
+    if mask_value_echo {
+        line = mask_value_echo_segment(&line, mask_value_echo_chars);
+    }
     for secret in hidden {
         line = line.replace(secret.as_str(), "***");
     }
@@ -460,6 +559,139 @@ fn scrub_result(result: &str, hidden: &[String]) -> String {
         .chars()
         .take(RESULT_MAX_CHARS)
         .collect()
+}
+
+fn json_size_bytes(v: &serde_json::Value) -> usize {
+    serde_json::to_vec(v).map(|b| b.len()).unwrap_or(usize::MAX)
+}
+
+/// Recursively shorten string leaves and cap object key count / array item
+/// count. Used ONLY AFTER secret masking, so it never unmasks anything.
+fn shrink_json_value(
+    v: &serde_json::Value,
+    str_chars: usize,
+    max_keys: usize,
+    max_items: usize,
+) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            // Keep semantic keys first so `value` (often already `"***"`) or
+            // `selector` survive key-dropping ahead of incidental metadata.
+            const PRIORITY: [&str; 4] = ["value", "selector", "element_id", "url"];
+            for pk in PRIORITY {
+                if out.len() >= max_keys {
+                    break;
+                }
+                if let Some(val) = map.get(pk) {
+                    out.insert(
+                        pk.to_string(),
+                        shrink_json_value(val, str_chars, max_keys, max_items),
+                    );
+                }
+            }
+            for (k, val) in map {
+                if out.len() >= max_keys {
+                    break;
+                }
+                if !PRIORITY.contains(&k.as_str()) {
+                    out.insert(
+                        k.clone(),
+                        shrink_json_value(val, str_chars, max_keys, max_items),
+                    );
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .take(max_items)
+                .map(|it| shrink_json_value(it, str_chars, max_keys, max_items))
+                .collect(),
+        ),
+        serde_json::Value::String(s) => {
+            serde_json::Value::String(s.chars().take(str_chars).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Bound `args` JSON to `max_bytes` AFTER masking has already run. First tries
+/// progressively shorter string leaves (200 → 80 → 32 → 16 chars) and fewer
+/// keys/items per container (24 keys cap on first pass), never resurrecting
+/// unmasked strings. Always returns valid JSON within budget (for sane
+/// budgets >= 64 bytes).
+fn cap_args_json_size(v: &serde_json::Value, max_bytes: usize) -> serde_json::Value {
+    if json_size_bytes(v) <= max_bytes {
+        return v.clone();
+    }
+    for (str_chars, max_keys, max_items) in [(200, 24, 32), (80, 24, 16), (32, 16, 8), (16, 8, 4)] {
+        let candidate = shrink_json_value(v, str_chars, max_keys, max_items);
+        if json_size_bytes(&candidate) <= max_bytes {
+            return candidate;
+        }
+    }
+    // Tiny fallback for pathological budgets: keep only a short `value` key if
+    // it fits, otherwise an empty JSON object.
+    if let Some(val) = v.get("value") {
+        let minimal = serde_json::json!({
+            "value": shrink_json_value(val, 16, 1, 1)
+        });
+        if json_size_bytes(&minimal) <= max_bytes {
+            return minimal;
+        }
+    }
+    if max_bytes >= 2 {
+        serde_json::json!({})
+    } else {
+        serde_json::Value::Null
+    }
+}
+
+/// Enforce whole-procedure serialized budget (`max_bytes`) by progressively
+/// shrinking step args and, as a last resort, dropping trailing steps.
+fn cap_procedure_size(p: &mut Procedure, max_bytes: usize) {
+    p.name = p.name.chars().take(NAME_MAX_CHARS).collect();
+    p.host = p.host.chars().take(HOST_MAX_CHARS).collect();
+    p.description = p.description.chars().take(DESC_MAX_CHARS).collect();
+    p.steps.truncate(STEPS_CAP);
+    for s in &mut p.steps {
+        s.action = s.action.trim().chars().take(80).collect();
+        s.result = s.result.chars().take(RESULT_MAX_CHARS).collect();
+        s.args = cap_args_json_size(&s.args, STEP_ARGS_MAX_BYTES);
+    }
+    if procedure_serialized_len(p) <= max_bytes {
+        return;
+    }
+    for arg_budget in [2048, 1024, 512, 128] {
+        for s in &mut p.steps {
+            s.args = cap_args_json_size(&s.args, arg_budget);
+        }
+        if procedure_serialized_len(p) <= max_bytes {
+            return;
+        }
+    }
+    // Binary search the largest prefix of steps that fits the budget.
+    let (mut lo, mut hi, mut best) = (0usize, p.steps.len(), 0usize);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut cand = p.clone();
+        cand.steps.truncate(mid);
+        if procedure_serialized_len(&cand) <= max_bytes {
+            best = mid;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    p.steps.truncate(best);
+}
+
+fn procedure_serialized_len(p: &Procedure) -> usize {
+    serde_json::to_vec(p).map(|b| b.len()).unwrap_or(usize::MAX)
 }
 
 /// Longest kept step result, in characters.
@@ -478,12 +710,22 @@ pub fn from_run_steps(steps: &[serde_json::Value]) -> Vec<ProcedureStep> {
             continue;
         }
         let mut args = s.get("args").cloned().unwrap_or(serde_json::Value::Null);
-        let hidden = mask_args(action, &mut args);
+        let outcome = mask_args(action, &mut args);
+        // Cap args AFTER masking so size capping can never reorder raw secrets
+        // back into the persisted payload.
+        args = cap_args_json_size(&args, STEP_ARGS_MAX_BYTES);
         // One line so a replayed procedure stays prompt-sized.
         let result = s
             .get("result")
             .and_then(|r| r.as_str())
-            .map(|r| scrub_result(r, &hidden))
+            .map(|r| {
+                scrub_result(
+                    r,
+                    &outcome.hidden,
+                    outcome.mask_value_echo,
+                    outcome.mask_value_echo_chars,
+                )
+            })
             .unwrap_or_default();
         out.push(ProcedureStep {
             action: action.to_string(),
@@ -597,7 +839,7 @@ mod tests {
             "auth": { "Authorization": ["Bearer abc"] },
             "tags": ["sk-live-1"],
         });
-        let hidden = mask_args("curl", &mut args);
+        let hidden = mask_args("curl", &mut args).hidden;
         assert_eq!(args["tokens"], json!(["***", "***"]));
         assert_eq!(args["cookie"], json!(["***"]));
         assert_eq!(args["auth"]["Authorization"], json!(["***"]));
@@ -622,7 +864,7 @@ mod tests {
         // used to skip `selector` and leak a credential fill's value.
         let mut args =
             json!({"element_id": "12", "selector": "input#password", "value": "summer2024"});
-        let hidden = mask_args("fill", &mut args);
+        let hidden = mask_args("fill", &mut args).hidden;
         assert_eq!(args["value"], json!("***"));
         assert!(hidden.contains(&"summer2024".to_string()));
 
@@ -640,7 +882,7 @@ mod tests {
     #[test]
     fn auth_container_labels_never_mangle_ordinary_result_words() {
         let mut args = json!({"auth": {"type": "basic", "user": "u", "password": "letmein2024"}});
-        let hidden = mask_args("curl", &mut args);
+        let hidden = mask_args("curl", &mut args).hidden;
         assert_eq!(args["auth"]["type"], json!("***"));
         assert_eq!(args["auth"]["user"], json!("***"));
         assert_eq!(args["auth"]["password"], json!("***"));
@@ -861,5 +1103,152 @@ mod tests {
         let mut items = vec![procedure("a", "login", "a.test")];
         assert!(upsert_into(&mut items, procedure("x", "   ", "a.test")).is_err());
         assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn short_credential_value_echo_masked_without_global_mojibake() {
+        let out = from_run_steps(&[json!({
+            "action": "fill",
+            "args": {"selector": "#otp", "value": "7k"},
+            "result": "ok（DOM 变化，值=7k，真实点击） pin=7k also"
+        })]);
+        assert_eq!(out[0].args["value"], json!("***"));
+        assert_eq!(
+            out[0].result, "ok（DOM 变化，值=***，真实点击） pin=7k also",
+            "only the 值= segment is masked; short values never mangle the rest of the line"
+        );
+    }
+
+    #[test]
+    fn long_api_token_on_text_field_masks_echo_and_57_char_prefix() {
+        let token = format!(
+            "sk-live-{}",
+            "Ab9Cd8Ef7Gh6Ij5Kl4Mn3Op2Qr1St0UvWxYz".repeat(3)
+        );
+        assert!(token.len() > 100);
+        let prefix57: String = token.chars().take(57).collect();
+        let out = from_run_steps(&[json!({
+            "action": "type",
+            "args": {"selector": "#apiKey", "type": "text", "value": token.clone()},
+            "result": format!("ok（值={token}） trace={prefix57}")
+        })]);
+        assert_eq!(out[0].args["value"], json!("***"));
+        assert!(!out[0].result.contains(&token), "{}", out[0].result);
+        assert!(!out[0].result.contains(&prefix57), "{}", out[0].result);
+        assert_eq!(out[0].result, "ok（值=***） trace=***");
+    }
+
+    #[test]
+    fn mask_value_echo_segment_handles_delimiters_and_empty_segments() {
+        assert_eq!(
+            mask_value_echo_segment("ok（DOM 变化，值=summer2024，真实点击）", None),
+            "ok（DOM 变化，值=***，真实点击）"
+        );
+        assert_eq!(mask_value_echo_segment("ok（值=abc）", None), "ok（值=***）");
+        assert_eq!(mask_value_echo_segment("ok(值=abc)", None), "ok(值=***)");
+        assert_eq!(mask_value_echo_segment("ok（值=abc", None), "ok（值=***");
+        assert_eq!(mask_value_echo_segment("ok（值=", None), "ok（值=");
+        assert_eq!(mask_value_echo_segment("ok（值=）", None), "ok（值=）");
+        assert_eq!(mask_value_echo_segment("no echo here", None), "no echo here");
+    }
+
+    #[test]
+    fn secret_containing_result_delimiter_is_fully_masked_in_echo() {
+        // "Pass)word123" contains ')' (a formatter delimiter): the echo must
+        // still be masked by the known value length, not cut at the delimiter.
+        let out = from_run_steps(&[json!({
+            "action": "fill",
+            "args": {"selector": "#password", "value": "Pass)word123"},
+            "result": "ok（DOM 变化，值=Pass)word123，真实点击）"
+        })]);
+        assert_eq!(out[0].result, "ok（DOM 变化，值=***，真实点击）");
+        assert!(!out[0].result.contains("word123"));
+        assert!(!out[0].result.contains("Pass)"));
+    }
+
+    #[test]
+    fn legacy_summary_and_string_args_never_persist_raw_fill_secrets() {
+        let out = from_run_steps(&[json!({
+            "action": "fill",
+            "args": {"summary": "{\"value\":\"SuperSecret1\"}"},
+            "result": "ok"
+        })]);
+        assert_eq!(out[0].args["summary"], json!("***"));
+        assert!(!serde_json::to_string(&out[0].args)
+            .unwrap()
+            .contains("SuperSecret1"));
+
+        let out_str = from_run_steps(&[json!({
+            "action": "type",
+            "args": "{\"value\":\"SuperSecret1\"}",
+            "result": "ok"
+        })]);
+        assert_eq!(out_str[0].args, json!("***"));
+    }
+
+    #[test]
+    fn procedure_storage_caps_fields_args_steps_and_total_bytes() {
+        let raw_args = json!({
+            "value": "***",
+            "k0": "x".repeat(10_000),
+            "k1": "y".repeat(10_000),
+            "k2": "z".repeat(10_000),
+        });
+        let capped = cap_args_json_size(&raw_args, STEP_ARGS_MAX_BYTES);
+        assert!(serde_json::to_vec(&capped).unwrap().len() <= STEP_ARGS_MAX_BYTES);
+        assert_eq!(capped["value"], json!("***"), "masking survives size cap");
+
+        let mut big = procedure("n", "a.test", "  ");
+        big.name = "名".repeat(500);
+        big.host = format!("  {}  ", "h".repeat(600));
+        big.description = "描".repeat(2000);
+        big.steps = (0..150)
+            .map(|i| ProcedureStep {
+                action: format!("fill-{i}-{}", "a".repeat(200)),
+                args: json!({
+                    "value": "***",
+                    "blob": "b".repeat(30_000),
+                }),
+                result: "r".repeat(1000),
+            })
+            .collect();
+
+        let mut items = Vec::new();
+        upsert_into(&mut items, big).unwrap();
+        assert_eq!(items.len(), 1);
+        let stored = &items[0];
+        assert!(stored.name.chars().count() <= NAME_MAX_CHARS);
+        assert!(stored.host.chars().count() <= HOST_MAX_CHARS);
+        assert!(stored.description.chars().count() <= DESC_MAX_CHARS);
+        assert!(stored.steps.len() <= STEPS_CAP);
+        for s in &stored.steps {
+            assert!(serde_json::to_vec(&s.args).unwrap().len() <= STEP_ARGS_MAX_BYTES);
+            assert!(s.result.chars().count() <= RESULT_MAX_CHARS);
+            if s.args.get("value").is_some() {
+                assert_eq!(s.args["value"], json!("***"));
+            }
+        }
+        let total = serde_json::to_vec(stored).unwrap().len();
+        assert!(
+            total <= PROC_MAX_BYTES,
+            "one procedure must stay within {PROC_MAX_BYTES} bytes, got {total}"
+        );
+
+        // End-to-end from_run_steps also masks before capping so oversized args
+        // still store `***` and never the raw secret.
+        let secret_val = "Tok9Secret".repeat(100);
+        let run_steps = vec![json!({
+            "action": "fill",
+            "args": {"selector": "#password", "value": secret_val, "pad": "p".repeat(50_000)},
+            "result": format!("ok（值={secret_val}）")
+        })];
+        let mut p2 = procedure("flow", "a.test", "");
+        p2.steps = from_run_steps(&run_steps);
+        upsert_into(&mut items, p2).unwrap();
+        let s = &items[0].steps[0];
+        assert_eq!(s.args["value"], json!("***"));
+        assert!(!serde_json::to_string(&items[0])
+            .unwrap()
+            .contains("Tok9Secret"));
     }
 }

@@ -23,6 +23,12 @@ pub struct Message {
     /// When role == Tool, the id of the tool call this responds to.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tool_call_id: String,
+    /// Assistant chain-of-thought to pass back on multi-turn tool calls for
+    /// models that require it (Kimi/Moonshot). Only serialized onto the wire
+    /// for providers that expect it (`openai::wire_messages` strips it for
+    /// everyone else so strict endpoints never see an unknown field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 /// Multimodal message content: either a plain string or an array of typed parts.
@@ -63,6 +69,7 @@ impl Message {
             tool_calls: vec![],
             name: String::new(),
             tool_call_id: String::new(),
+            reasoning_content: None,
         }
     }
     pub fn user(text: impl Into<String>) -> Self {
@@ -72,6 +79,7 @@ impl Message {
             tool_calls: vec![],
             name: String::new(),
             tool_call_id: String::new(),
+            reasoning_content: None,
         }
     }
     /// User message with text + one or more images (base64 data URIs).
@@ -92,6 +100,7 @@ impl Message {
             tool_calls: vec![],
             name: String::new(),
             tool_call_id: String::new(),
+            reasoning_content: None,
         }
     }
     pub fn assistant(text: Option<String>, tool_calls: Vec<ToolCall>) -> Self {
@@ -101,6 +110,7 @@ impl Message {
             tool_calls,
             name: String::new(),
             tool_call_id: String::new(),
+            reasoning_content: None,
         }
     }
     pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
@@ -110,7 +120,15 @@ impl Message {
             tool_calls: vec![],
             name: String::new(),
             tool_call_id: tool_call_id.into(),
+            reasoning_content: None,
         }
+    }
+
+    /// Attach chain-of-thought to pass back with an assistant turn (empty or
+    /// whitespace-only text is normalized to `None` so it is never sent).
+    pub fn with_reasoning(mut self, reasoning: Option<String>) -> Self {
+        self.reasoning_content = reasoning.filter(|s| !s.trim().is_empty());
+        self
     }
     // NOTE: there is deliberately NO tool-result-with-image constructor. The
     // OpenAI chat protocol only allows `image_url` parts inside `user`
@@ -149,7 +167,17 @@ impl Message {
             .sum();
         // Only count the ids when actually present (empty tool/name fields).
         let id_tokens = |s: &str| if s.is_empty() { 0 } else { est_text_tokens(s) };
-        content_tokens + tool_tokens + id_tokens(&self.name) + id_tokens(&self.tool_call_id)
+        let reasoning_tokens = self
+            .reasoning_content
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(est_text_tokens)
+            .unwrap_or(0);
+        content_tokens
+            + tool_tokens
+            + id_tokens(&self.name)
+            + id_tokens(&self.tool_call_id)
+            + reasoning_tokens
     }
 }
 
@@ -291,7 +319,7 @@ pub struct ChatResponse {
 }
 
 /// Error returned by providers.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum LlmError {
     #[error("no active provider configured")]
     NoProvider,
@@ -346,5 +374,24 @@ mod tests {
             },
         }];
         assert!(est_tools_tokens(&tools) > 100);
+    }
+
+    #[test]
+    fn reasoning_content_roundtrips_and_skips_serialization_when_none() {
+        let plain = Message::assistant(Some("ok".into()), vec![]);
+        let v = serde_json::to_value(&plain).unwrap();
+        assert!(v.get("reasoning_content").is_none());
+        assert_eq!(plain.reasoning_content, None);
+
+        let m = Message::assistant(None, vec![]).with_reasoning(Some("想了一下".into()));
+        assert_eq!(m.reasoning_content.as_deref(), Some("想了一下"));
+        let v = serde_json::to_value(&m).unwrap();
+        assert_eq!(v["reasoning_content"], "想了一下");
+        let back: Message = serde_json::from_value(v).unwrap();
+        assert_eq!(back.reasoning_content.as_deref(), Some("想了一下"));
+        assert!(m.est_tokens() > Message::assistant(None, vec![]).est_tokens());
+
+        let blank = Message::user("hi").with_reasoning(Some("  ".into()));
+        assert_eq!(blank.reasoning_content, None);
     }
 }

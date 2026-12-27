@@ -148,17 +148,32 @@ impl SseFramer {
 pub fn assemble_stream_tool_calls(
     pending: std::collections::BTreeMap<usize, (String, String, String)>,
 ) -> Vec<ToolCall> {
+    // Pre-collect explicit non-empty ids so synthesized `call_<n>` ids can never
+    // collide with a sibling call's real id (duplicate tool_call ids are a hard
+    // 400 on the next request). Mirrors non-streaming `completion_response`.
+    let mut used_ids: std::collections::HashSet<String> = pending
+        .values()
+        .map(|(id, _, _)| id.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
     pending
         .into_iter()
         .filter_map(|(index, (id, name, arguments))| {
             if name.is_empty() {
                 return None;
             }
-            let id = if id.is_empty() {
-                format!("call_{}", index)
-            } else {
-                id
-            };
+            let mut id = id.trim().to_string();
+            if id.is_empty() {
+                let mut n = index;
+                loop {
+                    let candidate = format!("call_{n}");
+                    if used_ids.insert(candidate.clone()) {
+                        id = candidate;
+                        break;
+                    }
+                    n += 1;
+                }
+            }
             Some(ToolCall {
                 id,
                 kind: "function".into(),
@@ -508,5 +523,32 @@ mod tests {
             "empty id must be synthesized from the index"
         );
         assert_eq!(calls[1].id, "call_real");
+    }
+
+    #[test]
+    fn stream_tool_calls_synthesized_ids_avoid_explicit_collisions() {
+        // Slot 0 has explicit id `call_1`, slot 1 has blank id: naive synthesis
+        // produced `call_1` for BOTH → HTTP 400 on the next round.
+        let mut pending = std::collections::BTreeMap::new();
+        pending.insert(0, ("call_1".into(), "click".into(), "{}".into()));
+        pending.insert(1, (String::new(), "fill".into(), "{}".into()));
+        let calls = assemble_stream_tool_calls(pending);
+        assert_eq!(calls[0].id, "call_1");
+        assert_ne!(calls[1].id, calls[0].id);
+        let ids: std::collections::HashSet<_> = calls.iter().map(|c| &c.id).collect();
+        assert_eq!(ids.len(), calls.len());
+
+        // Also avoid colliding with a LATER slot's explicit id (`call_0`).
+        let mut pending2 = std::collections::BTreeMap::new();
+        pending2.insert(0, (String::new(), "a".into(), "{}".into()));
+        pending2.insert(1, ("call_0".into(), "b".into(), "{}".into()));
+        pending2.insert(2, ("  ".into(), "c".into(), "{}".into()));
+        let calls2 = assemble_stream_tool_calls(pending2);
+        let ids2: std::collections::HashSet<_> = calls2.iter().map(|c| &c.id).collect();
+        assert_eq!(ids2.len(), 3, "all synthesized/explicit ids distinct");
+        assert_eq!(calls2[1].id, "call_0");
+        for c in &calls2 {
+            assert!(!c.id.trim().is_empty());
+        }
     }
 }

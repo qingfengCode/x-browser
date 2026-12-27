@@ -301,14 +301,59 @@ fn current_setter_args(g: &WindowGeometry) -> (i32, i32, u32, u32) {
 /// exact outer position / inner size (without any logical conversion). A second
 /// pass is skipped when pass 1 already produced the exact setter values.
 fn apply_visible_rect(window: &tauri::Window, target: &PhysRect) {
+    let app = window.app_handle().clone();
+    let on_main = app
+        .try_state::<crate::webview_manager::WebviewManager>()
+        .map(|s| s.is_main_thread())
+        .unwrap_or_else(|| std::thread::current().name() == Some("main"));
+    if on_main {
+        // Already on the winit main thread: `set_size`/`set_position` execute
+        // INLINE in tauri-runtime-wry (`send_user_message` runs inline when on
+        // the event-loop thread), so pass 2's Win32 rect read sees pass 1's
+        // result and the new monitor's DPI frame margins.
+        apply_visible_rect_passes(window, target);
+        return;
+    }
+    // Off the main thread `set_size`/`set_position` merely POST proxy messages:
+    // reading OS rects on the worker immediately afterwards reads the OLD rect
+    // and repeats pass 1 instead of measuring new DPI margins (L10). Run both
+    // passes + both measurements inside ONE main-thread closure and wait for
+    // completion (bounded), so pass 2 really measures the post-pass-1 window.
+    //
+    // Deadlock safety under `SIDEBAR_LOCK`: every main-thread window-event
+    // caller (`dock_sidebar`, sidebar `Resized`) uses `SIDEBAR_LOCK.try_lock()`
+    // — NEVER blocking `.lock()` on main thread — and other `.lock()` sites are
+    // worker async tasks/commands. So a worker holding `SIDEBAR_LOCK` waiting
+    // here cannot deadlock with main thread.
+    let target_copy = *target;
+    let win = window.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    if app
+        .run_on_main_thread(move || {
+            apply_visible_rect_passes(&win, &target_copy);
+            let _ = tx.send(());
+        })
+        .is_err()
+    {
+        log::debug!("sidebar geometry: failed to post rect apply to main thread");
+        return;
+    }
+    if rx.recv_timeout(std::time::Duration::from_secs(5)).is_err() {
+        log::debug!("sidebar geometry: timed out waiting for main-thread rect apply");
+    }
+}
+
+/// The two bounded physical-setter passes (must run on the main thread so each
+/// `set_size` / `set_position` applies inline before the next `window_geometry`
+/// read). Size first: on Windows `set_size` un-maximizes a maximized window and
+/// may restore its old floating position; position last re-anchors it.
+fn apply_visible_rect_passes(window: &tauri::Window, target: &PhysRect) {
     for _ in 0..2 {
         let g = window_geometry(window);
         let args = setter_args_for(&g, target);
         if args == current_setter_args(&g) {
             return;
         }
-        // Size first: on Windows set_size un-maximizes a maximized window and
-        // may restore its old floating position; position last re-anchors it.
         let _ = window.set_size(PhysicalSize::new(args.2, args.3));
         let _ = window.set_position(PhysicalPosition::new(args.0, args.1));
     }

@@ -11,6 +11,12 @@ pub async fn navigate(
 ) -> Result<(), String> {
     let target = resolve_input(&input, &crate::storage::search_template(&app));
     let url: url::Url = target.parse().map_err(|e: url::ParseError| e.to_string())?;
+    // H01: refuse browser-internal origins (`tauri.localhost`, `tauri:`,
+    // `asset.localhost`, devUrl) in tabs — covers Tauri command, agent `navigate`,
+    // script `navigate` and MCP `navigate`, all of which call this function.
+    if is_app_local_url_for_app(&app, &url) {
+        return Err("标签页不能加载浏览器自身的内部界面地址".into());
+    }
     // Update tab bookkeeping under the lock, then navigate OUTSIDE it:
     // `webview.navigate()` dispatches to the main thread and waits, and the
     // main thread (bridge reports / sync commands) may itself be waiting on
@@ -22,6 +28,8 @@ pub async fn navigate(
             .iter_mut()
             .find(|t| t.id == id)
             .ok_or_else(|| format!("tab {} not found", id))?;
+        // Fragment-only target? Computed ONCE before `tab.url` is overwritten.
+        let fragment_only = is_fragment_only_navigation(engine_url_before.as_ref(), &url, &tab.url);
         // Snapshot the bookkeeping fields so a failed dispatch can restore
         // them: the page never moved, so the address bar, history stack and
         // spinner must not show that it did.
@@ -30,7 +38,10 @@ pub async fn navigate(
             tab.title.clone(),
             tab.history_pos,
             tab.history_len,
-            tab.pending_history_move,
+            (
+                tab.pending_history_moves.clone(),
+                tab.unreported_host_moves.clone(),
+            ),
             tab.nav_gen,
             tab.loading,
             tab.is_newtab,
@@ -48,19 +59,22 @@ pub async fn navigate(
             tab.pre_nav = Some(Box::new(tab.snapshot()));
         }
         // History bookkeeping (approximation — WebView2 exposes no history
-        // API): a navigation to a DIFFERENT url appends an entry and clears
-        // the forward stack, exactly like a real browser. Re-navigating the
-        // current url doesn't.
-        if tab.url != target {
+        // API): a cross-document navigation to a DIFFERENT url appends an entry
+        // and clears the forward stack. For a FRAGMENT-only change (`#hash`)
+        // do NOT pre-increment here (M25): the document and bridge survive
+        // (`doc_seq` unchanged below) and bridge `hashchange` reports `"push"`
+        // in `historyOps`, which `report_meta_inner` applies exactly once.
+        if tab.url != target && !fragment_only {
             tab.history_pos += 1;
             tab.history_len = tab.history_pos + 1;
         }
         // A fresh user/agent navigation supersedes any in-flight back/forward
         // move — its history bookkeeping starts a new entry here.
-        tab.pending_history_move = None;
+        tab.pending_history_moves.clear();
+        tab.unreported_host_moves.clear();
         tab.nav_gen += 1;
         tab.trusted_origin = Some(url_origin(&target));
-        if !is_fragment_only_navigation(engine_url_before.as_ref(), &url, &tab.url) {
+        if !fragment_only {
             tab.doc_seq = shortcuts::next_doc_seq(tab.doc_seq, true);
         }
         tab.url = target.clone();
@@ -105,7 +119,9 @@ pub async fn navigate(
             tab.title = prev.1;
             tab.history_pos = prev.2;
             tab.history_len = prev.3;
-            tab.pending_history_move = prev.4;
+            let (pm, uhm) = prev.4;
+            tab.pending_history_moves = pm;
+            tab.unreported_host_moves = uhm;
             tab.nav_gen = prev.5;
             tab.loading = prev.6;
             tab.is_newtab = prev.7;
@@ -264,17 +280,25 @@ async fn engine_can_go(_wv: &Webview, _back: bool) -> Result<bool, String> {
     Err("engine history flags unavailable off Windows".into())
 }
 
+/// Serialize `go_history_inner` calls process-wide so two concurrent `go_back`
+/// workers cannot both pass the async `CanGoBack` COM check before either has
+/// registered its ledger step and FIFO marker (M27). Held across an await only
+/// against `engine_can_go` (bounded by a 3s timeout, never re-enters this lock).
+static HISTORY_MOVE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 /// Shared history step for back (`delta = -1`) and forward (`delta = 1`).
 /// Ground truth for whether movement is possible is the engine's real
 /// `CanGoBack` / `CanGoForward` flag (falling back to the approximate ledger
 /// only when the COM query fails). At a boundary `moved` is `false` and NO
-/// script or ledger adjustment happens; if `wv.eval` fails we return `Err` and
-/// NEVER touch `history_pos` / `pending_history_move`.
+/// script or ledger adjustment happens; if `wv.eval` fails we roll the ledger
+/// and marker queue back to their exact pre-dispatch state.
 async fn go_history_inner(
     state: &WebviewManager,
     id: &str,
     delta: i8,
 ) -> Result<HistoryMoveResult, String> {
+    let _serialize = HISTORY_MOVE_LOCK.lock().await;
     let wv = state.tab_webview(id).map_err(|e| e.to_string())?;
     let ledger_can = {
         let tabs = state.tabs.lock();
@@ -308,24 +332,37 @@ async fn go_history_inner(
     } else {
         "history.forward()"
     };
-    wv.eval(script).map_err(|e| {
-        format!(
-            "历史{}脚本派发失败，未移动页面：{e}",
-            if delta < 0 { "后退" } else { "前进" }
-        )
-    })?;
     {
+        // M27: write `history_pos` AND push the FIFO marker BEFORE (and while
+        // still holding `tabs` across) `wv.eval` dispatch. `wv.eval` only posts
+        // `EvaluateScript` to the main loop (it never runs page JS or acquires
+        // `tabs` inline), and `record_real_navigation` must take `tabs` before
+        // reading markers — so `NavigationStarting` cannot interleave between
+        // dispatch and marker registration and misclassify the move as `NewEntry`.
         let mut tabs = state.tabs.lock();
-        if let Some(t) = tabs.iter_mut().find(|t| t.id == id) {
-            if delta < 0 {
-                t.history_pos = (t.history_pos - 1).max(0);
-            } else {
-                t.history_pos = (t.history_pos + 1).min(t.history_len - 1).max(0);
-            }
-            // The position was adjusted NOW; the real back()/forward()
-            // navigation landing in record_real_navigation must APPLY this
-            // move instead of counting a new entry (`AppliedMove`).
-            t.pending_history_move = Some((delta, std::time::Instant::now(), epoch_ms()));
+        let Some(t) = tabs.iter_mut().find(|t| t.id == id) else {
+            return Err(format!("tab {} not found", id));
+        };
+        let old_pos = t.history_pos;
+        if delta < 0 {
+            t.history_pos = (t.history_pos - 1).max(0);
+        } else {
+            t.history_pos = (t.history_pos + 1).min(t.history_len - 1).max(0);
+        }
+        push_history_move_marker(
+            &mut t.pending_history_moves,
+            delta,
+            std::time::Instant::now(),
+        );
+        if let Err(e) = wv.eval(script) {
+            // Script never dispatched: roll back both ledger and marker queue
+            // while still holding `tabs` (our marker is still the back entry).
+            t.history_pos = old_pos;
+            t.pending_history_moves.pop_back();
+            return Err(format!(
+                "历史{}脚本派发失败，未移动页面：{e}",
+                if delta < 0 { "后退" } else { "前进" }
+            ));
         }
     }
     if let Some(app) = state.app_handle() {
@@ -648,8 +685,8 @@ struct MetaReport {
     /// Ordered SPA history tokens ("push", "replace", signed traversal int).
     history_ops: Vec<String>,
     /// Wall-clock ms of the newest history event in this report; compared
-    /// against `pending_history_move` creation time so an OLD delayed pop
-    /// report never clears a NEWER go_back/go_forward marker.
+    /// against host-move marker creation time so an OLD delayed pop report
+    /// never consumes/clears a NEWER go_back/go_forward marker.
     history_event_at: u64,
     /// Document activation sequence issued by Rust to the bridge. Reports
     /// different from `Tab::doc_seq` come from a replaced / background BFCache
@@ -898,17 +935,66 @@ fn report_meta_inner(
                     // Apply ordered SPA history ops whenever URL is trusted
                     // (NOT gated on `finished`: an early report with loading=true
                     // already reflects a real pushState that must be counted).
-                    let marker_before_event = t
-                        .pending_history_move
-                        .as_ref()
-                        .is_none_or(|(_, _, ms)| marker_predates_event(*ms, history_event_at));
+                    prune_history_move_markers(
+                        &mut t.pending_history_moves,
+                        std::time::Instant::now(),
+                    );
                     if !history_ops.is_empty() && url.starts_with("http") {
-                        let (pos, len) =
-                            apply_spa_history_ops(t.history_pos, t.history_len, &history_ops);
-                        t.history_pos = pos;
-                        t.history_len = len;
-                        if marker_before_event {
-                            t.pending_history_move = None;
+                        // M25: skip bridge numeric ops that correspond to host
+                        // `go_back`/`go_forward` steps ALREADY applied to
+                        // `history_pos` by `go_history_inner`. Apply only the
+                        // remaining ops (`"push"` from hashchange/pushState,
+                        // non-host `popstate` deltas, etc.).
+                        //
+                        // Same-document history traversals (SPA history.back /
+                        // forward) never fire NavigationStarting, so their host
+                        // marker is still in `pending_history_moves` instead of
+                        // `unreported_host_moves`. Promote matching markers so
+                        // the bridge's numeric popstate op consumes them rather
+                        // than applying the delta a second time (and so a stale
+                        // marker can't misclassify a later real navigation).
+                        let now_ms = epoch_ms();
+                        let mut promoted: Vec<UnreportedHostMove> = Vec::new();
+                        for op in &history_ops {
+                            let Ok(d) = op.parse::<i64>() else { continue };
+                            if d == 0 {
+                                continue;
+                            }
+                            let exact = t.pending_history_moves.iter().position(|(md, _, ms)| {
+                                i64::from(*md) == d
+                                    && marker_predates_event(*ms, history_event_at)
+                                    && now_ms.saturating_sub(*ms) < 3000
+                            });
+                            let found = exact.or_else(|| {
+                                t.pending_history_moves.iter().position(|(md, _, ms)| {
+                                    ((md.is_negative() && d < 0)
+                                        || (md.is_positive() && d > 0))
+                                        && marker_predates_event(*ms, history_event_at)
+                                        && now_ms.saturating_sub(*ms) < 3000
+                                })
+                            });
+                            if let Some(idx) = found {
+                                if let Some((md, _, ms)) = t.pending_history_moves.remove(idx) {
+                                    promoted.push((md, t.doc_seq, ms));
+                                }
+                            }
+                        }
+                        t.unreported_host_moves.extend(promoted);
+                        let host_moves_vec: Vec<_> =
+                            t.unreported_host_moves.iter().copied().collect();
+                        let (ops_to_apply, remaining_hosts) = dedupe_host_history_ops(
+                            &history_ops,
+                            t.doc_seq,
+                            history_event_at,
+                            epoch_ms(),
+                            &host_moves_vec,
+                        );
+                        t.unreported_host_moves = remaining_hosts.into_iter().collect();
+                        if !ops_to_apply.is_empty() {
+                            let (pos, len) =
+                                apply_spa_history_ops(t.history_pos, t.history_len, &ops_to_apply);
+                            t.history_pos = pos;
+                            t.history_len = len;
                         }
                     } else {
                         let pushes = history_pushes.max(if history.as_deref() == Some("push") {
@@ -922,12 +1008,21 @@ fn report_meta_inner(
                             t.history_pos = pos;
                             t.history_len = len;
                         }
-                        if marker_before_event && (history.as_deref() == Some("pop") || pushes > 0)
-                        {
-                            t.pending_history_move = None;
+                        // Legacy reports without `history_ops` never replay
+                        // numeric pop deltas here, so covered markers are only
+                        // retired (never double-counted).
+                        if history.as_deref() == Some("pop") || pushes > 0 {
+                            t.unreported_host_moves
+                                .retain(|(_, _, ms)| !marker_predates_event(*ms, history_event_at));
                         }
                     }
-                    if finished && url.starts_with("http") && url_is_new {
+                    if finished
+                        && url.starts_with("http")
+                        && url_is_new
+                        && !url::Url::parse(url)
+                            .ok()
+                            .is_some_and(|u| is_app_local_url(&u))
+                    {
                         t.last_history_url = Some(url.clone());
                         record = Some((url.clone(), t.title.clone()));
                     }
@@ -1006,6 +1101,65 @@ fn marker_predates_event(marker_ms: u64, event_ms: u64) -> bool {
     event_ms == 0 || marker_ms <= event_ms
 }
 
+/// Pure M25 dedup: remove bridge `history_ops` tokens that replay a host
+/// `go_back`/`go_forward` traversal ALREADY reflected in `history_pos` by
+/// `go_history_inner`, and clean stale `unreported_host_moves` entries.
+///
+/// An `unreported_host_moves` entry `(delta, entry_doc_seq, marker_ms)` is
+/// eligible only when:
+/// - `entry_doc_seq == doc_seq` (same live document — a cross-document arrival
+///   bumps `doc_seq`, so leftover entries from the old document never eat a
+///   user `popstate` in the new document), and
+/// - the entry is younger than 3s (`now_ms - marker_ms < 3000`), and
+/// - a marker whose `marker_ms` is NEWER than `event_ms` is KEPT in
+///   `remaining_hosts` (its own `popstate` hasn't arrived yet), never consumed
+///   by that older report — so a delayed older report cannot disarm dedup for
+///   the real popstate arriving a moment later.
+///
+/// Matching removes at most ONE host entry per numeric op (exact `delta` match
+/// preferred, same-sign numeric fallback for batched bridge deltas), never
+/// touches `"push"` / `"replace"`, and returns `(ops_to_apply, remaining_hosts)`.
+fn dedupe_host_history_ops(
+    ops: &[String],
+    doc_seq: u64,
+    event_ms: u64,
+    now_ms: u64,
+    host_moves: &[UnreportedHostMove],
+) -> (Vec<String>, Vec<UnreportedHostMove>) {
+    let mut remaining: Vec<UnreportedHostMove> = host_moves
+        .iter()
+        .copied()
+        .filter(|(_, entry_seq, ms)| *entry_seq == doc_seq && now_ms.saturating_sub(*ms) < 3000)
+        .collect();
+    let mut out = Vec::with_capacity(ops.len());
+    for op in ops.iter().take(200) {
+        let consumed = match op.parse::<i64>() {
+            Ok(d) if d != 0 => {
+                let exact = remaining.iter().position(|(hd, _, ms)| {
+                    (event_ms == 0 || *ms <= event_ms) && i64::from(*hd) == d
+                });
+                let found = exact.or_else(|| {
+                    remaining.iter().position(|(hd, _, ms)| {
+                        (event_ms == 0 || *ms <= event_ms)
+                            && ((hd.is_negative() && d < 0) || (hd.is_positive() && d > 0))
+                    })
+                });
+                if let Some(idx) = found {
+                    remaining.remove(idx);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if !consumed {
+            out.push(op.clone());
+        }
+    }
+    (out, remaining)
+}
+
 /// Apply ordered same-document history ops. `"push"` advances position by 1
 /// and truncates the forward stack (len = pos + 1) even to the same URL;
 /// `"replace"` keeps position/length; numeric token moves position by signed
@@ -1072,6 +1226,83 @@ mod tests {
         assert!(!marker_predates_event(150, 100));
         assert!(marker_predates_event(150, 200));
         assert!(marker_predates_event(150, 0));
+    }
+
+    #[test]
+    fn host_go_back_fragment_is_not_double_counted_by_bridge_popstate() {
+        // Start at history (pos=2, len=3); `go_back` pre-adjusted pos to 1.
+        // Bridge then reports popstate delta "-1" at event_ms=1100 (marker at 1000).
+        let hosts = vec![(-1i8, 7u64, 1000u64)];
+        let (ops, rem) = dedupe_host_history_ops(&["-1".into()], 7, 1100, 1100, &hosts);
+        assert!(ops.is_empty(), "host already applied -1: {ops:?}");
+        assert!(rem.is_empty(), "matched host marker consumed");
+        assert_eq!(
+            apply_spa_history_ops(1, 3, &ops),
+            (1, 3),
+            "pos moved only once"
+        );
+
+        // Forward twin: pos pre-adjusted to 2, bridge reports "1" → still 2.
+        let hosts_f = vec![(1i8, 7u64, 1000u64)];
+        let (ops_f, _) = dedupe_host_history_ops(&["1".into()], 7, 1100, 1100, &hosts_f);
+        assert!(ops_f.is_empty());
+        assert_eq!(apply_spa_history_ops(2, 3, &ops_f), (2, 3));
+    }
+
+    #[test]
+    fn fragment_push_and_non_host_navigation_ops_apply_exactly_once() {
+        // Fragment `navigate` no longer pre-counts pos/len: host_moves is empty,
+        // bridge hashchange reports "push" → applied ONCE (+1, len truncated).
+        let (ops, _) = dedupe_host_history_ops(&["push".into()], 7, 1200, 1200, &[]);
+        assert_eq!(ops, vec!["push".to_string()]);
+        assert_eq!(apply_spa_history_ops(1, 2, &ops), (2, 3));
+
+        // Non-host user hash change after a go_back whose popstate ALREADY
+        // arrived: host marker consumed earlier, user "push" still applies.
+        let (ops2, _) = dedupe_host_history_ops(&["push".into()], 7, 1300, 1300, &[]);
+        assert_eq!(apply_spa_history_ops(0, 2, &ops2), (1, 2));
+
+        // Batched bridge ops ["push", "-1"]: host marker eats ONLY "-1"; "push"
+        // (e.g. a genuine user hash push in the same 300ms window) still runs.
+        let hosts = vec![(-1i8, 7u64, 1000u64)];
+        let (mixed, rem) =
+            dedupe_host_history_ops(&["push".into(), "-1".into()], 7, 1200, 1200, &hosts);
+        assert_eq!(mixed, vec!["push".to_string()]);
+        assert!(rem.is_empty());
+    }
+
+    #[test]
+    fn stale_or_other_document_or_earlier_host_markers_never_eat_bridge_ops() {
+        let hosts = vec![(-1i8, 7u64, 1000u64)];
+        // 1. New document (doc_seq bumped): leftover host entry is dropped and
+        //    a user "-1" in the new document is NOT eaten.
+        let (ops, rem) = dedupe_host_history_ops(&["-1".into()], 8, 1100, 1100, &hosts);
+        assert_eq!(ops, vec!["-1".to_string()]);
+        assert!(rem.is_empty());
+
+        // 2. Event OLDER than marker (popstate happened before go_back issued):
+        //    not our move — bridge op applied, marker kept for the real one.
+        let (ops2, rem2) = dedupe_host_history_ops(&["-1".into()], 7, 900, 950, &hosts);
+        assert_eq!(ops2, vec!["-1".to_string()]);
+        assert_eq!(rem2.len(), 1, "future marker survives older report");
+
+        // 2b. Sequential carry-over: that SAME surviving marker then consumes
+        //     the real popstate arriving at event_ms=1050 in the NEXT report.
+        let (ops2b, rem2b) = dedupe_host_history_ops(&["-1".into()], 7, 1050, 1050, &rem2);
+        assert!(ops2b.is_empty(), "second report's real popstate skipped");
+        assert!(rem2b.is_empty(), "marker now consumed");
+
+        // 3. TTL (>3s old marker, legacy event_ms=0): expired marker dropped.
+        let (ops3, rem3) = dedupe_host_history_ops(&["-1".into()], 7, 0, 5000, &hosts);
+        assert_eq!(ops3, vec!["-1".to_string()]);
+        assert!(rem3.is_empty());
+
+        // 4. Two queued host moves consume two matching ops in order.
+        let two = vec![(-1i8, 7u64, 1000u64), (-1i8, 7u64, 1010u64)];
+        let (ops4, rem4) =
+            dedupe_host_history_ops(&["-1".into(), "-1".into()], 7, 1200, 1200, &two);
+        assert!(ops4.is_empty());
+        assert!(rem4.is_empty());
     }
 
     #[test]

@@ -7,10 +7,15 @@
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import type { Ref } from "vue";
 import * as api from "../lib/tauri";
-import { onAgentConfirm, onAgentAsk } from "../lib/tauri";
-import type { AgentAsk, AgentConfirm } from "../lib/tauri";
+import { onAgentConfirm, onAgentAsk, onAgentDialogClosed, onAgentDone } from "../lib/tauri";
+import type { AgentAsk, AgentConfirm, AgentDialogClosed, AgentDone } from "../lib/tauri";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { useToastStore } from "../stores/toast";
+
+/** Local safety net slightly below the backend's 120s confirm/ask gate timeout:
+ *  if a close/done event is ever missed, a stale card disappears on its own
+ *  WITHOUT resolving anything on the backend. */
+export const DIALOG_LOCAL_TTL_MS = 115_000;
 
 type AskAnswer = { question: string; answer: string | string[] };
 type AskStateItem = { selected: string[]; custom: string };
@@ -67,10 +72,11 @@ function buildAnswers(a: AgentAsk, state: AskStateItem[]): AskAnswer[] {
 export function useAgentDialogs(opts: {
   /** True when a dialog belongs to the run this UI is showing. */
   isCurrent: (taskId: string | undefined) => boolean;
-  /** Called whenever an armed "本会话默认允许" approved a request without
-   *  showing it. An owner without a session boundary (the always-mounted MCP
-   *  host) uses it to keep its own expiry alive. */
-  onAutoAllow?: () => void;
+  /** Called ONLY when a human clicked Allow and that verdict reached the
+   *  backend — never for silent `sessionAutoAllow` auto-approvals. An owner
+   *  without a session boundary (the always-mounted global host) uses it to
+   *  keep its idle auto-allow expiry alive on real human activity only. */
+  onHumanConfirm?: () => void;
   /** FIFO queue of distinct requests instead of single-run takeover.
    *  Default false keeps AgentPanel/SceneRunner's takeover semantics. */
   queue?: boolean;
@@ -152,6 +158,49 @@ export function useAgentDialogs(opts: {
     }
   }
 
+  // Per-request local expiry timers. Cleared whenever an entry leaves the
+  // local UI by ANY path so no dangling timer can touch a later dialog.
+  const expiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  function clearExpiryTimer(requestId: string) {
+    const t = expiryTimers.get(requestId);
+    if (t !== undefined) {
+      clearTimeout(t);
+      expiryTimers.delete(requestId);
+    }
+  }
+
+  function clearAllExpiryTimers() {
+    for (const t of expiryTimers.values()) clearTimeout(t);
+    expiryTimers.clear();
+  }
+
+  function scheduleExpiry(requestId: string) {
+    clearExpiryTimer(requestId);
+    const t = setTimeout(() => {
+      expiryTimers.delete(requestId);
+      removeLocalById(requestId);
+    }, DIALOG_LOCAL_TTL_MS);
+    expiryTimers.set(requestId, t);
+  }
+
+  function entryTaskId(e: QueueEntry): string | undefined {
+    return e.kind === "confirm" ? e.confirm.taskId : e.ask.taskId;
+  }
+
+  /** Remove every local entry belonging to `taskId` without resolving on the
+   *  backend (the run is over / cancelled — its gates are already unwound). */
+  function clearTaskEntriesLocal(taskId: string) {
+    if (!taskId) return;
+    if (isQueue) {
+      const ids = queue.value.filter((e) => entryTaskId(e) === taskId).map((e) => e.requestId);
+      ids.forEach((id) => removeLocalById(id));
+      return;
+    }
+    if (confirmSlot.value?.taskId === taskId) removeLocalById(confirmSlot.value.requestId);
+    if (askSlot.value?.taskId === taskId) removeLocalById(askSlot.value.requestId);
+  }
+
   // Keep the setup promise: `listen()` resolves on an IPC round-trip, and a
   // listener resolving AFTER the component unmounted used to leak forever.
   // The unmount hook awaits it before draining the array. Each listener
@@ -161,19 +210,21 @@ export function useAgentDialogs(opts: {
   const setupPromise = (async () => {
     await register(onAgentConfirm, (c: AgentConfirm) => {
       if (disposed || !opts.isCurrent(c.taskId)) return;
-      // Auto-allow armed: answer immediately, dialog never shows. Pass
-      // auto=true so the backend treats this as temporary auto-allow and does
-      // NOT mint a permanent first-use approval from it.
-      if (sessionAutoAllow.value) {
+      // Auto-allow armed: answer ordinary confirms immediately, dialog never
+      // shows. Standing `noAutoAllow` dangers ALWAYS require a human click.
+      // Pass auto=true so the backend treats this as temporary auto-allow and
+      // does NOT mint a permanent first-use approval from it. Silent
+      // auto-approvals never call `onHumanConfirm` (never renew idle timers).
+      if (sessionAutoAllow.value && !c.noAutoAllow) {
         api.resolveAgentAction(c.requestId, true, true).catch(() => {});
-        opts.onAutoAllow?.();
         return;
       }
       if (isQueue) {
-        // FIFO queue across unrelated MCP clients: never deny/empty-answer a
+        // FIFO queue across unrelated clients: never deny/empty-answer a
         // queued sibling when a new request arrives, and dedupe by id.
         if (queue.value.some((e) => e.requestId === c.requestId)) return;
         queue.value = [...queue.value, { kind: "confirm", requestId: c.requestId, confirm: c }];
+        scheduleExpiry(c.requestId);
         return;
       }
       // A second confirm while one is still showing: answer the OLD request
@@ -181,10 +232,12 @@ export function useAgentDialogs(opts: {
       // the full 120s timeout (the old dialog's verdict would be lost anyway).
       const prev = confirmSlot.value;
       if (prev && prev.requestId !== c.requestId) {
+        clearExpiryTimer(prev.requestId);
         api.resolveAgentAction(prev.requestId, false).catch(() => {});
       }
       rememberAllow.value = false;
       confirmSlot.value = c;
+      scheduleExpiry(c.requestId);
     }, "确认对话框");
 
     await register(onAgentAsk, (a: AgentAsk) => {
@@ -193,30 +246,60 @@ export function useAgentDialogs(opts: {
       if (isQueue) {
         if (queue.value.some((e) => e.requestId === na.requestId)) return;
         queue.value = [...queue.value, { kind: "ask", requestId: na.requestId, ask: na }];
+        scheduleExpiry(na.requestId);
         return;
       }
       // Same takeover as confirm: a newer ask resolves the OLD one with
       // empty answers so it doesn't dangle for 120s.
       const prev = askSlot.value;
       if (prev && prev.requestId !== na.requestId) {
+        clearExpiryTimer(prev.requestId);
         api.resolveAgentAsk(prev.requestId, []).catch(() => {});
       }
       askSlot.value = na;
       askState.value = freshAskState(na);
+      scheduleExpiry(na.requestId);
     }, "提问对话框");
+
+    // Authoritative close from the backend (resolved in another window,
+    // timeout, cancel): purely LOCAL removal — never resolve again, which
+    // would surface a spurious "no pending confirmation" failure toast.
+    // Deliberately not filtered by isCurrent: currentJob/running may already
+    // have cleared, and removeLocalById only touches ids held by this host.
+    await register(onAgentDialogClosed, (p: AgentDialogClosed) => {
+      if (disposed || !p) return;
+      const ids = p.requestIds ?? [];
+      if (ids.length > 0) {
+        ids.forEach((id) => removeLocalById(id));
+      } else if (p.taskId) {
+        clearTaskEntriesLocal(p.taskId);
+      }
+    }, "对话框关闭");
+
+    // Run finished (completed / cancelled / error): any still-open dialogs of
+    // that run are dead. Local-only cleanup for every host uniformly.
+    await register(onAgentDone, (d: AgentDone) => {
+      if (disposed || !d) return;
+      clearTaskEntriesLocal(d.taskId);
+    }, "运行结束清理");
   })();
 
   /** Drop ONLY the item with `requestId` locally, without resolving it on the
    *  backend. Safe to call before an `await` so a later ID-scoped resolution
    *  never touches whatever request is now displayed. */
   function removeLocalById(requestId: string) {
+    clearExpiryTimer(requestId);
     if (isQueue) {
       if (queue.value.some((e) => e.requestId === requestId)) {
         queue.value = queue.value.filter((e) => e.requestId !== requestId);
+        if (queue.value.length === 0) rememberAllow.value = false;
       }
       return;
     }
-    if (confirmSlot.value?.requestId === requestId) confirmSlot.value = null;
+    if (confirmSlot.value?.requestId === requestId) {
+      confirmSlot.value = null;
+      rememberAllow.value = false;
+    }
     if (askSlot.value?.requestId === requestId) {
       askSlot.value = null;
       askState.value = [];
@@ -224,9 +307,10 @@ export function useAgentDialogs(opts: {
   }
 
   /** Clear pending cards locally ONLY (no backend deny / empty-answer resolve)
-   *  — for task cancellation, where the cancel command itself unwinds the
-   *  backend's pending gates. */
+   *  — for task cancellation / turn finish, where the backend unwinds (or has
+   *  already unwound) its pending gates itself. */
   function clearPendingLocal() {
+    clearAllExpiryTimers();
     if (isQueue) {
       queue.value = [];
     } else {
@@ -244,7 +328,10 @@ export function useAgentDialogs(opts: {
     removeLocalById(requestId);
     try {
       await api.resolveAgentAction(requestId, allow);
-      if (allow && armSession) sessionAutoAllow.value = true;
+      if (allow) {
+        if (armSession) sessionAutoAllow.value = true;
+        opts.onHumanConfirm?.();
+      }
     } catch (e) {
       useToastStore().error("确认操作失败（该请求可能已超时或被取消）", e);
     }
@@ -283,11 +370,12 @@ export function useAgentDialogs(opts: {
     return a ? buildAnswers(a, askState.value) : [];
   }
 
-  /** Answer the showing confirm (allow/deny) and clear it. Allowing with the
-   *  "本会话默认允许" checkbox checked arms auto-allow for the session. */
+  /** Answer the showing confirm (allow/deny) and clear it. Allowing an ordinary
+   *  confirm with the "本会话默认允许" checkbox checked arms session auto-allow
+   *  (standing `noAutoAllow` confirms never arm it). */
   async function answerConfirm(allow: boolean) {
     const c = pendingConfirm.value;
-    const arm = allow && rememberAllow.value;
+    const arm = !!(c && allow && rememberAllow.value && !c.noAutoAllow);
     rememberAllow.value = false;
     if (c) await answerConfirmById(c.requestId, allow, arm);
   }
@@ -342,14 +430,11 @@ export function useAgentDialogs(opts: {
     }
     if (confirmSlot.value) {
       api.resolveAgentAction(confirmSlot.value.requestId, false).catch(() => {});
-      confirmSlot.value = null;
     }
     if (askSlot.value) {
       api.resolveAgentAsk(askSlot.value.requestId, []).catch(() => {});
-      askSlot.value = null;
     }
-    askState.value = [];
-    rememberAllow.value = false;
+    clearPendingLocal();
   }
 
   onBeforeUnmount(() => {

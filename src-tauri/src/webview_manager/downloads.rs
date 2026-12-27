@@ -343,7 +343,7 @@ pub async fn pause_download(
     }
     // A resumed download must be read again — the ticker stops while every
     // download is paused.
-    if !paused {
+    if should_restart_download_ticker(state.download_in_progress(&id), state.downloads_active()) {
         state.ensure_download_ticker(&app);
     }
     state.emit_downloads(&app);
@@ -925,6 +925,15 @@ fn poll_download(state: &WebviewManager, id: &str) -> bool {
 /// `StateChanged` of one download (main thread). Decides only whether the
 /// download has ENDED — the event also fires for steps along the way, and the
 /// bytes in between are the ticker's to report.
+/// Pure ticker restart decision (L09): a download that is still
+/// `InProgress` AND currently active (`!paused` in mirror) needs a live ticker.
+/// Used by both `pause_download` (resume) and `state_changed` — the latter
+/// restarts the ticker after the engine asynchronously clears `USER_PAUSED`
+/// in case an older `tick` saw the still-paused engine state and exited.
+fn should_restart_download_ticker(in_progress: bool, downloads_active: bool) -> bool {
+    in_progress && downloads_active
+}
+
 #[cfg(windows)]
 fn state_changed(app: &AppHandle, id: &str) {
     let Some(state) = app.try_state::<WebviewManager>() else {
@@ -934,6 +943,12 @@ fn state_changed(app: &AppHandle, id: &str) {
         return;
     }
     let changed = poll_download(&state, id);
+    // L09: `poll_download` may just have learned from the engine that the
+    // download is unpaused after an old ticker already exited on a stale
+    // paused reading — (re)start the ticker so byte progress keeps flowing.
+    if should_restart_download_ticker(state.download_in_progress(id), state.downloads_active()) {
+        state.ensure_download_ticker(app);
+    }
     // Emit not only when the download ENDED: the engine's transition to
     // USER_PAUSED arrives here (not in the byte ticker), and dropping that
     // `changed=true` left the paused flag in memory while the UI still showed
@@ -1027,6 +1042,18 @@ fn set_engine_paused(_id: &str, _paused: bool) -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ticker_restart_decision_matches_progress_needs() {
+        // In progress and unpaused → needs a live ticker (both resume path and
+        // StateChanged after engine clears USER_PAUSED).
+        assert!(should_restart_download_ticker(true, true));
+        // Still paused (or engine hasn't cleared USER_PAUSED yet) → don't spin.
+        assert!(!should_restart_download_ticker(true, false));
+        // Finished/cancelled or record gone → never restart.
+        assert!(!should_restart_download_ticker(false, false));
+        assert!(!should_restart_download_ticker(false, true));
+    }
 
     #[test]
     fn pulled_and_pushed_snapshots_never_share_a_revision() {

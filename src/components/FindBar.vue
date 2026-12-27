@@ -21,35 +21,85 @@ const inputEl = ref<HTMLInputElement | null>(null);
 // Monotonic token so a slow findInPage reply can't overwrite the status of a
 // newer query (fast typing fired several searches in flight).
 let seq = 0;
-// The tab that owns the current in-page find state. close() must clear THAT
-// tab: after switching tabs it cleared the new active tab instead, leaving
-// the old page's highlights with no visible way to remove them.
+// The tab that owns the current in-page find state, plus the set of ALL tabs
+// that may still hold highlights from this find session (tab switches + late
+// async replies used to leave highlights on a background tab nobody cleared).
 let searchTabId: string | null = null;
+const highlightedTabs = new Set<string>();
+// Latest findInPage seq started per tab: lets a stale reply tell whether a
+// newer search already ran on that SAME tab (don't wipe newer highlights).
+const lastStartedSeqByTab = new Map<string, number>();
 
 async function run(forward: boolean) {
+  if (!props.visible) return;
   const id = tabs.activeId;
   if (!id) return;
   const q = query.value;
   const my = ++seq;
-  if (searchTabId && searchTabId !== id) {
+
+  // Claim searchTabId SYNCHRONOUSLY before any await so a concurrent run on
+  // another tab never reads / overwrites a half-updated searchTabId.
+  const prevTab = searchTabId;
+  searchTabId = id;
+
+  if (prevTab && prevTab !== id) {
     // Find state is per-tab — drop the previous tab's highlights when the
-    // bar starts searching on a different page.
-    await api.clearFind(searchTabId).catch(() => {});
-    searchTabId = null;
+    // bar starts searching on a different page. Keep prevTab in the set if
+    // clearFind FAILED so close() still retries cleaning its highlights.
+    const cleared = await api.clearFind(prevTab).then(
+      () => true,
+      () => false,
+    );
+    if (my !== seq) return; // a newer run owns state now
+    if (cleared) highlightedTabs.delete(prevTab);
+    else highlightedTabs.add(prevTab);
   }
+
   if (!q.trim()) {
     status.value = "";
-    // An unhandled rejection here (tab closed in a race) escaped the watcher.
-    await api.clearFind(id).catch((e) => {
-      console.error("[find] clearFind failed:", e);
-      toast.error("清除页内高亮失败", e);
-    });
+    const ids = Array.from(new Set([...highlightedTabs, id]));
+    highlightedTabs.clear();
+    await Promise.all(
+      ids.map((tabId) =>
+        // Unhandled rejection (tab closed in race) must not escape watcher.
+        api.clearFind(tabId).then(
+          () => undefined,
+          (e) => {
+            // Clear failed: highlights may still be painted. Keep tracking the
+            // tab so close() retries instead of forgetting it forever.
+            highlightedTabs.add(tabId);
+            console.error("[find] clearFind failed:", e);
+            if (my === seq) toast.error("清除页内高亮失败", e);
+          },
+        ),
+      ),
+    );
     return;
   }
-  searchTabId = id;
+
+  lastStartedSeqByTab.set(id, my);
   try {
     const res: FindResult = await api.findInPage(id, q, forward);
-    if (seq !== my) return; // a newer query already took over
+    if (seq !== my) {
+      // Stale reply: findInPage already painted highlights on the backend.
+      // Clean them up ONLY if no newer findInPage started on this same tab
+      // and this tab/query is no longer the active search target.
+      if (
+        lastStartedSeqByTab.get(id) === my &&
+        (!props.visible || searchTabId !== id || query.value.trim() !== q)
+      ) {
+        const cleared = await api.clearFind(id).then(
+          () => true,
+          () => false,
+        );
+        if (lastStartedSeqByTab.get(id) === my) {
+          if (cleared) highlightedTabs.delete(id);
+          else highlightedTabs.add(id);
+        }
+      }
+      return;
+    }
+    highlightedTabs.add(id);
     status.value = res.count ? `${res.index}/${res.count}` : "无结果";
   } catch (e) {
     if (seq !== my) return;
@@ -85,12 +135,23 @@ async function next(forward: boolean) {
 
 async function close() {
   ++seq; // invalidate in-flight find replies for the closed session
-  const id = searchTabId ?? tabs.activeId;
-  if (id) await api.clearFind(id).catch(() => {});
+  const ids = Array.from(
+    new Set([
+      ...highlightedTabs,
+      ...(searchTabId ? [searchTabId] : []),
+      ...(tabs.activeId ? [tabs.activeId] : []),
+    ]),
+  );
+  // Clear local bookkeeping BEFORE setting query="" (which triggers the query
+  // watcher — that run sees props.visible=false once parent handles close and
+  // bails out). Keep lastStartedSeqByTab so a findInPage that resolves AFTER
+  // close's clearFind can still detect it is stale and re-clear its late mark.
   searchTabId = null;
+  highlightedTabs.clear();
   query.value = "";
   status.value = "";
   emit("close");
+  await Promise.all(ids.map((id) => api.clearFind(id).catch(() => {})));
 }
 
 // Switching tabs keeps the bar open with the same query, so the watcher on

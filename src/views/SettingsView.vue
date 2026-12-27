@@ -125,6 +125,18 @@ onMounted(async () => {
   searchEngineUrl.value = settings.searchEngineUrl;
 });
 
+/** Run one section's collect(); on validation error switch to that section's
+ *  tab so the user sees the offending field, then let the outer catch surface
+ *  the message and abort `settings.save()`. */
+function tryCollect<T>(tabId: TabId, fn: () => T): T {
+  try {
+    return fn();
+  } catch (e) {
+    tab.value = tabId;
+    throw e;
+  }
+}
+
 async function save() {
   saving.value = true;
   saveErr.value = "";
@@ -143,20 +155,42 @@ async function save() {
     agentExec: settings.agentExec,
   };
   try {
-    const model = modelRef.value?.collect();
+    // Fresh store active BEFORE we touch anything: a concurrent model-selector
+    // switch (or cross-window settings-changed) updates `settings.active`
+    // without touching this dialog's frozen snapshot or ModelSection radio.
+    const latestStoreActive = settings.active;
+    const model = tryCollect("model", () => modelRef.value?.collect());
     if (model) {
       settings.providers = model.providers;
-      settings.active = model.active;
+      // Only overwrite `active` from ModelSection when the user actually
+      // changed its radio from the dialog's initial value (or when the store's
+      // active provider was just deleted in ModelSection). Tradeoff: if the
+      // user changed the radio away and back to initial while store moved
+      // elsewhere, store's fresh value wins — avoids clobbering concurrent
+      // model-selector switches in the common case.
+      const initialActive = snapshot.value?.active ?? null;
+      if (model.active !== initialActive) settings.active = model.active;
+      else settings.active = latestStoreActive;
+      if (settings.active && !model.providers[settings.active]) {
+        settings.active = model.active;
+      }
     }
-    settings.mcpServers = mcpRef.value?.collect() ?? settings.mcpServers;
+    settings.mcpServers = tryCollect("mcp", () => mcpRef.value?.collect()) ?? settings.mcpServers;
     settings.searchEngineUrl = searchEngineUrl.value.trim();
     // The local MCP server tab and the audit-log tab both edit parts of
-    // McpServerSettings; merge the audit fields on top of the server draft.
-    const remoteDraft = remoteRef.value?.collect() ?? settings.mcpServer;
-    const auditDraft = auditRef.value?.collect();
-    settings.mcpServer = auditDraft ? { ...remoteDraft, ...auditDraft } : remoteDraft;
-    settings.agentExec = execRef.value?.collect() ?? settings.agentExec;
-    settings.proxy = proxyRef.value?.collect() ?? settings.proxy;
+    // McpServerSettings; merge ONLY AuditSection's own whitelist fields on top
+    // of the server draft (never spread an object that could carry stale port
+    // / apiKey / exposedTools from a snapshot).
+    const remoteDraft = tryCollect("remote", () => remoteRef.value?.collect()) ?? settings.mcpServer;
+    const auditDraft = tryCollect("audit", () => auditRef.value?.collect());
+    const mergedMcpServer: McpServerSettings = { ...remoteDraft };
+    if (auditDraft) {
+      mergedMcpServer.auditLogPersist = auditDraft.auditLogPersist;
+      mergedMcpServer.auditLogMaxEntries = auditDraft.auditLogMaxEntries;
+    }
+    settings.mcpServer = mergedMcpServer;
+    settings.agentExec = tryCollect("exec", () => execRef.value?.collect()) ?? settings.agentExec;
+    settings.proxy = tryCollect("proxy", () => proxyRef.value?.collect()) ?? settings.proxy;
     await settings.save();
     saved.value = true;
     clearTimeout(savedTimer);

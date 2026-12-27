@@ -44,8 +44,29 @@ pub async fn add_history(
         .map_err(crate::error::AppError::from)
 }
 
+/// Internal browser URLs (newtab pages, custom protocol, Tauri/asset local
+/// hosts) never belong in user browsing history. Case-insensitive and exact
+/// on host so `tauri.localhost.example.com` (a public domain) still counts.
+fn is_internal_history_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("about:") || lower.starts_with("xbr-internal") {
+        return true;
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        if parsed.host_str().is_some_and(|h| {
+            let host = h.trim_end_matches('.');
+            host.eq_ignore_ascii_case("tauri.localhost")
+                || host.eq_ignore_ascii_case("asset.localhost")
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 fn add_history_sync(app: AppHandle, url: String, title: String) -> Result<(), String> {
-    if url.starts_with("about:") || url.starts_with("xbr-internal") {
+    if is_internal_history_url(&url) {
         return Ok(());
     }
     sqlite::with_conn(&app, |c| {
@@ -96,4 +117,40 @@ fn now_millis() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_internal_history_url;
+
+    #[test]
+    fn internal_urls_are_filtered_case_insensitively_without_matching_public_domains() {
+        for internal in [
+            "about:blank",
+            "  ABOUT:NEWTAB  ",
+            "xbr-internal",
+            "XBR-INTERNAL://newtab",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/index.html",
+            "http://TAURI.LOCALHOST",
+            "https://asset.localhost/icon.png",
+        ] {
+            assert!(
+                is_internal_history_url(internal),
+                "{internal} must be internal"
+            );
+        }
+        for external in [
+            "https://tauri.localhost.example.com/path",
+            "https://asset.localhost.evil.test/",
+            "https://example.com/?next=about:blank",
+            "https://example.com/xbr-internal",
+            "https://tauri.localhost.example.org",
+        ] {
+            assert!(
+                !is_internal_history_url(external),
+                "{external} is a public URL"
+            );
+        }
+    }
 }

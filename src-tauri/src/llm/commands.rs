@@ -2,10 +2,48 @@
 //! provider connection test). Split out of lib.rs so the crate root only
 //! wires — these four commands belong with the provider layer they call.
 
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
+use parking_lot::Mutex;
 use tauri::{ipc::Channel, AppHandle, Manager};
 
 use super::{ChatRequest, Message, StreamEvent};
 use crate::storage::{self, ProviderConfig};
+
+/// Live plain-chat stream `task_id`s. Kept separate from `AgentController`'s
+/// agent run slots (plain chat doesn't drive pages), so a duplicate `task_id`
+/// cannot enter and wipe a concurrent stream's Stop flag.
+static CHAT_STREAMS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+fn try_register_chat_stream(ids: &mut HashSet<String>, task_id: &str) -> bool {
+    ids.insert(task_id.to_string())
+}
+
+fn unregister_chat_stream(ids: &mut HashSet<String>, task_id: &str) {
+    ids.remove(task_id);
+}
+
+/// RAII owner of one entry in [`CHAT_STREAMS`]. On drop (every exit path,
+/// including early `return` / `?` / panic unwind) removes ONLY this stream's
+/// id from the set and clears ONLY this stream's cancel flag.
+struct ChatStreamGuard {
+    app: AppHandle,
+    task_id: String,
+}
+
+impl Drop for ChatStreamGuard {
+    fn drop(&mut self) {
+        {
+            let mut ids = CHAT_STREAMS.lock();
+            unregister_chat_stream(&mut ids, &self.task_id);
+        }
+        self.app
+            .state::<crate::agent::AgentController>()
+            .clear_cancel(&self.task_id);
+    }
+}
 
 /// Plain chat completion (no tools). Used by the AI sidebar to answer questions
 /// about the current page or general queries. The frontend passes the message
@@ -70,6 +108,21 @@ pub async fn chat_stream(
     task_id: Option<String>,
 ) -> Result<String, crate::error::AppError> {
     let task_id = task_id.unwrap_or_else(|| format!("chat-{}", uuid::Uuid::new_v4()));
+    // Reject duplicate live ids BEFORE touching shared cancel state: otherwise
+    // a second stream with the same id would clear the first stream's Stop flag.
+    let registered = {
+        let mut ids = CHAT_STREAMS.lock();
+        try_register_chat_stream(&mut ids, &task_id)
+    };
+    if !registered {
+        return Err(crate::error::AppError::invalid("该对话流正在运行中"));
+    }
+    let _stream_guard = ChatStreamGuard {
+        app: app.clone(),
+        task_id: task_id.clone(),
+    };
+    // Id is newly owned by THIS stream: safe to clear a stale cancel flag left
+    // by an earlier finished run with the same id (no live stream can share it).
     app.state::<crate::agent::AgentController>()
         .clear_cancel(&task_id);
     // Global "AI running" badge + stop button: this entry point (ask-mode
@@ -163,8 +216,7 @@ pub async fn chat_stream(
         let _ = on_event.send(StreamEvent::Error {
             message: "已取消".to_string(),
         });
-        app.state::<crate::agent::AgentController>()
-            .clear_cancel(&task_id);
+        // Cancel flag cleanup happens once in `_stream_guard` Drop.
         return Ok(task_id);
     }
     let result = result.expect("the stream future resolved");
@@ -177,17 +229,11 @@ pub async fn chat_stream(
         let _ = on_event.send(StreamEvent::Error {
             message: "已取消".to_string(),
         });
-        // Turn over — drop the cancel flag (each cancelled run used to leak
-        // one entry in the controller forever).
-        app.state::<crate::agent::AgentController>()
-            .clear_cancel(&task_id);
         return Ok(task_id);
     }
     match result {
         Ok(()) => {
             done_guard.outcome = "completed";
-            app.state::<crate::agent::AgentController>()
-                .clear_cancel(&task_id);
             Ok(task_id)
         }
         Err(e) => {
@@ -198,8 +244,6 @@ pub async fn chat_stream(
             let _ = on_event.send(StreamEvent::Error {
                 message: err.message.clone(),
             });
-            app.state::<crate::agent::AgentController>()
-                .clear_cancel(&task_id);
             Err(err)
         }
     }
@@ -375,5 +419,28 @@ mod tests {
         let cjk = "中".repeat(10);
         assert_eq!(truncate(&cjk, 7), "中中…");
         assert_eq!(truncate(&cjk, 30), cjk);
+    }
+
+    #[test]
+    fn chat_stream_registry_rejects_duplicate_live_ids_until_release() {
+        let mut ids = HashSet::new();
+        assert!(try_register_chat_stream(&mut ids, "stream-a"));
+        assert!(
+            !try_register_chat_stream(&mut ids, "stream-a"),
+            "second live stream with same id must be rejected"
+        );
+        // Rejecting B must not evict A's registration.
+        assert!(ids.contains("stream-a"));
+        assert!(try_register_chat_stream(&mut ids, "stream-b"));
+        unregister_chat_stream(&mut ids, "stream-a");
+        assert!(!ids.contains("stream-a"));
+        assert!(ids.contains("stream-b"));
+        assert!(
+            try_register_chat_stream(&mut ids, "stream-a"),
+            "re-registration allowed once owner finished"
+        );
+        unregister_chat_stream(&mut ids, "stream-a");
+        unregister_chat_stream(&mut ids, "stream-b");
+        assert!(ids.is_empty());
     }
 }

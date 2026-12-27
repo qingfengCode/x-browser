@@ -126,11 +126,20 @@ pub(crate) fn compact_to_budget(
 /// head + `…(中间省略)…` + tail, so a huge payload (page source, extraction
 /// dump, request detail) still leaves the model its beginning AND its end.
 /// Only text parts are pruned — images (screenshots) are never touched, and
-/// the system prompt is exempt. Returns true when anything was pruned.
+/// the system prompt and live page observation are exempt. Returns true when
+/// anything was pruned.
+///
+/// Note on units: [`OBS_MAX_BYTES`] is BYTES (12,000 B) plus wrapper/marker
+/// (~44 chars → up to 12,044 chars for ASCII JSON), while [`PRUNE_MAX_CHARS`]
+/// is CHARS (12,000). Pruning a 12,044-char observation mid-JSON would carve
+/// out a tiny slice of valid JSON (or flip `force_compact`'s `changed` flag
+/// with a 44-char "saving") and corrupt the freshest page state. Observations
+/// are byte-capped by [`cap_state_json`] and superseded in one slot by
+/// [`upsert_observation`], so they never need this character pruner.
 pub(crate) fn prune_oversized(messages: &mut [Message]) -> bool {
     let mut changed = false;
     for m in messages.iter_mut().skip(1) {
-        if m.role == Role::System {
+        if m.role == Role::System || is_page_observation(m) {
             continue;
         }
         match &mut m.content {
@@ -523,5 +532,95 @@ mod tests {
             format!("{}…(cut)", "a".repeat(OBS_MAX_BYTES))
         );
         assert_eq!(cap_state_json("short", "…(cut)"), "short");
+    }
+
+    /// M21 regression: a max-size ASCII observation is 12,044 chars — 44 chars
+    /// OVER `PRUNE_MAX_CHARS` (12,000). Neither pressure compaction
+    /// (`compact_to_budget`) nor overflow `force_compact` may carve its middle
+    /// out, while an oversized normal tool result in the same history IS pruned.
+    #[test]
+    fn max_size_observation_survives_compaction_and_force_compact_unpruned() {
+        // Dense ASCII state exceeds OBS_MAX_BYTES so cap_state_json cuts at
+        // exactly 12,000 bytes + marker + wrapper.
+        let obs = format_observation("Current page", &json!({ "data": "a".repeat(20_000) }));
+        assert!(obs.contains("…(state truncated)"));
+        assert_eq!(
+            obs.chars().count(),
+            12_044,
+            "expected exact 22 + 12000 + 18 + 4 layout: {}",
+            obs.chars().count()
+        );
+        assert!(obs.chars().count() > PRUNE_MAX_CHARS);
+
+        let build = || {
+            let mut msgs = vec![Message::system("s")];
+            for i in 0..4 {
+                msgs.extend(tool_turn(
+                    &format!("old{i}"),
+                    "get_state",
+                    &"y".repeat(2_000),
+                ));
+            }
+            msgs.extend(tool_turn("big", "page_source", &"x".repeat(30_000)));
+            // One live observation at the end (as upsert_observation places it).
+            msgs.push(Message::user(obs.clone()));
+            msgs
+        };
+        let find_obs = |msgs: &[Message]| {
+            msgs.iter()
+                .filter(|m| is_page_observation(m))
+                .map(|m| match &m.content {
+                    Some(Content::Text(t)) => t.clone(),
+                    _ => String::new(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let find_big = |msgs: &[Message]| {
+            msgs.iter()
+                .filter(|m| m.role == Role::Tool && m.tool_call_id == "big")
+                .map(|m| match &m.content {
+                    Some(Content::Text(t)) => t.clone(),
+                    _ => String::new(),
+                })
+                .next()
+        };
+
+        // 1. Pressure-target compaction on an 8k window: observation > target
+        // share by itself, still never pruned (older tool turns drop instead).
+        let mut m1 = build();
+        compact_to_budget(&mut m1, 8_000, COMPACT_TARGET_PCT, 0);
+        assert_eq!(
+            find_obs(&m1),
+            vec![obs.clone()],
+            "compact_to_budget pruned observation"
+        );
+        assert!(find_obs(&m1)[0].contains("\"data\"") && !find_obs(&m1)[0].contains(PRUNE_MARKER));
+        let big1 = find_big(&m1).expect("latest tool turn survives drops");
+        assert!(
+            big1.contains(PRUNE_MARKER),
+            "big tool result pruned in pressure path too"
+        );
+
+        // 2. Overflow force_compact on a 32k window where pruning the big tool
+        // result suffices to reach 30% budget — that big result must be pruned
+        // while observation stays byte-identical.
+        let mut m2 = build();
+        assert!(force_compact(&mut m2, 32_000, 0));
+        assert_eq!(
+            find_obs(&m2),
+            vec![obs.clone()],
+            "force_compact pruned observation"
+        );
+        let big2 = find_big(&m2).expect("last tool turn kept");
+        assert!(
+            big2.contains(PRUNE_MARKER),
+            "oversized normal tool result IS pruned"
+        );
+        assert!(big2.chars().count() <= PRUNE_MAX_CHARS);
+
+        // 3. Direct prune_oversized with only oversized messages leaves obs untouched.
+        let mut m3 = vec![Message::system("s"), Message::user(obs.clone())];
+        assert!(!prune_oversized(&mut m3));
+        assert_eq!(find_obs(&m3), vec![obs]);
     }
 }

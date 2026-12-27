@@ -7,8 +7,7 @@ use tauri::{Emitter, Manager};
 
 use super::events::AgentConfirmEvent;
 use super::util::{
-    arg, confirm_reason, confirm_wait, is_dangerous_url, maybe_confirm, truncate_json,
-    ConfirmOutcome,
+    arg, confirm_wait, is_dangerous_url, maybe_confirm, truncate_json, ConfirmOutcome,
 };
 use super::ToolCtx;
 use crate::llm::ToolCall;
@@ -39,42 +38,55 @@ pub(super) async fn run(
             if url.trim().is_empty() {
                 return Err("download: url is required".into());
             }
+            // SSRF pre-check (scheme + literal host + DNS-resolved IPs) before
+            // any prompt or network send. Non-http(s) / unresolvable targets
+            // fail closed here.
+            let precheck = inspect_fetch_target(&url)
+                .await
+                .map_err(|e| format!("download: {e}"))?;
+            let is_internal = precheck.is_internal;
+            let initial_origin = origin_of(&precheck.url);
             // The download carries the tab's cookies to the target URL (same
             // channel curl's use_cookies opens), so it asks like a dangerous
             // navigation does (see `download_needs_confirm`). Even a benign
-            // URL carrying the user's session cookies asks in Auto mode.
+            // URL carrying the user's session cookies — or pointing at an
+            // internal/local address — asks in EVERY mode, including Auto.
             let dangerous = is_dangerous_url(&url);
             let gate = cfg.gate_required("download");
             let has_cookies = download_would_send_cookies(state, tab_id, &url).await;
-            if download_needs_confirm(dangerous, gate, has_cookies) {
+            let mut initial_internal_confirmed = false;
+            if download_needs_confirm(dangerous, gate, has_cookies, is_internal) {
+                let no_auto_allow = dangerous || has_cookies || is_internal;
                 let req_id = format!("{}-{}-{}-dl-{}", task_id, tab_id, step, tc_index);
-                let rx = controller.register(&req_id, task_id);
-                let (mut reason, _) = confirm_reason(&url, "", gate);
-                if !dangerous && !gate && has_cookies {
-                    reason = "下载请求将携带当前标签页的 Cookie（登录会话将发送到该地址）".into();
+                let reason = download_confirm_reason(
+                    dangerous,
+                    gate,
+                    has_cookies,
+                    is_internal,
+                    &initial_origin,
+                );
+                let label = if is_internal {
+                    format!("{}（内网/本机地址）", url)
+                } else {
+                    url.clone()
+                };
+                let verdict = run_confirm_dialog(
+                    app,
+                    controller,
+                    task_id,
+                    &req_id,
+                    "download",
+                    &label,
+                    &reason,
+                    no_auto_allow,
+                )
+                .await;
+                if let Some(msg) = dialog_refusal_message(verdict, no_auto_allow, "download") {
+                    return Ok(msg);
                 }
-                AgentConfirmEvent {
-                    request_id: req_id.clone(),
-                    task_id: task_id.to_string(),
-                    element_id: String::new(),
-                    label: url.clone(),
-                    action: "download".into(),
-                    reason,
-                    dangerous: true,
-                }
-                .emit(app);
-                match confirm_wait(controller, task_id, &req_id, rx, 120).await {
-                    ConfirmOutcome::Allowed => { /* user allowed — proceed */ }
-                    ConfirmOutcome::Declined => {
-                        return Ok("User declined this download.".into());
-                    }
-                    ConfirmOutcome::Cancelled => return Ok("用户已停止任务。".into()),
-                    ConfirmOutcome::TimedOut => {
-                        return Ok("Confirmation timed out; download skipped.".into());
-                    }
-                }
+                initial_internal_confirmed = is_internal;
             }
-            match download_url(
+            match download_url_inner(
                 app,
                 state,
                 tab_id,
@@ -82,6 +94,7 @@ pub(super) async fn run(
                 &filename,
                 Some(controller),
                 task_id,
+                initial_internal_confirmed,
             )
             .await?
             {
@@ -129,112 +142,215 @@ pub(super) async fn run(
                     headers.push((k.clone(), value));
                 }
             }
-            // use_cookies ships a session to an ARBITRARY URL — the strongest
-            // exfiltration channel in the toolset (a prompt-injected page can
-            // steer the model to POST data + cookies anywhere). Gate it behind
-            // a user confirmation regardless of the scene policy, like
-            // upload_file. A manual Cookie/Authorization header is the same
-            // channel: get_cookies used to expose raw values, so the model
-            // could hand-build the header and bypass this gate entirely. Both
-            // must prompt — and so does the blanket 手动/白名单 policy (see
-            // `curl_needs_confirm`).
+            // Resolve the target (literal + DNS IPs) BEFORE deciding whether to
+            // confirm so DNS-based internal names (e.g. 127.0.0.1.nip.io) also
+            // trigger the internal-target standing gate.
+            let precheck = inspect_fetch_target(&url)
+                .await
+                .map_err(|e| format!("curl: {e}"))?;
+            let initial_origin = origin_of(&precheck.url);
+            // Confirm in EVERY exec mode for non-GET/HEAD, non-empty body,
+            // internal targets, credentials/cookies — or the blanket gate.
             let carries_credentials = headers.iter().any(|(k, _)| is_credential_header(k));
-            if curl_needs_confirm(use_cookies, carries_credentials, cfg.gate_required("curl")) {
+            let flags = CurlConfirmFlags {
+                use_cookies,
+                carries_credentials,
+                gate: cfg.gate_required("curl"),
+                non_get_head: method != reqwest::Method::GET && method != reqwest::Method::HEAD,
+                has_body: !body.is_empty(),
+                is_internal: precheck.is_internal,
+            };
+            if curl_needs_confirm(flags) {
+                let standing = flags.is_standing_danger();
                 let req_id = format!("{}-{}-{}-curl-{}", task_id, tab_id, step, tc_index);
-                let rx = controller.register(&req_id, task_id);
-                let reason = curl_confirm_reason(use_cookies, carries_credentials);
-                AgentConfirmEvent {
-                    request_id: req_id.clone(),
-                    task_id: task_id.to_string(),
-                    element_id: String::new(),
-                    label: format!("{} {}", method, url),
-                    action: "curl".into(),
-                    reason: reason.into(),
-                    dangerous: true,
-                }
-                .emit(app);
-                match confirm_wait(controller, task_id, &req_id, rx, 120).await {
-                    ConfirmOutcome::Allowed => { /* user allowed — proceed */ }
-                    ConfirmOutcome::Declined => {
-                        return Ok(
-                            "User declined this request; nothing was sent. Do not retry the same request on your own — ask the user or choose a different approach."
-                                .into(),
-                        );
-                    }
-                    ConfirmOutcome::Cancelled => return Ok("用户已停止任务。".into()),
-                    ConfirmOutcome::TimedOut => {
-                        return Ok("Confirmation timed out; request skipped.".into());
-                    }
+                let reason = curl_confirm_reason(flags, method.as_str(), &initial_origin);
+                let verdict = run_confirm_dialog(
+                    app,
+                    controller,
+                    task_id,
+                    &req_id,
+                    "curl",
+                    &format!("{} {}", method, url),
+                    &reason,
+                    standing,
+                )
+                .await;
+                if let Some(msg) = dialog_refusal_message(verdict, standing, "curl") {
+                    return Ok(msg);
                 }
             }
-            // How many jar cookies rode along — reported in the status line so
-            // the model can tell a cookie-less request from an authenticated one.
-            let mut cookie_note = String::new();
+            // Browser-jar cookies are bound to the INITIAL origin and only sent
+            // to that origin (never to a cross-origin redirect target).
+            let mut jar_cookie: Option<String> = None;
+            let mut jar_count = 0usize;
+            let initial_host = precheck
+                .url
+                .host_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| "?".into());
             if use_cookies {
-                // The browser's REAL cookie jar for the request URL (HttpOnly
-                // and Secure included) — not the current page's
-                // `document.cookie`, which sees neither and holds the page's
-                // cookies rather than the target URL's.
+                // The browser's REAL cookie jar for the initial URL (HttpOnly
+                // and Secure included) — not `document.cookie`.
                 let wv = state.tab_webview(tab_id)?;
-                let parsed = url::Url::parse(&url)
-                    .map_err(|e| format!("curl: invalid url {}: {}", url, e))?;
-                let cookies = crate::webview_manager::fetch_cookies_for_url(&wv, &parsed)
+                let cookies = crate::webview_manager::fetch_cookies_for_url(&wv, &precheck.url)
                     .await
                     .map_err(|e| format!("curl: reading cookies: {e}"))?;
-                let count = cookies.len();
-                if count > 0 {
+                jar_count = cookies.len();
+                if jar_count > 0 {
                     let jar: Vec<String> = cookies
                         .iter()
                         .map(|c| format!("{}={}", c.name, c.value))
                         .collect();
-                    // The jar supersedes a manual Cookie header: it is the
-                    // superset the user just approved.
-                    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
-                    headers.push(("Cookie".into(), jar.join("; ")));
+                    jar_cookie = Some(jar.join("; "));
                 }
-                cookie_note = format!(
-                    " · sent {} cookie(s) from the browser jar for {}",
-                    count,
-                    parsed.host_str().unwrap_or("?")
-                );
             }
-            // Proxy-aware pooled client: honors Manual/Off/System dynamically,
-            // always bypasses proxy for loopback targets; per-request timeout.
-            let mut req = crate::net::client_for_request(
-                Some(*app),
-                &url,
-                std::time::Duration::from_secs(30),
-            )
-            .request(method.clone(), &url)
-            .timeout(std::time::Duration::from_secs(30));
-            for (k, v) in &headers {
-                req = req.header(k.as_str(), v.as_str());
-            }
-            if !body.is_empty() {
-                req = req.body(body);
-            }
-            let resp = req
-                .send()
-                .await
-                .map_err(|e| format!("curl {}: {}", url, e))?;
-            let status = resp.status().as_u16();
-            let headers_txt: String = resp
-                .headers()
-                .iter()
-                .take(20)
-                .map(|(k, v)| format!("{}: {}", k, v.to_str().unwrap_or("?")))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let text = read_body_capped(resp, 2 * 1024 * 1024).await;
-            let body_part = if text.len() > 12000 {
-                format!("{}…(body truncated)", crate::truncate_utf8(&text, 12000))
+            // Manual per-hop redirect loop (max CURL_MAX_REDIRECTS). Every hop
+            // gets a fresh DNS/SSRF check and a fail-closed no-redirect client
+            // with recomputed proxy plan + pinned verified IPs.
+            let approved_internal_origins: Vec<String> = if precheck.is_internal {
+                vec![initial_origin.clone()]
             } else {
-                text
+                Vec::new()
             };
-            Ok(format!(
-                "HTTP {}{}\n{}\n\n{}",
-                status, cookie_note, headers_txt, body_part
-            ))
+            let deadline = tokio::time::Instant::now()
+                + std::time::Duration::from_secs(CURL_TOTAL_BUDGET_SECS);
+            let mut current = precheck.url.to_string();
+            let mut cur_method = method;
+            let mut cur_body = body;
+            let mut hops = 0usize;
+            let mut cross_origin_redirected = false;
+            // Only drop user-supplied Content-Type/Content-Length after a
+            // redirect actually removed the body. On hop 0 an empty body may
+            // still legitimately carry them (e.g. POST/GET with Content-Type).
+            let mut content_headers_dropped = false;
+            loop {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    return Ok(format!(
+                        "curl: 请求总超时（{}s，含重定向）已触发；已跟随 {} 次重定向，未完成最终读取",
+                        CURL_TOTAL_BUDGET_SECS, hops
+                    ));
+                }
+                let target = inspect_fetch_target(&current)
+                    .await
+                    .map_err(|e| format!("curl: {e}"))?;
+                if !internal_hop_allowed(
+                    target.is_internal,
+                    &approved_internal_origins,
+                    &target.url,
+                ) {
+                    return Ok(if hops == 0 {
+                        format!(
+                            "curl: 目标为内网/本机（internal/local）地址（{}）且未经本人确认，请求未发送（SSRF 防护）。",
+                            target.url
+                        )
+                    } else {
+                        format!(
+                            "curl: 已拦截重定向到未确认的内网/本机（internal/local）地址（{}），该跳及后续请求均未发送（SSRF 防护）。",
+                            target.url
+                        )
+                    });
+                }
+                let per_req_timeout = left.min(std::time::Duration::from_secs(CURL_TIMEOUT_SECS));
+                let client = per_hop_no_redirect_client(Some(*app), &target, per_req_timeout)
+                    .map_err(|e| format!("curl: {e}"))?;
+                let cross_origin = origin_of(&target.url) != initial_origin;
+                if hops > 0 && cross_origin {
+                    cross_origin_redirected = true;
+                }
+                let hop_headers = headers_for_hop(&headers, cross_origin, content_headers_dropped);
+                let mut req = client
+                    .request(cur_method.clone(), target.url.as_str())
+                    .timeout(per_req_timeout);
+                for (k, v) in &hop_headers {
+                    if use_cookies && jar_cookie.is_some() && k.eq_ignore_ascii_case("cookie") {
+                        // Superseded by jar_cookie (attached on initial origin only below).
+                        continue;
+                    }
+                    req = req.header(k.as_str(), v.as_str());
+                }
+                if !cross_origin {
+                    if let Some(cv) = &jar_cookie {
+                        req = req.header(reqwest::header::COOKIE, cv.as_str());
+                    }
+                }
+                if !cur_body.is_empty() {
+                    req = req.body(cur_body.clone());
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| format!("curl {}: {}", current, e))?;
+                let location = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok());
+                match manual_redirect_decision(
+                    resp.status(),
+                    location,
+                    target.url.as_str(),
+                    hops,
+                    CURL_MAX_REDIRECTS,
+                ) {
+                    PageSourceHop::Read => {
+                        let status = resp.status().as_u16();
+                        let headers_txt: String = resp
+                            .headers()
+                            .iter()
+                            .take(20)
+                            .map(|(k, v)| format!("{}: {}", k, v.to_str().unwrap_or("?")))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let text = read_body_capped(resp, 2 * 1024 * 1024).await;
+                        let body_part = if text.len() > 12000 {
+                            format!("{}…(body truncated)", crate::truncate_utf8(&text, 12000))
+                        } else {
+                            text
+                        };
+                        let cookie_note = if use_cookies {
+                            format!(
+                                " · sent {} cookie(s) from the browser jar for {} (initial origin only)",
+                                jar_count, initial_host
+                            )
+                        } else {
+                            String::new()
+                        };
+                        let strip_note = if cross_origin_redirected {
+                            " · cross-origin redirect: Cookie/Authorization/API-key headers stripped"
+                        } else {
+                            ""
+                        };
+                        let redirect_note = if hops > 0 {
+                            format!("\nFinal URL after {} redirect(s): {}", hops, target.url)
+                        } else {
+                            String::new()
+                        };
+                        return Ok(format!(
+                            "HTTP {}{}{}{}\n{}\n\n{}",
+                            status, cookie_note, strip_note, redirect_note, headers_txt, body_part
+                        ));
+                    }
+                    PageSourceHop::Follow(next) => {
+                        let had_body = !cur_body.is_empty();
+                        let (next_method, next_body) =
+                            redirect_method_body(resp.status().as_u16(), &cur_method, &cur_body);
+                        if had_body && next_body.is_empty() {
+                            content_headers_dropped = true;
+                        }
+                        drop(resp);
+                        cur_method = next_method;
+                        cur_body = next_body;
+                        current = next;
+                        hops += 1;
+                    }
+                    PageSourceHop::Refuse(reason) => {
+                        return Ok(format!(
+                            "curl: {}（已停止跟随，未向该重定向目标发送请求）",
+                            reason
+                        ));
+                    }
+                }
+            }
         }
         // --- front-end / back-end source analysis (enhanced mode) -------------
         "page_source" => {
@@ -244,16 +360,21 @@ pub(super) async fn run(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             // Return a NATIVE object (serialized by WebView2 outside page JS):
-            // no page `JSON.stringify`, no page-overridable Array.from/map or
-            // String.prototype.slice. HTML size is capped in Rust below before
-            // serializing the tool text.
-            let expr = "(function(){var s=[],t=[];var a=document.querySelectorAll('script[src]');for(var i=0;i<a.length;i++){s[s.length]=a[i].src;}var b=document.querySelectorAll('link[rel=\"stylesheet\"]');for(var j=0;j<b.length;j++){t[t.length]=b[j].href;}return {url:location.href,title:document.title,html:document.documentElement.outerHTML,scripts:s,styles:t};})()";
+            // no page `JSON.stringify`. Bound `scripts`/`styles` arrays (32 each)
+            // and cap HTML at 50,000 UTF-16 code units IN PAGE JS before the
+            // value ever crosses IPC, so a multi-MB DOM never moves over the
+            // bridge just to be thrown away here.
+            let expr = "(function(){var s=[],t=[];var a=document.querySelectorAll('script[src]');for(var i=0;i<a.length&&s.length<32;i++){s[s.length]=a[i].src;}var b=document.querySelectorAll('link[rel=\"stylesheet\"]');for(var j=0;j<b.length&&t.length<32;j++){t[t.length]=b[j].href;}var html=String(document.documentElement.outerHTML||\"\").slice(0,50000);return {url:location.href,title:document.title,html:html,scripts:s,styles:t};})()";
             let mut r = crate::webview_manager::eval_webview(&wv, expr).await?;
+            // Defensive byte cap only for non-native fallback paths: 50,000
+            // UTF-16 code units are at most 150,000 UTF-8 bytes, so text already
+            // sliced in JS is never re-cut here (50k chars stays 50k chars).
+            const MAX_HTML_BYTES_DEFENSIVE: usize = 160_000;
             if let Some(h) = r
                 .get("html")
                 .and_then(|v| v.as_str())
-                .filter(|h| h.len() > 50_000)
-                .map(|h| crate::truncate_utf8(h, 50_000).to_owned())
+                .filter(|h| h.len() > MAX_HTML_BYTES_DEFENSIVE)
+                .map(|h| crate::truncate_utf8(h, MAX_HTML_BYTES_DEFENSIVE).to_owned())
             {
                 if let Some(obj) = r.as_object_mut() {
                     obj.insert(
@@ -262,52 +383,115 @@ pub(super) async fn run(
                     );
                 }
             }
-            let raw = match r.as_str() {
-                Some(s) => s.to_string(),
-                None => r.to_string(),
+            // Use `r` Value directly — no Value -> String -> Value roundtrip.
+            // Only parse when a legacy/non-native webview returned a JSON string.
+            let parsed_from_str: Option<serde_json::Value> = r
+                .as_str()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+            let meta: &serde_json::Value = match parsed_from_str.as_ref() {
+                Some(v) => v,
+                None => &r,
             };
-            let meta = serde_json::from_str::<serde_json::Value>(&raw).ok();
-            let mut text = meta
-                .as_ref()
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| raw.clone());
+            let mut text = match (r.as_str(), parsed_from_str.as_ref()) {
+                (Some(raw), None) => raw.to_string(),
+                _ => meta.to_string(),
+            };
             // Optionally pull the external scripts/styles server-side: the page
             // itself can't fetch cross-origin resources (CORS), the engine can.
             if with_scripts {
                 let mut urls: Vec<String> = Vec::new();
-                if let Some(meta) = meta.as_ref() {
-                    for key in ["scripts", "styles"] {
-                        if let Some(arr) = meta.get(key).and_then(|v| v.as_array()) {
-                            urls.extend(arr.iter().filter_map(|u| u.as_str()).map(String::from));
-                        }
+                for key in ["scripts", "styles"] {
+                    if let Some(arr) = meta.get(key).and_then(|v| v.as_array()) {
+                        urls.extend(arr.iter().filter_map(|u| u.as_str()).map(String::from));
                     }
                 }
                 // Only inspect/fetch the resources we will actually fetch —
                 // a hostile page can list thousands of script URLs.
                 urls.truncate(PAGE_SOURCE_MAX_RESOURCES);
-                let internal = urls.iter().any(|u| url_is_internal(u));
-                if page_source_needs_confirm(
-                    with_scripts,
-                    cfg.gate_required("page_source"),
-                    internal,
-                ) {
-                    if let Err(msg) = maybe_confirm(
+                // DNS-resolving internal check on every initial resource URL
+                // (concurrently, bounded at <=6 URLs): catches both
+                // single-label/.local hosts and DNS names resolving to
+                // loopback/RFC1918/link-local/CGNAT (e.g. 127.0.0.1.nip.io).
+                let prechecks =
+                    futures_util::future::join_all(urls.iter().map(|u| inspect_fetch_target(u)))
+                        .await;
+                let mut internal = false;
+                let mut internal_details: Vec<String> = Vec::new();
+                for (raw_url, chk) in urls.iter().zip(prechecks.iter()) {
+                    if let Ok(t) = chk {
+                        if t.is_internal {
+                            internal = true;
+                            internal_details.push(format!(
+                                "{} (host={}, resolved=[{}])",
+                                t.url,
+                                t.host,
+                                format_addrs_brief(&t.addrs)
+                            ));
+                        }
+                    } else if url_is_internal(raw_url) {
+                        // Literal internal URL that failed later validation:
+                        // still treat as internal so it never slips unasked.
+                        internal = true;
+                        internal_details.push(format!("{raw_url} (literal internal host)"));
+                    }
+                }
+                let gate = cfg.gate_required("page_source");
+                let mut approved_internal_origins: Vec<String> = Vec::new();
+                if page_source_needs_confirm(with_scripts, gate, internal) {
+                    let req_id = format!(
+                        "{}-{}-{}-{}-{}",
+                        task_id, tab_id, step, "page_source", tc_index
+                    );
+                    let (label, reason) = if internal {
+                        let label = format!(
+                            "由引擎抓取内网/本机脚本与样式（{} 个内网目标）",
+                            internal_details.len()
+                        );
+                        let mut reason = format!(
+                            "将从引擎进程请求内网/本机（internal/local）地址资源，存在 SSRF 风险。实际目标 host 与解析 IP：{}",
+                            internal_details.join("；")
+                        );
+                        if gate {
+                            reason.push_str("；场景/执行模式亦要求确认");
+                        }
+                        (label, reason)
+                    } else {
+                        (
+                            "由引擎抓取页面引用的外部脚本/样式内容".to_string(),
+                            "将从引擎进程发起外部网络请求（最多 6 个 URL）；场景/执行模式要求确认"
+                                .to_string(),
+                        )
+                    };
+                    let verdict = run_confirm_dialog(
                         app,
                         controller,
                         task_id,
-                        tab_id,
-                        step,
-                        tc_index,
+                        &req_id,
                         "page_source",
-                        "由引擎抓取页面引用的外部脚本/样式内容",
-                        "将从引擎进程发起外部网络请求（最多 6 个 URL，可能访问内网/本机地址）",
+                        &label,
+                        &reason,
+                        internal, // internal targets are never sessionAutoAllow-able
                     )
-                    .await
-                    {
+                    .await;
+                    if let Some(msg) = dialog_refusal_message(verdict, internal, "page_source") {
                         return Ok(msg);
                     }
+                    if internal {
+                        // Only the explicitly human-confirmed initial internal
+                        // origins may be connected to (and same-origin hops).
+                        for t in prechecks.iter().filter_map(|r| r.as_ref().ok()) {
+                            if t.is_internal {
+                                let o = origin_of(&t.url);
+                                if !approved_internal_origins.contains(&o) {
+                                    approved_internal_origins.push(o);
+                                }
+                            }
+                        }
+                    }
                 }
-                text.push_str(&fetch_page_resources(&urls, Some(*app)).await);
+                text.push_str(
+                    &fetch_page_resources(&urls, Some(*app), &approved_internal_origins).await,
+                );
             }
             Ok(truncate_json(&text, 90000))
         }
@@ -735,10 +919,22 @@ impl Drop for PartFileGuard {
 /// commits to a non-existing final name without overwriting any existing file.
 /// Shared by the agent's `download` tool and the local MCP server's `download` tool.
 ///
+/// SSRF contract (self-contained so EVERY caller — agent and MCP — is guarded):
+/// - scheme must be http/https; literal host, single-label / `.local` names AND
+///   every DNS-resolved IP are checked against loopback/private/link-local/
+///   CGNAT/unspecified/broadcast ranges;
+/// - redirects are followed MANUALLY (max `DOWNLOAD_MAX_REDIRECTS` hops, each
+///   hop re-checked and given a fresh fail-closed no-redirect client with
+///   recomputed proxy plan and pinned verified IPs);
+/// - an internal initial URL requires an explicit human confirmation here via
+///   `controller` (`no_auto_allow: true`, sessionAutoAllow verdicts rejected) or
+///   is refused outright when `controller` is `None` (MCP `download`);
+/// - redirects to unconfirmed internal origins are NEVER followed; cookies
+///   collected for the initial URL are NEVER sent to a cross-origin hop.
+///
 /// `controller`/`task_id` enable cooperative cancellation for agent runs; MCP
 /// calls pass `None` and `"mcp"` — MCP cancellation still cleans up via
 /// `PartFileGuard` when the MCP future is dropped by the transport.
-#[allow(clippy::too_many_arguments)] // internal helper mirroring the tool inputs
 pub(crate) async fn download_url(
     app: &tauri::AppHandle,
     state: &crate::webview_manager::WebviewManager,
@@ -748,6 +944,160 @@ pub(crate) async fn download_url(
     controller: Option<&crate::agent::AgentController>,
     task_id: &str,
 ) -> Result<DownloadOutcome, String> {
+    download_url_inner(
+        app, state, tab_id, url, filename, controller, task_id, false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)] // internal helper mirroring the tool inputs
+async fn download_url_inner(
+    app: &tauri::AppHandle,
+    state: &crate::webview_manager::WebviewManager,
+    tab_id: &str,
+    url: &str,
+    filename: &str,
+    controller: Option<&crate::agent::AgentController>,
+    task_id: &str,
+    initial_internal_confirmed: bool,
+) -> Result<DownloadOutcome, String> {
+    // Independent SSRF check on the initial URL (never trusts callers alone).
+    let initial_target = inspect_fetch_target(url)
+        .await
+        .map_err(|e| format!("download: {e}"))?;
+    let initial_origin = origin_of(&initial_target.url);
+    let initial_url_str = initial_target.url.to_string();
+
+    let mut internal_approved = initial_internal_confirmed && initial_target.is_internal;
+    if initial_target.is_internal && !internal_approved {
+        if let Some(ctrl) = controller {
+            let req_id = format!(
+                "{}-{}-dl-internal-{}",
+                task_id,
+                tab_id,
+                uuid::Uuid::new_v4().simple()
+            );
+            let label = format!("{}（内网/本机地址）", initial_url_str);
+            let reason = format!(
+                "下载目标是内网/本机（internal/local）地址（SSRF 风险）。目标 host：{}，解析 IP：[{}]。目标 origin：{}",
+                initial_target.host,
+                format_addrs_brief(&initial_target.addrs),
+                initial_origin
+            );
+            let verdict = run_confirm_dialog(
+                app, ctrl, task_id, &req_id, "download", &label, &reason, true,
+            )
+            .await;
+            if let Some(msg) = dialog_refusal_message(verdict, true, "download") {
+                return Err(msg);
+            }
+            internal_approved = true;
+        } else {
+            return Err(format!(
+                "download: 拒绝下载内网/本机（internal/local）目标 {}（SSRF 防护：该调用方无内网确认通道，未发送请求）",
+                initial_url_str
+            ));
+        }
+    }
+    let approved_internal_origins: Vec<String> = if internal_approved {
+        vec![initial_origin.clone()]
+    } else {
+        Vec::new()
+    };
+
+    // Attach the CURRENT TAB's cookies for the INITIAL URL only (never sent to
+    // a cross-origin redirect hop). Cookie store is disabled in reqwest, so
+    // cookies only travel when we explicitly attach this header below.
+    let mut cookie_value: Option<String> = None;
+    if let Ok(wv) = state.tab_webview(tab_id) {
+        if let Ok(cookies) =
+            crate::webview_manager::fetch_cookies_for_url(&wv, &initial_target.url).await
+        {
+            let jar: Vec<String> = cookies
+                .iter()
+                .map(|c| format!("{}={}", c.name, c.value))
+                .collect();
+            if !jar.is_empty() {
+                cookie_value = Some(jar.join("; "));
+            }
+        }
+    }
+
+    let deadline =
+        tokio::time::Instant::now() + std::time::Duration::from_secs(DOWNLOAD_TIMEOUT_SECS);
+    let mut current = initial_url_str;
+    let mut hops = 0usize;
+
+    // Manual per-hop redirect loop: send NO request to any hop before its
+    // scheme/DNS/IP + internal-origin check and proxy plan have passed.
+    let (mut resp, status) = loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            return Err(format!(
+                "download: 下载超时（{}s，含重定向与响应读取），已中止",
+                DOWNLOAD_TIMEOUT_SECS
+            ));
+        }
+        let target = inspect_fetch_target(&current)
+            .await
+            .map_err(|e| format!("download: {e}"))?;
+        if !internal_hop_allowed(target.is_internal, &approved_internal_origins, &target.url) {
+            return Err(if hops == 0 {
+                format!(
+                    "download: 拒绝访问内网/本机（internal/local）目标 {}（SSRF 防护，未发送请求）",
+                    target.url
+                )
+            } else {
+                format!(
+                    "download: 拒绝跟随重定向到未确认的内网/本机（internal/local）目标 {}（SSRF 防护，该跳未发送请求）",
+                    target.url
+                )
+            });
+        }
+        let client = per_hop_no_redirect_client(Some(app), &target, left)
+            .map_err(|e| format!("download: {e}"))?;
+        let cross_origin = origin_of(&target.url) != initial_origin;
+        let mut rb = client.get(target.url.as_str()).timeout(left);
+        if !cross_origin {
+            if let Some(cv) = &cookie_value {
+                rb = rb.header(reqwest::header::COOKIE, cv.as_str());
+            }
+        }
+        let resp = rb
+            .send()
+            .await
+            .map_err(|e| format!("download {current}: {e}"))?;
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok());
+        match manual_redirect_decision(
+            resp.status(),
+            location,
+            target.url.as_str(),
+            hops,
+            DOWNLOAD_MAX_REDIRECTS,
+        ) {
+            PageSourceHop::Read => {
+                let status = resp.status().as_u16();
+                if !(200..300).contains(&status) {
+                    // Non-2xx creates no `.part` at all.
+                    return Ok(DownloadOutcome::HttpStatus(status));
+                }
+                break (resp, status);
+            }
+            PageSourceHop::Follow(next) => {
+                drop(resp);
+                current = next;
+                hops += 1;
+            }
+            PageSourceHop::Refuse(reason) => {
+                return Err(format!("download: {}（未跟随该重定向）", reason));
+            }
+        }
+    };
+
+    // Filesystem artifacts are created ONLY after a 2xx final response arrives.
     let dir = downloads_dir(app)?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("create download dir: {e}"))?;
     let final_name = if filename.trim().is_empty() {
@@ -755,38 +1105,6 @@ pub(crate) async fn download_url(
     } else {
         sanitize_download_filename(filename.trim())
     };
-    // Attach the CURRENT TAB's cookies so authenticated downloads succeed,
-    // using the panic-safe async cookie query (no sync `rx.recv().unwrap()`).
-    let mut headers = reqwest::header::HeaderMap::new();
-    if let Ok(wv) = state.tab_webview(tab_id) {
-        if let Ok(parsed) = url::Url::parse(url) {
-            if let Ok(cookies) = crate::webview_manager::fetch_cookies_for_url(&wv, &parsed).await {
-                let jar: Vec<String> = cookies
-                    .iter()
-                    .map(|c| format!("{}={}", c.name, c.value))
-                    .collect();
-                if !jar.is_empty() {
-                    if let Ok(hv) = reqwest::header::HeaderValue::from_str(&jar.join("; ")) {
-                        headers.insert(reqwest::header::COOKIE, hv);
-                    }
-                }
-            }
-        }
-    }
-    // Proxy-aware pooled client (`Manual`/`Off`/`System` + loopback bypass).
-    let mut resp =
-        crate::net::client_for_request(Some(app), url, std::time::Duration::from_secs(120))
-            .get(url)
-            .timeout(std::time::Duration::from_secs(120))
-            .headers(headers)
-            .send()
-            .await
-            .map_err(|e| format!("download {url}: {e}"))?;
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
-        // Non-2xx creates no `.part` at all.
-        return Ok(DownloadOutcome::HttpStatus(status));
-    }
 
     // Unique `<最终名>.<uuid>.part` in the target directory, created atomically.
     let part_path = dir.join(format!(
@@ -817,6 +1135,9 @@ pub(crate) async fn download_url(
             _ = tokio::time::sleep(std::time::Duration::from_millis(500)) => {
                 if controller.is_some_and(|c| c.is_cancelled(task_id)) {
                     return Ok(DownloadOutcome::Cancelled);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err("download: 下载超时（120s），已中止".into());
                 }
                 continue;
             }
@@ -1034,13 +1355,19 @@ const PAGE_SOURCE_MAX_REDIRECTS: usize = 5;
 
 /// `page_source` with `scripts: true` — fetch the page's external
 /// scripts/styles from the engine and render them as appended sections.
-/// Uses `net::no_redirect_client_for_request` (redirect policy `none` + proxy
-/// settings + loopback bypass) so each hop is checked BEFORE sending it.
-async fn fetch_page_resources(urls: &[String], app: Option<&tauri::AppHandle>) -> String {
+/// Uses per-hop no-redirect clients (`redirect::Policy::none()` + proxy
+/// settings + loopback bypass, fail-closed on invalid Manual proxy) so each hop
+/// passes its DNS-resolving internal check BEFORE sending it.
+async fn fetch_page_resources(
+    urls: &[String],
+    app: Option<&tauri::AppHandle>,
+    approved_internal_origins: &[String],
+) -> String {
     fetch_page_resources_within(
         urls,
         std::time::Duration::from_secs(PAGE_SOURCE_FETCH_BUDGET_SECS),
         app,
+        approved_internal_origins,
     )
     .await
 }
@@ -1051,6 +1378,7 @@ async fn fetch_page_resources_within(
     urls: &[String],
     budget: std::time::Duration,
     app: Option<&tauri::AppHandle>,
+    approved_internal_origins: &[String],
 ) -> String {
     let deadline = tokio::time::Instant::now() + budget;
     let mut out = String::new();
@@ -1065,23 +1393,37 @@ async fn fetch_page_resources_within(
             ));
             continue;
         }
-        let body = match fetch_page_resource(url, deadline, app).await {
-            Ok(body) if body.is_empty() => "(unavailable)".into(),
-            Ok(body) if body.len() > PAGE_SOURCE_RESOURCE_MAX_CHARS => {
-                format!(
-                    "{}…(truncated)",
-                    crate::truncate_utf8(&body, PAGE_SOURCE_RESOURCE_MAX_CHARS)
-                )
-            }
-            Ok(body) => body,
-            // Policy refusal (e.g. public → internal redirect): surface a clear
-            // message instead of pretending the resource was merely unavailable.
-            Err(reason) => format!("(refused: {} — user confirmation required for that target; the redirected request was NOT sent)", reason),
-        };
+        let (note, body) =
+            match fetch_page_resource(url, deadline, app, approved_internal_origins).await {
+                Ok((body, note)) => {
+                    let rendered = if body.is_empty() {
+                        "(unavailable)".into()
+                    } else if body.len() > PAGE_SOURCE_RESOURCE_MAX_CHARS {
+                        format!(
+                            "{}…(truncated)",
+                            crate::truncate_utf8(&body, PAGE_SOURCE_RESOURCE_MAX_CHARS)
+                        )
+                    } else {
+                        body
+                    };
+                    (note, rendered)
+                }
+                // Policy refusal (SSRF / public -> internal redirect / invalid
+                // Manual proxy): surface a clear message and state plainly
+                // that no request was sent to the refused target.
+                Err(reason) => (
+                    String::new(),
+                    format!(
+                        "(refused: {} — target failed SSRF/redirect policy checks; the refused request was NOT sent)",
+                        reason
+                    ),
+                ),
+            };
         out.push_str(&format!(
-            "\n\n--- resource {}: {} ---\n{}",
+            "\n\n--- resource {}: {} ---\n{}{}",
             i + 1,
             url,
+            note,
             body
         ));
     }
@@ -1089,42 +1431,57 @@ async fn fetch_page_resources_within(
 }
 
 /// Fetch one `page_source` resource following redirects by hand (capped at
-/// [`PAGE_SOURCE_MAX_REDIRECTS`]), checking every hop BEFORE requesting it.
+/// [`PAGE_SOURCE_MAX_REDIRECTS`]), checking every hop (including hop 0) with the
+/// DNS-resolving `inspect_fetch_target` and `internal_hop_allowed` BEFORE
+/// requesting it, and pinning verified IPs on the per-hop client.
 async fn fetch_page_resource(
     url: &str,
     deadline: tokio::time::Instant,
     app: Option<&tauri::AppHandle>,
-) -> Result<String, String> {
+    approved_internal_origins: &[String],
+) -> Result<(String, String), String> {
     let mut current = url.to_string();
     let mut hops = 0usize;
     loop {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if left.is_zero() {
-            return Ok(String::new());
+            return Ok((String::new(), String::new()));
         }
-        let client = crate::net::no_redirect_client_for_request(
-            app,
-            &current,
-            std::time::Duration::from_secs(15),
+        let target = inspect_fetch_target(&current).await?;
+        let note = format!(
+            "[target host={} resolved=[{}]]\n",
+            target.host,
+            format_addrs_brief(&target.addrs)
         );
+        if !internal_hop_allowed(target.is_internal, approved_internal_origins, &target.url) {
+            return Err(format!(
+                "目标为内网/本机/私有地址（host={} 解析到 [{}]），未获内网目标确认（或是重定向跳入未确认的内网源），已拦截",
+                target.host,
+                format_addrs_brief(&target.addrs)
+            ));
+        }
+        let hop_timeout = left.min(std::time::Duration::from_secs(15));
+        let client = per_hop_no_redirect_client(app, &target, hop_timeout)?;
         let resp = match client
-            .get(&current)
-            .timeout(left.min(std::time::Duration::from_secs(15)))
+            .get(target.url.as_str())
+            .timeout(hop_timeout)
             .send()
             .await
         {
             Ok(r) => r,
-            Err(_) => return Ok(String::new()),
+            Err(_) => return Ok((String::new(), note)),
         };
         let location = resp
             .headers()
             .get(reqwest::header::LOCATION)
             .and_then(|v| v.to_str().ok());
-        match page_source_redirect_decision(resp.status(), location, &current, hops) {
+        match page_source_redirect_decision(resp.status(), location, target.url.as_str(), hops) {
             PageSourceHop::Read => {
-                return Ok(read_body_capped(resp, PAGE_SOURCE_RESOURCE_MAX_BYTES).await);
+                let body = read_body_capped(resp, PAGE_SOURCE_RESOURCE_MAX_BYTES).await;
+                return Ok((body, note));
             }
             PageSourceHop::Follow(next) => {
+                drop(resp);
                 current = next;
                 hops += 1;
             }
@@ -1143,19 +1500,17 @@ enum PageSourceHop {
     Refuse(String),
 }
 
-/// Pure redirect policy for `page_source` hops.
-/// - Only 301/302/303/307/308 with a non-empty `Location` are followed.
-/// - Only `http`/`https` targets are allowed.
-/// - A redirect from a non-internal URL to an internal one (loopback, RFC1918,
-///   link-local, CGNAT 100.64/10, `.local`, …) is refused: the initial URL's
-///   confirmation never covered an internal target it bounced to. Redirects
-///   between internal URLs stay allowed (an initial internal URL already
-///   passed the internal-target confirmation).
-fn page_source_redirect_decision(
+/// Pure structural redirect policy shared by `curl` (max 10) and `download`
+/// (max 10): only 301/302/303/307/308 with a non-empty `Location` follow, only
+/// `http`/`https`, hop cap enforced, userinfo stripped from resolved targets.
+/// Internal-target authorization is enforced per hop by the async caller via
+/// `inspect_fetch_target` + `internal_hop_allowed` BEFORE sending the hop.
+fn manual_redirect_decision(
     status: reqwest::StatusCode,
     location: Option<&str>,
     current_url: &str,
     redirects_followed: usize,
+    max_redirects: usize,
 ) -> PageSourceHop {
     if !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
         return PageSourceHop::Read;
@@ -1163,16 +1518,16 @@ fn page_source_redirect_decision(
     let Some(loc) = location.map(str::trim).filter(|s| !s.is_empty()) else {
         return PageSourceHop::Read;
     };
-    if redirects_followed >= PAGE_SOURCE_MAX_REDIRECTS {
+    if redirects_followed >= max_redirects {
         return PageSourceHop::Refuse(format!(
             "重定向次数超过上限（{} 次），已停止跟随",
-            PAGE_SOURCE_MAX_REDIRECTS
+            max_redirects
         ));
     }
     let resolved = url::Url::parse(current_url)
         .ok()
         .and_then(|base| base.join(loc).ok());
-    let Some(next) = resolved else {
+    let Some(mut next) = resolved else {
         return PageSourceHop::Refuse("重定向目标 URL 无法解析，已拒绝跟随".into());
     };
     if !matches!(next.scheme(), "http" | "https") {
@@ -1181,14 +1536,112 @@ fn page_source_redirect_decision(
             next.scheme()
         ));
     }
-    let next_str = next.to_string();
-    if url_is_internal(&next_str) && !url_is_internal(current_url) {
-        return PageSourceHop::Refuse(format!(
-            "外部地址重定向到内网/本机目标（{}），已拦截（重定向目标未经确认）",
-            next.host_str().unwrap_or("?")
-        ));
+    if !next.username().is_empty() || next.password().is_some() {
+        let _ = next.set_username("");
+        let _ = next.set_password(None);
     }
-    PageSourceHop::Follow(next_str)
+    PageSourceHop::Follow(next.to_string())
+}
+
+/// Pure redirect policy for `page_source` hops (also keeps a synchronous
+/// literal/internal-name pre-filter for fast unit tests and defense in depth):
+/// - Only 301/302/303/307/308 with a non-empty `Location` are followed.
+/// - Only `http`/`https` targets are allowed.
+/// - A redirect from a non-internal URL to a literal/name internal URL is
+///   refused. DNS-based internal names (`127.0.0.1.nip.io`) are additionally
+///   caught by `inspect_fetch_target` on every hop in `fetch_page_resource`.
+fn page_source_redirect_decision(
+    status: reqwest::StatusCode,
+    location: Option<&str>,
+    current_url: &str,
+    redirects_followed: usize,
+) -> PageSourceHop {
+    match manual_redirect_decision(
+        status,
+        location,
+        current_url,
+        redirects_followed,
+        PAGE_SOURCE_MAX_REDIRECTS,
+    ) {
+        PageSourceHop::Follow(next) => {
+            if url_is_internal(&next) && !url_is_internal(current_url) {
+                let host = url::Url::parse(&next)
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_string))
+                    .unwrap_or_else(|| "?".into());
+                return PageSourceHop::Refuse(format!(
+                    "外部地址重定向到内网/本机目标（{}），已拦截（重定向目标未经确认）",
+                    host
+                ));
+            }
+            PageSourceHop::Follow(next)
+        }
+        other => other,
+    }
+}
+
+/// Standard redirect method/body semantics: 303 rewrites any non-HEAD method
+/// to GET (dropping body); 301/302 rewrite POST to GET; 307/308 preserve method
+/// and body.
+fn redirect_method_body(
+    status: u16,
+    method: &reqwest::Method,
+    body: &str,
+) -> (reqwest::Method, String) {
+    let to_get = match status {
+        303 => method != reqwest::Method::HEAD,
+        301 | 302 => method == reqwest::Method::POST,
+        _ => false,
+    };
+    if to_get {
+        (reqwest::Method::GET, String::new())
+    } else {
+        (method.clone(), body.to_string())
+    }
+}
+
+/// Credential/session headers that must never ride a cross-origin redirect:
+/// Cookie/Authorization/Proxy-Authorization plus common custom API-key/token
+/// headers (which reqwest's own redirect stripper does not remove).
+fn is_sensitive_header(name: &str) -> bool {
+    is_credential_header(name)
+        || matches!(
+            name.trim().to_ascii_lowercase().as_str(),
+            "cookie2"
+                | "x-api-key"
+                | "api-key"
+                | "apikey"
+                | "x-auth-token"
+                | "x-access-token"
+                | "x-csrf-token"
+                | "x-xsrf-token"
+        )
+}
+
+/// Pure header selection for a redirect hop: drops sensitive headers on
+/// cross-origin hops, and drops `Content-Type`/`Content-Length` only when a
+/// redirect actually removed the body (e.g. POST 302/303 rewritten to a
+/// body-less GET) — an initially empty request keeps its explicit headers.
+fn headers_for_hop(
+    base: &[(String, String)],
+    cross_origin: bool,
+    drop_content_headers: bool,
+) -> Vec<(String, String)> {
+    base.iter()
+        .filter(|(k, _)| {
+            if cross_origin && is_sensitive_header(k) {
+                return false;
+            }
+            if drop_content_headers
+                && (k.eq_ignore_ascii_case("content-type")
+                    || k.eq_ignore_ascii_case("content-length"))
+            {
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect()
 }
 
 /// Read at most `max_bytes` of a response body. `Response::text()` buffered
@@ -1250,34 +1703,389 @@ pub(crate) async fn download_would_send_cookies(
         .unwrap_or(false)
 }
 
-/// When `download` asks before it runs. It is a `Custom` tool, so
-/// execute_tool's generic gate skips it and the blanket 手动/白名单 policy
-/// (`gate`) has to be honored here — it was the one state-changing tool that
-/// ran unasked under 手动 mode. A danger-keyword target asks in every mode,
-/// and so does a request that would ship the browser's session cookies (same
-/// credential channel as curl's `use_cookies`).
-fn download_needs_confirm(dangerous_url: bool, gate: bool, has_cookies: bool) -> bool {
-    dangerous_url || gate || has_cookies
+/// Maximum redirects followed for `curl` (manual per-hop loop, max 10 hops).
+const CURL_MAX_REDIRECTS: usize = 10;
+/// Per-hop timeout for `curl` requests (overall loop also capped below).
+const CURL_TIMEOUT_SECS: u64 = 30;
+/// Whole-`curl` budget across connect, redirects and body read.
+const CURL_TOTAL_BUDGET_SECS: u64 = 60;
+/// Maximum redirects followed for `download_url` (each hop SSRF-checked).
+const DOWNLOAD_MAX_REDIRECTS: usize = 10;
+/// Overall `download_url` deadline across redirects and body download.
+const DOWNLOAD_TIMEOUT_SECS: u64 = 120;
+/// Upper bound on DNS resolution time per fetch target before failing closed.
+const SSRF_DNS_TIMEOUT_SECS: u64 = 10;
+
+/// When `download` asks before it runs (in EVERY exec mode, including Auto):
+/// danger-keyword URL, blanket 手动/白名单 `gate`, browser cookies attached,
+/// or an internal/local/private target (SSRF risk — loopback, RFC1918,
+/// link-local, CGNAT, single-label/`.local` names, or DNS resolving internal).
+fn download_needs_confirm(
+    dangerous_url: bool,
+    gate: bool,
+    has_cookies: bool,
+    is_internal: bool,
+) -> bool {
+    dangerous_url || gate || has_cookies || is_internal
 }
 
-/// When `curl` asks before it runs: it ships a session (see
-/// [`curl_confirm_reason`]), or the blanket 手动/白名单 policy requires it —
-/// `curl` is a `Custom` tool exactly like `download`.
-fn curl_needs_confirm(use_cookies: bool, carries_credentials: bool, gate: bool) -> bool {
-    use_cookies || carries_credentials || gate
+/// Pure inputs to the `curl` confirmation decision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CurlConfirmFlags {
+    use_cookies: bool,
+    carries_credentials: bool,
+    gate: bool,
+    non_get_head: bool,
+    has_body: bool,
+    is_internal: bool,
 }
 
-/// Why `curl` asks. The strongest channel is named first, so a request that
-/// both carries the browser's jar and a hand-built credential header is
-/// described by the former.
-fn curl_confirm_reason(use_cookies: bool, carries_credentials: bool) -> &'static str {
-    if use_cookies {
-        "携带浏览器中该地址的 Cookie 发起请求（登录会话将发送到该地址）"
-    } else if carries_credentials {
-        "请求中手工携带 Cookie/Authorization 头（登录凭证将发送到该地址）"
-    } else {
-        "场景/执行模式要求所有操作需确认"
+impl CurlConfirmFlags {
+    /// Standing dangers that `sessionAutoAllow` must never silently approve:
+    /// these set `AgentConfirmEvent.no_auto_allow = true` AND reject a verdict
+    /// flagged `take_auto_approved` on the backend.
+    fn is_standing_danger(self) -> bool {
+        self.use_cookies
+            || self.carries_credentials
+            || self.non_get_head
+            || self.has_body
+            || self.is_internal
     }
+}
+
+/// When `curl` asks before it runs (ALL exec modes): cookies/credential
+/// headers, non-GET/HEAD method, non-empty body, internal target, or the
+/// blanket 手动/白名单 policy `gate`.
+fn curl_needs_confirm(flags: CurlConfirmFlags) -> bool {
+    flags.is_standing_danger() || flags.gate
+}
+
+/// Why `curl` asks. Names every applicable risk (Cookie/credentials, method,
+/// body, internal target) plus target origin, method, body and cookie flags.
+fn curl_confirm_reason(flags: CurlConfirmFlags, method: &str, origin: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if flags.use_cookies {
+        parts.push("携带浏览器中该地址的 Cookie（登录会话将发送到目标地址）".into());
+    } else if flags.carries_credentials {
+        parts.push("请求中手工携带 Cookie/Authorization 头（登录凭证将发送到该地址）".into());
+    }
+    if flags.non_get_head {
+        parts.push(format!(
+            "非 GET/HEAD 的 {method} 方法可能修改或删除远端数据"
+        ));
+    }
+    if flags.has_body {
+        parts.push("携带非空请求 body（向目标地址发送数据，可能被用于外传）".into());
+    }
+    if flags.is_internal {
+        parts.push(
+            "目标是内网/本机（internal/local）地址（SSRF 风险：可访问内网服务、路由器或云元数据接口）"
+                .into(),
+        );
+    }
+    if parts.is_empty() {
+        parts.push("场景/执行模式要求所有操作需确认".into());
+    }
+    format!(
+        "{}。目标 origin：{origin}；方法：{method}；携带非空 body：{}；携带 Cookie/凭证：{}",
+        parts.join("；"),
+        flags.has_body,
+        flags.use_cookies || flags.carries_credentials
+    )
+}
+
+/// Why `download` asks: names internal/cookie/danger/gate reasons and states
+/// method + origin explicitly.
+fn download_confirm_reason(
+    dangerous_url: bool,
+    gate: bool,
+    has_cookies: bool,
+    is_internal: bool,
+    origin: &str,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if is_internal {
+        parts.push(
+            "下载目标是内网/本机（internal/local）地址（SSRF 风险：可能访问内网服务或云元数据接口）"
+                .into(),
+        );
+    }
+    if has_cookies {
+        parts.push("下载请求将携带当前标签页的 Cookie（登录会话将发送到该地址）".into());
+    }
+    if dangerous_url {
+        parts.push("下载地址命中危险关键词规则".into());
+    }
+    if gate {
+        parts.push("场景/执行模式要求所有操作需确认".into());
+    }
+    if parts.is_empty() {
+        parts.push("下载文件到本地".into());
+    }
+    format!("{}。目标 origin：{origin}；方法：GET", parts.join("；"))
+}
+
+/// Verdict of a confirmation dialog, distinguishing a human click from a
+/// sessionAutoAllow auto-answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialogVerdict {
+    HumanApproved,
+    AutoApproved,
+    Declined,
+    TimedOut,
+    Cancelled,
+}
+
+/// Emit `AgentConfirmEvent` (with `no_auto_allow` for standing asks) and await
+/// `confirm_wait`. Defense in depth: even if a frontend ignores `noAutoAllow`
+/// and answers `auto: true` via sessionAutoAllow, `controller.take_auto_approved`
+/// reports that and the verdict is surfaced as `AutoApproved` (never confused
+/// with a human click for standing confirmations).
+#[allow(clippy::too_many_arguments)]
+async fn run_confirm_dialog(
+    app: &tauri::AppHandle,
+    controller: &crate::agent::AgentController,
+    task_id: &str,
+    req_id: &str,
+    action: &str,
+    label: &str,
+    reason: &str,
+    no_auto_allow: bool,
+) -> DialogVerdict {
+    let rx = controller.register(req_id, task_id);
+    AgentConfirmEvent {
+        request_id: req_id.to_string(),
+        task_id: task_id.to_string(),
+        element_id: String::new(),
+        label: label.to_string(),
+        action: action.to_string(),
+        reason: reason.to_string(),
+        dangerous: true,
+        no_auto_allow,
+    }
+    .emit(app);
+    match confirm_wait(controller, task_id, req_id, rx, 120).await {
+        ConfirmOutcome::Allowed => {
+            if controller.take_auto_approved(req_id) {
+                DialogVerdict::AutoApproved
+            } else {
+                DialogVerdict::HumanApproved
+            }
+        }
+        ConfirmOutcome::Declined => DialogVerdict::Declined,
+        ConfirmOutcome::TimedOut => DialogVerdict::TimedOut,
+        ConfirmOutcome::Cancelled => DialogVerdict::Cancelled,
+    }
+}
+
+/// Model-facing message for a non-proceeding dialog verdict (`Ok(msg)` from the
+/// tool arm); `None` means "proceed". For standing asks (`no_auto_allow = true`)
+/// ONLY `HumanApproved` proceeds — `AutoApproved` is refused with an explicit
+/// sessionAutoAllow message. For non-standing blanket-gate dialogs
+/// (`no_auto_allow = false`), sessionAutoAllow `Allowed` may proceed.
+fn dialog_refusal_message(
+    verdict: DialogVerdict,
+    no_auto_allow: bool,
+    kind: &str,
+) -> Option<String> {
+    match verdict {
+        DialogVerdict::HumanApproved => None,
+        DialogVerdict::AutoApproved if !no_auto_allow => None,
+        DialogVerdict::AutoApproved => Some(format!(
+            "Automatic session-allow (sessionAutoAllow) cannot approve this {kind} request: cookie/credential-bearing, internal/local target, POST/body or other standing confirmations require a human click. Nothing was sent and the action was NOT performed. Ask the user to approve explicitly with sessionAutoAllow disabled, or choose a different approach."
+        )),
+        DialogVerdict::Declined => Some(match kind {
+            "curl" => "User declined this request; nothing was sent. Do not retry the same request on your own — ask the user or choose a different approach.".to_string(),
+            "download" => "User declined this download.".to_string(),
+            _ => format!("User declined this {kind} action; nothing was sent."),
+        }),
+        DialogVerdict::Cancelled => Some("用户已停止任务。".into()),
+        DialogVerdict::TimedOut => Some(format!("Confirmation timed out; {kind} skipped.")),
+    }
+}
+
+/// Outcome of the shared async SSRF target inspection: normalized http(s) URL,
+/// bare lowercase host, verified resolved socket addresses (pinned into the
+/// per-hop client), and whether literal/name or ANY resolved IP is internal.
+struct FetchTarget {
+    url: url::Url,
+    host: String,
+    addrs: Vec<std::net::SocketAddr>,
+    is_internal: bool,
+}
+
+fn normalize_host(raw_host: &str) -> String {
+    raw_host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+/// Pure literal/hostname classification (NO DNS lookup):
+/// - literal IPv4/IPv6 (incl. IPv4-mapped/compatible IPv6) via `ip_is_internal`;
+/// - `localhost` / `*.localhost` / `*.local` / `*.internal` (case-insensitive,
+///   trailing-dot normalized);
+/// - single-label hostnames (no dot after normalization, e.g. `router`, `nas`).
+fn host_is_internal_literal_or_name(host: &str) -> bool {
+    let h = normalize_host(host);
+    if h.is_empty() {
+        return true;
+    }
+    if let Ok(ip) = h.parse::<std::net::IpAddr>() {
+        return ip_is_internal(&ip);
+    }
+    if h == "localhost"
+        || h.ends_with(".localhost")
+        || h.ends_with(".local")
+        || h.ends_with(".internal")
+    {
+        return true;
+    }
+    !h.contains('.')
+}
+
+/// Pure combined host + resolved-IP decision: internal when the hostname is
+/// internal by literal/name OR **any** resolved IP is internal. Treating mixed
+/// public+internal DNS answers as internal closes partial-rebind bypasses
+/// where the HTTP client would otherwise pick the internal record.
+fn target_ips_is_internal(host: &str, ips: &[std::net::IpAddr]) -> bool {
+    host_is_internal_literal_or_name(host) || ips.iter().any(ip_is_internal)
+}
+
+/// Shared DNS-resolving SSRF guard for engine-side HTTP fetching (`curl`,
+/// `download`, `page_source` and every redirect hop of each).
+/// - scheme must be `http` or `https`;
+/// - checks literal IP via `ip_is_internal` and internal hostnames
+///   (`url_is_internal` equivalents: localhost/.localhost/.local/.internal and
+///   single-label names like `router`/`nas`);
+/// - resolves DNS via `tokio::net::lookup_host((host, port))` (bounded by a
+///   timeout; DNS failure or empty answer fails CLOSED with `Err`) and checks
+///   EVERY resolved IP for loopback/private/link-local/CGNAT/unspecified/
+///   broadcast/multicast + IPv6 ULA/link-local + IPv4-mapped equivalents;
+/// - strips URL userinfo so credentials in `user:pass@` are never forwarded.
+async fn inspect_fetch_target(raw_url: &str) -> Result<FetchTarget, String> {
+    let mut url =
+        url::Url::parse(raw_url.trim()).map_err(|e| format!("无效的 URL（{e}），已拒绝请求"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!(
+            "URL 协议 {} 不允许（仅支持 http/https），已拒绝请求",
+            url.scheme()
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+    }
+    let raw_host = url
+        .host_str()
+        .ok_or_else(|| "URL 缺少主机名，已拒绝请求".to_string())?;
+    let host = normalize_host(raw_host);
+    if host.is_empty() {
+        return Err("URL 主机名为空，已拒绝请求".into());
+    }
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "URL 无法确定有效端口，已拒绝请求".to_string())?;
+
+    let addrs: Vec<std::net::SocketAddr> = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        vec![std::net::SocketAddr::new(ip, port)]
+    } else {
+        let iter = tokio::time::timeout(
+            std::time::Duration::from_secs(SSRF_DNS_TIMEOUT_SECS),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "解析目标主机 {host} DNS 超时（{}s），已拒绝请求（fail-closed）",
+                SSRF_DNS_TIMEOUT_SECS
+            )
+        })?
+        .map_err(|e| format!("解析目标主机 {host} DNS 失败（{e}），已拒绝请求（fail-closed）"))?;
+        let mut v: Vec<std::net::SocketAddr> = Vec::new();
+        for sa in iter {
+            // Normalize port to the URL's port.
+            let sa = std::net::SocketAddr::new(sa.ip(), port);
+            if !v.contains(&sa) {
+                v.push(sa);
+            }
+        }
+        if v.is_empty() {
+            return Err(format!(
+                "目标主机 {host} 的 DNS 解析未返回任何 IP，已拒绝请求（fail-closed）"
+            ));
+        }
+        v
+    };
+    let ips: Vec<std::net::IpAddr> = addrs.iter().map(|sa| sa.ip()).collect();
+    let is_internal = target_ips_is_internal(&host, &ips);
+    Ok(FetchTarget {
+        url,
+        host,
+        addrs,
+        is_internal,
+    })
+}
+
+fn origin_of(url: &url::Url) -> String {
+    url.origin().ascii_serialization()
+}
+
+/// Pure per-hop internal authorization: a public/non-internal hop is allowed;
+/// an internal hop is allowed ONLY when its origin is in the explicitly
+/// human-confirmed internal origins list (populated ONLY from confirmed initial
+/// URLs — so a redirect to any other internal host/scheme/port is refused).
+fn internal_hop_allowed(
+    is_internal: bool,
+    approved_internal_origins: &[String],
+    hop: &url::Url,
+) -> bool {
+    !is_internal
+        || approved_internal_origins
+            .iter()
+            .any(|o| o == &origin_of(hop))
+}
+
+/// Per-hop fail-closed no-redirect client. DNS hostnames get their verified IPs
+/// pinned via `.resolve_to_addrs` (uncached client, so pins never pollute shared
+/// pools and DNS rebinding cannot swap the IP between check and connect).
+/// Literal-IP hosts never use DNS in reqwest and use
+/// `try_no_redirect_client_for_request`. Both compute the proxy plan (and
+/// Manual invalid fail-closed check + loopback bypass) for THIS hop's URL.
+fn per_hop_no_redirect_client(
+    app: Option<&tauri::AppHandle>,
+    target: &FetchTarget,
+    timeout: std::time::Duration,
+) -> Result<std::sync::Arc<reqwest::Client>, String> {
+    let raw_host = target.url.host_str().unwrap_or(&target.host);
+    let bare_host = raw_host.trim_matches(|c| c == '[' || c == ']');
+    if bare_host.parse::<std::net::IpAddr>().is_ok() {
+        crate::net::try_no_redirect_client_for_request(app, target.url.as_str(), timeout)
+    } else {
+        crate::net::try_no_redirect_client_pinned(
+            app,
+            target.url.as_str(),
+            timeout,
+            bare_host,
+            &target.addrs,
+        )
+    }
+}
+
+fn format_addrs_brief(addrs: &[std::net::SocketAddr]) -> String {
+    let mut ips: Vec<std::net::IpAddr> = Vec::new();
+    for sa in addrs {
+        if !ips.contains(&sa.ip()) {
+            ips.push(sa.ip());
+        }
+    }
+    let shown: Vec<String> = ips.iter().take(4).map(|ip| ip.to_string()).collect();
+    let mut s = shown.join(", ");
+    if ips.len() > 4 {
+        s.push_str(&format!(" …(+{} more)", ips.len() - 4));
+    }
+    s
 }
 
 /// Whether `clear_site_data` must ask on its own: only for `all: true`, and
@@ -1311,8 +2119,12 @@ fn page_source_needs_confirm(with_scripts: bool, gate: bool, has_internal_url: b
     with_scripts && (gate || has_internal_url)
 }
 
-/// Whether a URL targets a loopback / private / link-local host (or a
-/// `.local`/`.internal` name). Only http(s) URLs can be fetched.
+/// Pure literal/synchronous URL internal check (http/https only): literal IPs
+/// (loopback, private, link-local, CGNAT, unspecified, broadcast, IPv6 ULA/
+/// link-local/multicast and IPv4-mapped/compatible forms) plus `localhost`,
+/// `.localhost`, `.local`, `.internal` and single-label hostnames (`router`,
+/// `nas`). Multi-label DNS names need `inspect_fetch_target` for the full
+/// DNS-resolving check; sync callers/tests use this for literals and names.
 fn url_is_internal(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw.trim()) else {
         return false;
@@ -1320,46 +2132,39 @@ fn url_is_internal(raw: &str) -> bool {
     if !matches!(parsed.scheme(), "http" | "https") {
         return false;
     }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let host = host
-        .trim_matches(|c| c == '[' || c == ']')
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if host == "localhost"
-        || host.ends_with(".localhost")
-        || host.ends_with(".local")
-        || host.ends_with(".internal")
-    {
-        return true;
-    }
-    let Ok(ip) = host.parse::<std::net::IpAddr>() else {
-        return false;
-    };
+    parsed
+        .host_str()
+        .is_none_or(host_is_internal_literal_or_name)
+}
+
+/// Pure internal/non-public IP classification shared by literal checks and
+/// DNS-resolved IP checks: IPv4 loopback/RFC1918/link-local/CGNAT 100.64/10/
+/// unspecified/broadcast (plus `0.0.0.0/8` "this network"), IPv6 loopback/
+/// unspecified/multicast/ULA `fc00::/7`/link-local `fe80::/10` and IPv4-mapped
+/// or IPv4-compatible embedded IPv4 addresses (recursively checked).
+fn ip_is_internal(ip: &std::net::IpAddr) -> bool {
     match ip {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || ipv4_is_cgnat(&v4)
-        }
+        std::net::IpAddr::V4(v4) => ipv4_is_internal(v4),
         std::net::IpAddr::V6(v6) => {
             v6.is_loopback()
                 || v6.is_unspecified()
+                || v6.is_multicast()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
-                || v6.to_ipv4_mapped().is_some_and(|v4| {
-                    v4.is_loopback()
-                        || v4.is_private()
-                        || v4.is_link_local()
-                        || v4.is_unspecified()
-                        || ipv4_is_cgnat(&v4)
-                })
+                || v6.to_ipv4_mapped().is_some_and(|v4| ipv4_is_internal(&v4))
+                || v6.to_ipv4().is_some_and(|v4| ipv4_is_internal(&v4))
         }
     }
+}
+
+fn ipv4_is_internal(v4: &std::net::Ipv4Addr) -> bool {
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || ipv4_is_cgnat(v4)
+        || v4.octets()[0] == 0
 }
 
 /// Carrier-grade NAT shared address space `100.64.0.0/10` (`100.64.0.0` –
@@ -1373,11 +2178,14 @@ fn ipv4_is_cgnat(v4: &std::net::Ipv4Addr) -> bool {
 mod tests {
     use super::{
         civil_from_days, curl_body_allowed, curl_confirm_reason, curl_method, curl_needs_confirm,
-        download_needs_confirm, fetch_page_resources_within, foreign_site_needs_confirm,
-        format_utc, is_credential_header, json_type_name, newest_downloads,
-        page_source_needs_confirm, read_body_capped, unique_download_path, url_is_internal,
-        wipe_needs_own_confirm, DownloadEntry, PAGE_SOURCE_FETCH_BUDGET_SECS,
-        PAGE_SOURCE_MAX_RESOURCES, PAGE_SOURCE_RESOURCE_MAX_BYTES, PAGE_SOURCE_RESOURCE_MAX_CHARS,
+        dialog_refusal_message, download_needs_confirm, fetch_page_resources_within,
+        foreign_site_needs_confirm, format_utc, headers_for_hop, inspect_fetch_target,
+        internal_hop_allowed, is_credential_header, json_type_name, manual_redirect_decision,
+        newest_downloads, page_source_needs_confirm, read_body_capped, redirect_method_body,
+        target_ips_is_internal, unique_download_path, url_is_internal, wipe_needs_own_confirm,
+        CurlConfirmFlags, DialogVerdict, DownloadEntry, CURL_MAX_REDIRECTS,
+        PAGE_SOURCE_FETCH_BUDGET_SECS, PAGE_SOURCE_MAX_RESOURCES, PAGE_SOURCE_RESOURCE_MAX_BYTES,
+        PAGE_SOURCE_RESOURCE_MAX_CHARS,
     };
 
     #[test]
@@ -1390,30 +2198,46 @@ mod tests {
             "http://127.0.0.1:8080/app.js",
             "http://[::1]/app.js",
             "http://localhost/app.js",
+            "http://LOCALHOST./app.js",
             "http://foo.localhost/app.js",
             "http://printer.local/app.js",
+            "http://nas.internal/app.js",
+            // Single-label intranet hostnames have no dot -> internal.
+            "http://router/admin",
+            "http://nas:5000/share",
+            "http://intranet./a.js",
             "http://10.0.0.5/app.js",
             "https://172.16.0.1/app.js",
             "http://192.168.1.10/app.js",
             "http://169.254.169.254/latest/meta-data",
+            "http://0.0.0.0/",
+            "http://[fe80::1]/app.js",
             "http://[fc00::1]/app.js",
+            "http://[ff02::1]/app.js",
             "http://[::ffff:127.0.0.1]/app.js",
+            "http://[::ffff:10.0.0.1]/app.js",
             // CGNAT 100.64.0.0/10 boundaries (inclusive) and IPv4-mapped form.
             "http://100.64.0.0/app.js",
             "http://100.100.1.2/app.js",
             "http://100.127.255.255/app.js",
             "http://[::ffff:100.64.0.1]/app.js",
+            // WHATWG IPv4 integer/hex normalization is handled by Url::parse.
+            "http://2130706433/",
+            "http://0x7f000001/",
         ] {
             assert!(url_is_internal(internal), "{internal} should be internal");
         }
         for public in [
             "https://cdn.example.com/app.js",
+            "https://router.example.com/app.js",
+            "https://router.localhost.example.com/app.js",
             "https://172.15.0.1/app.js",
             "https://8.8.8.8/app.js",
             "http://100.63.255.255/app.js",
             "http://100.128.0.0/app.js",
             "http://101.0.0.1/app.js",
             "file:///etc/passwd",
+            "ftp://127.0.0.1/a",
             "not a url",
         ] {
             assert!(!url_is_internal(public), "{public} should not be internal");
@@ -1647,31 +2471,359 @@ mod tests {
 
     /// `curl` / `download` are `Custom` tools: execute_tool's generic gate
     /// skips them, so the blanket 手动/白名单 policy has to reach them here.
+    /// H03: POST/non-GET, non-empty body, and internal targets ALSO confirm in
+    /// ALL exec modes (including default Auto).
     #[test]
     fn custom_net_tools_honor_the_execution_mode_gate() {
-        // An ordinary cookie-free download / curl runs unasked under Auto…
-        assert!(!download_needs_confirm(false, false, false));
-        assert!(!curl_needs_confirm(false, false, false));
+        // An ordinary cookie-free public GET download / curl runs unasked under Auto…
+        assert!(!download_needs_confirm(false, false, false, false));
+        assert!(!curl_needs_confirm(CurlConfirmFlags::default()));
         // …but not under 手动, or a whitelist that leaves it out.
-        assert!(download_needs_confirm(false, true, false));
-        assert!(download_needs_confirm(false, false, true));
-        assert!(curl_needs_confirm(false, false, true));
-        assert_eq!(
-            curl_confirm_reason(false, false),
-            "场景/执行模式要求所有操作需确认"
+        assert!(download_needs_confirm(false, true, false, false));
+        assert!(download_needs_confirm(false, false, true, false));
+        assert!(curl_needs_confirm(CurlConfirmFlags {
+            gate: true,
+            ..Default::default()
+        }));
+        let gate_only = CurlConfirmFlags {
+            gate: true,
+            ..Default::default()
+        };
+        assert!(
+            !gate_only.is_standing_danger(),
+            "pure blanket gate is not a standing danger"
         );
-        // Standing dangers confirm in every mode, each with its own reason.
-        assert!(download_needs_confirm(true, false, false));
-        assert!(curl_needs_confirm(true, false, false));
-        assert!(curl_confirm_reason(true, false).contains("Cookie"));
-        assert!(curl_needs_confirm(false, true, false));
-        assert!(curl_confirm_reason(false, true).contains("Authorization"));
-        // Both channels at once: the jar is the stronger one, and it is named.
-        assert!(curl_needs_confirm(true, true, false));
-        assert_eq!(
-            curl_confirm_reason(true, true),
-            curl_confirm_reason(true, false)
+        let gate_reason = curl_confirm_reason(gate_only, "GET", "https://api.example.com");
+        assert!(
+            gate_reason.contains("场景/执行模式要求所有操作需确认"),
+            "{gate_reason}"
         );
+        assert!(gate_reason.contains("https://api.example.com"));
+
+        // Standing dangers confirm in every mode, each named in its reason.
+        assert!(download_needs_confirm(true, false, false, false));
+        assert!(download_needs_confirm(false, false, true, false));
+        assert!(download_needs_confirm(false, false, false, true));
+
+        let cases = [
+            CurlConfirmFlags {
+                use_cookies: true,
+                ..Default::default()
+            },
+            CurlConfirmFlags {
+                carries_credentials: true,
+                ..Default::default()
+            },
+            CurlConfirmFlags {
+                non_get_head: true,
+                ..Default::default()
+            },
+            CurlConfirmFlags {
+                non_get_head: true,
+                has_body: true,
+                ..Default::default()
+            },
+            CurlConfirmFlags {
+                is_internal: true,
+                ..Default::default()
+            },
+        ];
+        for f in cases {
+            assert!(curl_needs_confirm(f), "standing flags must confirm: {f:?}");
+            assert!(
+                f.is_standing_danger(),
+                "standing flags set no_auto_allow: {f:?}"
+            );
+            let r = curl_confirm_reason(f, "POST", "https://origin.example");
+            assert!(r.contains("POST"), "reason names method: {r}");
+            assert!(
+                r.contains("https://origin.example"),
+                "reason names origin: {r}"
+            );
+        }
+        let cookie_reason = curl_confirm_reason(
+            CurlConfirmFlags {
+                use_cookies: true,
+                carries_credentials: true,
+                ..Default::default()
+            },
+            "GET",
+            "https://origin.example",
+        );
+        assert!(cookie_reason.contains("Cookie") && cookie_reason.contains("携带非空 body：false"));
+        let cred_reason = curl_confirm_reason(
+            CurlConfirmFlags {
+                carries_credentials: true,
+                ..Default::default()
+            },
+            "GET",
+            "https://origin.example",
+        );
+        assert!(cred_reason.contains("Authorization"), "{cred_reason}");
+        let internal_reason = curl_confirm_reason(
+            CurlConfirmFlags {
+                is_internal: true,
+                ..Default::default()
+            },
+            "GET",
+            "http://169.254.169.254",
+        );
+        assert!(
+            internal_reason.contains("internal/local")
+                && internal_reason.contains("169.254.169.254"),
+            "internal reason explains internal/local target: {internal_reason}"
+        );
+    }
+
+    #[test]
+    fn standing_confirmations_refuse_session_auto_allow_verdicts() {
+        // Human click always proceeds for a valid confirmation.
+        assert_eq!(
+            dialog_refusal_message(DialogVerdict::HumanApproved, true, "curl"),
+            None
+        );
+        // Auto-approved standing ask is refused with an explicit message about
+        // automatic session-allow not approving cookie/credential requests.
+        let msg = dialog_refusal_message(DialogVerdict::AutoApproved, true, "curl").unwrap();
+        assert!(
+            msg.contains("sessionAutoAllow") || msg.contains("session-allow"),
+            "{msg}"
+        );
+        assert!(msg.contains("cookie/credential"), "{msg}");
+        assert!(msg.contains("NOT"), "states nothing was done: {msg}");
+        assert!(dialog_refusal_message(DialogVerdict::AutoApproved, true, "download").is_some());
+        assert!(dialog_refusal_message(DialogVerdict::AutoApproved, true, "page_source").is_some());
+        // Non-standing blanket gate may still be answered by sessionAutoAllow.
+        assert_eq!(
+            dialog_refusal_message(DialogVerdict::AutoApproved, false, "curl"),
+            None
+        );
+        // Decline / timeout / cancel never proceed.
+        for v in [
+            DialogVerdict::Declined,
+            DialogVerdict::TimedOut,
+            DialogVerdict::Cancelled,
+        ] {
+            assert!(dialog_refusal_message(v, false, "curl").is_some());
+            assert!(dialog_refusal_message(v, true, "download").is_some());
+        }
+        assert_eq!(
+            dialog_refusal_message(DialogVerdict::Declined, true, "curl").unwrap(),
+            "User declined this request; nothing was sent. Do not retry the same request on your own — ask the user or choose a different approach."
+        );
+    }
+
+    #[test]
+    fn internal_hop_policy_only_allows_confirmed_initial_origins() {
+        let origins = vec!["http://127.0.0.1:8080".to_string()];
+        let same: url::Url = "http://127.0.0.1:8080/admin".parse().unwrap();
+        let other_port: url::Url = "http://127.0.0.1:9000/admin".parse().unwrap();
+        let metadata: url::Url = "http://169.254.169.254/latest/meta-data".parse().unwrap();
+        let public: url::Url = "https://cdn.example.com/x.js".parse().unwrap();
+
+        assert!(internal_hop_allowed(false, &[], &public));
+        assert!(!internal_hop_allowed(true, &[], &same));
+        assert!(internal_hop_allowed(true, &origins, &same));
+        assert!(
+            !internal_hop_allowed(true, &origins, &other_port),
+            "approved internal origin never covers a different port/authority"
+        );
+        assert!(
+            !internal_hop_allowed(true, &origins, &metadata),
+            "never bounce from approved internal host to cloud metadata"
+        );
+    }
+
+    #[test]
+    fn dns_ip_classification_blocks_nip_io_metadata_and_mixed_rebind_answers() {
+        use std::net::IpAddr;
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        // `127.0.0.1.nip.io` looks like a dotted public domain but resolves loopback.
+        assert!(target_ips_is_internal(
+            "127.0.0.1.nip.io",
+            &[ip("127.0.0.1")]
+        ));
+        assert!(target_ips_is_internal(
+            "metadata.example.com",
+            &[ip("169.254.169.254")]
+        ));
+        // CGNAT + IPv4-mapped IPv6 + single-label + mixed public/internal answer.
+        assert!(target_ips_is_internal(
+            "ts.example.com",
+            &[ip("100.64.0.5")]
+        ));
+        assert!(target_ips_is_internal(
+            "mapped.example.com",
+            &[ip("::ffff:192.168.1.1")]
+        ));
+        assert!(target_ips_is_internal("router", &[ip("8.8.8.8")]));
+        assert!(target_ips_is_internal(
+            "rebind.example.com",
+            &[ip("93.184.216.34"), ip("10.1.2.3")]
+        ));
+        assert!(!target_ips_is_internal(
+            "public.example.com",
+            &[ip("93.184.216.34"), ip("1.1.1.1")]
+        ));
+    }
+
+    #[tokio::test]
+    async fn inspect_fetch_target_blocks_internal_literals_schemes_and_strips_userinfo() {
+        for u in [
+            "http://127.0.0.1:8080/a",
+            "http://[::1]:8080/a",
+            "http://[::ffff:127.0.0.1]:8080/a",
+            "http://169.254.169.254/latest/meta-data",
+            "http://10.1.2.3/",
+            "http://100.64.1.1/",
+            "http://0.0.0.0/",
+        ] {
+            let t = inspect_fetch_target(u).await.expect(u);
+            assert!(t.is_internal, "{u} must be flagged internal");
+            assert!(!t.addrs.is_empty());
+        }
+        let l = inspect_fetch_target("http://localhost:9/x").await.unwrap();
+        assert!(
+            l.is_internal,
+            "localhost is internal via name and resolved IP"
+        );
+
+        // Public literal IP is not internal and yields a verified SocketAddr.
+        let pub_t = inspect_fetch_target("http://8.8.8.8/dns").await.unwrap();
+        assert!(!pub_t.is_internal);
+        assert_eq!(
+            pub_t.addrs[0].ip(),
+            "8.8.8.8".parse::<std::net::IpAddr>().unwrap()
+        );
+
+        for bad in [
+            "file:///C:/Windows/win.ini",
+            "ftp://127.0.0.1/x",
+            "gopher://127.0.0.1/",
+            "data:text/html,hi",
+            "not a url",
+            "http://",
+            "http://[zz]/",
+        ] {
+            assert!(
+                inspect_fetch_target(bad).await.is_err(),
+                "must reject {bad}"
+            );
+        }
+        // Userinfo credentials are never forwarded on the wire URL.
+        let u = inspect_fetch_target("http://alice:secret@127.0.0.1:8080/path")
+            .await
+            .unwrap();
+        assert!(
+            !u.url.as_str().contains("alice"),
+            "userinfo stripped: {}",
+            u.url
+        );
+        assert!(
+            !u.url.as_str().contains("secret"),
+            "password stripped: {}",
+            u.url
+        );
+    }
+
+    #[test]
+    fn manual_redirects_and_curl_method_header_rules() {
+        use reqwest::StatusCode;
+        // Structural redirects resolve relative URLs, only 301/302/303/307/308.
+        assert_eq!(
+            manual_redirect_decision(
+                StatusCode::MOVED_PERMANENTLY,
+                Some("/next"),
+                "https://a.example.com/dir/start",
+                0,
+                CURL_MAX_REDIRECTS,
+            ),
+            super::PageSourceHop::Follow("https://a.example.com/next".into())
+        );
+        assert_eq!(
+            manual_redirect_decision(
+                StatusCode::NOT_MODIFIED,
+                Some("/next"),
+                "https://a.example.com/",
+                0,
+                CURL_MAX_REDIRECTS,
+            ),
+            super::PageSourceHop::Read
+        );
+        assert!(matches!(
+            manual_redirect_decision(
+                StatusCode::FOUND,
+                Some("file:///etc/passwd"),
+                "https://a.example.com/",
+                0,
+                CURL_MAX_REDIRECTS,
+            ),
+            super::PageSourceHop::Refuse(_)
+        ));
+        assert!(matches!(
+            manual_redirect_decision(
+                StatusCode::FOUND,
+                Some("/loop"),
+                "https://a.example.com/",
+                CURL_MAX_REDIRECTS,
+                CURL_MAX_REDIRECTS,
+            ),
+            super::PageSourceHop::Refuse(_)
+        ));
+        assert_eq!(CURL_MAX_REDIRECTS, 10);
+
+        // Method / body rewriting on redirects.
+        let (m, b) = redirect_method_body(302, &reqwest::Method::POST, "{\"a\":1}");
+        assert_eq!(m, reqwest::Method::GET);
+        assert!(b.is_empty());
+        let (m, b) = redirect_method_body(303, &reqwest::Method::PUT, "xyz");
+        assert_eq!(m, reqwest::Method::GET);
+        assert!(b.is_empty());
+        for code in [307, 308] {
+            let (m, b) = redirect_method_body(code, &reqwest::Method::POST, "payload");
+            assert_eq!(m, reqwest::Method::POST);
+            assert_eq!(b, "payload");
+        }
+        let (m, _) = redirect_method_body(302, &reqwest::Method::PUT, "p");
+        assert_eq!(m, reqwest::Method::PUT);
+
+        // Header stripping across origins and when body is dropped.
+        let base: Vec<(String, String)> = [
+            "Cookie",
+            "Authorization",
+            "X-Api-Key",
+            "Content-Type",
+            "User-Agent",
+        ]
+        .iter()
+        .map(|k| (k.to_string(), "v".to_string()))
+        .collect();
+        let same = headers_for_hop(&base, false, false);
+        assert_eq!(same.len(), 5, "same-origin hop without body drop keeps headers");
+        let cross = headers_for_hop(&base, true, false);
+        let names: Vec<&str> = cross.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["Content-Type", "User-Agent"],
+            "cross-origin strips cookies/auth/api-key"
+        );
+        // Hop 0 with an empty body still keeps an explicit Content-Type: the
+        // filter is for bodies REMOVED by a redirect, not an initial empty body.
+        let initial_empty = headers_for_hop(&base, false, false);
+        assert!(
+            initial_empty
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type")),
+            "initial empty-body request keeps Content-Type"
+        );
+        // 303 POST -> body-less GET drops Content-Type/Content-Length too.
+        let with_cl: Vec<(String, String)> = vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Length".into(), "7".into()),
+            ("X-Trace".into(), "1".into()),
+        ];
+        let after303 = headers_for_hop(&with_cl, false, true);
+        assert_eq!(after303, vec![("X-Trace".to_string(), "1".to_string())]);
     }
 
     /// A whole-profile wipe asks in EVERY mode — and never twice.
@@ -1733,12 +2885,18 @@ mod tests {
     #[tokio::test]
     async fn page_source_fetches_share_one_budget() {
         let base = stalling_server("", b"").await;
+        let origin = super::origin_of(&url::Url::parse(&base).unwrap());
         let urls: Vec<String> = (0..PAGE_SOURCE_MAX_RESOURCES + 1)
             .map(|i| format!("{base}/r{i}.js"))
             .collect();
         let started = std::time::Instant::now();
-        let out =
-            fetch_page_resources_within(&urls, std::time::Duration::from_millis(400), None).await;
+        let out = fetch_page_resources_within(
+            &urls,
+            std::time::Duration::from_millis(400),
+            None,
+            std::slice::from_ref(&origin),
+        )
+        .await;
         let elapsed = started.elapsed();
 
         assert_eq!(
@@ -1772,11 +2930,13 @@ mod tests {
             &[b'x'; 128 * 1024],
         )
         .await;
-        let resp = crate::net::client_for_request(None, &url, std::time::Duration::from_secs(15))
-            .get(&url)
-            .send()
-            .await
-            .unwrap();
+        let resp =
+            crate::net::try_client_for_request(None, &url, std::time::Duration::from_secs(15))
+                .unwrap()
+                .get(&url)
+                .send()
+                .await
+                .unwrap();
         let started = std::time::Instant::now();
         let body = read_body_capped(resp, PAGE_SOURCE_RESOURCE_MAX_BYTES).await;
         assert_eq!(body.len(), PAGE_SOURCE_RESOURCE_MAX_BYTES);
@@ -1797,16 +2957,97 @@ mod tests {
             &[b'y'; 20_000],
         )
         .await;
+        let origin = super::origin_of(&url::Url::parse(&url).unwrap());
         let out = fetch_page_resources_within(
             std::slice::from_ref(&url),
             std::time::Duration::from_secs(5),
             None,
+            std::slice::from_ref(&origin),
         )
         .await;
-        let head = format!("\n\n--- resource 1: {url} ---\ny");
+        let head = format!(
+            "\n\n--- resource 1: {url} ---\n[target host=127.0.0.1 resolved=[127.0.0.1]]\n"
+        );
         assert!(out.starts_with(head.as_str()), "{out}");
-        assert!(out.ends_with("…(truncated)"), "{out}");
+        let expected_tail = format!("{}…(truncated)", "y".repeat(PAGE_SOURCE_RESOURCE_MAX_CHARS));
+        assert!(out.ends_with(expected_tail.as_str()), "{out}");
         assert_eq!(out.matches('y').count(), PAGE_SOURCE_RESOURCE_MAX_CHARS);
+    }
+
+    /// H03/H04 security regression: without explicit internal confirmation,
+    /// loopback/internal URLs and public→internal redirects are refused BEFORE
+    /// any TCP connection is opened to the internal target (proven by a
+    /// connection counter on the internal listener).
+    #[tokio::test]
+    async fn unconfirmed_internal_targets_and_redirects_open_zero_tcp_connections() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
+                        .await;
+                });
+            }
+        });
+
+        // 1) Direct unconfirmed internal URL: refused, zero connections.
+        let loop_url = format!("http://127.0.0.1:{port}/secret");
+        let out = fetch_page_resources_within(
+            std::slice::from_ref(&loop_url),
+            std::time::Duration::from_secs(5),
+            None,
+            &[],
+        )
+        .await;
+        assert!(
+            out.contains("(refused:"),
+            "unconfirmed loopback refused: {out}"
+        );
+
+        // 2) Public URL redirecting to internal loopback: redirect hop refused,
+        // loopback listener still sees ZERO connections. Use a second public-
+        // looking URL? A 127.0.0.1 redirect source is also loopback — so verify
+        // via manual_redirect_decision + per-hop check on non-internal origin
+        // directly below, and confirm literal public->internal redirect is
+        // refused by `page_source_redirect_decision` without any request.
+        let redirect_decision = super::page_source_redirect_decision(
+            reqwest::StatusCode::FOUND,
+            Some(loop_url.as_str()),
+            "https://public.example/a.js",
+            0,
+        );
+        assert!(matches!(redirect_decision, super::PageSourceHop::Refuse(_)));
+
+        // 3) Public literal IP (8.8.8.8) hop with approved_internal_origins set
+        // for loopback never authorizes loopback redirect either.
+        let origins = vec![format!("http://127.0.0.1:{port}")];
+        assert!(internal_hop_allowed(
+            false,
+            &origins,
+            &url::Url::parse("http://8.8.8.8/").unwrap()
+        ));
+        // Only the exact loopback origin is approved; metadata stays refused.
+        let meta: url::Url = "http://169.254.169.254/".parse().unwrap();
+        assert!(!internal_hop_allowed(true, &origins, &meta));
+
+        // Give any stray task a moment to (wrongly) connect, then assert zero.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "no TCP connection may reach an unconfirmed internal listener"
+        );
     }
 
     /// Pure redirect policy: public → internal is refused BEFORE any request
@@ -1857,7 +3098,8 @@ mod tests {
             PageSourceHop::Follow("https://other.example/b.js".into())
         );
 
-        // Public -> internal refused for loopback, RFC1918, link-local and CGNAT.
+        // Public -> internal refused for loopback, RFC1918, link-local, CGNAT,
+        // .local and single-label intranet names.
         for loc in [
             "http://127.0.0.1:8080/admin",
             "http://localhost/admin",
@@ -1865,6 +3107,8 @@ mod tests {
             "http://10.0.0.5/a.js",
             "http://100.64.1.1/a.js",
             "http://printer.local/a.js",
+            "http://router/admin",
+            "http://nas:8080/a.js",
         ] {
             match page_source_redirect_decision(
                 StatusCode::MOVED_PERMANENTLY,
@@ -1940,12 +3184,14 @@ mod tests {
 
     /// End-to-end manual redirect loop: relative and absolute redirects are
     /// followed and the final body returned; an endless redirect loop stops
-    /// after PAGE_SOURCE_MAX_REDIRECTS with a refusal message.
+    /// after PAGE_SOURCE_MAX_REDIRECTS with a refusal message. (Loopback URLs
+    /// here simulate explicitly human-confirmed internal origins.)
     #[tokio::test]
     async fn page_source_follows_bounded_redirects_without_auto_redirect_client() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        let origin = super::origin_of(&url::Url::parse(&base).unwrap());
         let server_base = base.clone();
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
@@ -1976,6 +3222,7 @@ mod tests {
             &[format!("{base}/start.js"), format!("{base}/loop.js")],
             std::time::Duration::from_secs(10),
             None,
+            std::slice::from_ref(&origin),
         )
         .await;
         assert!(

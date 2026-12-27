@@ -8,17 +8,27 @@ import { mount } from "@vue/test-utils";
 // can be made to fail (the composable must keep going past it).
 // vi.hoisted because the vi.mock factory is hoisted above every top-level
 // declaration.
-const { confirmHandlers, askHandlers, unlistenAsk, failConfirm, resolveAction, resolveAsk } =
-  vi.hoisted(() => ({
-    confirmHandlers: [] as ((c: unknown) => void)[],
-    askHandlers: [] as ((a: unknown) => void)[],
-    /** Unlisten fn handed back for the ask listener (checked on unmount). */
-    unlistenAsk: vi.fn(),
-    /** When set, the confirm registration rejects instead of registering. */
-    failConfirm: { value: null as Error | null },
-    resolveAction: vi.fn().mockResolvedValue(undefined),
-    resolveAsk: vi.fn().mockResolvedValue(undefined),
-  }));
+const {
+  confirmHandlers,
+  askHandlers,
+  closedHandlers,
+  doneHandlers,
+  unlistenAsk,
+  failConfirm,
+  resolveAction,
+  resolveAsk,
+} = vi.hoisted(() => ({
+  confirmHandlers: [] as ((c: unknown) => void)[],
+  askHandlers: [] as ((a: unknown) => void)[],
+  closedHandlers: [] as ((p: unknown) => void)[],
+  doneHandlers: [] as ((d: unknown) => void)[],
+  /** Unlisten fn handed back for the ask listener (checked on unmount). */
+  unlistenAsk: vi.fn(),
+  /** When set, the confirm registration rejects instead of registering. */
+  failConfirm: { value: null as Error | null },
+  resolveAction: vi.fn().mockResolvedValue(undefined),
+  resolveAsk: vi.fn().mockResolvedValue(undefined),
+}));
 
 vi.mock("../lib/tauri", async (importOriginal) => {
   const orig = await importOriginal<typeof import("../lib/tauri")>();
@@ -33,17 +43,25 @@ vi.mock("../lib/tauri", async (importOriginal) => {
       askHandlers.push(h);
       return Promise.resolve(unlistenAsk);
     },
+    onAgentDialogClosed: (h: (p: unknown) => void) => {
+      closedHandlers.push(h);
+      return Promise.resolve(() => {});
+    },
+    onAgentDone: (h: (d: unknown) => void) => {
+      doneHandlers.push(h);
+      return Promise.resolve(() => {});
+    },
     resolveAgentAction: resolveAction,
     resolveAgentAsk: resolveAsk,
   };
 });
 
-import { useAgentDialogs } from "./useAgentDialogs";
+import { DIALOG_LOCAL_TTL_MS, useAgentDialogs } from "./useAgentDialogs";
 import { useToastStore } from "../stores/toast";
 
 async function mountDialogs(
   isCurrent: (taskId: string | undefined) => boolean = () => true,
-  extra: { queue?: boolean; onAutoAllow?: () => void } = {},
+  extra: { queue?: boolean; onHumanConfirm?: () => void } = {},
 ) {
   let exposed: ReturnType<typeof useAgentDialogs> | undefined;
   const Host = defineComponent({
@@ -54,9 +72,9 @@ async function mountDialogs(
   });
   const wrapper = mount(Host);
   // The composable registers its listeners in an async setup — flush the
-  // microtask queue (each registration takes a few ticks) so the handlers
-  // are captured before the test drives them.
-  for (let i = 0; i < 6; i++) await Promise.resolve();
+  // microtask queue (each registration takes a few ticks) so all four
+  // handlers are captured before the test drives them.
+  for (let i = 0; i < 20; i++) await Promise.resolve();
   return { wrapper, d: exposed! };
 }
 
@@ -79,6 +97,8 @@ describe("useAgentDialogs", () => {
   beforeEach(() => {
     confirmHandlers.length = 0;
     askHandlers.length = 0;
+    closedHandlers.length = 0;
+    doneHandlers.length = 0;
     failConfirm.value = null;
     unlistenAsk.mockClear();
     resolveAction.mockClear();
@@ -87,13 +107,16 @@ describe("useAgentDialogs", () => {
     setActivePinia(createPinia());
   });
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
-  it("registers both listeners", async () => {
+  it("registers confirm/ask/closed/done listeners", async () => {
     await mountDialogs();
     expect(confirmHandlers).toHaveLength(1);
     expect(askHandlers).toHaveLength(1);
+    expect(closedHandlers).toHaveLength(1);
+    expect(doneHandlers).toHaveLength(1);
   });
 
   it("filters dialogs by the isCurrent predicate", async () => {
@@ -378,6 +401,123 @@ describe("useAgentDialogs", () => {
     d.clearPendingLocal();
     expect(d.pendingConfirm.value).toBeNull();
     expect(d.pendingAsk.value).toBeNull();
+    expect(resolveAction).not.toHaveBeenCalled();
+    expect(resolveAsk).not.toHaveBeenCalled();
+  });
+
+  it("M06: sessionAutoAllow skips noAutoAllow confirms, never renews timer on silent auto-approvals, renews on human allow", async () => {
+    const onHumanConfirm = vi.fn();
+    const { d } = await mountDialogs(() => true, { onHumanConfirm });
+
+    // Arm session auto-allow via a human click with checkbox.
+    confirmHandlers[0](confirm("c1"));
+    d.rememberAllow.value = true;
+    await d.answerConfirm(true);
+    expect(d.sessionAutoAllow.value).toBe(true);
+    expect(onHumanConfirm).toHaveBeenCalledTimes(1); // human allow only
+    resolveAction.mockClear();
+
+    // Standing noAutoAllow confirm is NEVER auto-answered even while armed.
+    confirmHandlers[0]({ ...confirm("danger-1"), noAutoAllow: true });
+    expect(d.pendingConfirm.value?.requestId).toBe("danger-1");
+    expect(resolveAction).not.toHaveBeenCalled();
+    expect(onHumanConfirm).toHaveBeenCalledTimes(1); // still only the earlier human allow
+
+    // Also never arms session auto-allow from a noAutoAllow card's checkbox.
+    d.rememberAllow.value = true;
+    await d.answerConfirm(true);
+    expect(resolveAction).toHaveBeenCalledWith("danger-1", true);
+    expect(onHumanConfirm).toHaveBeenCalledTimes(2); // human click again
+
+    // Ordinary confirm IS silently auto-approved without touching onHumanConfirm.
+    confirmHandlers[0]({ ...confirm("ord-1"), noAutoAllow: false });
+    expect(d.pendingConfirm.value).toBeNull();
+    expect(resolveAction).toHaveBeenCalledWith("ord-1", true, true);
+    expect(onHumanConfirm).toHaveBeenCalledTimes(2);
+
+    // Human deny does not fire onHumanConfirm either.
+    d.resetAutoAllow();
+    confirmHandlers[0](confirm("c-deny"));
+    await d.answerConfirm(false);
+    expect(onHumanConfirm).toHaveBeenCalledTimes(2);
+  });
+
+  it("M06 queue mode: armed sessionAutoAllow still shows noAutoAllow confirms", async () => {
+    const onHumanConfirm = vi.fn();
+    const { d } = await mountDialogs(() => true, { queue: true, onHumanConfirm });
+    d.sessionAutoAllow.value = true;
+
+    confirmHandlers[0]({ ...confirm("d-1", "mcp"), noAutoAllow: true });
+    expect(d.queueSize.value).toBe(1);
+    expect(d.pendingConfirm.value?.requestId).toBe("d-1");
+    expect(resolveAction).not.toHaveBeenCalledWith("d-1", true, true);
+
+    confirmHandlers[0](confirm("ok-1", "mcp"));
+    expect(d.queueSize.value).toBe(1); // only d-1 remains queued
+    expect(resolveAction).toHaveBeenCalledWith("ok-1", true, true);
+    expect(onHumanConfirm).not.toHaveBeenCalled();
+  });
+
+  it("M09: cards locally auto-expire at TTL without resolving on the backend, timers cleaned on early removal", async () => {
+    vi.useFakeTimers();
+    const { wrapper, d } = await mountDialogs();
+    confirmHandlers[0](confirm("exp-1"));
+    expect(d.pendingConfirm.value?.requestId).toBe("exp-1");
+
+    // Answering early cancels the expiry timer (advancing past TTL won't re-remove anything or resolve).
+    await d.answerConfirm(false);
+    expect(d.pendingConfirm.value).toBeNull();
+    resolveAction.mockClear();
+    vi.advanceTimersByTime(DIALOG_LOCAL_TTL_MS + 1000);
+    expect(resolveAction).not.toHaveBeenCalled();
+
+    // Unanswered confirm + ask disappear locally at TTL with NO backend calls.
+    confirmHandlers[0](confirm("exp-2"));
+    vi.advanceTimersByTime(DIALOG_LOCAL_TTL_MS - 1);
+    expect(d.pendingConfirm.value?.requestId).toBe("exp-2");
+    vi.advanceTimersByTime(2);
+    expect(d.pendingConfirm.value).toBeNull();
+
+    askHandlers[0](ask("exp-ask"));
+    expect(d.pendingAsk.value?.requestId).toBe("exp-ask");
+    vi.advanceTimersByTime(DIALOG_LOCAL_TTL_MS + 1);
+    expect(d.pendingAsk.value).toBeNull();
+    expect(resolveAction).not.toHaveBeenCalled();
+    expect(resolveAsk).not.toHaveBeenCalled();
+
+    wrapper.unmount();
+  });
+
+  it("M09: xbr://agent-dialog-closed removes matching ids locally only (no re-resolve), and by taskId when requestIds absent", async () => {
+    const { d } = await mountDialogs(() => true, { queue: true });
+    confirmHandlers[0](confirm("c1", "mcp-1"));
+    askHandlers[0](ask("a1", "mcp-2"));
+    askHandlers[0](ask("a2", "mcp-2"));
+    expect(d.queueSize.value).toBe(3);
+
+    closedHandlers[0]({ taskId: "mcp-1", requestIds: ["c1"] });
+    expect(d.queueSize.value).toBe(2);
+    expect(resolveAction).not.toHaveBeenCalled();
+    expect(resolveAsk).not.toHaveBeenCalled();
+
+    // Missing requestIds field (or empty) falls back to clearing by taskId.
+    closedHandlers[0]({ taskId: "mcp-2" });
+    expect(d.queueSize.value).toBe(0);
+    expect(d.pendingAsk.value).toBeNull();
+
+    // Defensive: undefined payload fields never throw.
+    expect(() => closedHandlers[0]({})).not.toThrow();
+    expect(resolveAction).not.toHaveBeenCalled();
+    expect(resolveAsk).not.toHaveBeenCalled();
+  });
+
+  it("M09: onAgentDone clears only that task's local entries (takeover & queue), never resolves backend", async () => {
+    const { d } = await mountDialogs(() => true);
+    confirmHandlers[0](confirm("mine-1", "job-1"));
+    doneHandlers[0]({ taskId: "other-job", running: false });
+    expect(d.pendingConfirm.value?.requestId).toBe("mine-1");
+    doneHandlers[0]({ taskId: "job-1", running: false });
+    expect(d.pendingConfirm.value).toBeNull();
     expect(resolveAction).not.toHaveBeenCalled();
     expect(resolveAsk).not.toHaveBeenCalled();
   });

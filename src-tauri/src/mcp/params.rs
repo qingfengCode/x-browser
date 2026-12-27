@@ -370,7 +370,7 @@ pub(super) struct ZoomParams {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 pub(super) struct TypeTextParams {
-    #[schemars(description = "Text to type with real OS keyboard input")]
+    #[schemars(description = "Text to type with real OS keyboard input (max 50,000 characters)")]
     pub(super) text: String,
     #[schemars(description = "Tab id; omit to use the active tab")]
     pub(super) tab_id: Option<String>,

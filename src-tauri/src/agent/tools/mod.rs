@@ -56,24 +56,6 @@ pub(crate) struct ToolCtx<'a> {
     pub cfg: &'a RunConfig,
     /// The run's step records so far (save_procedure replays them).
     pub run_steps: &'a [serde_json::Value],
-    /// The run was launched with nobody at the screen to answer a dialog (see
-    /// [`run_is_unattended`]). exit_plan_mode's approval timeout lets such a
-    /// run proceed; an interactive one stays in plan mode.
-    pub unattended: bool,
-}
-
-/// Whether the run was launched with nobody at the screen to answer a dialog:
-/// the MCP server's `run_agent_task` (`mcp-<uuid>` job ids, `mcp/tools.rs`)
-/// and the script runner's `agentTask` action (`script-<uuid>`, `script.rs`).
-/// The interactive entries use `job-…` (scene runner), `chat-…` (sidebar) or
-/// a generated `task-…`.
-///
-/// Keyed on the task id because it is the only entry-point identity that
-/// reaches the dispatcher (the loops hand the job id through unchanged). An
-/// entry point that starts an unattended run must keep its job-id prefix, or
-/// its plan approvals will wait like an interactive run's.
-fn run_is_unattended(task_id: &str) -> bool {
-    task_id.starts_with("mcp-") || task_id.starts_with("script-")
 }
 
 /// Parse a tool call's `arguments` into the object the handlers read. Empty /
@@ -159,7 +141,6 @@ pub(crate) async fn execute_tool(
         tc_index,
         cfg,
         run_steps,
-        unattended: run_is_unattended(task_id),
     };
 
     // Plan-mode enforcement (计划-执行分离): the policy paragraph ASKS the
@@ -285,6 +266,9 @@ pub(crate) async fn execute_tool(
                                 crate::truncate_utf8(&args.to_string(), 160)
                             ),
                             reason,
+                            // External MCP first use is a standing confirm:
+                            // never sessionAutoAllow-skipped.
+                            first_use,
                         )
                         .await
                         {
@@ -306,19 +290,36 @@ pub(crate) async fn execute_tool(
                                 .into(),
                         )
                     } else {
-                        // Single timeout layer: `mcp_client::call_tool` owns
-                        // the 60s budget AND on timeout sends rmcp
+                        if controller.is_cancelled(task_id) {
+                            return Ok("用户已停止任务。".into());
+                        }
+                        // Single timeout layer: `mcp_client` owns the 60s
+                        // budget AND on timeout OR user Stop sends rmcp
                         // `notifications/cancelled` (cleaning rmcp's pending
-                        // responder map). Do NOT wrap it in another equal 60s
-                        // `util::with_timeout` here — two equal timers raced
-                        // and dropped the future without cancelling.
+                        // responder map) bounded by the cancel grace. Do NOT
+                        // wrap it in another equal 60s `util::with_timeout`
+                        // here — two equal timers raced and dropped the
+                        // future without cancelling.
                         // Compile-time check that the legacy dispatch constant
                         // cannot silently drift from the owning timeout.
                         const _: () = assert!(
                             util::MCP_TOOL_TIMEOUT_SECS
                                 == crate::agent::mcp_client::MCP_CALL_TIMEOUT_SECS
                         );
-                        crate::agent::mcp_client::call_tool(app, name, args.clone()).await
+                        match crate::agent::mcp_client::call_tool_cancellable(
+                            app,
+                            name,
+                            args.clone(),
+                            controller.wait_cancelled(task_id),
+                        )
+                        .await
+                        {
+                            Ok(text) => Ok(text),
+                            Err(_) if controller.is_cancelled(task_id) => {
+                                Ok("用户已停止任务。".into())
+                            }
+                            Err(e) => Err(e),
+                        }
                     }
                 }
             }
@@ -416,7 +417,6 @@ pub(crate) async fn execute_readonly_batch(
             tc_index: *tc_index,
             cfg,
             run_steps,
-            unattended: run_is_unattended(task_id),
         };
         let name = tc.function.name.as_str();
         let tab = tab_id.to_string();
@@ -676,6 +676,10 @@ mod tests {
             "type_text",
             "hover",
             "set_humanize",
+            // Persistent cross-session writes (site memory / procedure guide)
+            // must be covered by Manual/Whitelist/Test blanket confirmation.
+            "remember_site",
+            "save_procedure",
             // `check` evaluates arbitrary JS with the page's full privileges —
             // exactly `evaluate`'s power, so it cannot stay read-only.
             "check",
@@ -743,6 +747,10 @@ mod tests {
         };
         assert!(generic_gate_asks(&blanket, "drag"));
         assert!(generic_gate_asks(&blanket, "double_click"));
+        assert!(generic_gate_asks(&blanket, "remember_site"));
+        assert!(generic_gate_asks(&blanket, "save_procedure"));
+        assert!(!generic_gate_asks(&blanket, "list_procedures"));
+        assert!(!generic_gate_asks(&blanket, "read_procedure"));
         assert!(
             !generic_gate_asks(&blanket, "click"),
             "click is Confirm::Custom: nobody asks for it but its own arm"
@@ -769,6 +777,8 @@ mod tests {
             "scroll",
             "read_file",
             "list_files",
+            "list_procedures",
+            "read_procedure",
             "wait_for_selector",
             "todo_write",
             "ask_user_question",
@@ -843,26 +853,6 @@ mod tests {
                 err.contains("重新调用"),
                 "tells the model what to do: {err}"
             );
-        }
-    }
-
-    /// The MCP server and the script runner launch runs nobody is watching;
-    /// the scene runner and the chat sidebar do not.
-    #[test]
-    fn unattended_runs_are_told_by_their_job_id() {
-        for id in ["mcp-0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0", "script-123"] {
-            assert!(run_is_unattended(id), "{id} is unattended");
-        }
-        for id in [
-            "job-1732600000000",
-            "chat-7f3e2d1c-0b9a-4c8d-9e6f-1a2b3c4d5e6f",
-            "task-7f3e2d1c-0b9a-4c8d-9e6f-1a2b3c4d5e6f",
-            "mcp",         // prefix alone is not an entry point's id
-            "script",      // ditto
-            "mcpprefix-1", // "mcp-" must match as a whole segment
-            "",
-        ] {
-            assert!(!run_is_unattended(id), "{id} is interactive");
         }
     }
 

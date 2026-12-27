@@ -45,6 +45,15 @@ export const useJobsStore = defineStore("jobs", {
       this.loaded = true;
     },
 
+    /** Fetch the full stored detail of one job (list_jobs only carries a
+     *  bounded preview) and replace its list entry in place. */
+    async loadDetail(id: string) {
+      const full = await api.getJob(id);
+      if (!full) return;
+      const i = this.jobs.findIndex((j) => j.id === id);
+      if (i >= 0) this.jobs[i] = full;
+    },
+
     async save(job: Job) {
       await api.saveJob(job);
       this._mutationSeq++;

@@ -11,7 +11,7 @@
 use serde::Serialize;
 use x_browser_lib::agent::tools::events::{
     AgentAskEvent, AgentConfirmEvent, AgentScreenshotEvent, AGENT_ASK_EVENT, AGENT_CONFIRM_EVENT,
-    AGENT_SCREENSHOT_EVENT,
+    AGENT_DIALOG_CLOSED_EVENT, AGENT_SCREENSHOT_EVENT,
 };
 use x_browser_lib::storage::{HistoryEntry, McpServerSettings, ProxySettings};
 use x_browser_lib::webview_manager::TabInfo;
@@ -35,8 +35,16 @@ fn settings_family_contract() {
     assert_eq!(
         keys(&McpServerSettings::default()),
         vec![
-            "apiKey", "auditLogMaxEntries", "auditLogPersist", "autoApproveTools", "enabled",
-            "execMode", "exposedSkills", "exposedTools", "host", "port"
+            "apiKey",
+            "auditLogMaxEntries",
+            "auditLogPersist",
+            "autoApproveTools",
+            "enabled",
+            "execMode",
+            "exposedSkills",
+            "exposedTools",
+            "host",
+            "port"
         ]
     );
     assert_eq!(
@@ -93,8 +101,18 @@ fn tab_info_contract() {
     assert_eq!(
         keys(&t),
         vec![
-            "canGoBack", "canGoForward", "fullscreen", "icon", "id", "isNewtab", "loading", "pinned", "title",
-            "uaMobile", "url", "zoom"
+            "canGoBack",
+            "canGoForward",
+            "fullscreen",
+            "icon",
+            "id",
+            "isNewtab",
+            "loading",
+            "pinned",
+            "title",
+            "uaMobile",
+            "url",
+            "zoom"
         ]
     );
 }
@@ -102,10 +120,19 @@ fn tab_info_contract() {
 /// Persistence payloads — the SQLite/JSON rows the frontend lists back.
 #[test]
 fn storage_payloads_contract() {
-    let h = HistoryEntry { url: "u".into(), title: "t".into(), visited_at: 1 };
+    let h = HistoryEntry {
+        url: "u".into(),
+        title: "t".into(),
+        visited_at: 1,
+    };
     assert_eq!(keys(&h), vec!["title", "url", "visitedAt"]);
 
-    let w = WorkspaceEntry { path: "a/b".into(), name: "b".into(), is_dir: false, size: 1 };
+    let w = WorkspaceEntry {
+        path: "a/b".into(),
+        name: "b".into(),
+        is_dir: false,
+        size: 1,
+    };
     assert_eq!(keys(&w), vec!["isDir", "name", "path", "size"]);
 }
 
@@ -122,6 +149,7 @@ fn agent_dialog_event_contract() {
     assert_eq!(AGENT_CONFIRM_EVENT, "xbr://agent-confirm");
     assert_eq!(AGENT_ASK_EVENT, "xbr://agent-ask-user");
     assert_eq!(AGENT_SCREENSHOT_EVENT, "xbr://agent-screenshot");
+    assert_eq!(AGENT_DIALOG_CLOSED_EVENT, "xbr://agent-dialog-closed");
 
     assert_eq!(
         keys(&AgentConfirmEvent {
@@ -132,12 +160,14 @@ fn agent_dialog_event_contract() {
             action: "click".into(),
             reason: "命中危险关键词「pay」".into(),
             dangerous: true,
+            no_auto_allow: false,
         }),
         vec![
             "action",
             "dangerous",
             "elementId",
             "label",
+            "noAutoAllow",
             "reason",
             "requestId",
             "taskId"

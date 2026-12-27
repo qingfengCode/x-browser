@@ -194,6 +194,43 @@ pub fn update(
     }
 }
 
+/// First `done` outcome recorded for one model turn (replayed when advancing
+/// the goal after all sibling tool calls of the turn finish).
+#[derive(Debug, Clone)]
+pub struct DoneOutcome {
+    pub success: bool,
+    pub summary: String,
+    pub args: serde_json::Value,
+}
+
+/// Coalesces `done` calls within ONE model turn so [`round_driver`] runs at
+/// most once per model turn regardless of how many parallel `done` calls the
+/// model emitted. First `done` wins deterministically; later ones return
+/// `false` from `record` so the loop acknowledges them with a plain
+/// `"duplicate done ignored"` tool_result without touching goal counters.
+#[derive(Debug, Default)]
+pub struct TurnDoneTracker {
+    first: Option<DoneOutcome>,
+}
+
+impl TurnDoneTracker {
+    /// Record a `done` call of the current model turn. Returns `true` only for
+    /// the turn's first `done` (stores it); `false` for duplicates.
+    pub fn record(&mut self, outcome: DoneOutcome) -> bool {
+        if self.first.is_some() {
+            false
+        } else {
+            self.first = Some(outcome);
+            true
+        }
+    }
+
+    /// Take the turn's first `done` outcome (`None` if none or already taken).
+    pub fn take(&mut self) -> Option<DoneOutcome> {
+        self.first.take()
+    }
+}
+
 /// The round-driver decision at a `done()` boundary. `success` is the model's
 /// own self-report (done(success=...)); a goal turns done() into a round
 /// boundary as long as it stays active and armed.
@@ -261,6 +298,16 @@ pub fn round_driver(task_id: &str, success: bool) -> GoalDecision {
 /// Returns true when an ACTIVE goal was paused: the caller must then tell
 /// the model, because a paused goal silently turns its next `done()` into
 /// the end of the run instead of another round.
+/// Whether `task_id` currently has an ACTIVE (non-paused, non-blocked) goal.
+/// Plain runs without an active goal end immediately on `done` without running
+/// sibling tools after it; goal rounds defer `round_driver` to after the loop.
+pub fn is_active(task_id: &str) -> bool {
+    STATE
+        .lock()
+        .get(task_id)
+        .is_some_and(|state| state.phase == Phase::Active)
+}
+
 pub fn disarm(task_id: &str) -> bool {
     match STATE.lock().get_mut(task_id) {
         Some(state) if state.phase == Phase::Active => {
@@ -546,5 +593,98 @@ mod tests {
         assert!(abandon_active("g8", "x").is_none());
         clear("g8");
         assert!(abandon_active("nobody", "x").is_none());
+    }
+
+    /// M20: multiple `done`s in ONE model turn advance the goal at most once
+    /// per turn, and phase=Blocked still runs one `<goal_blocked>` wrap-up turn
+    /// before `round_driver` returns `Finish`.
+    #[test]
+    fn turn_done_tracker_advances_once_per_turn_with_wrapup_turn() {
+        let task_id = "g-turn-coalesce-test";
+        create(task_id, "finish carefully", 10).unwrap();
+
+        // Turn 1: three parallel done(success=false). Only first is recorded.
+        let mut t1 = TurnDoneTracker::default();
+        assert!(t1.record(DoneOutcome {
+            success: false,
+            summary: "fail 1".into(),
+            args: serde_json::json!({"success": false}),
+        }));
+        assert!(!t1.record(DoneOutcome {
+            success: false,
+            summary: "fail 2".into(),
+            args: serde_json::json!({"success": false}),
+        }));
+        assert!(!t1.record(DoneOutcome {
+            success: false,
+            summary: "fail 3".into(),
+            args: serde_json::json!({"success": false}),
+        }));
+        // Non-done siblings don't touch the tracker.
+        let out1 = t1.take().unwrap();
+        assert_eq!(out1.summary, "fail 1", "first done wins deterministically");
+        assert!(t1.take().is_none(), "already taken — at most one advance");
+        assert!(matches!(
+            round_driver(task_id, out1.success),
+            GoalDecision::Continue { .. }
+        ));
+        let s1 = get(task_id);
+        assert!(
+            s1.contains("Rounds started: 1/10"),
+            "one round, not 3: {s1}"
+        );
+        assert!(s1.contains("consecutive failed rounds: 1"), "{s1}");
+        assert_eq!(unfinished_reason(task_id), None);
+
+        // Turn 2: two failed done → 2nd consecutive failure, still Active.
+        let mut t2 = TurnDoneTracker::default();
+        t2.record(DoneOutcome {
+            success: false,
+            summary: "t2 fail".into(),
+            args: serde_json::json!({}),
+        });
+        t2.record(DoneOutcome {
+            success: false,
+            summary: "dup".into(),
+            args: serde_json::json!({}),
+        });
+        let out2 = t2.take().unwrap();
+        let GoalDecision::Continue { prompt: p2 } = round_driver(task_id, out2.success) else {
+            panic!("second failure must still Continue");
+        };
+        assert!(
+            !p2.contains("<goal_blocked>"),
+            "not blocked at 2 failures: {p2}"
+        );
+        assert_eq!(unfinished_reason(task_id), None);
+
+        // Turn 3: third failure blocks the goal BUT returns wrap-up Continue.
+        let mut t3 = TurnDoneTracker::default();
+        t3.record(DoneOutcome {
+            success: false,
+            summary: "t3 fail".into(),
+            args: serde_json::json!({}),
+        });
+        t3.record(DoneOutcome {
+            success: false,
+            summary: "dup3".into(),
+            args: serde_json::json!({}),
+        });
+        let out3 = t3.take().unwrap();
+        let GoalDecision::Continue { prompt: p3 } = round_driver(task_id, out3.success) else {
+            panic!("third failure must return wrap-up Continue, not Finish");
+        };
+        assert!(p3.contains("<goal_blocked>"), "{p3}");
+        assert_eq!(
+            unfinished_reason(task_id).as_deref(),
+            Some("3 consecutive failed rounds")
+        );
+
+        // Turn 4 (wrap-up turn): done() now returns Finish once, and the goal
+        // is reported unfinished (error) even if model says success=true.
+        assert_eq!(round_driver(task_id, true), GoalDecision::Finish);
+        assert!(unfinished_reason(task_id).is_some());
+
+        clear(task_id);
     }
 }

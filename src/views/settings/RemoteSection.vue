@@ -417,6 +417,32 @@ const mcpServerStatus = ref<api.McpServerStatus | null>(null);
 const mcpApplyBusy = ref(false);
 const mcpApplyError = ref("");
 const mcpCopied = ref(false);
+const DEFAULT_MCP_PORT = 16699;
+const MCP_PORT_ERROR = "远程控制端口必须是 1–65535 之间的整数";
+
+/** Parse and validate the port field for MCP's HTTP listener.
+ *  - Completely cleared input (`""` / whitespace / null) → default 16699 (same
+ *    fallback as before, so clearing the box is recoverable).
+ *  - Anything else must be an integer in 1..65535 — port 0, negative, >65535,
+ *    fractional or non-numeric all throw instead of silently becoming 16699. */
+function parseMcpPort(): number {
+  const raw = localMcp.port as unknown;
+  if (raw === null || raw === undefined) return DEFAULT_MCP_PORT;
+  if (typeof raw === "string" && raw.trim() === "") return DEFAULT_MCP_PORT;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    throw new Error(MCP_PORT_ERROR);
+  }
+  return n;
+}
+const portError = computed(() => {
+  try {
+    parseMcpPort();
+    return "";
+  } catch (e) {
+    return errorMessage(e);
+  }
+});
 /** Handle for the "已复制" reset — cleared on unmount. */
 let mcpCopiedTimer = 0;
 
@@ -452,6 +478,14 @@ async function applyLocalMcp(regenerateToken = false) {
     mcpApplyError.value = "至少需要暴露一个工具（全部取消 = 全部暴露，不被允许）";
     return;
   }
+  // Validate port before touching busy state or invoking backend.
+  let port: number;
+  try {
+    port = parseMcpPort();
+  } catch (e) {
+    mcpApplyError.value = errorMessage(e);
+    return;
+  }
   mcpApplyBusy.value = true;
   mcpApplyError.value = "";
   try {
@@ -465,7 +499,7 @@ async function applyLocalMcp(regenerateToken = false) {
       {
         enabled: localMcp.enabled,
         host: localMcp.host.trim() || "127.0.0.1",
-        port: Number(localMcp.port) || 16699,
+        port,
         apiKey: localMcp.apiKey,
         exposedTools: [...localMcp.exposedTools],
         exposedSkills,
@@ -552,17 +586,16 @@ async function copyMcpConfig() {
   }
 }
 
-/** Hand the local draft to the shell for saving (port normalized).
- *
- *  A cleared port field must fall back to the SAME default `applyLocalMcp`
- *  uses: persisting 0 stored "no port" (the backend then kept the last valid
- *  one) while the form showed an empty field and the running server was never
- *  restarted — the status and the stored config disagreed. */
+/** Hand the local draft to the shell for saving. Port is validated strictly:
+ *  cleared input falls back to 16699, any non-integer or out-of-1..65535 value
+ *  throws so SettingsView aborts the whole save and switches to this tab
+ *  instead of failing all settings sections together on the backend. */
 function collect(): McpServerSettings {
+  const port = parseMcpPort();
   const exposedSkills = syncSkillSnapshots();
   const out = {
     ...localMcp,
-    port: Number(localMcp.port) || 16699,
+    port,
     exposedSkills,
     // Audit fields are owned by AuditSection (SettingsView merges its draft on
     // top); keep the stored values here as a safe fallback.
@@ -588,7 +621,7 @@ function collect(): McpServerSettings {
   }
   return out;
 }
-defineExpose({ collect });
+defineExpose({ collect, applyLocalMcp });
 
 onBeforeUnmount(() => {
   clearTimeout(mcpCopiedTimer);
@@ -641,7 +674,15 @@ onBeforeUnmount(() => {
       </label>
       <label
         >端口
-        <input v-model.number="localMcp.port" type="number" min="1" max="65535" />
+        <input
+          v-model.number="localMcp.port"
+          type="number"
+          min="1"
+          max="65535"
+          :class="{ invalid: !!portError }"
+          :aria-invalid="portError ? 'true' : 'false'"
+        />
+        <span v-if="portError" class="port-error">{{ portError }}</span>
       </label>
       <label class="span2"
         >Bearer Token
@@ -850,6 +891,14 @@ onBeforeUnmount(() => {
 <style scoped src="./shared.css"></style>
 
 <style scoped>
+.port-error {
+  font-size: 11px;
+  color: var(--danger);
+  line-height: 1.35;
+}
+input.invalid {
+  border-color: var(--danger);
+}
 .link {
   display: inline-flex;
   align-items: center;

@@ -10,6 +10,32 @@ import bridgeSource from "../../src-tauri/src/injection/agent_bridge.js?raw";
 interface ActionBridge {
   getState: () => {
     elements: Array<Record<string, unknown> & { id: string | number }>;
+    title?: string;
+  };
+  elementInfoAt: (x: number | null, y: number | null) => [string, string, boolean];
+  pressKey: (key: string) => { ok: boolean; error?: string };
+  getAriaSnapshot: (opts?: { maxNodes?: number }) => {
+    count: number;
+    tree: Array<{ role: string; name?: string; children?: unknown[] }>;
+  };
+  extract: (maxChars?: number) => {
+    url: string;
+    title: string;
+    text: string;
+    truncated?: boolean;
+  };
+  extractAll: (opts?: { selector?: string; fields?: Record<string, { selector?: string; attr?: string }> }) => {
+    count: number;
+    rows: Array<Record<string, string>>;
+    truncated?: boolean;
+    error?: string;
+  };
+  extractTable: (opts?: { selector?: string }) => {
+    found: boolean;
+    headers: string[];
+    rows: string[][];
+    truncated?: boolean;
+    error?: string;
   };
   locateElement: (
     query: string,
@@ -79,6 +105,22 @@ async function freshBridge(
   const win = dom.window;
   Object.defineProperty(win.document, "readyState", { configurable: true, get: () => "complete" });
   win.setInterval = (() => 0) as unknown as WinLike["setTimeout"];
+  // jsdom has no layout engine and tests below assign per-element
+  // `el.getBoundingClientRect = () => rect(...)` stubs AFTER bridge init. The
+  // bridge snapshots Element.prototype.getBoundingClientRect at init (H02), so
+  // provide our "layout engine" at the prototype BEFORE init: it delegates to
+  // an element's own test stub when present and otherwise uses native jsdom.
+  const elemProto = (win as unknown as { Element: { prototype: Element } }).Element.prototype;
+  const protoGetRect = elemProto.getBoundingClientRect;
+  Object.defineProperty(elemProto, "getBoundingClientRect", {
+    configurable: true,
+    writable: true,
+    value: function (this: Element) {
+      const own = Object.getOwnPropertyDescriptor(this, "getBoundingClientRect");
+      if (own && typeof own.value === "function") return own.value.call(this);
+      return protoGetRect.call(this);
+    },
+  });
   beforeEval?.(win);
   win.eval(bridgeSource);
   const b = win.__xbr;
@@ -755,6 +797,276 @@ describe("M38 action false-success hardening and L02 focus", () => {
       expect(ok.ok).toBe(true);
       expect(ok.focused).toBe(true);
       expect(ok.focusTarget).toBe(true);
+    } finally {
+      win.close();
+    }
+  });
+});
+
+describe("M33 number typeText, M34 shadow danger gate, M38 composed/shadow events, M37 source caps, L06 aria shadow", () => {
+  it("typeText on <input type=number> tracks logical value across sanitized intermediate states (M33)", async () => {
+    const { win, b } = await freshBridge(
+      `<!doctype html><body><input id="num" type="number" /></body>`,
+    );
+    try {
+      const input = win.document.getElementById("num") as HTMLInputElement;
+      for (const expected of ["-5", "12.34", "1e3"]) {
+        input.value = "";
+        const id = selectorId(b, "#num");
+        const r = b.typeText(id, expected);
+        expect(input.value).toBe(expected);
+        expect(r.ok).toBe(true);
+        expect(r.valueMatched).not.toBe(false);
+      }
+
+      // Non-numeric input on type=number sanitizes to "" != expected -> explicit failure.
+      input.value = "";
+      const bad = b.typeText(selectorId(b, "#num"), "abc");
+      expect(bad.ok).toBe(false);
+      expect(bad.error).toContain("mismatch");
+      expect(bad.valueMatched).toBe(false);
+    } finally {
+      win.close();
+    }
+  });
+
+  it("elementInfoAt pierces open shadow roots for danger labels and link hrefs (M34)", async () => {
+    const { win, b } = await freshBridge(
+      `<!doctype html><body><div id="host"></div></body>`,
+    );
+    try {
+      const host = win.document.getElementById("host") as HTMLDivElement;
+      const sr = host.attachShadow({ mode: "open" });
+      sr.innerHTML =
+        `<a id="slink" href="/account/delete"><button id="sbtn" aria-label="删除账户">删除账户</button></a>`;
+      const btn = sr.querySelector("#sbtn") as HTMLButtonElement;
+      (win.document as unknown as { elementFromPoint: (x: number, y: number) => Element }).elementFromPoint =
+        () => host;
+
+      // Point hits inner button inside shadow root: danger label + ancestor href survive.
+      (sr as unknown as { elementFromPoint: (x: number, y: number) => Element }).elementFromPoint =
+        () => btn;
+      const infoBtn = b.elementInfoAt(50, 50);
+      expect(infoBtn[2]).toBe(true);
+      expect(infoBtn[0]).toContain("删除账户");
+      expect(infoBtn[1]).toContain("/account/delete");
+
+      // Shadow-only link hit directly: href is not lost to the host.
+      sr.innerHTML = `<a id="onlylink" href="/account/pay-now">详情</a>`;
+      const onlyLink = sr.querySelector("#onlylink") as HTMLAnchorElement;
+      (sr as unknown as { elementFromPoint: (x: number, y: number) => Element }).elementFromPoint =
+        () => onlyLink;
+      const infoLink = b.elementInfoAt(50, 50);
+      expect(infoLink[0]).toContain("详情");
+      expect(infoLink[1]).toContain("/account/pay-now");
+    } finally {
+      win.close();
+    }
+  });
+
+  it("elementInfoAt walks deep light-DOM wrappers to the controlling button", async () => {
+    const { win, b } = await freshBridge(`<!doctype html><body></body>`);
+    try {
+      const btn = win.document.createElement("button");
+      btn.setAttribute("aria-label", "删除账户");
+      let inner = "ok";
+      for (let i = 0; i < 24; i++) inner = `<div class="wrap">${inner}</div>`;
+      btn.innerHTML = inner;
+      win.document.body.appendChild(btn);
+      const deepest = btn.querySelector(".wrap")!;
+      (win.document as unknown as { elementFromPoint: (x: number, y: number) => Element }).elementFromPoint =
+        () => deepest;
+      const info = b.elementInfoAt(50, 50);
+      expect(info[2]).toBe(true);
+      expect(info[0]).toContain("删除账户");
+    } finally {
+      win.close();
+    }
+  });
+
+  it("synthetic input/mouse/keyboard events are composed and pressKey targets focused shadow input (M38)", async () => {
+    const { win, b } = await freshBridge(
+      `<!doctype html><body><div id="host"></div></body>`,
+    );
+    try {
+      const host = win.document.getElementById("host") as HTMLDivElement;
+      const sr = host.attachShadow({ mode: "open" });
+      const input = win.document.createElement("input");
+      input.type = "text";
+      input.setAttribute("aria-label", "shadow-field");
+      input.getBoundingClientRect = () => rect(10, 10, 120, 24);
+      const sbtn = win.document.createElement("button");
+      sbtn.textContent = "shadow-btn";
+      sbtn.getBoundingClientRect = () => rect(10, 50, 120, 24);
+      sr.append(input, sbtn);
+      host.getBoundingClientRect = () => rect(10, 10, 120, 80);
+
+      let hostInput = 0;
+      let docInput = 0;
+      let docChange = 0;
+      let innerInput = 0;
+      host.addEventListener("input", () => { hostInput++; });
+      win.document.addEventListener("input", () => { docInput++; });
+      win.document.addEventListener("change", () => { docChange++; });
+      input.addEventListener("input", () => { innerInput++; });
+
+      const inputId = String(b.getState().elements.find((e) => e.name === "shadow-field")!.id);
+      const f = b.fill(inputId, "hello");
+      expect(f.ok).toBe(true);
+      expect(input.value).toBe("hello");
+      expect(innerInput).toBeGreaterThanOrEqual(1);
+      expect(hostInput).toBeGreaterThanOrEqual(1);
+      expect(docInput).toBeGreaterThanOrEqual(1);
+      // Per HTML spec `change` remains non-composed (bubbles inside shadow only).
+      expect(docChange).toBe(0);
+
+      // Synthetic mouse sequence (fireMouse) crosses shadow boundary.
+      const btnId = String(
+        b.getState().elements.find((e) => String(e.text) === "shadow-btn")!.id,
+      );
+      let hostMouseDown = 0;
+      let docMouseUp = 0;
+      host.addEventListener("mousedown", () => { hostMouseDown++; });
+      win.document.addEventListener("mouseup", () => { docMouseUp++; });
+      const c = b.click(btnId);
+      expect(c.ok).toBe(true);
+      expect(hostMouseDown).toBeGreaterThanOrEqual(1);
+      expect(docMouseUp).toBeGreaterThanOrEqual(1);
+
+      // pressKey targets inner shadow focused element, not the shadow host.
+      input.focus();
+      let innerKeyDown = 0;
+      let lastKeyTarget: EventTarget | null = null;
+      let lastKeyComposed = false;
+      input.addEventListener("keydown", (ev) => {
+        innerKeyDown++;
+        lastKeyTarget = ev.target;
+        lastKeyComposed = ev.composed;
+      });
+      let hostKeyDown = 0;
+      host.addEventListener("keydown", () => { hostKeyDown++; });
+      const kp = b.pressKey("enter");
+      expect(kp.ok).toBe(true);
+      expect(innerKeyDown).toBe(1);
+      expect(lastKeyTarget).toBe(input);
+      expect(lastKeyComposed).toBe(true);
+      expect(hostKeyDown).toBe(1);
+    } finally {
+      win.close();
+    }
+  });
+
+  it("locateElement invalid selector returns an explicit error envelope (M39 bridge half)", async () => {
+    const { win, b } = await freshBridge(
+      `<!doctype html><body><button>ok</button></body>`,
+    );
+    try {
+      const bad = b.locateElement("[[bad", { by: "selector" }) as unknown as Record<string, unknown>;
+      expect(typeof bad.error).toBe("string");
+      expect(String(bad.error)).toContain("invalid selector");
+      expect(bad.count).toBe(0);
+      expect(bad.candidates).toEqual([]);
+
+      // Normal zero-match selector is NOT an error and has no `error`/`ok:false` envelope.
+      const none = b.locateElement("no-such-element-tag-xyz", { by: "selector" });
+      expect(none.count).toBe(0);
+      expect(none.candidates).toEqual([]);
+      expect("error" in none).toBe(false);
+    } finally {
+      win.close();
+    }
+  });
+
+  it("caps nameOf, document.title, extract text and table/list dimensions at source (M37)", async () => {
+    const { win, b } = await freshBridge(
+      `<!doctype html><title>short title</title><body><article id="art">正文</article></body>`,
+    );
+    try {
+      const btn = win.document.createElement("button");
+      btn.setAttribute("aria-label", "A".repeat(5_000));
+      btn.textContent = "短名";
+      btn.getBoundingClientRect = () => rect(10, 10, 80, 24);
+      win.document.body.appendChild(btn);
+      const item = b.getState().elements.find((e) => e.text === "短名")!;
+      expect(String(item.name).length).toBeLessThanOrEqual(300);
+
+      win.document.title = "T".repeat(1_000);
+      expect(b.getState().title!.length).toBe(200);
+
+      // Normal extract keeps exact key set (no conditional `truncated` key on small pages).
+      const small = b.extract();
+      expect(small.title).toBe("T".repeat(200));
+      expect("truncated" in small).toBe(false);
+
+      // Oversized extract text is capped at source and flagged.
+      const art = win.document.getElementById("art") as HTMLElement;
+      art.textContent = "文".repeat(60_000);
+      const big = b.extract();
+      expect(big.text.length).toBe(50_000);
+      expect(big.truncated).toBe(true);
+      const custom = b.extract(1_234);
+      expect(custom.text.length).toBe(1_234);
+      expect(custom.truncated).toBe(true);
+
+      // extractTable row/cell caps + conditional truncated.
+      const tableHtml = ["<table><thead><tr><th>H1</th><th>H2</th></tr></thead><tbody>"];
+      for (let i = 0; i < 2_050; i++) {
+        tableHtml.push(`<tr><td>r${i}</td><td>${"c".repeat(2_500)}</td></tr>`);
+      }
+      tableHtml.push("</tbody></table>");
+      art.outerHTML = tableHtml.join("");
+      const t = b.extractTable();
+      expect(t.rows.length).toBe(2_000);
+      expect(t.truncated).toBe(true);
+      expect(t.rows[0][1].length).toBeLessThanOrEqual(2_000);
+      expect(t.headers).toEqual(["H1", "H2"]);
+
+      // extractAll container cap.
+      const listDiv = win.document.createElement("div");
+      let inner = "";
+      for (let i = 0; i < 2_050; i++) inner += `<div class="item"><span class="v">v${i}</span></div>`;
+      listDiv.innerHTML = inner;
+      win.document.body.appendChild(listDiv);
+      const all = b.extractAll({ selector: ".item", fields: { v: { selector: ".v" } } });
+      expect(all.count).toBe(2_000);
+      expect(all.truncated).toBe(true);
+      expect(all.rows[0]).toEqual({ v: "v0" });
+
+      // Oversized cell text is ALSO a cut: extractAll must flag it too.
+      const few = b.extractAll({ selector: "table", fields: { t: {} } });
+      expect(few.truncated).toBe(true);
+      const smallHost = win.document.createElement("div");
+      smallHost.innerHTML = `<div class="one"><span class="v">hi</span></div>`;
+      win.document.body.appendChild(smallHost);
+      const smallAll = b.extractAll({ selector: ".one", fields: { v: { selector: ".v" } } });
+      expect("truncated" in smallAll).toBe(false);
+    } finally {
+      win.close();
+    }
+  });
+
+  it("getAriaSnapshot traverses open shadow root children (L06)", async () => {
+    const { win, b } = await freshBridge(
+      `<!doctype html><body><div id="wc-host"></div></body>`,
+    );
+    try {
+      const host = win.document.getElementById("wc-host") as HTMLDivElement;
+      const sr = host.attachShadow({ mode: "open" });
+      sr.innerHTML = `<button aria-label="影子按钮">点</button><a href="/s">影子链接</a>`;
+      const snap = b.getAriaSnapshot({ maxNodes: 200 });
+      const flat: Array<{ role: string; name?: string }> = [];
+      const collect = (nodes: Array<{ role: string; name?: string; children?: unknown[] }>) => {
+        for (const n of nodes) {
+          flat.push(n);
+          if (Array.isArray(n.children)) {
+            collect(n.children as Array<{ role: string; name?: string; children?: unknown[] }>);
+          }
+        }
+      };
+      collect(snap.tree);
+      expect(flat.some((n) => n.role === "button" && n.name?.includes("影子按钮"))).toBe(true);
+      expect(flat.some((n) => n.role === "link" && n.name?.includes("影子链接"))).toBe(true);
+      expect(flat.every((n) => typeof n.role === "string")).toBe(true);
     } finally {
       win.close();
     }

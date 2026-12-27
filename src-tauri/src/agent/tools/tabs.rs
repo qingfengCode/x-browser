@@ -5,7 +5,7 @@
 use tauri::Manager;
 
 use super::events::AgentConfirmEvent;
-use super::util::{arg, confirm_wait, nav_confirm_reason, ConfirmOutcome};
+use super::util::{arg, confirm_wait, is_file_url, nav_confirm_reason, ConfirmOutcome};
 use super::ToolCtx;
 use crate::llm::ToolCall;
 
@@ -25,16 +25,53 @@ pub(crate) fn explicit_tab_ref(raw: &str) -> Option<&str> {
 /// Wait for a history navigation (back/forward) to actually settle.
 /// history.go() is fire-and-forget in the page, and the old fixed 500ms
 /// sleep either cut short slow SPA transitions or wasted time on instant
-/// ones. Bounded at 5s via the bridge's load-waiter; a timeout degrades to
-/// the old "give it a beat" behavior instead of failing the tool.
-async fn wait_history_nav(state: &crate::webview_manager::WebviewManager, tab_id: &str) {
-    if let Ok(wv) = state.tab_webview(tab_id) {
-        let _ =
-            crate::webview_manager::eval_promise_poll(&wv, "window.__xbr.waitForLoad(5000)", 5000)
-                .await;
+/// ones. Uses `eval_promise_poll_wait` (`PollMode::Wait`) so a cross-document
+/// back/forward re-arms its `waitForLoad` slot on the NEW document instead of
+/// polling a destroyed document's slot until timeout.
+/// `Ok(())` = load settled; `Err` = load did not confirm (timeout / error /
+/// cancel) — callers must not report the page as loaded in that case.
+async fn wait_history_nav(
+    state: &crate::webview_manager::WebviewManager,
+    tab_id: &str,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), String> {
+    let wv = state.tab_webview(tab_id)?;
+    let r = crate::webview_manager::eval_promise_poll_wait(
+        &wv,
+        "window.__xbr.waitForLoad(5000)",
+        5000,
+        cancelled,
+    )
+    .await
+    .map_err(|e| format!("加载等待失败：{}", e))?;
+    if r.get("cancelled").and_then(|v| v.as_bool()) == Some(true) {
+        return Err("cancelled by user".into());
+    }
+    if let Some(err) = r.get("error").and_then(|v| v.as_str()) {
+        return Err(err.to_string());
+    }
+    if r.get("ready").and_then(|v| v.as_bool()) == Some(false) {
+        return Err("5s 内未触发 load 事件".into());
     }
     // Small grace for late JS after load (same as navigate's).
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    Ok(())
+}
+
+/// Tool result text for `go_back` / `go_forward`: a clean loaded message only
+/// on `Ok(())`, an explicit not-yet-loaded warning on timeout, and a clear
+/// stop message on task cancel. Pure for unit tests.
+fn history_nav_result(direction: &str, wait: Result<(), String>, is_cancelled: bool) -> String {
+    match wait {
+        Ok(()) => format!("navigated {} in history", direction),
+        Err(_) if is_cancelled => {
+            "用户已停止任务（历史导航的加载等待已取消）。".to_string()
+        }
+        Err(e) => format!(
+            "history {} navigation dispatched, but page load did NOT confirm within 5s（{}）。页面可能仍在加载或处于 SPA 过渡中，请先调用 get_state 或 wait_for_load 确认页面已就绪后再操作，不要直接使用旧的 element_id。",
+            direction, e
+        ),
+    }
 }
 
 pub(super) async fn run(
@@ -72,10 +109,12 @@ pub(super) async fn run(
             // for confirmation, just like a dangerous click — and so does a
             // `file:` target: a page loaded from disk lets every later extract /
             // get_state read local files.
+            let file_target = is_file_url(&target);
             let (reason, dangerous) = nav_confirm_reason(&target, cfg.gate_required("navigate"));
             if dangerous {
                 // Include tc_index like the click branch: parallel tool calls
                 // in one turn must never collide on the same dialog id.
+                controller.cache_app_handle(app);
                 let req_id = format!("{}-{}-{}-nav-{}", task_id, tab_id, step, tc_index);
                 let rx = controller.register(&req_id, task_id);
                 AgentConfirmEvent {
@@ -86,10 +125,21 @@ pub(super) async fn run(
                     action: "navigate".into(),
                     reason,
                     dangerous: true,
+                    // `file:` is a standing local-file exposure even when a
+                    // blanket scene policy supplied the dialog reason.
+                    no_auto_allow: file_target,
                 }
                 .emit(app);
                 match confirm_wait(controller, task_id, &req_id, rx, 120).await {
-                    ConfirmOutcome::Allowed => { /* user allowed — proceed */ }
+                    ConfirmOutcome::Allowed => {
+                        let was_auto = controller.take_auto_approved(&req_id);
+                        if file_target && was_auto {
+                            return Ok(
+                                "file: 本地文件导航必须人工确认，不能使用「本会话默认允许」自动放行；导航已取消。"
+                                    .into(),
+                            );
+                        }
+                    }
                     ConfirmOutcome::Declined => {
                         return Ok("User declined this navigation. Choose a different one.".into());
                     }
@@ -112,16 +162,25 @@ pub(super) async fn run(
             // period for late JS) instead of a fixed sleep. Async result is
             // polled (ExecuteScript doesn't await promises).
             let wv = state.tab_webview(tab_id)?;
-            let r = crate::webview_manager::eval_promise_poll(
+            // Wait flavour (`PollMode::Wait`): re-arms `waitForLoad` on the
+            // navigated-to document and polls the cancel flag every tick.
+            let r = crate::webview_manager::eval_promise_poll_wait(
                 &wv,
                 "window.__xbr.waitForLoad(10000)",
                 10000,
+                || controller.is_cancelled(task_id),
             )
-            .await?;
+            .await
+            .map_err(|e| format!("页面加载未完成：{}", e))?;
+            if controller.is_cancelled(task_id)
+                || r.get("cancelled").and_then(|v| v.as_bool()) == Some(true)
+            {
+                return Ok("用户已停止任务（页面加载等待已取消）。".into());
+            }
             // A navigation that never reached `load` used to still report
             // "navigating to X" as if the page were ready — surface it.
-            // eval_promise_poll also returns an `error` envelope on poll
-            // timeout; only checking `ready` treated that as success.
+            // Poll timeout returns an `error` envelope; only checking `ready`
+            // treated that as success.
             if let Some(err) = r.get("error").and_then(|v| v.as_str()) {
                 return Err(format!("页面加载未完成：{}", err));
             }
@@ -134,14 +193,16 @@ pub(super) async fn run(
         "go_back" => {
             let wvm = app.state::<crate::webview_manager::WebviewManager>();
             crate::webview_manager::go_back(app.clone(), wvm, tab_id.to_string()).await?;
-            wait_history_nav(state, tab_id).await;
-            Ok("navigated back in history".into())
+            let wait = wait_history_nav(state, tab_id, || controller.is_cancelled(task_id)).await;
+            let cancelled = controller.is_cancelled(task_id);
+            Ok(history_nav_result("back", wait, cancelled))
         }
         "go_forward" => {
             let wvm = app.state::<crate::webview_manager::WebviewManager>();
             crate::webview_manager::go_forward(app.clone(), wvm, tab_id.to_string()).await?;
-            wait_history_nav(state, tab_id).await;
-            Ok("navigated forward in history".into())
+            let wait = wait_history_nav(state, tab_id, || controller.is_cancelled(task_id)).await;
+            let cancelled = controller.is_cancelled(task_id);
+            Ok(history_nav_result("forward", wait, cancelled))
         }
         "set_zoom" => {
             let f = args.get("factor").and_then(|v| v.as_f64()).unwrap_or(1.0);
@@ -239,7 +300,11 @@ pub(super) async fn run(
                 None
             };
             if let Some(reason) = reason {
-                if let Err(msg) = super::util::maybe_confirm(
+                let file_new_tab = is_file_url(&crate::webview_manager::resolve_input(
+                    &url_val,
+                    &crate::storage::search_template(app),
+                ));
+                if let Err(msg) = super::util::maybe_confirm_with_auto(
                     app,
                     controller,
                     task_id,
@@ -256,6 +321,7 @@ pub(super) async fn run(
                         }
                     ),
                     reason,
+                    file_new_tab,
                 )
                 .await
                 {
@@ -374,8 +440,30 @@ pub(super) async fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::explicit_tab_ref;
+    use super::{explicit_tab_ref, history_nav_result};
     use crate::agent::tools::util::is_file_url;
+
+    #[test]
+    fn history_nav_timeout_and_cancel_do_not_claim_load_finished() {
+        assert_eq!(
+            history_nav_result("back", Ok(()), false),
+            "navigated back in history"
+        );
+        assert_eq!(
+            history_nav_result("forward", Ok(()), false),
+            "navigated forward in history"
+        );
+        let timeout = history_nav_result(
+            "back",
+            Err("timed out waiting for async result".into()),
+            false,
+        );
+        assert!(timeout.contains("did NOT confirm"), "{timeout}");
+        assert!(timeout.contains("get_state"), "{timeout}");
+        assert!(!timeout.contains("navigated back in history"), "{timeout}");
+        let cancelled = history_nav_result("forward", Err("cancelled by user".into()), true);
+        assert!(cancelled.contains("已停止任务"), "{cancelled}");
+    }
 
     /// An omitted / blank `tab_id` must read as "not specified" — handing it
     /// to the resolver instead matched the first tab with a title.

@@ -57,7 +57,7 @@ describe("toast store", () => {
   it("error prefixes the label and maps the error like errorMessage", () => {
     const toast = useToastStore();
     toast.error("复制失败", new Error("HTTP 401 Unauthorized"));
-    expect(toast.current?.text).toBe("复制失败：API Key 无效或未授权");
+    expect(toast.current?.text).toBe("复制失败：API Key 无效或未授权：HTTP 401 Unauthorized");
     toast.error("保存失败", "disk full");
     expect(toast.current?.text).toBe("保存失败：disk full");
   });

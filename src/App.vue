@@ -497,10 +497,9 @@ function onKeyDown(e: KeyboardEvent) {
   // so the page highlights are actually cleared (a bare showFind=false
   // left stale highlights + query in the webview).
   if (e.key === "Escape") {
-    if (showFind.value) {
-      findBar.value?.close();
-      return;
-    }
+    // Close visible modal overlays BEFORE the FindBar underneath them: Esc on
+    // top of Settings/Library/About must close THAT modal on the first press,
+    // not silently close the find bar hidden behind it and leave modal open.
     if (showAbout.value) {
       showAbout.value = false;
       return;
@@ -511,6 +510,10 @@ function onKeyDown(e: KeyboardEvent) {
     }
     if (showLibrary.value) {
       showLibrary.value = false;
+      return;
+    }
+    if (showFind.value) {
+      findBar.value?.close();
       return;
     }
     // Nothing left to close: Esc leaves full screen — the shortcut every
@@ -550,15 +553,19 @@ function onKeyDown(e: KeyboardEvent) {
     }
   }
   // F12 / Ctrl+Shift+I: toggle devtools for the active tab (a page handles
-  // those itself).
-  if (e.key === "F12" || (ctrl && e.shiftKey && e.key.toLowerCase() === "i")) {
+  // those itself). `!e.repeat` and `!e.altKey` (AltGr = Ctrl+Alt) MUST guard
+  // these branches themselves — they return before the general repeat guard.
+  if (
+    !e.repeat &&
+    (e.key === "F12" || (ctrl && !e.altKey && e.shiftKey && e.key.toLowerCase() === "i"))
+  ) {
     e.preventDefault();
     if (tabs.activeId)
       api.toggleDevtools(tabs.activeId).catch((err) => console.error("[app] devtools:", err));
     return;
   }
-  // F5 / Ctrl+R: reload the active tab (a page takes both natively).
-  if (e.key === "F5" || (ctrl && !e.altKey && e.key.toLowerCase() === "r")) {
+  // F5 / Ctrl+R: reload the active tab (a page takes both natively). No auto-repeat.
+  if (!e.repeat && (e.key === "F5" || (ctrl && !e.altKey && e.key.toLowerCase() === "r"))) {
     e.preventDefault();
     if (tabs.activeId) tabs.reload(tabs.activeId);
     return;

@@ -67,10 +67,32 @@
     arrConcat: Array.prototype.concat,
     hasOwn: Object.prototype.hasOwnProperty,
     matches: window.Element && window.Element.prototype && window.Element.prototype.matches,
+    closest: window.Element && window.Element.prototype && window.Element.prototype.closest,
     getAttribute: window.Element && window.Element.prototype && window.Element.prototype.getAttribute,
     hasAttribute: window.Element && window.Element.prototype && window.Element.prototype.hasAttribute,
+    getBoundingClientRect: window.Element && window.Element.prototype && window.Element.prototype.getBoundingClientRect,
+    elementFromPoint: window.Document && window.Document.prototype && window.Document.prototype.elementFromPoint,
+    shadowElementFromPoint: window.ShadowRoot && window.ShadowRoot.prototype && window.ShadowRoot.prototype.elementFromPoint,
+    create: Object.create,
+    keys: Object.keys,
+    Error: window.Error,
     freeze: Object.freeze,
   };
+  // Snapshot text getters and tree helpers safely (jsdom / older engines may
+  // not implement innerText — guarded so bridge init never throws).
+  (function () {
+    NAT.innerTextGet = null;
+    NAT.textContentGet = null;
+    NAT.getRootNode = window.Node && window.Node.prototype && window.Node.prototype.getRootNode;
+    try {
+      var id = window.HTMLElement && Object.getOwnPropertyDescriptor(window.HTMLElement.prototype, "innerText");
+      if (id && typeof id.get === "function") NAT.innerTextGet = id.get;
+    } catch (e) {}
+    try {
+      var td = window.Node && Object.getOwnPropertyDescriptor(window.Node.prototype, "textContent");
+      if (td && typeof td.get === "function") NAT.textContentGet = td.get;
+    } catch (e) {}
+  })();
   // Invoke a snapshotted native function without touching `.call` or `.apply`
   // at call time: both Function.prototype properties can be replaced later by
   // page script, whereas a bound `call` keeps its own [[Call]] target.
@@ -84,6 +106,91 @@
   function numOf(v) {
     return nativeCall(NAT.Number, undefined, v);
   }
+  // Null-prototype dictionary for external string keys (M35): a page setting
+  // `Object.prototype.foo = ...` can neither inject keys into `for...in` nor
+  // make `dict["constructor"]` read an inherited function.
+  function newDict() {
+    return nativeCall(NAT.create, undefined, null);
+  }
+  function ownKeys(obj) {
+    return nativeCall(NAT.keys, undefined, obj);
+  }
+  function hasOwnKey(obj, key) {
+    try { return nativeCall(NAT.hasOwn, obj, key); } catch (e) { return false; }
+  }
+  function getAttr(el, name) {
+    try {
+      if (!el) return null;
+      if (NAT.getAttribute) return nativeCall(NAT.getAttribute, el, name);
+      return typeof el.getAttribute === "function" ? el.getAttribute(name) : null;
+    } catch (e) { return null; }
+  }
+  function nativeTextContent(el) {
+    if (!el) return "";
+    try {
+      if (NAT.textContentGet) return nativeCall(NAT.textContentGet, el) || "";
+    } catch (e) {}
+    try { return el.textContent || ""; } catch (e) { return ""; }
+  }
+  // Gate label text: never reads page-replaceable `el.innerText` directly.
+  // Uses snapshotted native innerText getter where the engine has one and
+  // native Node.textContent otherwise (jsdom has no innerText getter).
+  function gateInnerText(el) {
+    if (!el) return "";
+    if (NAT.innerTextGet) {
+      try {
+        var t = nativeCall(NAT.innerTextGet, el);
+        if (t) return strOf(t);
+      } catch (e) {}
+    }
+    return nativeTextContent(el);
+  }
+  function nativeRect(el) {
+    try {
+      if (NAT.getBoundingClientRect) return nativeCall(NAT.getBoundingClientRect, el);
+    } catch (e) {}
+    return el.getBoundingClientRect();
+  }
+  function nativeClosest(el, selector) {
+    if (!el) return null;
+    try {
+      if (NAT.closest) return nativeCall(NAT.closest, el, selector);
+      if (typeof el.closest === "function") return el.closest(selector);
+    } catch (e) {}
+    return null;
+  }
+  function nativeMatches(el, selector) {
+    if (!el) return false;
+    try {
+      if (NAT.matches) return nativeCall(NAT.matches, el, selector);
+      if (typeof el.matches === "function") return el.matches(selector);
+    } catch (e) {}
+    return false;
+  }
+  // `closest` across open shadow boundaries via the composed tree (host chain).
+  // Light-DOM ancestor hops are NOT depth-limited (deeply nested markup must
+  // still reach its controlling button/link); only shadow-host transitions are
+  // bounded as a loop guard.
+  function composedClosest(el, selector) {
+    var cur = el;
+    var shadowHops = 0;
+    while (cur) {
+      if (nativeMatches(cur, selector)) return cur;
+      var parent = null;
+      try { parent = cur.parentElement || null; } catch (e) {}
+      if (parent) { cur = parent; continue; }
+      if (++shadowHops > 64) break;
+      var root = null;
+      try {
+        if (NAT.getRootNode) root = nativeCall(NAT.getRootNode, cur);
+        else if (typeof cur.getRootNode === "function") root = cur.getRootNode();
+      } catch (e) { root = null; }
+      var host = null;
+      try { host = root && root.host ? root.host : null; } catch (e) { host = null; }
+      cur = host;
+    }
+    return null;
+  }
   // Snapshot the native `value` descriptors too: getOwnPropertyDescriptor at
   // CALL time returns whatever the page left on the prototype by then.
   var VALUE_DESCS = {};
@@ -93,12 +200,13 @@
       textarea: window.HTMLTextAreaElement,
       select: window.HTMLSelectElement,
     };
-    for (var tag in protos) {
+    var tags = ["input", "textarea", "select"];
+    for (var i = 0; i < tags.length; i++) {
+      var tag = tags[i];
       try {
-        VALUE_DESCS[tag] = Object.getOwnPropertyDescriptor(
-          protos[tag].prototype,
-          "value"
-        );
+        VALUE_DESCS[tag] = protos[tag] && protos[tag].prototype
+          ? Object.getOwnPropertyDescriptor(protos[tag].prototype, "value")
+          : null;
       } catch (e) {
         VALUE_DESCS[tag] = null;
       }
@@ -203,7 +311,7 @@
   // element's signature (tag+role+name+text+href+DOM path) and page position
   // match the previous round, so scrolling / re-rendering / lazy loads don't
   // reshuffle every id (which would make the model click the wrong element).
-  var lastSeen = {}; // signature -> [{ id, px, py, used }]
+  var lastSeen = newDict(); // signature -> [{ id, px, py, used }]
   var idCounter = 0;
   // URL before the most recent ACTION (click/fill/select/scroll/…) — the
   // generic effect probe compares against it to report navigation.
@@ -404,6 +512,23 @@
   // Refill threshold: ask for the next batch while a few are still left, so
   // a refill that is dropped (before `load`) is simply asked for again.
   var SHORTCUT_REFILL_AT = 4;
+  // Coalesced deferred ticket refill (M26): a keydown spends a ticket and then
+  // asks for more. Sending both `key` and `arm` synchronously performs two
+  // `location.href` writes in ONE JS task — the browser supersedes the first
+  // uncommitted navigation with the second, dropping the key report. Defer the
+  // `arm` report to its own task and coalesce bursts into a single timer.
+  var armRefillTimer = null;
+  function scheduleArmRefill() {
+    if (armRefillTimer !== null) return;
+    try {
+      armRefillTimer = setTimeout(function () {
+        armRefillTimer = null;
+        send("arm", {});
+      }, 0);
+    } catch (e) {
+      armRefillTimer = null;
+    }
+  }
 
   function setTicketBatch(tickets) {
     // Only tickets Rust issued are ever honoured — a page calling this with a
@@ -706,14 +831,16 @@
   }
 
   // A short human label for an element, preferring aria/name attributes.
+  // Capped at source (M37) and read through native getAttribute (H02).
   function nameOf(el) {
-    return (
-      el.getAttribute("aria-label") ||
-      el.getAttribute("title") ||
-      el.getAttribute("placeholder") ||
-      el.getAttribute("alt") ||
+    var n = (
+      getAttr(el, "aria-label") ||
+      getAttr(el, "title") ||
+      getAttr(el, "placeholder") ||
+      getAttr(el, "alt") ||
       ""
     ).trim();
+    return n.length > 300 ? n.slice(0, 297) + "..." : n;
   }
 
   function roleOf(el) {
@@ -892,12 +1019,12 @@
   // box (plus its inner border clientLeft/clientTop, where the child document
   // viewport begins) — NEVER add inner window scroll offsets.
   function viewportRectOf(el) {
-    var r = el.getBoundingClientRect();
+    var r = nativeRect(el);
     var left = r.left;
     var top = r.top;
     var fr = el.ownerDocument.defaultView.frameElement;
     while (fr) {
-      var ir = fr.getBoundingClientRect();
+      var ir = nativeRect(fr);
       left += ir.left + (fr.clientLeft || 0);
       top += ir.top + (fr.clientTop || 0);
       fr = fr.ownerDocument.defaultView.frameElement;
@@ -909,7 +1036,7 @@
   // entries) and cap the list at MAX_ELEMENTS, preferring viewport-visible
   // elements so the model sees the most relevant interactables first.
   function dedupeAndCap(els) {
-    var seen = {};
+    var seen = newDict();
     var out = [];
     for (var i = 0; i < els.length; i++) {
       var el = els[i];
@@ -922,9 +1049,9 @@
         roleOf(el),
         nameOf(el),
         textOf(el),
-        el.tagName.toLowerCase() === "a" ? el.getAttribute("href") || "" : "",
-        Math.round(pr.left / 4),
-        Math.round(pr.top / 4),
+        el.tagName.toLowerCase() === "a" ? getAttr(el, "href") || "" : "",
+        nativeCall(NAT.round, Math, pr.left / 4),
+        nativeCall(NAT.round, Math, pr.top / 4),
       ].join("\u0001");
       var score = interactivityScore(el);
       if (seen[sig] !== undefined) {
@@ -936,7 +1063,11 @@
       }
       seen[sig] = { score: score, el: el };
     }
-    for (var k in seen) out.push(seen[k].el);
+    var seenKeys = ownKeys(seen);
+    for (var k = 0; k < seenKeys.length; k++) {
+      var entry = seen[seenKeys[k]];
+      if (entry && entry.el) out.push(entry.el);
+    }
     if (out.length <= MAX_ELEMENTS) return out;
     var vw = window.innerWidth;
     var vh = window.innerHeight;
@@ -970,11 +1101,11 @@
     var els = dedupeAndCap(
       collectActionable(document.documentElement, [], "", { used: 0, max: 240 })
     );
-    var nextSeen = {};
+    var nextSeen = newDict();
     var ids = [];
     var sigs = [];
     var prs = [];
-    var counts = {}; // signature -> count in THIS round
+    var counts = newDict(); // signature -> count in THIS round
     var i, j, el, sig, pr;
     for (i = 0; i < els.length; i++) {
       el = els[i];
@@ -1066,9 +1197,10 @@
       if (!visible(el)) continue;
       var r = el.getBoundingClientRect();
       if (r.width < 40 || r.height < 24) continue;
+      var regionTag = el.tagName.toLowerCase();
       var role =
         el.getAttribute("role") ||
-        REGION_TAG_ROLES[el.tagName.toLowerCase()] ||
+        (hasOwnKey(REGION_TAG_ROLES, regionTag) ? REGION_TAG_ROLES[regionTag] : "") ||
         "region";
       var label = (el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
       lastRegions.push({
@@ -1235,7 +1367,7 @@
     });
     var out = {
       url: location.href,
-      title: document.title || "",
+      title: (document.title || "").slice(0, 200),
       // The visible body text, capped to keep prompt size sane.
       text: (document.body && document.body.innerText ? document.body.innerText : "")
         .slice(0, 2000),
@@ -1335,20 +1467,24 @@
   // Cancel button look like a destructive submit to the danger gate.
   function formSubmitAction(el) {
     var tag = el.tagName;
-    var typeAttr = el.getAttribute("type");
+    var typeAttr = getAttr(el, "type");
     var type = (typeAttr || (tag === "BUTTON" ? "submit" : "text")).toLowerCase();
     var isSubmit = tag === "BUTTON"
       ? type === "submit"
       : (tag === "INPUT" && (type === "submit" || type === "image"));
     if (!isSubmit) return "";
-    var own = el.getAttribute("formaction");
+    var own = getAttr(el, "formaction");
     if (own) return own;
-    return el.form && el.form.getAttribute ? (el.form.getAttribute("action") || "") : "";
+    try {
+      return (el.form && getAttr(el.form, "action")) || "";
+    } catch (e) {
+      return "";
+    }
   }
 
   function inputButtonLabel(el) {
-    if (el.tagName !== "INPUT" || isPassword(el)) return "";
-    var type = (el.getAttribute("type") || "text").toLowerCase();
+    if (!el || el.tagName !== "INPUT" || isPassword(el)) return "";
+    var type = (getAttr(el, "type") || "text").toLowerCase();
     return type === "submit" || type === "button" || type === "reset" ? (el.value || "") : "";
   }
 
@@ -1358,32 +1494,48 @@
   function targetInfo(id) {
     var el = byId(id);
     if (!el) return ["", "", false];
-    var link = el.closest ? el.closest("a[href]") : null;
+    var link = nativeClosest(el, "a[href]");
     var label = [
-      el.innerText || el.textContent,
-      el.getAttribute("aria-label"),
-      el.getAttribute("title"),
+      gateInnerText(el),
+      getAttr(el, "aria-label"),
+      getAttr(el, "title"),
       inputButtonLabel(el),
     ].filter(function (s) { return !!s; }).join(" ").toLowerCase();
     var href = (
-      (link && link.getAttribute("href")) ||
-      el.getAttribute("href") ||
-      formSubmitAction(el)
+      (link && getAttr(link, "href")) ||
+      getAttr(el, "href") ||
+      formSubmitAction(el) ||
+      ""
     ).toLowerCase();
     return [label, href, true];
   }
 
-  // Same-origin iframe descent for the REAL-input danger gate: a click inside
-  // an iframe used to inspect only the <iframe> host (empty label, exists
-  // false), letting a "删除账户" button inside a frame run unconfirmed.
-  function elementFromPointDeep(doc, vx, vy, depth) {
-    if (depth > 8) return null;
-    var hit = null;
-    try {
-      hit = doc.elementFromPoint(vx, vy);
-    } catch (e) {
-      return null;
+  function pointInDoc(doc, vx, vy) {
+    if (NAT.elementFromPoint) {
+      try { return nativeCall(NAT.elementFromPoint, doc, vx, vy); } catch (e) { return null; }
     }
+    // Fallback only on engines where Document.prototype.elementFromPoint did
+    // not exist at bridge init (e.g. jsdom tests supplying their own hit-test).
+    try {
+      return typeof doc.elementFromPoint === "function" ? doc.elementFromPoint(vx, vy) : null;
+    } catch (e) { return null; }
+  }
+
+  function shadowPointIn(sr, vx, vy) {
+    if (NAT.shadowElementFromPoint) {
+      try { return nativeCall(NAT.shadowElementFromPoint, sr, vx, vy); } catch (e) {}
+    }
+    try {
+      return typeof sr.elementFromPoint === "function" ? sr.elementFromPoint(vx, vy) : null;
+    } catch (e) { return null; }
+  }
+
+  // Same-origin iframe + open Shadow DOM descent for the REAL-input danger
+  // gate: a click inside an iframe or shadow root used to inspect only the
+  // outer host (empty label), letting a "删除账户" button inside run unconfirmed.
+  function elementFromPointDeep(doc, vx, vy, depth) {
+    if (depth > 8 || !doc) return null;
+    var hit = pointInDoc(doc, vx, vy);
     if (!hit) return null;
     if (hit.tagName === "IFRAME" || hit.tagName === "FRAME") {
       var sub = null;
@@ -1393,7 +1545,7 @@
         return hit;
       }
       if (sub) {
-        var r = hit.getBoundingClientRect();
+        var r = nativeRect(hit);
         var inner = elementFromPointDeep(
           sub,
           vx - r.left - (hit.clientLeft || 0),
@@ -1404,7 +1556,33 @@
       }
       return hit;
     }
-    return hit;
+    // Descend through open shadow roots with the SAME viewport coordinates
+    // (shadow root lives in this document's viewport coordinate space).
+    var cur = hit;
+    for (var d = 0; cur && d < 8; d++) {
+      var sr = null;
+      try { sr = cur.shadowRoot || null; } catch (e) { sr = null; }
+      if (!sr) break;
+      var shHit = shadowPointIn(sr, vx, vy);
+      if (!shHit || shHit === cur) break;
+      cur = shHit;
+      if (cur.tagName === "IFRAME" || cur.tagName === "FRAME") {
+        var subDoc = null;
+        try { subDoc = cur.contentDocument || null; } catch (e) { subDoc = null; }
+        if (subDoc) {
+          var cr = nativeRect(cur);
+          var subInner = elementFromPointDeep(
+            subDoc,
+            vx - cr.left - (cur.clientLeft || 0),
+            vy - cr.top - (cur.clientTop || 0),
+            depth + 1
+          );
+          if (subInner) return subInner;
+        }
+        break;
+      }
+    }
+    return cur;
   }
 
   // Focus check in the element's OWN tree scope: does not descend into an
@@ -1476,23 +1654,26 @@
       if (el.tagName === "IFRAME" || el.tagName === "FRAME") {
         return ["", "", false];
       }
-      // The hit node is often a text/icon child — judge the control around it.
-      var ctrl = el.closest
-        ? el.closest('a[href], button, [role="button"], [role="link"], input, select, textarea, [onclick]')
-        : null;
+      // The hit node is often a text/icon child — judge the control around it
+      // (crossing open shadow boundaries via composed ancestors).
+      var ctrl = composedClosest(
+        el,
+        'a[href], button, [role="button"], [role="link"], input, select, textarea, [onclick]'
+      );
       if (ctrl) el = ctrl;
     }
-    var link = el.closest ? el.closest("a[href]") : null;
+    var link = composedClosest(el, "a[href]");
     var label = [
-      el.innerText || el.textContent,
-      el.getAttribute("aria-label"),
-      el.getAttribute("title"),
+      gateInnerText(el),
+      getAttr(el, "aria-label"),
+      getAttr(el, "title"),
       inputButtonLabel(el),
     ].filter(function (s) { return !!s; }).join(" ").toLowerCase().slice(0, 200);
     var href = (
-      (link && link.getAttribute("href")) ||
-      el.getAttribute("href") ||
-      formSubmitAction(el)
+      (link && getAttr(link, "href")) ||
+      getAttr(el, "href") ||
+      formSubmitAction(el) ||
+      ""
     ).toLowerCase();
     return [label, href, true];
   }
@@ -1514,7 +1695,19 @@
     var total = 0;
     if (by === "selector") {
       var matched = [];
-      try { matched = nativeCall(NAT.arrayFrom, undefined, document.querySelectorAll(q)); } catch (e) { matched = []; }
+      try {
+        matched = nativeCall(NAT.arrayFrom, undefined, document.querySelectorAll(q));
+      } catch (e) {
+        // Invalid CSS selector is an ERROR, never a benign "0 matches" (M39).
+        return {
+          error: "invalid selector: " + q + " (" + errText(e) + ")",
+          count: 0,
+          truncated: false,
+          candidates: [],
+          query: q,
+          by: by,
+        };
+      }
       total = matched.length;
       for (var i = 0; i < matched.length && out.length < limit; i++) {
         var m = matched[i];
@@ -1806,7 +1999,7 @@
 
   function detectObstacle() {
     var obstacles = [];
-    var seen = {};
+    var seen = newDict();
     // Same-origin iframes are inspectable directly; cross-origin ones leak
     // their src attribute — the fingerprint lives in the URL either way.
     forEachSameOriginFrame(document, function (doc) {
@@ -1932,7 +2125,8 @@
     if (!form || typeof form.requestSubmit !== "function") return;
     if (key.defaultPrevented || frameworkWired(box, form)) return;
     var reacted = false;
-    var observer = new MutationObserver(function () { reacted = true; });
+    if (typeof NAT.MutationObserver !== "function") return;
+    var observer = new NAT.MutationObserver(function () { reacted = true; });
     observer.observe(document.documentElement, {
       childList: true,
       subtree: true,
@@ -2119,12 +2313,12 @@
   }
 
   function installChangeTracker() {
-    if (changeObs) return;
+    if (changeObs || typeof NAT.MutationObserver !== "function") return;
     // Baseline URL/title at install time so the first getState() doesn't
     // report a spurious urlChanged/titleChanged.
     changeCounts = { added: 0, removed: 0, attr: 0, first: "", url: location.href, title: document.title };
     changeDetail = { added: [], removed: [], changed: [] };
-    changeObs = new MutationObserver(function (mutations) {
+    changeObs = new NAT.MutationObserver(function (mutations) {
       for (var i = 0; i < mutations.length; i++) {
         var m = mutations[i];
         // Skip the engine's own bookkeeping: data-xb-id rewrites from index()
@@ -2390,10 +2584,11 @@
   // just `click`, so click() fires the whole real-browser order: pointerdown →
   // mousedown → focus → pointerup → mouseup → click.
   function fireMouse(el, type, detail, buttons) {
-    var r = el.getBoundingClientRect();
+    var r = nativeRect(el);
     var opts = {
       bubbles: true,
       cancelable: true,
+      composed: true,
       // clientX/Y are frame-local; nested iframes get correct coords because
       // the event is dispatched on the element inside its own document.
       clientX: r.left + r.width / 2,
@@ -2578,8 +2773,8 @@
     var vr = viewportRectOf(el);
     return {
       ok: true,
-      x: Math.round(vr.left + vr.width / 2),
-      y: Math.round(vr.top + vr.height / 2),
+      x: nativeCall(NAT.round, Math, vr.left + vr.width / 2),
+      y: nativeCall(NAT.round, Math, vr.top + vr.height / 2),
     };
   }
 
@@ -2613,7 +2808,7 @@
     if (isContentEditableEl(el)) {
       var ceText = value == null ? "" : strOf(value);
       el.textContent = ceText;
-      el.dispatchEvent(new NAT.Event("input", { bubbles: true }));
+      el.dispatchEvent(new NAT.Event("input", { bubbles: true, composed: true }));
       el.dispatchEvent(new NAT.Event("change", { bubbles: true }));
       var ceNow = ceTextOf(el);
       var outCe = { ok: true, valueMatched: ceNow === ceText };
@@ -2633,7 +2828,7 @@
       } else {
         el.value = expected;
       }
-      el.dispatchEvent(new NAT.Event("input", { bubbles: true }));
+      el.dispatchEvent(new NAT.Event("input", { bubbles: true, composed: true }));
       el.dispatchEvent(new NAT.Event("change", { bubbles: true }));
       // Immediate read-back: the engine merges it into the tool result; the
       // 300ms actionProbe re-checks for framework rollbacks.
@@ -2670,6 +2865,16 @@
     // read-back checks the value the insertion should produce. Comparing the
     // final value with the typed text alone matched only an empty field and
     // reported every pre-filled one as "not written".
+    // `<input type=number>` sanitizes intermediate strings ("-", "12.") to ""
+    // on write (M33). Track a logical value + logical caret and compute each
+    // step from THAT instead of reading back the browser-sanitized el.value.
+    var isNumberInput =
+      !isCE &&
+      el.tagName === "INPUT" &&
+      strOf(el.type || attrValue(el, "type") || "").toLowerCase() === "number";
+    var logicalVal = "";
+    var logicalPos = 0;
+    var logicalEnd = 0;
     var expected = null;
     if (isCE) {
       var ceBefore = ceTextOf(el);
@@ -2682,6 +2887,9 @@
       var pos0 = el.selectionStart != null ? el.selectionStart : s0.length;
       var end0 = el.selectionEnd != null ? el.selectionEnd : s0.length;
       expected = s0.slice(0, pos0) + text + s0.slice(end0);
+      logicalVal = s0;
+      logicalPos = pos0;
+      logicalEnd = end0;
     }
 
     function key(type, ch) {
@@ -2691,6 +2899,7 @@
         return el.dispatchEvent(new NAT.KeyboardEvent(type, {
           bubbles: true,
           cancelable: true,
+          composed: true,
           key: ch,
           keyCode: ch ? ch.charCodeAt(0) : 0,
           which: ch ? ch.charCodeAt(0) : 0,
@@ -2716,10 +2925,21 @@
           el.appendChild(n);
         }
       } else {
-        var s = strOf(el.value);
-        var pos = el.selectionStart != null ? el.selectionStart : s.length;
-        var end = el.selectionEnd != null ? el.selectionEnd : s.length;
+        var s = isNumberInput ? logicalVal : strOf(el.value);
+        var pos = isNumberInput
+          ? logicalPos
+          : (el.selectionStart != null ? el.selectionStart : s.length);
+        var end = isNumberInput
+          ? logicalEnd
+          : (el.selectionEnd != null ? el.selectionEnd : s.length);
         var next = s.slice(0, pos) + ch + s.slice(end);
+        if (isNumberInput) {
+          // Advance logical state BEFORE writing sanitized DOM value so the
+          // next char still sees "-" from "-", "." from "12.", etc.
+          logicalVal = next;
+          logicalPos = pos + ch.length;
+          logicalEnd = logicalPos;
+        }
         if (desc && desc.set) nativeCall(desc.set, el, next);
         else el.value = next;
         var np = pos + ch.length;
@@ -2749,7 +2969,7 @@
             error: "无法写入该元素（" + errText(e) + "）",
           };
         }
-        el.dispatchEvent(new NAT.Event("input", { bubbles: true }));
+        el.dispatchEvent(new NAT.Event("input", { bubbles: true, composed: true }));
       }
       key("keyup", ch);
     }
@@ -2760,6 +2980,10 @@
     var typed = { ok: true };
     if (expected !== null) typed.valueMatched = now === expected;
     if (!isPassword(el)) typed.valueNow = short(now);
+    if (isNumberInput && expected !== null && now !== expected) {
+      typed.ok = false;
+      typed.error = "number input value sanitized mismatch";
+    }
     return typed;
   }
 
@@ -2821,19 +3045,27 @@
   }
 
   // Extract the article text as plain text (no markdown dependency injected).
-  // Falls back to a heuristic main-content grab.
-  function extract() {
+  // Falls back to a heuristic main-content grab. Source-capped (M37) before
+  // the bridge serializes the result across ExecuteScript and IPC.
+  function extract(maxChars) {
     var main =
       document.querySelector("article") ||
       document.querySelector("main") ||
       document.querySelector('[role="main"]');
     var root = main || document.body;
-    var text = root ? root.innerText.trim() : "";
-    return {
+    var text = root ? (root.innerText || nativeTextContent(root) || "").trim() : "";
+    var limit =
+      typeof maxChars === "number" && nativeIsFinite(maxChars) && maxChars > 0
+        ? nativeCall(NAT.round, Math, maxChars)
+        : 50000;
+    var truncated = text.length > limit;
+    var out = {
       url: location.href,
-      title: document.title || "",
-      text: text,
+      title: (document.title || "").slice(0, 200),
+      text: truncated ? text.slice(0, limit) : text,
     };
+    if (truncated) out.truncated = true;
+    return out;
   }
 
   // --- find in page ---------------------------------------------------------
@@ -2928,47 +3160,68 @@
 
   // --- structured extraction (crawler / analytics) -------------------------
 
+  var MAX_EXTRACT_ROWS = 2000;
+  var MAX_EXTRACT_COLS = 100;
+  var MAX_FIELD_CHARS = 2000;
+
+  function extractFieldValue(el, field, markCut) {
+    var v = field.attr
+      ? (getAttr(el, field.attr) || "")
+      : (el.innerText || nativeTextContent(el) || "").trim();
+    if (v.length > MAX_FIELD_CHARS) {
+      if (markCut) markCut();
+      return v.slice(0, MAX_FIELD_CHARS);
+    }
+    return v;
+  }
+
   // Resolve a single field from a container element.
   // field = { selector, attr?, text? } where attr is "href"/"src"/... and text
-  // defaults to innerText. Returns "" if not found.
-  function readField(container, field) {
+  // defaults to innerText. Returns "" if not found (capped at MAX_FIELD_CHARS).
+  function readField(container, field, markCut) {
     var el = field.selector ? container.querySelector(field.selector) : container;
     if (!el) return "";
-    if (field.attr) return el.getAttribute(field.attr) || "";
-    return (el.innerText || el.textContent || "").trim();
+    return extractFieldValue(el, field, markCut);
   }
 
   // Extract a list of records from a list page.
   // opts = { selector, fields: { name: {selector, attr?} } }
   // Each element matching `selector` becomes one record; `fields` maps output
-  // keys to {selector, attr?} resolved relative to that element.
+  // keys to {selector, attr?} resolved relative to that element. Row/cell counts
+  // are capped at source (M37); `truncated: true` is added only when cut.
   function extractAll(opts) {
     opts = opts || {};
     var sel = opts.selector || opts.container;
     var fields = opts.fields || {};
     var containers;
     try {
-      containers = sel ? Array.from(document.querySelectorAll(sel)) : [];
+      containers = sel ? nativeCall(NAT.arrayFrom, undefined, document.querySelectorAll(sel)) : [];
     } catch (e) {
       // An invalid selector used to throw out of the whole eval; the engine
       // then surfaced a bare `null` with no explanation.
       return { error: "invalid selector: " + sel, count: 0, rows: [], url: location.href };
     }
+    var truncated = containers.length > MAX_EXTRACT_ROWS;
+    var markCut = function () { truncated = true; };
+    var chosen = truncated ? nativeCall(NAT.arrSlice, containers, 0, MAX_EXTRACT_ROWS) : containers;
     var rows;
     try {
-      rows = containers.map(function (c) {
-        var row = {};
-        for (var key in fields) {
-          if (Object.prototype.hasOwnProperty.call(fields, key)) {
-            row[key] = readField(c, fields[key] || {});
-          }
+      var keys = ownKeys(fields);
+      if (keys.length > MAX_EXTRACT_COLS) truncated = true;
+      rows = chosen.map(function (c) {
+        var row = newDict();
+        for (var ki = 0; ki < keys.length && ki < MAX_EXTRACT_COLS; ki++) {
+          var key = keys[ki];
+          row[key] = readField(c, fields[key] || {}, markCut);
         }
         return row;
       });
     } catch (e) {
       return { error: "invalid field selector: " + (e && e.message), count: 0, rows: [], url: location.href };
     }
-    return { count: rows.length, rows: rows, url: location.href };
+    var out = { count: rows.length, rows: rows, url: location.href };
+    if (truncated) out.truncated = true;
+    return out;
   }
 
   // Extract a single record (one container) by selector + fields.
@@ -2982,21 +3235,26 @@
     }
     if (!root) return { found: false, row: {}, url: location.href };
     var fields = opts.fields || {};
-    var row = {};
+    var row = newDict();
+    var truncated = false;
+    var markCut = function () { truncated = true; };
     try {
-      for (var key in fields) {
-        if (Object.prototype.hasOwnProperty.call(fields, key)) {
-          row[key] = readField(root, fields[key] || {});
-        }
+      var keys = ownKeys(fields);
+      if (keys.length > MAX_EXTRACT_COLS) truncated = true;
+      for (var ki = 0; ki < keys.length && ki < MAX_EXTRACT_COLS; ki++) {
+        var key = keys[ki];
+        row[key] = readField(root, fields[key] || {}, markCut);
       }
     } catch (e) {
       return { error: "invalid field selector: " + (e && e.message), found: false, row: {}, url: location.href };
     }
-    return { found: true, row: row, url: location.href };
+    var out = { found: true, row: row, url: location.href };
+    if (truncated) out.truncated = true;
+    return out;
   }
 
   // Extract a <table> to { headers: [...], rows: [[...]] }. Handles colspan by
-  // repeating the last header value into merged cells.
+  // repeating the last header value into merged cells. Capped at source (M37).
   function extractTable(opts) {
     opts = opts || {};
     var table;
@@ -3007,25 +3265,47 @@
     }
     if (!table) return { found: false, headers: [], rows: [], url: location.href };
     var headers = [];
+    var truncated = false;
     var thead = table.querySelector("thead");
     var firstRow = (thead && thead.querySelector("tr")) || table.querySelector("tr");
     if (firstRow) {
-      headers = Array.from(firstRow.querySelectorAll("th,td")).map(function (c) {
-        return (c.innerText || c.textContent || "").trim();
-      });
+      var hCells = firstRow.querySelectorAll("th,td");
+      if (hCells.length > MAX_EXTRACT_COLS) truncated = true;
+      for (var h = 0; h < hCells.length && h < MAX_EXTRACT_COLS; h++) {
+        var hv = (hCells[h].innerText || nativeTextContent(hCells[h]) || "").trim();
+        if (hv.length > MAX_FIELD_CHARS) {
+          hv = hv.slice(0, MAX_FIELD_CHARS);
+          truncated = true;
+        }
+        nativeCall(NAT.arrPush, headers, hv);
+      }
     }
     var body = table.querySelector("tbody") || table;
-    var rows = Array.from(body.querySelectorAll("tr"))
-      .filter(function (tr) {
-        // Skip the header row in tbody.
-        return tr !== firstRow;
-      })
-      .map(function (tr) {
-        return Array.from(tr.querySelectorAll("td,th")).map(function (c) {
-          return (c.innerText || c.textContent || "").trim();
-        });
-      });
-    return { found: true, headers: headers, rows: rows, url: location.href };
+    var trs = body.querySelectorAll("tr");
+    var rows = [];
+    for (var i = 0; i < trs.length; i++) {
+      var tr = trs[i];
+      if (tr === firstRow) continue;
+      if (rows.length >= MAX_EXTRACT_ROWS) {
+        truncated = true;
+        break;
+      }
+      var cells = tr.querySelectorAll("td,th");
+      if (cells.length > MAX_EXTRACT_COLS) truncated = true;
+      var row = [];
+      for (var j = 0; j < cells.length && j < MAX_EXTRACT_COLS; j++) {
+        var cv = (cells[j].innerText || nativeTextContent(cells[j]) || "").trim();
+        if (cv.length > MAX_FIELD_CHARS) {
+          cv = cv.slice(0, MAX_FIELD_CHARS);
+          truncated = true;
+        }
+        nativeCall(NAT.arrPush, row, cv);
+      }
+      nativeCall(NAT.arrPush, rows, row);
+    }
+    var out = { found: true, headers: headers, rows: rows, url: location.href };
+    if (truncated) out.truncated = true;
+    return out;
   }
 
   // Extract all links on the page (optionally scoped by selector).
@@ -3038,14 +3318,22 @@
       return { error: "invalid selector: " + opts.selector, count: 0, links: [], url: location.href };
     }
     var root = scope || document;
-    var anchors = Array.from(root.querySelectorAll("a[href]"));
-    var links = anchors.map(function (a) {
-      return {
-        text: (a.innerText || a.textContent || "").trim().slice(0, 120),
-        href: a.href,
-      };
-    });
-    return { count: links.length, links: links, url: location.href };
+    var anchors = root.querySelectorAll("a[href]");
+    var links = [];
+    var truncated = anchors.length > MAX_EXTRACT_ROWS;
+    for (var i = 0; i < anchors.length && i < MAX_EXTRACT_ROWS; i++) {
+      var a = anchors[i];
+      var ltext = (a.innerText || nativeTextContent(a) || "").trim();
+      var lhref = strOf(a.href || "");
+      if (ltext.length > 120 || lhref.length > 2048) truncated = true;
+      nativeCall(NAT.arrPush, links, {
+        text: ltext.slice(0, 120),
+        href: lhref.slice(0, 2048),
+      });
+    }
+    var out = { count: links.length, links: links, url: location.href };
+    if (truncated) out.truncated = true;
+    return out;
   }
 
   // --- waiting primitives (SPA / pagination) --------------------------------
@@ -3058,36 +3346,65 @@
   function waitForSelector(selector, timeout, state) {
     timeout = timeout == null ? 8000 : Math.max(0, Number(timeout) || 0);
     state = state || "visible";
+    // Validate selector syntax up front (L05): an invalid selector must REJECT
+    // (armSlot stores {error: ...} and Rust wait_checked rejects) instead of
+    // being swallowed as "element absent" -> immediate found:true on detached.
+    try {
+      document.querySelector(selector);
+    } catch (e) {
+      return new NAT.Promise(function (_resolve, reject) {
+        try { reject(new NAT.Error("invalid selector: " + selector + " (" + errText(e) + ")")); }
+        catch (err) { reject(new NAT.Error("invalid selector: " + selector)); }
+      });
+    }
     return new NAT.Promise(function (resolve) {
+      var invalidSelector = false;
+      var done = false;
+      var obs = null;
+      var timer = null;
+      function finish(result) {
+        if (done) return;
+        done = true;
+        if (timer !== null) { try { clearTimeout(timer); } catch (e) {} timer = null; }
+        if (obs) { try { obs.disconnect(); } catch (e) {} obs = null; }
+        resolve(result);
+      }
       function satisfied() {
+        if (invalidSelector) return false;
         var el = null;
-        try { el = document.querySelector(selector); } catch (e) {}
+        try { el = document.querySelector(selector); } catch (e) { invalidSelector = true; return false; }
         if (state === "attached") return !!el;
         if (state === "detached") return !el;
         if (state === "hidden") return !!el && !visible(el);
         return !!el && visible(el);
       }
-      if (satisfied()) return resolve({ found: true, state: state });
+      if (satisfied()) { finish({ found: true, state: state }); return; }
       var start = Date.now();
-      var obs = new MutationObserver(function () {
-        if (satisfied()) {
-          obs.disconnect();
-          resolve({ found: true, state: state });
-        } else if (Date.now() - start > timeout) {
-          obs.disconnect();
-          resolve({ found: false, state: state });
+      if (typeof NAT.MutationObserver === "function" && document.documentElement) {
+        obs = new NAT.MutationObserver(function () {
+          if (done) return;
+          if (satisfied()) {
+            finish({ found: true, state: state });
+          } else if (Date.now() - start > timeout) {
+            finish({ found: false, state: state });
+          }
+        });
+        try {
+          obs.observe(document.documentElement, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ["class", "style", "hidden"],
+          });
+        } catch (e) {
+          try { obs.disconnect(); } catch (e2) {}
+          obs = null;
         }
-      });
-      obs.observe(document.documentElement, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ["class", "style", "hidden"],
-      });
-      // Hard timeout fallback in case MutationObserver stalls.
-      setTimeout(function () {
-        obs.disconnect();
-        resolve({ found: satisfied(), state: state });
+      }
+      // Hard timeout fallback in case MutationObserver stalls or is absent.
+      timer = setTimeout(function () {
+        timer = null;
+        finish({ found: satisfied(), state: state });
       }, timeout);
     });
   }
@@ -3482,6 +3799,7 @@
     var opts = {
       bubbles: true,
       cancelable: true,
+      composed: true,
       key: keyValue,
       code: codeValue,
       ctrlKey: ctrl,
@@ -3489,15 +3807,11 @@
       altKey: alt,
       metaKey: meta,
     };
-    var el = document.activeElement || document.body;
-    // Focus is frame-local: when the page's focus sits inside a same-origin
-    // iframe the top document's activeElement is the <iframe> itself, and the
-    // key would land on the frame element instead of the field that has focus.
-    try {
-      for (var d = 0; d < 4 && el && el.tagName === "IFRAME" && el.contentDocument; d++) {
-        el = el.contentDocument.activeElement || el.contentDocument.body || el;
-      }
-    } catch (e) { /* cross-origin frame — keep the frame element */ }
+    // Resolve focus through BOTH same-origin iframes and open shadow roots
+    // (document.activeElement on a shadow host hides the inner focused input).
+    var el = null;
+    try { el = activeElementDeep(document, 0); } catch (e) { el = null; }
+    el = el || document.body;
     // Whether a page handler cancelled the key (its default action). A
     // synthetic event has no default action to cancel, but the flag still
     // tells a caller whether anyone took charge of the key — `intentSearch`
@@ -3507,8 +3821,8 @@
       var ev = new NAT.KeyboardEvent(type, opts);
       // keyCode/which aren't in the KeyboardEventInit dict — attach explicitly.
       try {
-        Object.defineProperty(ev, "keyCode", { value: keyCode });
-        Object.defineProperty(ev, "which", { value: keyCode });
+        nativeCall(NAT.defineProperty, Object, ev, "keyCode", { value: keyCode });
+        nativeCall(NAT.defineProperty, Object, ev, "which", { value: keyCode });
       } catch (e) {}
       if (type !== "keyup" && !el.dispatchEvent(ev)) defaultPrevented = true;
     });
@@ -3660,7 +3974,7 @@
     }
     // Minimal DataTransfer-compatible bag for engines without a public
     // DataTransfer constructor (e.g. jsdom).
-    var store = {};
+    var store = newDict();
     return {
       dropEffect: "none",
       effectAllowed: "all",
@@ -4512,7 +4826,7 @@
     if (tag === "section" && (el.getAttribute("aria-label") || el.hasAttribute("aria-labelledby"))) {
       return "region";
     }
-    return ARIA_TAG_ROLES[tag] || "";
+    return hasOwnKey(ARIA_TAG_ROLES, tag) ? ARIA_TAG_ROLES[tag] : "";
   }
 
   // Accessible name per the accname algorithm (simplified): aria-labelledby →
@@ -4564,6 +4878,22 @@
     var budgetExceeded = false;
     var depthLimited = false;
 
+    // Light DOM children plus open shadow root children (L06) — plain array
+    // built via native push so patched Array.prototype methods cannot interfere.
+    // shadowRoot is a separate subtree (never contains its host), so no cycle.
+    function lightAndShadowChildren(el) {
+      var list = [];
+      var kids = el.children || [];
+      for (var i = 0; i < kids.length; i++) nativeCall(NAT.arrPush, list, kids[i]);
+      var sr = null;
+      try { sr = el.shadowRoot || null; } catch (e) { sr = null; }
+      if (sr) {
+        var skids = sr.children || [];
+        for (var j = 0; j < skids.length; j++) nativeCall(NAT.arrPush, list, skids[j]);
+      }
+      return list;
+    }
+
     function walk(el, depth, out) {
       if (count >= maxNodes) {
         budgetExceeded = true;
@@ -4612,7 +4942,7 @@
             }
           }
         } else if (["button", "link", "textbox", "checkbox", "radio", "img", "slider"].indexOf(role) === -1) {
-          var kids = el.children || [];
+          var kids = lightAndShadowChildren(el);
           for (var i = 0; i < kids.length && count < maxNodes; i++) {
             walk(kids[i], depth + 1, children);
           }
@@ -4620,7 +4950,7 @@
         if (children.length) node.children = children;
         out.push(node);
       } else {
-        var all = el.children || [];
+        var all = lightAndShadowChildren(el);
         for (var i = 0; i < all.length && count < maxNodes; i++) {
           walk(all[i], depth + 1, out);
         }
@@ -4701,7 +5031,7 @@
       }
       // 3. Duplicate ids (break label[for] / aria-labelledby lookups).
       if (!seenDupIds) {
-        var ids = {};
+        var ids = newDict();
         var dupEl = null;
         var idList = doc.querySelectorAll("[id]");
         for (var i = 0; i < idList.length; i++) {
@@ -5212,8 +5542,10 @@
       e.stopImmediatePropagation();
       if (shortcutAt >= shortcutTickets.length) return;
       send("key", { c: combo, t: shortcutTickets[shortcutAt++] });
-      // Running low: ask for the next batch before the user runs out.
-      if (shortcutTickets.length - shortcutAt <= SHORTCUT_REFILL_AT) send("arm", {});
+      // Running low: ask for the next batch before the user runs out, in a
+      // LATER task so this key's pseudo-navigation commits first (M26) and
+      // rapid bursts share one refill timer instead of racing location.href.
+      if (shortcutTickets.length - shortcutAt <= SHORTCUT_REFILL_AT) scheduleArmRefill();
     },
     true
   );

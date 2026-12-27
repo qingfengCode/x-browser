@@ -831,6 +831,33 @@ pub async fn call_tool(
     full_name: &str,
     args: serde_json::Value,
 ) -> Result<String, String> {
+    call_tool_inner(app, full_name, args, std::future::pending::<()>()).await
+}
+
+/// [`call_tool`] with an external cancellation future (the built-in Agent's
+/// `controller.wait_cancelled(task_id)`). When `cancel` completes before the
+/// response, the call stops waiting immediately, sends `notifications/cancelled`
+/// (bounded by the cancel-delivery grace) so the remote server can abort and
+/// rmcp drops its pending responder, and returns a cancellation error
+/// distinguishable from a 60s timeout.
+pub(crate) async fn call_tool_cancellable(
+    app: &AppHandle,
+    full_name: &str,
+    args: serde_json::Value,
+    cancel: impl std::future::Future<Output = ()> + Send,
+) -> Result<String, String> {
+    call_tool_inner(app, full_name, args, cancel).await
+}
+
+async fn call_tool_inner<F>(
+    app: &AppHandle,
+    full_name: &str,
+    args: serde_json::Value,
+    cancel: F,
+) -> Result<String, String>
+where
+    F: std::future::Future<Output = ()> + Send,
+{
     let state = app.state::<McpClientState>();
     let (server_id, tool_name) = {
         let bindings = state.wire_names.lock();
@@ -895,15 +922,17 @@ pub async fn call_tool(
     let request = ClientRequest::CallToolRequest(CallToolRequest::new(params));
 
     // `send_cancellable_request` gives us a real request id and peer channel.
-    // On timeout we do NOT just drop the future: `run_with_timeout_and_cancel`
-    // explicitly delivers `notifications/cancelled` for that request id before
-    // returning. In rmcp 3.1's service loop (service.rs `SendTaskResult::Notification`
-    // handling, lines ~1457-1466), a `CancelledNotificationParam.request_id`
-    // removes the original request's oneshot sender from `local_responder_pool`
-    // and drops it — so neither the remote operation nor the responder entry is
-    // leaked. `no_options()` sets `reset_timeout_on_progress = false` and creates
-    // no progress watcher and no subscription channel, making `notify_cancelled`
-    // equivalent to `RequestHandle::cancel` for cleanup.
+    // On timeout OR user cancel we do NOT just drop the future:
+    // `run_with_timeout_and_cancel` explicitly delivers `notifications/cancelled`
+    // for that request id before returning (and the Drop guard fires if our
+    // outer future itself is dropped mid-await). In rmcp 3.1's service loop
+    // (service.rs `SendTaskResult::Notification` handling, lines ~1457-1466),
+    // a `CancelledNotificationParam.request_id` removes the original request's
+    // oneshot sender from `local_responder_pool` and drops it — so neither the
+    // remote operation nor the responder entry is leaked. `no_options()` sets
+    // `reset_timeout_on_progress = false` and creates no progress watcher and
+    // no subscription channel, making `notify_cancelled` equivalent to
+    // `RequestHandle::cancel` for cleanup.
     let handle = client_peer
         .send_cancellable_request(request, PeerRequestOptions::no_options())
         .await
@@ -916,30 +945,49 @@ pub async fn call_tool(
         })?;
     let peer = handle.peer.clone();
     let request_id = handle.id.clone();
+    let mut drop_guard = InFlightMcpCancelGuard {
+        peer: peer.clone(),
+        request_id: request_id.clone(),
+        armed: true,
+    };
     let response = async move {
         handle
             .rx
             .await
             .unwrap_or(Err(ServiceError::TransportClosed))
     };
+    let cancelled_by_user = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag_in_cb = std::sync::Arc::clone(&cancelled_by_user);
     let raw = run_with_timeout_and_cancel(
         Duration::from_secs(MCP_CALL_TIMEOUT_SECS),
         Duration::from_secs(CANCEL_DELIVERY_GRACE_SECS),
         response,
-        move || async move {
-            if let Err(e) = peer
-                .notify_cancelled(CancelledNotificationParam::new(
-                    Some(request_id),
-                    Some("external MCP tool call timeout".to_string()),
-                ))
-                .await
-            {
-                log::warn!("failed to deliver MCP tool cancellation notification: {e}");
+        cancel,
+        move |reason: &'static str| {
+            if reason != "timeout" {
+                flag_in_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            async move {
+                if let Err(e) = peer
+                    .notify_cancelled(CancelledNotificationParam::new(
+                        Some(request_id),
+                        Some(format!("external MCP tool call {}", reason)),
+                    ))
+                    .await
+                {
+                    log::warn!("failed to deliver MCP tool cancellation notification: {e}");
+                }
             }
         },
     )
     .await;
+    // `run_with_timeout_and_cancel` already delivered (and awaited, bounded by
+    // grace) the notification on timeout/cancel — do not send a duplicate.
+    drop_guard.armed = false;
     let Some(raw) = raw else {
+        if cancelled_by_user.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(tool_cancelled_message(full_name));
+        }
         return Err(tool_timeout_message(full_name));
     };
     let server_result = raw.map_err(|e| {
@@ -960,43 +1008,91 @@ pub async fn call_tool(
     map_call_tool_response(full_name, resp)
 }
 
-/// Await `response` up to `timeout`; on timeout run (and await) `on_timeout`
-/// — the cancellation callback — before returning `None`. Delivery itself is
-/// bounded by `cancel_grace` so a wedged transport cannot hang the agent; once
-/// the cancel notification is queued in rmcp's peer channel, rmcp's service
-/// task still sends it and removes the pending responder even if we stop waiting.
-async fn run_with_timeout_and_cancel<T, R, C, CF>(
+/// Best-effort `notifications/cancelled` if the future awaiting an in-flight
+/// request is dropped from OUTSIDE (e.g. an outer `tokio::select!` client-cancel
+/// branch winning and dropping `call_tool_cancellable`). Disarmed as soon as
+/// `run_with_timeout_and_cancel` finishes its own timeout/cancel notification.
+struct InFlightMcpCancelGuard {
+    peer: rmcp::service::Peer<RoleClient>,
+    request_id: rmcp::model::RequestId,
+    armed: bool,
+}
+
+impl Drop for InFlightMcpCancelGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let peer = self.peer.clone();
+        let request_id = self.request_id.clone();
+        // `Handle::try_current` never panics if dropped during runtime teardown.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            std::mem::drop(handle.spawn(async move {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(CANCEL_DELIVERY_GRACE_SECS),
+                    peer.notify_cancelled(CancelledNotificationParam::new(
+                        Some(request_id),
+                        Some(
+                            "external MCP tool call cancelled (caller dropped request)".to_string(),
+                        ),
+                    )),
+                )
+                .await;
+            }));
+        }
+    }
+}
+
+/// Await `response` up to `timeout` OR until `cancel` completes; on timeout OR
+/// external cancel run (and await) `on_stop` with `"timeout"` or
+/// `"cancelled by user"` — before returning `None`. Delivery itself is bounded
+/// by `cancel_grace` so a wedged transport cannot hang the agent; once the
+/// cancel notification is queued in rmcp's peer channel, rmcp's service task
+/// still sends it and removes the pending responder even if we stop waiting.
+async fn run_with_timeout_and_cancel<T, R, F, C, CF>(
     timeout: Duration,
     cancel_grace: Duration,
     response: R,
-    on_timeout: C,
+    cancel: F,
+    on_stop: C,
 ) -> Option<T>
 where
     R: std::future::Future<Output = T>,
-    C: FnOnce() -> CF,
+    F: std::future::Future<Output = ()>,
+    C: FnOnce(&'static str) -> CF,
     CF: std::future::Future<Output = ()>,
 {
-    match tokio::time::timeout(timeout, response).await {
-        Ok(value) => Some(value),
-        Err(_) => {
-            if tokio::time::timeout(cancel_grace, on_timeout())
-                .await
-                .is_err()
-            {
-                log::warn!(
-                    "MCP cancellation delivery did not complete within {:?}",
-                    cancel_grace
-                );
-            }
-            None
-        }
+    tokio::pin!(response);
+    tokio::pin!(cancel);
+    let reason: &'static str = tokio::select! {
+        value = response.as_mut() => return Some(value),
+        _ = cancel.as_mut() => "cancelled by user",
+        _ = tokio::time::sleep(timeout) => "timeout",
+    };
+    if tokio::time::timeout(cancel_grace, on_stop(reason))
+        .await
+        .is_err()
+    {
+        log::warn!(
+            "MCP cancellation delivery did not complete within {:?} ({})",
+            cancel_grace,
+            reason
+        );
     }
+    None
 }
 
 fn tool_timeout_message(full_name: &str) -> String {
     format!(
         "调用 {} 超时（{}s，TOOL_TIMEOUT）：外部工具超时已请求取消（notifications/cancelled）。远端操作可能已部分执行，请先核实远端状态，避免盲目重复有副作用调用",
         full_name, MCP_CALL_TIMEOUT_SECS
+    )
+}
+
+fn tool_cancelled_message(full_name: &str) -> String {
+    format!(
+        "工具调用已被用户取消（调用 {} 已停止等待，并已发送 notifications/cancelled 请求远端停止）。远端操作可能已部分执行，请先核实远端状态，避免盲目重复有副作用调用",
+        full_name
     )
 }
 
@@ -1173,11 +1269,11 @@ async fn connect_inner(
     // settings, bypasses proxies for loopback, and rebuilds on proxy changes.
     // Client-level timeout is a backstop slightly above the 60s protocol tool
     // timeout so rmcp cancellation fires first; list pages have their own 20s cap.
-    let client: reqwest::Client = crate::net::client_for_request(
+    let client: reqwest::Client = crate::net::try_client_for_request(
         app,
         &cfg.url,
         Duration::from_secs(MCP_CALL_TIMEOUT_SECS + 10),
-    )
+    )?
     .as_ref()
     .clone();
     let transport =
@@ -1266,7 +1362,8 @@ async fn fetch_tool_page(
         Duration::from_secs(LIST_PAGE_TIMEOUT_SECS),
         Duration::from_secs(CANCEL_DELIVERY_GRACE_SECS),
         response,
-        move || async move {
+        std::future::pending::<()>(),
+        move |_reason: &'static str| async move {
             let _ = peer
                 .notify_cancelled(CancelledNotificationParam::new(
                     Some(request_id),
@@ -1405,10 +1502,11 @@ mod tests {
     use super::{
         approval_key_for_config, build_tool_schemas, candidate_wire_name, collect_paginated_tools,
         external_servers_fingerprint, map_call_tool_response, name_hash, normalize_input_schema,
-        run_with_timeout_and_cancel, tool_timeout_message, TestMcpParams, WireNameBindings,
-        MAX_DESCRIPTION_BYTES, MAX_EXTERNAL_TOOLS, MAX_EXTERNAL_TOOL_BYTES, MAX_SCHEMA_DEPTH,
-        MAX_SCHEMA_NODES, MAX_TOOL_NAME_LEN, MAX_TOOL_SCHEMA_BYTES, MCP_CALL_TIMEOUT_SECS,
-        MCP_TOOL_PREFIX, SCHEMA_ARRAY_KEYS, SCHEMA_MAP_KEYS, SCHEMA_SINGLE_KEYS,
+        run_with_timeout_and_cancel, tool_cancelled_message, tool_timeout_message, TestMcpParams,
+        WireNameBindings, MAX_DESCRIPTION_BYTES, MAX_EXTERNAL_TOOLS, MAX_EXTERNAL_TOOL_BYTES,
+        MAX_SCHEMA_DEPTH, MAX_SCHEMA_NODES, MAX_TOOL_NAME_LEN, MAX_TOOL_SCHEMA_BYTES,
+        MCP_CALL_TIMEOUT_SECS, MCP_TOOL_PREFIX, SCHEMA_ARRAY_KEYS, SCHEMA_MAP_KEYS,
+        SCHEMA_SINGLE_KEYS,
     };
     use serde_json::{json, Map, Value};
     use std::collections::{BTreeMap, HashSet};
@@ -2187,7 +2285,8 @@ mod tests {
                 Duration::from_secs(5),
                 Duration::from_millis(200),
                 async { 42 },
-                move || async move {
+                std::future::pending::<()>(),
+                move |_reason: &'static str| async move {
                     *c2.lock().unwrap() += 1;
                 },
             ),
@@ -2208,7 +2307,9 @@ mod tests {
                 Duration::from_millis(30),
                 Duration::from_secs(1),
                 std::future::pending::<i32>(),
-                move || async move {
+                std::future::pending::<()>(),
+                move |reason: &'static str| async move {
+                    assert_eq!(reason, "timeout");
                     s2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     tokio::task::yield_now().await;
                     f2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2232,7 +2333,8 @@ mod tests {
                 Duration::from_millis(20),
                 Duration::from_millis(30),
                 std::future::pending::<()>(),
-                std::future::pending::<()>,
+                std::future::pending::<()>(),
+                |_: &'static str| std::future::pending::<()>(),
             ),
         )
         .await
@@ -2247,6 +2349,67 @@ mod tests {
         assert!(msg.contains("notifications/cancelled"), "{msg}");
         assert!(msg.contains("避免盲目重复有副作用调用"), "{msg}");
         assert_eq!(MCP_CALL_TIMEOUT_SECS, 60);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn external_cancel_runs_hook_and_returns_none_promptly() {
+        // Cancel wins long before a 60s timeout; hook receives "cancelled by user"
+        // and is awaited, and the response future is dropped without returning it.
+        let reasons = Arc::new(Mutex::new(Vec::new()));
+        let r2 = Arc::clone(&reasons);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let sender = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(());
+        });
+        let out = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_with_timeout_and_cancel(
+                Duration::from_secs(60),
+                Duration::from_secs(5),
+                std::future::pending::<i32>(),
+                async move {
+                    let _ = rx.await;
+                },
+                move |reason: &'static str| async move {
+                    r2.lock().unwrap().push(reason);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                },
+            ),
+        )
+        .await
+        .expect("external cancel must terminate promptly, well before the 60s timeout");
+        sender.await.unwrap();
+        assert_eq!(out, None);
+        assert_eq!(*reasons.lock().unwrap(), vec!["cancelled by user"]);
+
+        // A wedged cancel transport on external cancel is still bounded by grace.
+        let reasons2 = Arc::new(Mutex::new(Vec::new()));
+        let r3 = Arc::clone(&reasons2);
+        let out2 = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_with_timeout_and_cancel(
+                Duration::from_secs(60),
+                Duration::from_millis(50),
+                std::future::pending::<()>(),
+                std::future::ready(()),
+                move |reason: &'static str| {
+                    r3.lock().unwrap().push(reason);
+                    std::future::pending::<()>()
+                },
+            ),
+        )
+        .await
+        .expect("cancel delivery grace must bound external-cancel delivery");
+        assert_eq!(out2, None);
+        assert_eq!(*reasons2.lock().unwrap(), vec!["cancelled by user"]);
+
+        // Distinguishable user-facing message (not phrased as a timeout).
+        let msg = tool_cancelled_message("mcp_srv_t_123456");
+        assert!(msg.contains("工具调用已被用户取消"), "{msg}");
+        assert!(msg.contains("notifications/cancelled"), "{msg}");
+        assert!(msg.contains("避免盲目重复有副作用调用"), "{msg}");
+        assert!(!msg.contains("TOOL_TIMEOUT"), "{msg}");
     }
 
     #[test]

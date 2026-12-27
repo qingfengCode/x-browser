@@ -110,6 +110,85 @@ describe("settings store", () => {
     expect(getSettings).toHaveBeenCalled();
   });
 
+  it("L16: rapid setActive calls coalesce superseded pre-start IPCs and keep latest active", async () => {
+    const store = useSettingsStore();
+    store.providers = { a: provider, b: { ...provider, model: "b" }, c: { ...provider, model: "c" } };
+    store.active = "a";
+
+    const pB = store.setActive("b");
+    const pC = store.setActive("c");
+    expect(store.active).toBe("c"); // optimistic immediate
+    await Promise.all([pB, pC]);
+
+    // B was superseded before the serialized chain started it -> skipped.
+    expect(setActiveProvider).toHaveBeenCalledTimes(1);
+    expect(setActiveProvider).toHaveBeenCalledWith("c");
+    expect(store.active).toBe("c");
+  });
+
+  it("L16: in-flight setActive serializes next IPC and its failure never reverts a newer selection", async () => {
+    const store = useSettingsStore();
+    store.providers = { a: provider, b: { ...provider, model: "b" }, c: { ...provider, model: "c" } };
+    store.active = "a";
+
+    let rejectB!: (e: unknown) => void;
+    setActiveProvider.mockImplementationOnce(
+      () =>
+        new Promise<void>((_, rej) => {
+          rejectB = rej;
+        }),
+    );
+
+    const pB = store.setActive("b");
+    // Let the chain microtask start B's IPC.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(setActiveProvider).toHaveBeenCalledTimes(1);
+    expect(setActiveProvider).toHaveBeenLastCalledWith("b");
+
+    // While B's IPC is still in flight, user switches to C.
+    const pC = store.setActive("c");
+    expect(store.active).toBe("c");
+    // C's IPC must NOT start concurrently (would race lock acquisition on backend).
+    expect(setActiveProvider).toHaveBeenCalledTimes(1);
+
+    // B's IPC fails while superseded: must neither reject B caller nor reload/clobber C.
+    rejectB(new Error("B apply failed"));
+    await pB;
+    expect(getSettings).not.toHaveBeenCalled();
+    expect(store.active).toBe("c");
+
+    await pC;
+    expect(setActiveProvider).toHaveBeenCalledTimes(2);
+    expect(setActiveProvider).toHaveBeenLastCalledWith("c");
+    expect(store.active).toBe("c");
+  });
+
+  it("L16: in-flight success still runs queued newer selection strictly after previous finishes", async () => {
+    const store = useSettingsStore();
+    store.providers = { a: provider, b: { ...provider, model: "b" }, c: { ...provider, model: "c" } };
+    store.active = "a";
+
+    let resolveB!: () => void;
+    setActiveProvider.mockImplementationOnce(
+      () =>
+        new Promise<void>((res) => {
+          resolveB = res;
+        }),
+    );
+
+    const pB = store.setActive("b");
+    await Promise.resolve();
+    await Promise.resolve();
+    const pC = store.setActive("c");
+    expect(setActiveProvider.mock.calls.map((c) => c[0])).toEqual(["b"]);
+
+    resolveB();
+    await Promise.all([pB, pC]);
+    expect(setActiveProvider.mock.calls.map((c) => c[0])).toEqual(["b", "c"]);
+    expect(store.active).toBe("c");
+  });
+
   it("save reloads backend truth on failure and only falls back when reload fails", async () => {
     const store = useSettingsStore();
     store.active = "local-model";

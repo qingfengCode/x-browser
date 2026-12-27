@@ -2,6 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import {
   buildWorkerModuleSource,
   isWhitelistedXbrMethod,
+  MAX_LOG_LINES,
   MAX_LOG_TEXT_CHARS,
   ScriptStoppedError,
   ScriptTimeoutError,
@@ -728,6 +729,79 @@ describe("scriptRunner sandbox and whitelist RPC", () => {
     expect(h.logs[h.logs.length - 1].level).toBe("warn");
     session.stop();
     await session.done.catch(() => {});
+  });
+
+  it("caps log production inside the Worker before postMessage (M54 producer throttle)", async () => {
+    const run = startVmRun(`for (let i = 0; i < 20000; i++) console.log("flood-line-" + i);`);
+    await run.session.done;
+
+    const postedLogs = run
+      .getWorker()
+      .postedToHost.filter((m) => (m as { type?: unknown })?.type === "xbr-log") as Array<{
+      level: string;
+      text: string;
+    }>;
+    // Worker stopped posting after MAX_LOG_LINES (+1 single drop notice) instead
+    // of enqueueing 20,000 messages ahead of xbr-done on the host event loop.
+    expect(postedLogs.length).toBeLessThanOrEqual(MAX_LOG_LINES + 1);
+    expect(postedLogs.length).toBeGreaterThan(100);
+    expect(postedLogs.some((m) => m.text.includes("日志超过上限"))).toBe(true);
+    expect(run.logs.length).toBeLessThanOrEqual(MAX_LOG_LINES + 1);
+  });
+
+  it("aligns wait timeout validation with backend 120s cap (L04)", async () => {
+    const h = manualHarness();
+    const session = h.start("noop");
+    const w = h.workers[0];
+
+    w.emit({ type: "xbr-rpc", runId: "run-test", id: 1, method: "waitForSelector", args: [".slow", { timeout: 120_001 }] });
+    w.emit({ type: "xbr-rpc", runId: "run-test", id: 2, method: "waitForLoad", args: [120_001] });
+    w.emit({ type: "xbr-rpc", runId: "run-test", id: 3, method: "waitForText", args: ["x", 120_001] });
+    w.emit({ type: "xbr-rpc", runId: "run-test", id: 4, method: "waitForNetworkIdle", args: [{ timeout: 120_001 }] });
+    w.emit({ type: "xbr-rpc", runId: "run-test", id: 5, method: "waitForSelector", args: [".ok", { timeout: 120_000 }] });
+    w.emit({ type: "xbr-rpc", runId: "run-test", id: 6, method: "waitForLoad", args: [120_000] });
+    w.emit({ type: "xbr-rpc", runId: "run-test", id: 7, method: "waitForText", args: ["x", 120_000] });
+    w.emit({ type: "xbr-rpc", runId: "run-test", id: 8, method: "waitForNetworkIdle", args: [{ timeout: 120_000 }] });
+
+    await vi.waitFor(() => expect(w.lastRpcReplies()).toHaveLength(8));
+    const byId = new Map(w.lastRpcReplies().map((r) => [r.id, r]));
+    for (const id of [1, 2, 3, 4]) {
+      expect(byId.get(id)?.ok).toBe(false);
+      expect(String(byId.get(id)?.error)).toContain("timeout 不能大于 120000");
+    }
+    for (const id of [5, 6, 7, 8]) {
+      expect(byId.get(id)?.ok).toBe(true);
+    }
+    expect(h.io.scriptAction).toHaveBeenCalledTimes(4);
+    expect(h.io.scriptAction).toHaveBeenCalledWith(
+      "waitForSelector",
+      expect.objectContaining({ timeout: 120_000 })
+    );
+    session.stop();
+    await session.done.catch(() => {});
+  });
+
+  it("rejects xbr.fill / xbr.locateElement promises when scriptAction invoke rejects (M39)", async () => {
+    const scriptAction = vi.fn(async (action: string) => {
+      if (action === "fill") throw new Error("element 9 is disabled");
+      if (action === "locateElement") throw new Error("invalid selector: [[bad");
+      return { ok: true };
+    });
+    const run = startVmRun(
+      `
+      try { await xbr.fill("9", "x"); console.log("fill-unexpected-ok"); }
+      catch (e) { console.log("fill-rejected", e.message); }
+      try { await xbr.locateElement("[[bad", { by: "selector" }); console.log("loc-unexpected-ok"); }
+      catch (e) { console.log("loc-rejected", e.message); }
+      `,
+      { io: makeIo({ scriptAction }) }
+    );
+    await run.session.done;
+    const texts = textLogs(run.logs);
+    expect(texts).toContain("log:fill-rejected element 9 is disabled");
+    expect(texts).toContain("log:loc-rejected invalid selector: [[bad");
+    expect(texts).not.toContain("log:fill-unexpected-ok");
+    expect(texts).not.toContain("log:loc-unexpected-ok");
   });
 
   it("malformed RPC envelopes do not advance the monotonic id watermark", async () => {

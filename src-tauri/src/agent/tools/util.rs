@@ -343,10 +343,39 @@ pub(super) enum ConfirmOutcome {
     Cancelled,
 }
 
+/// Drop guard for a pending confirm registration: on timeout, cancellation,
+/// panic unwind, OR the outer future itself being dropped mid-await, removes
+/// the still-pending entry and emits `xbr://agent-dialog-closed`. When the
+/// entry already resolved normally this is a no-op (`AgentController::dismiss`
+/// only touches live pending entries), preserving unconsumed auto flags.
+struct PendingConfirmDismiss<'a> {
+    controller: &'a crate::agent::AgentController,
+    id: &'a str,
+}
+
+impl Drop for PendingConfirmDismiss<'_> {
+    fn drop(&mut self) {
+        self.controller.dismiss(self.id);
+    }
+}
+
+/// Drop guard counterpart for a pending ask registration.
+struct PendingAskDismiss<'a> {
+    controller: &'a crate::agent::AgentController,
+    id: &'a str,
+}
+
+impl Drop for PendingAskDismiss<'_> {
+    fn drop(&mut self) {
+        self.controller.dismiss_ask(self.id);
+    }
+}
+
 /// Wait for a confirmation verdict, bounded by `timeout_secs` and by task
 /// cancellation — pressing "stop" must not sit out the whole dialog timeout.
-/// On timeout/cancel the pending entry is dismissed, so a late verdict from
-/// the frontend becomes a harmless no-op instead of a dangling entry.
+/// On timeout/cancel/future-drop the guard dismisses the pending entry and
+/// emits `dialog-closed`, so a late verdict from the frontend becomes a
+/// harmless no-op instead of a dangling entry and stale UI cards close.
 pub(super) async fn confirm_wait(
     controller: &crate::agent::AgentController,
     task_id: &str,
@@ -354,29 +383,33 @@ pub(super) async fn confirm_wait(
     rx: tokio::sync::oneshot::Receiver<bool>,
     timeout_secs: u64,
 ) -> ConfirmOutcome {
-    let outcome = tokio::select! {
+    let _guard = PendingConfirmDismiss { controller, id };
+    tokio::select! {
         r = rx => match r {
             Ok(true) => ConfirmOutcome::Allowed,
-            _ => ConfirmOutcome::Declined,
+            Ok(false) => ConfirmOutcome::Declined,
+            // Channel closed: the entry was swept (task cancellation) or its
+            // sender dropped. A cancelled task reports Cancelled, never a
+            // misleading "User declined".
+            Err(_) if controller.is_cancelled(task_id) => ConfirmOutcome::Cancelled,
+            Err(_) => ConfirmOutcome::Declined,
         },
         _ = tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)) => {
-            ConfirmOutcome::TimedOut
+            if controller.is_cancelled(task_id) {
+                ConfirmOutcome::Cancelled
+            } else {
+                ConfirmOutcome::TimedOut
+            }
         }
         _ = cancel_poll(controller, task_id) => ConfirmOutcome::Cancelled,
-    };
-    if matches!(
-        outcome,
-        ConfirmOutcome::TimedOut | ConfirmOutcome::Cancelled
-    ) {
-        controller.dismiss(id);
     }
-    outcome
 }
 
 /// Wait for the user's answers to an `ask_user_question`, bounded by the
 /// timeout and by task cancellation. None = unanswered (timeout, cancellation,
-/// or a dropped channel — the caller dismisses the pending entry so a late
-/// answer becomes a harmless no-op).
+/// or a dropped channel). Callers that register the entry hold a
+/// `PendingAskDismiss` guard across this await so a dropped outer future also
+/// cleans `pending_asks` and emits `dialog-closed`.
 pub(super) async fn ask_wait(
     controller: &crate::agent::AgentController,
     task_id: &str,
@@ -400,7 +433,12 @@ pub(super) async fn ask_user_via_channel(
     req_id: &str,
     questions: serde_json::Value,
 ) -> Option<serde_json::Value> {
+    controller.cache_app_handle(app);
     let rx = controller.register_ask(req_id, task_id);
+    let _guard = PendingAskDismiss {
+        controller,
+        id: req_id,
+    };
     AgentAskEvent {
         request_id: req_id.to_string(),
         task_id: task_id.to_string(),
@@ -457,11 +495,33 @@ pub(crate) async fn maybe_confirm(
     label: &str,
     reason: &str,
 ) -> Result<(), String> {
+    let no_auto_allow = standing_no_auto_allow(action, label, reason);
     maybe_confirm_with_auto(
-        app, controller, task_id, tab_id, step, tc_index, action, label, reason,
+        app,
+        controller,
+        task_id,
+        tab_id,
+        step,
+        tc_index,
+        action,
+        label,
+        reason,
+        no_auto_allow,
     )
     .await
     .map(|_| ())
+}
+
+/// Standing always-confirm dialogs routed through `maybe_confirm` (whose
+/// signature is shared with MCP/net callers): whole-profile `clear_site_data`
+/// wipes, `file:` target confirmations, and local-file upload / vault secret
+/// writes (including MCP `upload_file` which shares this path). External MCP
+/// first-use standing is passed explicitly by the `mcp_*` dispatcher into
+/// `maybe_confirm_with_auto`.
+fn standing_no_auto_allow(action: &str, label: &str, reason: &str) -> bool {
+    matches!(action, "upload" | "upload_file" | "fill_secret")
+        || (action == "clear_site_data" && label.starts_with("清空整个浏览器数据"))
+        || reason == FILE_URL_REASON
 }
 
 /// Same confirmation dialog flow as [`maybe_confirm`], but on allow returns
@@ -471,6 +531,8 @@ pub(crate) async fn maybe_confirm(
 /// Denial / timeout / cancellation return the same `Err` messages as
 /// [`maybe_confirm`]. External MCP first-use caching uses this so a
 /// temporary auto-allow session never becomes a permanent approval.
+/// `no_auto_allow` marks a standing danger: even if a buggy or stale frontend
+/// answers with `auto: true`, the verdict is refused rather than honored.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn maybe_confirm_with_auto(
     app: &AppHandle,
@@ -482,7 +544,9 @@ pub(crate) async fn maybe_confirm_with_auto(
     action: &str,
     label: &str,
     reason: &str,
+    no_auto_allow: bool,
 ) -> Result<bool, String> {
+    controller.cache_app_handle(app);
     // Task id + tab + turn + call index + action → unique even across
     // parallel tool calls in one turn and concurrent runs.
     let req_id = format!("{}-{}-{}-{}-{}", task_id, tab_id, step, action, tc_index);
@@ -495,10 +559,20 @@ pub(crate) async fn maybe_confirm_with_auto(
         action: action.to_string(),
         reason: reason.to_string(),
         dangerous: true,
+        no_auto_allow,
     }
     .emit(app);
     match confirm_wait(controller, task_id, &req_id, rx, 120).await {
-        ConfirmOutcome::Allowed => Ok(controller.take_auto_approved(&req_id)),
+        ConfirmOutcome::Allowed => {
+            let was_auto = controller.take_auto_approved(&req_id);
+            if no_auto_allow && was_auto {
+                return Err(
+                    "该危险操作必须人工确认，不能使用「本会话默认允许」自动放行；本次已拒绝执行。"
+                        .into(),
+                );
+            }
+            Ok(was_auto)
+        }
         ConfirmOutcome::Declined => {
             Err("User declined this action. Choose a different one.".into())
         }
@@ -672,18 +746,22 @@ pub(super) async fn gate_dangerous_targets(
         action: action.to_string(),
         reason,
         dangerous: is_dangerous,
+        no_auto_allow: false,
     }
     .emit(app);
     // Await the verdict, but never longer than 120s and never past a
-    // user-initiated cancel (both leave the pending entry so a late verdict is
-    // a no-op, and drop it on the way out).
+    // user-initiated cancel (the Drop guard removes any leftover pending entry
+    // and closes stale UI cards on the way out).
     let outcome = confirm_wait(controller, task_id, &req_id, rx, 120).await;
     clear_highlight(state, tab_id).await;
     match outcome {
-        ConfirmOutcome::Allowed => TargetGate::Proceed {
-            unverified,
-            confirmed: true,
-        },
+        ConfirmOutcome::Allowed => {
+            let _ = controller.take_auto_approved(&req_id);
+            TargetGate::Proceed {
+                unverified,
+                confirmed: true,
+            }
+        }
         ConfirmOutcome::Declined => {
             TargetGate::Refuse("User declined this action. Choose a different one.".into())
         }
@@ -784,14 +862,18 @@ pub(super) async fn gate_dangerous_point(
         action: action.to_string(),
         reason,
         dangerous: is_dangerous,
+        no_auto_allow: false,
     }
     .emit(app);
     let outcome = confirm_wait(controller, task_id, &req_id, rx, 120).await;
     match outcome {
-        ConfirmOutcome::Allowed => TargetGate::Proceed {
-            unverified: !exists,
-            confirmed: true,
-        },
+        ConfirmOutcome::Allowed => {
+            let _ = controller.take_auto_approved(&req_id);
+            TargetGate::Proceed {
+                unverified: !exists,
+                confirmed: true,
+            }
+        }
         ConfirmOutcome::Declined => {
             TargetGate::Refuse("User declined this action. Choose a different one.".into())
         }
@@ -1523,6 +1605,42 @@ mod tests {
         ));
         assert!(!click_is_dangerous("paypal", "https://www.paypal.com/home"));
         assert!(!click_is_dangerous("Next", ""));
+    }
+
+    #[test]
+    fn standing_no_auto_allow_only_flags_standing_dialogs() {
+        assert!(standing_no_auto_allow(
+            "clear_site_data",
+            "清空整个浏览器数据（HTTP 缓存 / 所有站点存储 / 全部 Cookie）",
+            "场景/执行模式要求所有操作需确认",
+        ));
+        assert!(standing_no_auto_allow(
+            "new_tab",
+            "打开新标签页 file:///C:/a.txt",
+            FILE_URL_REASON,
+        ));
+        for action in ["upload", "upload_file", "fill_secret"] {
+            assert!(
+                standing_no_auto_allow(action, "任意路径/名称", "读取或写入敏感内容"),
+                "{action} must be standing no-auto-allow"
+            );
+        }
+        // Ordinary danger / blanket dialogs keep sessionAutoAllow semantics.
+        assert!(!standing_no_auto_allow(
+            "click",
+            "Pay now",
+            "命中危险关键词「pay」",
+        ));
+        assert!(!standing_no_auto_allow(
+            "clear_site_data",
+            "清除站点 https://a.example 的数据",
+            "跨源目标：将删除目标站点的 Cookie",
+        ));
+        assert!(!standing_no_auto_allow(
+            "clear_site_data",
+            "清空当前站点 (当前页面) 的存储与 Cookie",
+            "场景/执行模式要求所有操作需确认",
+        ));
     }
 
     #[test]

@@ -67,6 +67,7 @@ export interface Job {
 
 export const saveJob = (job: Job) => invoke<void>("save_job", { job });
 export const listJobs = (scene?: JobScene) => invoke<Job[]>("list_jobs", { scene });
+export const getJob = (id: string) => invoke<Job | null>("get_job", { id });
 export const deleteJob = (id: string) => invoke<void>("delete_job", { id });
 export const clearJobs = (scene?: JobScene) => invoke<void>("clear_jobs", { scene });
 

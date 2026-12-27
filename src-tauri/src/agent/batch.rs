@@ -399,12 +399,15 @@ async fn extract_one(
     schema_json: &str,
 ) -> Result<serde_json::Value, String> {
     let wv = state.tab_webview(tab_id)?;
-    // Wait for the page to settle (async result polled — ExecuteScript
-    // doesn't await promises; eval_promise_poll stashes in its own slot).
-    let waited = crate::webview_manager::eval_promise_poll(
+    // `waitForLoad` is a pure read-only wait: use `PollMode::Wait` so a slow
+    // initial navigation / redirect re-arms the load slot on the new document
+    // instead of losing it with the old document and timing out. Batch's outer
+    // `tokio::select!` owns run cancellation (hence `|| false` here).
+    let waited = crate::webview_manager::eval_promise_poll_wait(
         &wv,
         &format!("window.__xbr.waitForLoad({})", LOAD_TIMEOUT_MS),
         LOAD_TIMEOUT_MS,
+        || false,
     )
     .await?;
     load_outcome(&waited, LOAD_TIMEOUT_MS)?;

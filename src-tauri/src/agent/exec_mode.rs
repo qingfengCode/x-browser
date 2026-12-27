@@ -108,7 +108,9 @@ pub(crate) fn sanitize_whitelist(names: &[String]) -> (Vec<String>, Vec<String>)
     let mut kept = Vec::with_capacity(names.len());
     let mut ignored = Vec::new();
     for name in names {
-        let external = name.strip_prefix(mcp_prefix).is_some_and(|rest| !rest.is_empty());
+        let external = name
+            .strip_prefix(mcp_prefix)
+            .is_some_and(|rest| !rest.is_empty());
         if external || crate::agent::tools::registry::by_name(name).is_some() {
             kept.push(name.clone());
         } else {
@@ -124,9 +126,18 @@ mod tests {
 
     #[test]
     fn mode_parses_both_languages_and_rejects_unknown() {
-        assert_eq!(ExecutionMode::from_str_opt("auto"), Some(ExecutionMode::Auto));
-        assert_eq!(ExecutionMode::from_str_opt(" 手动 "), Some(ExecutionMode::Manual));
-        assert_eq!(ExecutionMode::from_str_opt("白名单"), Some(ExecutionMode::Whitelist));
+        assert_eq!(
+            ExecutionMode::from_str_opt("auto"),
+            Some(ExecutionMode::Auto)
+        );
+        assert_eq!(
+            ExecutionMode::from_str_opt(" 手动 "),
+            Some(ExecutionMode::Manual)
+        );
+        assert_eq!(
+            ExecutionMode::from_str_opt("白名单"),
+            Some(ExecutionMode::Whitelist)
+        );
         assert_eq!(ExecutionMode::from_str_opt("yolo"), None);
     }
 

@@ -1,14 +1,14 @@
 <script setup lang="ts">
-// Persistent host for confirmation / ask dialogs raised by the local MCP
-// server's direct tool calls. Those use synthetic task ids ("mcp" for direct
-// tools, "mcp-<uuid>" for run_agent_task's inner loop), which AgentPanel and
-// SceneRunner deliberately filter out (they only own their own chat/job ids).
-// Without this global host every MCP confirmation was dropped on the floor
-// and the backend sat out its full 120s timeout.
+// Persistent global host for confirmation / ask dialogs that have no panel
+// owner: local MCP tool calls ("mcp", "mcp-<uuid>"), script runs ("script-…")
+// and background runs ("task-…"). AgentPanel and SceneRunner deliberately
+// filter these out. Without this global host their confirmations were dropped
+// on the floor and the backend sat out its full 120s timeout.
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useAgentDialogs } from "../composables/useAgentDialogs";
 import { contentApplied, isContentHidden } from "../lib/contentHidden";
 import {
+  isGlobalDialogTask,
   isMcpTask,
   mcpDialogOpen,
   mcpOpenNextSignal,
@@ -43,13 +43,26 @@ const {
   removeLocalById,
   snapshotAskAnswers,
 } = useAgentDialogs({
-  isCurrent: (taskId) => isMcpTask(taskId),
-  onAutoAllow: keepAutoAllowAlive,
-  // Concurrent MCP clients ("mcp", "mcp-<uuid>") are independent callers:
-  // queue their requests FIFO instead of one client displacing another's
-  // still-unanswered confirm/ask.
+  isCurrent: (taskId) => isGlobalDialogTask(taskId),
+  // Only human clicks renew the 10-minute idle auto-allow window — silent
+  // auto-approvals must never keep sessionAutoAllow alive indefinitely.
+  onHumanConfirm: keepAutoAllowAlive,
+  // Concurrent global callers ("mcp", "script-…", "task-…") are independent:
+  // queue their requests FIFO instead of one displacing another's card.
   queue: true,
 });
+
+const isMcpDialogTask = (taskId?: string) => !taskId || isMcpTask(taskId);
+const confirmTitle = computed(() =>
+  pendingConfirm.value && isMcpDialogTask(pendingConfirm.value.taskId)
+    ? "外部 MCP 客户端请求确认"
+    : "后台 / 脚本智能体请求确认",
+);
+const askTitle = computed(() =>
+  pendingAsk.value && isMcpDialogTask(pendingAsk.value.taskId)
+    ? "外部 MCP 智能体提问"
+    : "后台 / 脚本智能体提问",
+);
 
 // App.vue folds this into `overlayOpen`: the chrome webview sits BELOW the tab
 // webviews, so the page is parked and the keyboard handed to the chrome while
@@ -91,7 +104,7 @@ watch(sessionAutoAllow, (armed) => {
   if (armed) {
     keepAutoAllowAlive();
     useToastStore().show(
-      "已开启「本会话默认允许」：外部 MCP 的后续确认将自动通过，10 分钟无确认后自动关闭",
+      "已开启「本会话默认允许」：普通确认将自动通过（高风险操作仍需人工确认），10 分钟无人工确认后自动关闭",
       "info",
     );
   } else {
@@ -146,7 +159,7 @@ async function releaseThen(action: "allow" | "deny" | "submit" | "skip") {
   if (!c && !a) return;
   const kind = c ? "confirm" : "ask";
   const id = (c ?? a)!.requestId;
-  const arm = action === "allow" && rememberAllow.value;
+  const arm = action === "allow" && rememberAllow.value && !(c?.noAutoAllow);
   const answers = action === "submit" ? snapshotAskAnswers() : undefined;
 
   releasing.value = true;
@@ -216,15 +229,16 @@ function describeAction(action: string): string {
 <template>
   <div v-if="dialogOpen" ref="modalRoot" class="modal-overlay">
     <div v-if="pendingConfirm" class="modal-card mcp-dialog">
-      <div class="title">外部 MCP 客户端请求确认</div>
+      <div class="title">{{ confirmTitle }}</div>
       <div class="body">
         请求{{ describeAction(pendingConfirm.action) }}「{{ pendingConfirm.label || pendingConfirm.elementId }}」
       </div>
       <div v-if="pendingConfirm.reason" class="reason">{{ pendingConfirm.reason }}</div>
-      <label class="remember">
+      <label v-if="!pendingConfirm.noAutoAllow" class="remember">
         <input v-model="rememberAllow" type="checkbox" />
         <span>本会话默认允许</span>
       </label>
+      <div v-else class="no-auto-note">此类高风险操作每次都需要人工确认，不支持本会话默认允许</div>
       <div class="actions">
         <button class="primary" :disabled="releasing" @click="releaseThen('allow')">允许</button>
         <button class="ghost" :disabled="releasing" @click="releaseThen('deny')">拒绝</button>
@@ -232,7 +246,7 @@ function describeAction(action: string): string {
     </div>
 
     <div v-else-if="pendingAsk" class="modal-card mcp-dialog">
-      <div class="title">外部 MCP 智能体提问</div>
+      <div class="title">{{ askTitle }}</div>
       <div v-for="(q, qi) in pendingAsk.questions" :key="qi" class="ask-item">
         <div class="ask-question">{{ q.question }}</div>
         <div v-if="q.options && q.options.length" class="ask-options">
@@ -298,6 +312,11 @@ function describeAction(action: string): string {
   color: var(--text-dim);
   cursor: pointer;
   user-select: none;
+}
+.no-auto-note {
+  font-size: 11.5px;
+  color: var(--warn, var(--text-dim));
+  line-height: 1.4;
 }
 .actions {
   display: flex;

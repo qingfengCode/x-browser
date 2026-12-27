@@ -183,6 +183,7 @@ pub fn run() {
             storage::save_settings,
             // User skill library (authoritative backend store for MCP skills)
             storage::get_skill_library,
+            storage::get_skill_library_state,
             storage::save_skill_library,
             // History & bookmarks (Phase 6)
             storage::add_history,

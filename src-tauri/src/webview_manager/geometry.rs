@@ -193,13 +193,55 @@ where
     out
 }
 
+// Atomic state gate for `run_on_main_transition` (M58): 0 = queued, 1 = started,
+// 2 = cancelled before start. Shared between the worker and main closure.
+const GATE_QUEUED: u8 = 0;
+const GATE_STARTED: u8 = 1;
+const GATE_CANCELLED: u8 = 2;
+
+/// Main-closure entry: win `0 → 1` to become the sole executor. Returns `false`
+/// when already cancelled (`2`), in which case the closure MUST NOT execute.
+fn gate_try_start(gate: &std::sync::atomic::AtomicU8) -> bool {
+    gate.compare_exchange(
+        GATE_QUEUED,
+        GATE_STARTED,
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+    )
+    .is_ok()
+}
+
+/// Worker timeout entry: win `0 → 2` to cancel a still-queued closure before it
+/// ever starts. `true` guarantees the closure's `gate_try_start` will never
+/// succeed later (never runs, never will run). `false` means the main thread
+/// already started it (`1`).
+fn gate_try_cancel_queued(gate: &std::sync::atomic::AtomicU8) -> bool {
+    gate.compare_exchange(
+        GATE_QUEUED,
+        GATE_CANCELLED,
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::SeqCst,
+    )
+    .is_ok()
+}
+
 /// Run a compound tab state migration on the main thread and return its result.
 ///
 /// - On the main thread: runs inline immediately.
 /// - On a worker thread: posts ONE closure via `run_on_main_thread` and waits on
-///   a channel (`recv_timeout`) — holding **no** `transition`, `tabs`,
-///   `active_id` or `content_*` locks while waiting, so main-thread callbacks
-///   that take those locks can never deadlock with us.
+///   a channel (`recv_timeout`, 15s + 5s grace) — holding **no** `transition`,
+///   `tabs`, `active_id` or `content_*` locks while waiting, so main-thread
+///   callbacks that take those locks can never deadlock with us.
+///
+/// Cancellation atomicity (M58): a timeout can NEVER both report "not executed"
+/// and later run the closure. On timeout the worker CASes `0 → 2`:
+/// - CAS wins → closure can never run → clean "not executed" error;
+/// - CAS fails because closure already started (`1`) → worker does NOT report a
+///   false failure — it waits an extra bounded grace period (5s) for the
+///   already-running closure to finish and deliver its real `T` result, and
+///   only if that also stalls returns an explicit "may have executed" error.
+///   `std::sync::mpsc` is kept so sync callers keep this signature; waits are
+///   bounded (≤20s worst-case pathological main-thread stall) and hold no locks.
 pub(crate) fn run_on_main_transition<T, F>(state: &WebviewManager, f: F) -> Result<T, String>
 where
     T: Send + 'static,
@@ -213,14 +255,44 @@ where
     }
     let app2 = app.clone();
     let (tx, rx) = std::sync::mpsc::channel::<T>();
-    app.run_on_main_thread(move || {
+    let gate = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(GATE_QUEUED));
+    let gate_main = gate.clone();
+    if let Err(e) = app.run_on_main_thread(move || {
+        if !gate_try_start(&gate_main) {
+            // Cancelled by worker timeout while still queued: do NOT run `f`
+            // and do NOT send a value for a transition that never happened.
+            return;
+        }
         let st = app2.state::<WebviewManager>();
         let out = run_body(&app2, st.inner(), f);
         let _ = tx.send(out);
-    })
-    .map_err(|e| format!("主线程状态迁移投递失败：{e}"))?;
-    rx.recv_timeout(std::time::Duration::from_secs(15))
-        .map_err(|_| "等待主线程状态迁移超时".to_string())
+    }) {
+        let _ = gate_try_cancel_queued(&gate);
+        return Err(format!("主线程状态迁移投递失败：{e}"));
+    }
+    match rx.recv_timeout(std::time::Duration::from_secs(15)) {
+        Ok(out) => Ok(out),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            if gate_try_cancel_queued(&gate) {
+                Err("等待主线程状态迁移超时（操作未执行）".to_string())
+            } else {
+                match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                    Ok(out) => Ok(out),
+                    Err(_) => Err(
+                        "主线程状态迁移已在主线程开始执行但结果等待超时（操作可能已执行）"
+                            .to_string(),
+                    ),
+                }
+            }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            if gate_try_cancel_queued(&gate) {
+                Err("主线程状态迁移通道提前关闭（操作未执行）".to_string())
+            } else {
+                Err("主线程状态迁移开始执行后异常中断（操作可能已部分执行）".to_string())
+            }
+        }
+    }
 }
 
 /// Apply placements for ALL live tabs from the CURRENT `active_id`,
@@ -391,6 +463,28 @@ mod tests {
             next_active_after_close(Some("ghost"), "a", 0, &ids(&["b", "c"])),
             Some("b".to_string())
         );
+    }
+
+    #[test]
+    fn main_transition_gate_mutually_excludes_execution_and_cancel() {
+        use std::sync::atomic::AtomicU8;
+        // Case 1: worker cancels first → main closure can never start.
+        let g = AtomicU8::new(GATE_QUEUED);
+        assert!(gate_try_cancel_queued(&g));
+        assert!(!gate_try_start(&g), "cancelled closure must never execute");
+        assert!(!gate_try_cancel_queued(&g), "cancel is idempotent one-shot");
+        assert_eq!(g.load(std::sync::atomic::Ordering::SeqCst), GATE_CANCELLED);
+
+        // Case 2: main closure starts first → worker cancel loses, so worker
+        // must NOT report "not executed" (it waits for the real result).
+        let g = AtomicU8::new(GATE_QUEUED);
+        assert!(gate_try_start(&g));
+        assert!(
+            !gate_try_cancel_queued(&g),
+            "started closure cannot be un-run"
+        );
+        assert!(!gate_try_start(&g), "start is one-shot");
+        assert_eq!(g.load(std::sync::atomic::Ordering::SeqCst), GATE_STARTED);
     }
 
     #[test]

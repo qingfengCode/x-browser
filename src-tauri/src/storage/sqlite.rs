@@ -99,17 +99,66 @@ pub(crate) fn create_schema(conn: &Connection) -> Result<(), String> {
 
 // --- one-time import from the JSON store ------------------------------------
 
+/// Atomic candidate edit: insert `<key>.corrupt` backup AND remove `<key>` in
+/// ONE closure passed to `update_map` — both changes commit in the same atomic
+/// file replacement, or neither does. Never call a best-effort backup followed
+/// by a separate removal (M49).
+fn apply_corrupt_backup_and_remove(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    raw: &serde_json::Value,
+) {
+    map.insert(format!("{key}.corrupt"), raw.clone());
+    map.remove(key);
+}
+
+fn backup_and_remove_legacy_key(
+    app: &AppHandle,
+    key: &str,
+    raw: &serde_json::Value,
+) -> Result<(), String> {
+    crate::storage::update_store_atomically_locked(app, |map| {
+        apply_corrupt_backup_and_remove(map, key, raw);
+        Ok(())
+    })
+}
+
+fn remove_legacy_key(app: &AppHandle, key: &str) -> Result<(), String> {
+    crate::storage::update_store_atomically_locked(app, |map| {
+        map.remove(key);
+        Ok(())
+    })
+}
+
+/// For a JSON array that failed whole-list deserialization: salvage every
+/// element that DOES deserialize individually (dropped raw elements remain in
+/// the atomic `<key>.corrupt` backup). `None` when `v` is not even an array.
+fn salvage_array_elements<T: serde::de::DeserializeOwned>(v: &serde_json::Value) -> Option<Vec<T>> {
+    v.as_array().map(|arr| {
+        arr.iter()
+            .filter_map(|el| serde_json::from_value::<T>(el.clone()).ok())
+            .collect()
+    })
+}
+
 /// Move pre-migration `history` / `jobs` keys from the JSON store into the
 /// database. One-shot per collection: the completion marker is written in the
-/// SAME transaction as the import, so a crash either replays the whole import
-/// (no marker) or skips it entirely (marker committed). The store key is only
-/// deleted AFTER that commit, and a crash in that last step can no longer
-/// duplicate anything — the old marker-less flow re-imported the whole list
-/// whenever the key delete didn't land, and history (no unique constraint)
-/// DOUBLED. A corrupt stored value is backed up to `<key>.corrupt` and
-/// imported as empty — the same degradation as every other collection (the
-/// old early-`?` left `init_conn` failing forever, breaking every
-/// history/jobs command until the file was hand-edited).
+/// SAME SQLite transaction as the import. The store key is only deleted AFTER
+/// that commit (idempotent merge on leftover keys covers crash-between).
+///
+/// M49 corruption rules (never lose un-backed-up bytes, never brick commands):
+/// - Leftover corrupt key (`migration_done` already true): ONE atomic store
+///   transaction writes `<key>.corrupt` + removes `<key>`; on write failure
+///   both roll back and `?` surfaces a retryable error (original key intact).
+/// - First-migration array with some bad elements: import SALVAGED valid
+///   elements + marker in SQLite, then atomically store raw `<key>.corrupt` +
+///   remove `<key>` in one checked write.
+/// - First-migration non-array corrupt value: atomically `<key>.corrupt` +
+///   remove `<key>` in one checked write (no empty import needed; once key is
+///   removed cleanly SQLite opens normally instead of failing forever).
+/// - H09 guard: if the JSON store itself failed its initial load, do NOT treat
+///   an empty cache as "nothing to migrate" — return Err so `with_conn` retries
+///   `init_conn` on a later call once the file is readable again.
 fn migrate_from_store(app: &AppHandle, conn: &mut Connection) -> Result<(), String> {
     // Lock order: callers of `with_conn` hold `CONN`, and this takes
     // `STORE_WRITE_LOCK` second (`CONN → STORE_WRITE_LOCK`). Nothing inside
@@ -119,110 +168,119 @@ fn migrate_from_store(app: &AppHandle, conn: &mut Connection) -> Result<(), Stri
     let Some(store) = open_store(app) else {
         return Ok(());
     };
+    if store.is_load_failed() && !store.try_heal_initial_load() {
+        return Err(
+            "settings.json 当前无法读取，暂缓 legacy history/jobs 迁移（原数据未改动，稍后重试）"
+                .into(),
+        );
+    }
+    // Healed after a transient startup read failure: reload settings mirror +
+    // migrate secrets before any legacy-key cleanup transaction writes.
+    super::config::ensure_settings_synced_with_store_locked(app, &store);
+
+    // --- history ---
     if let Some(v) = store.get(super::history::KEY) {
-        if migration_done(conn, super::history::KEY)? {
-            // Marker committed, key still present. Either the key delete did
-            // not land after a crash, OR an older JSON-based build wrote NEW
-            // records during a downgrade. Never delete non-empty data blindly:
-            // merge it idempotently in a SQLite transaction and only delete
-            // the key AFTER that transaction commits.
+        let key = super::history::KEY;
+        if migration_done(conn, key)? {
             match serde_json::from_value::<Vec<HistoryEntry>>(v.clone()) {
                 Ok(entries) => {
                     if !entries.is_empty() {
                         let n = merge_history(conn, &entries)?;
                         log::info!("history leftover JSON merged into SQLite: {n} new row(s)");
                     }
-                    crate::storage::update_store_atomically_locked(app, |map| {
-                        map.remove(super::history::KEY);
-                        Ok(())
-                    })?;
+                    remove_legacy_key(app, key)?;
                 }
                 Err(e) => {
-                    super::backup_corrupt_value(
-                        &store,
-                        super::history::KEY,
-                        v,
-                        "history leftover (migration_done)",
+                    log::warn!(
+                        "history leftover key corrupt, atomic backup+remove to {key}.corrupt: {e}"
                     );
-                    log::warn!("history leftover key corrupt, backed up before delete: {e}");
-                    crate::storage::update_store_atomically_locked(app, |map| {
-                        map.remove(super::history::KEY);
-                        Ok(())
-                    })?;
+                    backup_and_remove_legacy_key(app, key, &v)?;
                 }
             }
         } else {
-            let entries: Vec<HistoryEntry> = match serde_json::from_value(v.clone()) {
-                Ok(list) => list,
-                Err(e) => {
-                    super::backup_corrupt_value(
-                        &store,
-                        super::history::KEY,
-                        v,
-                        "history migration",
-                    );
-                    log::warn!("history migration: corrupt legacy data imported as empty: {e}");
-                    Vec::new()
+            match serde_json::from_value::<Vec<HistoryEntry>>(v.clone()) {
+                Ok(entries) => {
+                    {
+                        let tx = conn.transaction().map_err(|e| e.to_string())?;
+                        import_history(&tx, &entries)?;
+                        mark_migration(&tx, key)?;
+                        tx.commit().map_err(|e| e.to_string())?;
+                    }
+                    remove_legacy_key(app, key)?;
                 }
-            };
-            {
-                let tx = conn.transaction().map_err(|e| e.to_string())?;
-                import_history(&tx, &entries)?;
-                mark_migration(&tx, super::history::KEY)?;
-                tx.commit().map_err(|e| e.to_string())?;
+                Err(e) => {
+                    if let Some(salvaged) = salvage_array_elements::<HistoryEntry>(&v) {
+                        log::warn!(
+                            "history migration: partial corrupt array ({e}); salvaging {} valid row(s), raw backed up",
+                            salvaged.len()
+                        );
+                        {
+                            let tx = conn.transaction().map_err(|e| e.to_string())?;
+                            import_history(&tx, &salvaged)?;
+                            mark_migration(&tx, key)?;
+                            tx.commit().map_err(|e| e.to_string())?;
+                        }
+                    } else {
+                        log::warn!(
+                            "history migration: non-array corrupt value ({e}); atomic raw backup before removal"
+                        );
+                    }
+                    backup_and_remove_legacy_key(app, key, &v)?;
+                }
             }
-            crate::storage::update_store_atomically_locked(app, |map| {
-                map.remove(super::history::KEY);
-                Ok(())
-            })?;
         }
     }
+
+    // --- jobs ---
     if let Some(v) = store.get(super::jobs::KEY) {
-        if migration_done(conn, super::jobs::KEY)? {
+        let key = super::jobs::KEY;
+        if migration_done(conn, key)? {
             match serde_json::from_value::<Vec<Job>>(v.clone()) {
                 Ok(jobs) => {
                     if !jobs.is_empty() {
                         let n = merge_jobs(conn, &jobs)?;
                         log::info!("jobs leftover JSON merged into SQLite: {n} new job(s)");
                     }
-                    crate::storage::update_store_atomically_locked(app, |map| {
-                        map.remove(super::jobs::KEY);
-                        Ok(())
-                    })?;
+                    remove_legacy_key(app, key)?;
                 }
                 Err(e) => {
-                    super::backup_corrupt_value(
-                        &store,
-                        super::jobs::KEY,
-                        v,
-                        "jobs leftover (migration_done)",
+                    log::warn!(
+                        "jobs leftover key corrupt, atomic backup+remove to {key}.corrupt: {e}"
                     );
-                    log::warn!("jobs leftover key corrupt, backed up before delete: {e}");
-                    crate::storage::update_store_atomically_locked(app, |map| {
-                        map.remove(super::jobs::KEY);
-                        Ok(())
-                    })?;
+                    backup_and_remove_legacy_key(app, key, &v)?;
                 }
             }
         } else {
-            let jobs: Vec<Job> = match serde_json::from_value(v.clone()) {
-                Ok(list) => list,
-                Err(e) => {
-                    super::backup_corrupt_value(&store, super::jobs::KEY, v, "jobs migration");
-                    log::warn!("jobs migration: corrupt legacy data imported as empty: {e}");
-                    Vec::new()
+            match serde_json::from_value::<Vec<Job>>(v.clone()) {
+                Ok(jobs) => {
+                    {
+                        let tx = conn.transaction().map_err(|e| e.to_string())?;
+                        import_jobs(&tx, &jobs)?;
+                        mark_migration(&tx, key)?;
+                        tx.commit().map_err(|e| e.to_string())?;
+                    }
+                    remove_legacy_key(app, key)?;
                 }
-            };
-            {
-                let tx = conn.transaction().map_err(|e| e.to_string())?;
-                import_jobs(&tx, &jobs)?;
-                mark_migration(&tx, super::jobs::KEY)?;
-                tx.commit().map_err(|e| e.to_string())?;
+                Err(e) => {
+                    if let Some(salvaged) = salvage_array_elements::<Job>(&v) {
+                        log::warn!(
+                            "jobs migration: partial corrupt array ({e}); salvaging {} valid job(s), raw backed up",
+                            salvaged.len()
+                        );
+                        {
+                            let tx = conn.transaction().map_err(|e| e.to_string())?;
+                            import_jobs(&tx, &salvaged)?;
+                            mark_migration(&tx, key)?;
+                            tx.commit().map_err(|e| e.to_string())?;
+                        }
+                    } else {
+                        log::warn!(
+                            "jobs migration: non-array corrupt value ({e}); atomic raw backup before removal"
+                        );
+                    }
+                    backup_and_remove_legacy_key(app, key, &v)?;
+                }
             }
-            crate::storage::update_store_atomically_locked(app, |map| {
-                map.remove(super::jobs::KEY);
-                Ok(())
-            })?;
         }
     }
     Ok(())
@@ -376,6 +434,9 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
 /// EXISTING id keeps its seq, so a re-save never jumps position — mirroring
 /// the JSON list's upsert-in-place. Then trims to the newest `cap` jobs.
 pub(crate) fn save_job(conn: &mut Connection, job: &Job, cap: usize) -> Result<(), String> {
+    let mut job = job.clone();
+    super::jobs::cap_job_for_storage(&mut job);
+    let job = &job;
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     tx.execute(
         "INSERT INTO jobs (id, seq, scene, task, status, summary, data, screenshots, started_at, finished_at)
@@ -420,14 +481,25 @@ pub(crate) fn list_jobs(conn: &Connection, scene: Option<JobScene>) -> Result<Ve
             "SELECT id, seq, scene, task, status, summary, data, screenshots, started_at, finished_at
              FROM jobs
              WHERE (?1 IS NULL OR scene = ?1)
-             ORDER BY seq DESC",
+             ORDER BY seq DESC
+             LIMIT ?2",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
-        .query_map(params![scene.map(|s| scene_str(&s))], row_to_job)
+        .query_map(
+            params![scene.map(|s| scene_str(&s)), super::jobs::CAP as i64],
+            row_to_job,
+        )
         .map_err(|e| e.to_string())?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())
+    let mut jobs = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    for job in &mut jobs {
+        // Legacy pre-cap rows may exceed new write caps: bound row metadata and
+        // compact `data` preview for IPC while `get_job` keeps full detail.
+        super::jobs::cap_job_for_list(job);
+    }
+    Ok(jobs)
 }
 
 pub(crate) fn get_job(conn: &Connection, id: &str) -> Result<Option<Job>, String> {
@@ -471,7 +543,9 @@ pub(crate) fn clear_jobs(conn: &Connection, scene: Option<JobScene>) -> Result<(
 /// Import a legacy JSON list (newest-first): newest gets the highest seq.
 pub(crate) fn import_jobs(conn: &Connection, jobs: &[Job]) -> Result<(), String> {
     let len = jobs.len() as i64;
-    for (i, j) in jobs.iter().enumerate() {
+    for (i, raw_job) in jobs.iter().enumerate() {
+        let mut j = raw_job.clone();
+        super::jobs::cap_job_for_storage(&mut j);
         conn.execute(
             "INSERT OR REPLACE INTO jobs (id, seq, scene, task, status, summary, data, screenshots, started_at, finished_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
@@ -527,7 +601,9 @@ fn merge_history(conn: &mut Connection, entries: &[HistoryEntry]) -> Result<usiz
 fn merge_jobs(conn: &mut Connection, jobs: &[Job]) -> Result<usize, String> {
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let mut inserted = 0usize;
-    for j in jobs.iter().rev() {
+    for raw_job in jobs.iter().rev() {
+        let mut j = raw_job.clone();
+        super::jobs::cap_job_for_storage(&mut j);
         inserted += tx
             .execute(
                 "INSERT OR IGNORE INTO jobs (id, seq, scene, task, status, summary, data, screenshots, started_at, finished_at)
@@ -795,5 +871,130 @@ mod tests {
         let shared = get_job(&c, "shared").unwrap().unwrap();
         assert_eq!(shared.summary, "ok", "existing DB job must win");
         assert_eq!(j[0].id, "downgrade-new");
+    }
+
+    #[test]
+    fn list_jobs_uses_sql_limit_and_bounds_row_blobs_while_get_job_keeps_detail() {
+        let mut c = mem();
+        for i in 0..210 {
+            save_job(&mut c, &job(&format!("j{i}"), JobScene::Test, i), 300).unwrap();
+        }
+        let count: i64 = c
+            .query_row("SELECT COUNT(*) FROM jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 210);
+        let all = list_jobs(&c, None).unwrap();
+        assert_eq!(all.len(), 200, "SQL LIMIT returns at most CAP rows");
+        assert_eq!(all[0].id, "j209");
+        assert_eq!(all.last().unwrap().id, "j10");
+        assert_eq!(list_jobs(&c, Some(JobScene::Test)).unwrap().len(), 200);
+
+        // Simulate a pre-upgrade multi-MB row already in SQLite (bypasses new
+        // write cap via direct SQL).
+        let giant_steps: Vec<_> = (0..5000)
+            .map(|i| serde_json::json!({"index": i, "action": "click", "result": "x".repeat(900)}))
+            .collect();
+        let giant_data = serde_json::json!({ "report": "keep", "steps": giant_steps });
+        c.execute(
+            "INSERT INTO jobs (id, seq, scene, task, status, summary, data, screenshots, started_at, finished_at)
+             VALUES (?1, 999999, 'test', 'huge', 'done', ?2, ?3, '[]', 1, 2)",
+            params![
+                "legacy-huge",
+                "s".repeat(30_000),
+                serde_json::to_string(&giant_data).unwrap()
+            ],
+        )
+        .unwrap();
+        let listed = list_jobs(&c, None).unwrap();
+        assert_eq!(listed[0].id, "legacy-huge");
+        assert!(listed[0].summary.chars().count() <= 8000);
+        assert!(
+            serde_json::to_vec(&listed[0].data).unwrap().len()
+                <= super::super::jobs::LIST_JOB_DATA_MAX_BYTES
+        );
+        assert!(listed[0].data["steps"].is_array());
+        assert!(listed[0].data["stepsTruncated"].as_u64().unwrap_or(0) > 0);
+        let full_list_bytes = serde_json::to_vec(&listed).unwrap().len();
+        assert!(full_list_bytes < 12 * 1024 * 1024, "{full_list_bytes}");
+
+        // Full stored detail is still available by id via get_job.
+        let full = get_job(&c, "legacy-huge").unwrap().unwrap();
+        assert_eq!(full.data["steps"].as_array().unwrap().len(), 5000);
+        assert!(serde_json::to_vec(&full.data).unwrap().len() > 2_000_000);
+    }
+
+    #[test]
+    fn m49_salvage_and_atomic_corrupt_backup_never_separate_backup_from_removal() {
+        use serde_json::json;
+
+        // Pure salvage: valid elements survive, malformed ones skipped; non-array None.
+        let mixed = json!([
+            { "url": "https://a.test", "title": "A", "visitedAt": 1 },
+            { "url": 123, "title": "bad" },
+            "garbage",
+            { "url": "https://b.test", "title": "B", "visitedAt": 2 }
+        ]);
+        let salvaged = salvage_array_elements::<HistoryEntry>(&mixed).unwrap();
+        assert_eq!(salvaged.len(), 2);
+        assert_eq!(salvaged[0].url, "https://a.test");
+        assert_eq!(salvaged[1].url, "https://b.test");
+        assert!(salvage_array_elements::<HistoryEntry>(&json!({"broken": true})).is_none());
+        assert!(salvage_array_elements::<HistoryEntry>(&json!("not-a-list")).is_none());
+
+        let mut c = mem();
+        {
+            let tx = c.transaction().unwrap();
+            import_history(&tx, &salvaged).unwrap();
+            mark_migration(&tx, "history").unwrap();
+            tx.commit().unwrap();
+        }
+        assert!(migration_done(&c, "history").unwrap());
+        assert_eq!(list_history(&c, 10).unwrap().len(), 2);
+
+        // Real AppStore atomic closure: failed commit leaves BOTH original
+        // key and absence of `.corrupt` intact on disk AND in cache; success
+        // writes backup and removes original together.
+        let dir = std::env::temp_dir().join(format!(
+            "xbr-sqlite-m49-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let raw_corrupt = mixed.clone();
+        let initial = json!({
+            "history": raw_corrupt,
+            "bookmarks": [{"url": "https://keep.test"}]
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
+        let store = crate::storage::AppStore::open_at_path(path.clone());
+
+        let failed = store.update_map(|m| {
+            apply_corrupt_backup_and_remove(m, "history", &raw_corrupt);
+            Err::<(), String>("injected atomic write failure".into())
+        });
+        assert!(failed.is_err());
+        let disk_after_fail: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(disk_after_fail["history"], raw_corrupt);
+        assert!(disk_after_fail.get("history.corrupt").is_none());
+        assert_eq!(store.get("history").unwrap(), raw_corrupt);
+        assert!(store.get("history.corrupt").is_none());
+
+        store
+            .update_map(|m| {
+                apply_corrupt_backup_and_remove(m, "history", &raw_corrupt);
+                Ok(())
+            })
+            .unwrap();
+        let disk_after_ok: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(disk_after_ok.get("history").is_none());
+        assert_eq!(disk_after_ok["history.corrupt"], raw_corrupt);
+        assert_eq!(
+            disk_after_ok["bookmarks"][0]["url"],
+            json!("https://keep.test")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -232,14 +232,14 @@ fn build_registry() -> Vec<ToolSpec> {
           &[Scene::Generic, Scene::Agent], true, true, Some("list_downloads"),
           "List completed files in the system Downloads/X-Browser folder (the same folder download() writes to; partial .part downloads are excluded), most recent first (up to 60).",
           json!({ "type":"object","properties":{} })),
-        s("remember_site", Group::Files, Confirm::ReadOnly,
+        s("remember_site", Group::Files, Confirm::Scene,
           &[Scene::Generic, Scene::Agent, Scene::Test], false, false, None,
           "Save a durable note about the CURRENT site for future tasks — e.g. remember_site('login', '登录按钮在 header 右上角，id 通常在 20-30 附近') or remember_site('list', '商品列表是虚拟滚动，需逐屏 scroll+extract'). Notes are keyed by site host, injected into every future run's context on this site, and shared across all scenes. NEVER store secrets here — no passwords, tokens, cookies, session ids or API keys: the note is replayed into the model's context on every later run. Use fill_secret for credentials. Call this whenever you learn something non-obvious about a site.",
           json!({ "type":"object","properties":{
             "key":{ "type":"string","description":"Short note key, e.g. 'login', 'search', 'pitfall'." },
             "value":{ "type":"string","description":"The knowledge to remember." }
           },"required":["key","value"] })),
-        s("save_procedure", Group::Files, Confirm::ReadOnly,
+        s("save_procedure", Group::Files, Confirm::Scene,
           &[Scene::Generic], false, false, None,
           "Capture THIS run's action trajectory (everything you did so far in this task) as a named re-playable guide. Call it right after a multi-step sequence worked (login flow, export flow, checkout…). Future tasks on this site read_procedure(name) and follow the proven path instead of re-exploring — exploration once, reuse forever.",
           json!({ "type":"object","properties":{
@@ -247,11 +247,11 @@ fn build_registry() -> Vec<ToolSpec> {
             "description":{ "type":"string","description":"What this procedure accomplishes (one line)." }
           },"required":["name"] })),
         s("list_procedures", Group::Files, Confirm::ReadOnly,
-          &[Scene::Generic, Scene::Agent, Scene::Test], false, true, None,
+          &[Scene::Generic, Scene::Agent, Scene::Test], true, true, None,
           "List saved procedures (name | site | step count | description). Check this at task start on a familiar site — a proven path may already exist.",
           json!({ "type":"object","properties":{} })),
         s("read_procedure", Group::Files, Confirm::ReadOnly,
-          &[Scene::Generic, Scene::Agent, Scene::Test], false, true, None,
+          &[Scene::Generic, Scene::Agent, Scene::Test], true, true, None,
           "Read one saved procedure's full step-by-step guide (tool calls + args + what each step achieved). Follow it as a guide — re-resolve element ids with locate_element/get_state since they shift between sessions.",
           json!({ "type":"object","properties":{ "name":{ "type":"string","description":"Procedure name from list_procedures()." } },"required":["name"] })),
         // --- waiting ---
@@ -1296,6 +1296,25 @@ mod tests {
             if let Some(m) = s.mcp {
                 assert!(mcp_seen.insert(m), "MCP name `{m}` mapped by two tools");
             }
+        }
+    }
+
+    /// Site memory / procedure stores are persistent cross-session writes:
+    /// `Confirm::Scene` so Manual/Whitelist/Test blanket confirmation covers
+    /// them, never plan-readonly. Pure procedure reads stay ungated and are
+    /// plan-readonly (M10).
+    #[test]
+    fn site_memory_and_procedure_store_policies() {
+        for write in ["remember_site", "save_procedure"] {
+            let spec = by_name(write).unwrap();
+            assert_eq!(spec.confirm, Confirm::Scene, "{write} must be Scene-gated");
+            assert!(!spec.plan_readonly, "{write} mutates persistent storage");
+        }
+        for read in ["list_procedures", "read_procedure"] {
+            let spec = by_name(read).unwrap();
+            assert_eq!(spec.confirm, Confirm::ReadOnly, "{read} is a pure read");
+            assert!(spec.plan_readonly, "{read} must be allowed in plan mode");
+            assert!(spec.parallel_safe, "{read} stays parallel-safe");
         }
     }
 

@@ -9,11 +9,12 @@
 //! rejection keeps planning. The state is per-task and cleared when the run
 //! ends, mirroring todo.rs.
 //!
-//! An approval that NOBODY answers in time is not an approval. An unattended
-//! run (MCP server / script runner — nobody at the screen) leaves plan mode
-//! via [`force_exit`] so it is not deadlocked; an interactive run stays in
-//! plan mode via [`expire_approval`], and its later submissions are refused
-//! instead of re-opening a dialog every 120s.
+//! An approval that NOBODY answers in time is not an approval. Every run
+//! (interactive or MCP/script-originated) stays in plan mode on timeout via
+//! [`expire_approval`] — failing closed rather than auto-executing an unapproved
+//! plan — and its later submissions are latched instead of re-opening a dialog
+//! every 120s. (`force_exit` remains as a test-only fixture of the old latch
+//! semantics and is never wired to an approval timeout.)
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -148,14 +149,11 @@ pub fn approval_expired(task_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Nobody answered the approval in time and the run is UNATTENDED (MCP
-/// server / script runner, no human at the screen). Waiting forever would
-/// deadlock the run inside plan mode, so the engine leaves it autonomously.
-/// This is a timeout release, NOT an approval — callers must not word it as
-/// one — and it is reserved for unattended runs; an interactive run takes
-/// [`expire_approval`] instead. Per-action confirmation dialogs still fence
-/// the dangerous steps. Returns the pending plan (if any) so the model keeps
-/// executing against it.
+/// Legacy timeout auto-exit helper, retained ONLY for unit tests of plan-state
+/// transitions. Approval timeouts in production MUST use [`expire_approval`]
+/// (fail closed); never call `force_exit` from a timeout path because nobody's
+/// non-answer is not an approval. Returns the pending plan (if any).
+#[cfg(test)]
 pub fn force_exit(task_id: &str) -> Option<String> {
     let mut guard = STATE.lock();
     let state = guard.get_mut(task_id)?;

@@ -1,0 +1,7 @@
+{
+  "wrap_script": "(function(){var __xbrB = window.__xbr; var __xbrLive = !!(__xbrB && typeof __xbrB.markEval === 'function'); if (__xbrLive) __xbrB.markEval({marker_lit}); else window.__xbrEvalRan = {marker_lit}; try{return [0,(\n{script}\n)]}catch(e){return [2, __xbrLive && typeof __xbrB.errText === 'function' ? __xbrB.errText(e) : ((e && e.message) || e)]}})()",
+  "wrap_script_statements": "(function(){var __xbrB = window.__xbr; var __xbrLive = !!(__xbrB && typeof __xbrB.hasEvalMarker === 'function'); if (__xbrLive ? __xbrB.hasEvalMarker({marker_lit}) : window.__xbrEvalRan === {marker_lit}) return [4,'not JSON-serializable']; try{return [0,(function(){\n{script}\n})()]}catch(e){return [2, __xbrLive && typeof __xbrB.errText === 'function' ? __xbrB.errText(e) : ((e && e.message) || e)]}})()",
+  "promise_poll_setup": "(window.__xbr.armSlot({slot_lit}, function(){ return ({script}); }))",
+  "promise_poll_read": "(function(){ var v = window.__xbr.getSlot({slot_lit}); return [window.__xbr.docId, v === undefined ? null : v]; })()",
+  "promise_poll_clear": "(window.__xbr.clearSlot({slot_lit}), 'ok')"
+}

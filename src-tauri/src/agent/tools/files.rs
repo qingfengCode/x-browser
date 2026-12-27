@@ -86,7 +86,9 @@ pub(super) async fn run(
             // `list_files` is parallel-safe, so a batch could stall several).
             let app2 = app.clone();
             let listed = tauri::async_runtime::spawn_blocking(move || {
-                crate::workspace::workspace_list_sync(app2, dir)
+                // Skip generated/vendored dirs during the walk so they cannot
+                // consume MAX_LIST_ENTRIES and hide source files.
+                crate::workspace::workspace_list_sync_source(app2, dir)
             })
             .await
             .map_err(|e| format!("list task failed: {}", e))?;

@@ -105,14 +105,39 @@ let loadSeq = 0;
 let savedTimer = 0;
 let confirmTimer = 0;
 
-const output = ref<{ kind: "log" | "info" | "warn" | "error" | "done"; text: string }[]>([]);
+type OutputKind = "log" | "info" | "warn" | "error" | "done";
+interface OutputLine {
+  kind: OutputKind;
+  text: string;
+}
+
+// Panel & archive budgets (M54): bound DOM rows, total live characters and
+// archive byte size so a noisy run can never freeze the sidebar or evict chat
+// history from localStorage.
+const MAX_PANEL_LINES = 2_000;
+const MAX_PANEL_LINE_CHARS = 1_000;
+const MAX_PANEL_TOTAL_CHARS = 512_000;
+const MAX_RUN_BUFFER_CHARS = 128_000;
+const MAX_ARCHIVE_OUTPUT_CHARS = 64_000;
+const MAX_ARCHIVE_CODE_CHARS = 256_000;
+const MAX_ARCHIVE_LINE_CHARS = 8_192;
+
+const output = ref<OutputLine[]>([]);
+let panelOutputChars = 0;
+let scrollScheduled = false;
+// Incremented whenever the visible output is replaced by a history snapshot or
+// the panel unmounts — running scripts capture the epoch they started in and
+// never write into (or archive over) a superseded view (M53).
+let viewEpoch = 0;
 const running = ref(false);
 // Per-run lifecycle handle: `cancelled` covers Stop pressed during saveFile
 // (before the Worker exists); once started, `session` owns Worker termination
-// and backend cancel/finish calls keyed by this exact runId.
+// and backend cancel/finish calls keyed by this exact runId. `superseded`
+// marks a run replaced by loadSnapshot / unmount so it never emits run-finished.
 let activeRun: {
   runId: string;
   cancelled: boolean;
+  superseded: boolean;
   session: ScriptWorkerSession | null;
 } | null = null;
 const outEl = ref<HTMLElement | null>(null);
@@ -138,11 +163,67 @@ function onNewFileEnter(e: KeyboardEvent) {
   void createFile();
 }
 
-function pushText(kind: "log" | "info" | "warn" | "error" | "done", text: string) {
-  output.value.push({ kind, text });
+function scheduleScroll() {
+  if (scrollScheduled) return;
+  scrollScheduled = true;
   void nextTick(() => {
+    scrollScheduled = false;
     if (outEl.value) outEl.value.scrollTop = outEl.value.scrollHeight;
   });
+}
+
+function appendPanelLine(kind: OutputKind, rawText: string) {
+  const text =
+    rawText.length > MAX_PANEL_LINE_CHARS
+      ? rawText.slice(0, MAX_PANEL_LINE_CHARS - 1) + "…"
+      : rawText;
+  output.value.push({ kind, text });
+  panelOutputChars += text.length;
+  if (output.value.length > MAX_PANEL_LINES || panelOutputChars > MAX_PANEL_TOTAL_CHARS) {
+    let drop = 0;
+    let droppedChars = 0;
+    while (
+      drop < output.value.length - 1 &&
+      (output.value.length - drop > MAX_PANEL_LINES ||
+        panelOutputChars - droppedChars > MAX_PANEL_TOTAL_CHARS)
+    ) {
+      droppedChars += output.value[drop].text.length;
+      drop++;
+    }
+    if (drop > 0) {
+      output.value.splice(0, drop);
+      panelOutputChars = Math.max(0, panelOutputChars - droppedChars);
+    }
+  }
+  scheduleScroll();
+}
+
+function pushText(kind: OutputKind, text: string) {
+  appendPanelLine(kind, text);
+}
+
+function buildArchiveOutput(lines: OutputLine[]): OutputLine[] {
+  const out: OutputLine[] = [];
+  let total = 0;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const lineText = lines[i].text;
+    const capped =
+      lineText.length > MAX_ARCHIVE_LINE_CHARS
+        ? lineText.slice(0, MAX_ARCHIVE_LINE_CHARS)
+        : lineText;
+    if (total + capped.length > MAX_ARCHIVE_OUTPUT_CHARS) {
+      if (out.length === 0 && capped.length > 0) {
+        out.unshift({
+          kind: lines[i].kind,
+          text: capped.slice(capped.length - MAX_ARCHIVE_OUTPUT_CHARS),
+        });
+      }
+      break;
+    }
+    out.unshift({ kind: lines[i].kind, text: capped });
+    total += capped.length;
+  }
+  return out;
 }
 
 // --- workspace ---------------------------------------------------------------
@@ -173,6 +254,8 @@ async function refreshWorkspace(bootstrap = true) {
       if (!files.value.length && bootstrap) {
         await api.workspaceWrite("demo.js", DEMO_SCRIPT);
         files.value = await api.workspaceList();
+        // Overwriting editor state invalidates any in-flight loadFile (M52).
+        loadSeq++;
         currentFile.value = "demo.js";
         script.value = DEMO_SCRIPT;
       }
@@ -188,6 +271,11 @@ async function refreshWorkspace(bootstrap = true) {
 async function saveWorkspace() {
   const path = workspaceInput.value.trim();
   if (!path) return;
+  // Invalidate in-flight reads from the old workspace BEFORE awaiting the
+  // switch so a late workspaceRead can never overwrite the new workspace's
+  // editor content (M52).
+  const seqBefore = loadSeq;
+  loadSeq++;
   try {
     await api.setWorkspaceDir(path);
     editingWorkspace.value = false;
@@ -195,7 +283,15 @@ async function saveWorkspace() {
     script.value = "";
     await refreshWorkspace();
   } catch (e) {
-    workspaceError.value = errorMessage(e);
+    const msg = errorMessage(e);
+    workspaceError.value = msg;
+    // The switch failed, so the old workspace and selected file are still
+    // active. Our pre-await invalidation dropped any in-flight read of that
+    // file; reload it so editor content matches the dropdown again.
+    if (currentFile.value && loadSeq === seqBefore + 1) {
+      await loadFile();
+      workspaceError.value = msg;
+    }
   }
 }
 
@@ -207,18 +303,19 @@ function startEditWorkspace() {
 // --- files -------------------------------------------------------------------
 
 async function loadFile() {
-  if (!currentFile.value) return;
+  const requested = currentFile.value;
+  if (!requested) return;
   // A fast A→B switch fires two reads; without this guard a slow reply for A
   // could land after B's and make the editor show A's code while the dropdown
   // says B — "save" would then write A's content into B.
   const my = ++loadSeq;
   try {
-    const content = await api.workspaceRead(currentFile.value);
-    if (my !== loadSeq) return;
+    const content = await api.workspaceRead(requested);
+    if (my !== loadSeq || currentFile.value !== requested) return;
     script.value = content;
     workspaceError.value = "";
   } catch (e) {
-    if (my !== loadSeq) return;
+    if (my !== loadSeq || currentFile.value !== requested) return;
     workspaceError.value = errorMessage(e);
   }
 }
@@ -287,14 +384,26 @@ async function deleteFile() {
     }, 2500);
     return;
   }
+  const seqBefore = loadSeq;
   try {
+    // Invalidate pending reads of this file before deletion and again right
+    // before clearing editor state so no reply resurrects a deleted script (M52).
+    loadSeq++;
     await api.workspaceDelete(currentFile.value);
+    loadSeq++;
     confirmDelete.value = null;
     currentFile.value = null;
     script.value = "";
     await refreshWorkspace(false);
   } catch (e) {
-    workspaceError.value = errorMessage(e);
+    const msg = errorMessage(e);
+    workspaceError.value = msg;
+    // Delete failed: the file still exists and any in-flight read invalidated
+    // above must not leave the dropdown and editor content mismatched.
+    if (currentFile.value && loadSeq === seqBefore + 1) {
+      await loadFile();
+      workspaceError.value = msg;
+    }
   }
 }
 
@@ -318,25 +427,58 @@ async function run() {
   // save round-trip must not start a parallel run.
   running.value = true;
   output.value = [];
+  panelOutputChars = 0;
   // Snapshot WHAT is running: the editor stays editable during a long run.
   const runFile = currentFile.value;
   const runCode = script.value;
+  const epochAtStart = viewEpoch;
   const runId =
     "run-" +
     (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
       : Math.random().toString(36).slice(2) + Date.now().toString(36));
-  const state: { runId: string; cancelled: boolean; session: ScriptWorkerSession | null } = {
+  const state: {
+    runId: string;
+    cancelled: boolean;
+    superseded: boolean;
+    session: ScriptWorkerSession | null;
+  } = {
     runId,
     cancelled: false,
+    superseded: false,
     session: null,
   };
   activeRun = state;
-  const isStopped = () => state.cancelled || activeRun !== state;
+  const isStopped = () => state.cancelled || state.superseded || activeRun !== state;
+  // Per-run log buffer for archiving (M53): archive NEVER reads shared
+  // `output.value` (which a restored history snapshot may have replaced).
+  // Bounded locally so a long run's archive buffer cannot grow without limit.
+  const runOutput: OutputLine[] = [];
+  let runOutputChars = 0;
+  const canMirror = () =>
+    activeRun === state && viewEpoch === epochAtStart && !state.superseded;
+  const pushRunLog = (kind: OutputKind, text: string) => {
+    const raw = typeof text === "string" ? text : String(text ?? "");
+    runOutput.push({ kind, text: raw });
+    runOutputChars += raw.length;
+    if (runOutputChars > MAX_RUN_BUFFER_CHARS && runOutput.length > 1) {
+      let drop = 0;
+      let droppedChars = 0;
+      while (drop < runOutput.length - 1 && runOutputChars - droppedChars > MAX_RUN_BUFFER_CHARS) {
+        droppedChars += runOutput[drop].text.length;
+        drop++;
+      }
+      if (drop > 0) {
+        runOutput.splice(0, drop);
+        runOutputChars = Math.max(0, runOutputChars - droppedChars);
+      }
+    }
+    if (canMirror()) appendPanelLine(kind, raw);
+  };
   try {
     if (currentFile.value) await saveFile(false);
     if (isStopped()) {
-      pushText("warn", "⏹ 脚本已停止");
+      pushRunLog("warn", "⏹ 脚本已停止");
       return;
     }
     state.session = startScriptWorkerSession(runCode, {
@@ -349,19 +491,19 @@ async function run() {
         cancelScriptRun: api.cancelScriptRun,
         finishScriptRun: api.finishScriptRun,
       },
-      onLog: (level, text) => pushText(level, text),
+      onLog: (level, text) => pushRunLog(level, text),
     });
     await state.session.done;
-    if (isStopped()) pushText("warn", "⏹ 脚本已停止");
-    else pushText("done", "✓ 脚本执行完成");
+    if (isStopped()) pushRunLog("warn", "⏹ 脚本已停止");
+    else pushRunLog("done", "✓ 脚本执行完成");
   } catch (e) {
     if (isStopped() || e instanceof ScriptStoppedError) {
-      pushText("warn", "⏹ 脚本已停止");
+      pushRunLog("warn", "⏹ 脚本已停止");
     } else if (e instanceof ScriptTimeoutError) {
-      pushText("error", "✗ " + e.message);
+      pushRunLog("error", "✗ " + e.message);
     } else {
       const msg = e instanceof Error ? e.message : errorMessage(e);
-      pushText("error", "✗ " + msg);
+      pushRunLog("error", "✗ " + msg);
     }
   } finally {
     // Worker sessions run cancel/finish inside closeSession before `done`
@@ -374,16 +516,21 @@ async function run() {
         console.error("[script] finish run failed:", e);
       }
     }
-    if (activeRun === state) activeRun = null;
-    running.value = false;
-    // Archive this run into the sidebar's session history (last 200 lines of
-    // output to keep the localStorage payload bounded).
-    emit("run-finished", {
-      file: runFile,
-      code: runCode,
-      output: output.value.slice(-200),
-      ts: Date.now(),
-    });
+    if (activeRun === state) {
+      activeRun = null;
+      running.value = false;
+    }
+    // Archive only if this run was NOT superseded by loadSnapshot / unmount
+    // (M53). Manual Stop still archives its own code + own partial runOutput.
+    // Payloads are byte-budgeted, not merely line-counted (M54).
+    if (!state.superseded && viewEpoch === epochAtStart) {
+      emit("run-finished", {
+        file: runFile,
+        code: runCode.length > MAX_ARCHIVE_CODE_CHARS ? runCode.slice(0, MAX_ARCHIVE_CODE_CHARS) : runCode,
+        output: buildArchiveOutput(runOutput),
+        ts: Date.now(),
+      });
+    }
   }
 }
 
@@ -415,14 +562,27 @@ async function loadSnapshot(snap: ScriptRunSnapshot) {
   // A file read still in flight (a switch just before opening history) must
   // not land on top of the restored code.
   loadSeq++;
+  // Supersede any previous run's view before stopping it: its late output,
+  // "脚本已停止" lines and run-finished emission must not touch snapshot B (M53).
+  viewEpoch++;
   workspaceError.value = "";
+  if (activeRun) activeRun.superseded = true;
+  stopActiveRun(false);
   // Wait for the file list first: matching against the still-empty list
   // always failed on the first restore, and re-picking the file by hand then
   // reloaded the DISK content over the snapshot code. Programmatic selection
   // here does not fire the select's @change, so nothing reloads the editor.
   await refreshWorkspace();
   script.value = snap.code ?? "";
-  output.value = snap.output ? [...snap.output] : [];
+  const restored = snap.output
+    ? snap.output.slice(-MAX_PANEL_LINES).map((l) => ({
+        kind: l.kind,
+        text: l.text.length > MAX_PANEL_LINE_CHARS ? l.text.slice(0, MAX_PANEL_LINE_CHARS) : l.text,
+      }))
+    : [];
+  output.value = restored;
+  panelOutputChars = restored.reduce((sum, l) => sum + l.text.length, 0);
+  scheduleScroll();
   currentFile.value =
     snap.file && files.value.some((f) => f.path === snap.file && !f.isDir) ? snap.file : null;
 }
@@ -444,7 +604,10 @@ onBeforeUnmount(() => {
   clearTimeout(savedTimer);
   clearTimeout(confirmTimer);
   // A run outliving its panel would otherwise keep driving the browser with
-  // nobody able to press Stop. Terminate its Worker immediately.
+  // nobody able to press Stop. Terminate its Worker immediately and mark it
+  // superseded so its late finally never emits run-finished.
+  viewEpoch++;
+  if (activeRun) activeRun.superseded = true;
   stopActiveRun(false);
 });
 
